@@ -7,6 +7,15 @@ use crate::error::{EcmaError, EcmaResult};
 
 impl Compiler {
     pub(super) fn compile_expr(&mut self, expr: &Expr, dst: u16) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
+        let res = self.compile_expr_inner(expr, dst);
+        if let Ok(cur) = self.cur_mut() {
+            cur.next_reg = saved_regs;
+        }
+        res
+    }
+
+    fn compile_expr_inner(&mut self, expr: &Expr, dst: u16) -> EcmaResult<()> {
         match expr {
             Expr::Number(n) => {
                 if n.is_finite()

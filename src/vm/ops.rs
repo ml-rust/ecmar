@@ -28,6 +28,9 @@ impl Vm {
         if a.is_nullish() && b.is_nullish() {
             return true;
         }
+        if a.is_nullish() || b.is_nullish() {
+            return false;
+        }
         if a.is_number() && b.is_number() {
             return a.strict_eq_non_string(b);
         }

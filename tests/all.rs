@@ -461,3 +461,73 @@ fn try_finally_rethrow_static_methods_logical_assign_and_nan_collections() -> Ec
     assert_eq!(realm.format_value(nan_out), "1:true:1:99:undefined");
     Ok(())
 }
+
+#[test]
+fn ternary_nullish_coercion_and_multi_arg_call_registers() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    let single = realm.eval(
+        r#"
+            function coerce(id) {
+                var key = id == null ? "" : "" + id;
+                return key;
+            }
+            [coerce("todo-1"), coerce(null), coerce(undefined), coerce(42)].join("|");
+            "#,
+    )?;
+    assert_eq!(realm.format_value(single), "todo-1|||42");
+
+    let multi = realm.eval(
+        r#"
+            function pair(a, b) {
+                return a + ":" + b;
+            }
+            function callPair(a, b) {
+                return pair(a == null ? "" : "" + a, b == null ? "" : "" + b);
+            }
+            [
+                callPair("todo-1", "child-1"),
+                callPair(null, "child-2"),
+                callPair(undefined, 42),
+                callPair("p", null),
+            ].join("|");
+            "#,
+    )?;
+    assert_eq!(realm.format_value(multi), "todo-1:child-1|:child-2|:42|p:");
+
+    let method_and_array = realm.eval(
+        r#"
+            let obj = {
+                join2(a, b) { return a + "," + b; }
+            };
+            function callAll(a, b, c) {
+                let m = obj.join2(a == null ? "" : "" + a, b == null ? "" : "" + b);
+                let arr = [a == null ? "" : "" + a, b == null ? "" : "" + b, c];
+                return m + "|" + arr.join(",");
+            }
+            callAll("todo-1", "todo-2", "todo-3");
+            "#,
+    )?;
+    assert_eq!(
+        realm.format_value(method_and_array),
+        "todo-1,todo-2|todo-1,todo-2,todo-3"
+    );
+
+    let other_exprs_in_args = realm.eval(
+        r#"
+            function three(a, b, c) {
+                return `${a}|${b}|${c}`;
+            }
+            let x = 1;
+            let t = three(`v${x}`, { k: 2 }.k, typeof missingGlobal);
+            let i = 10;
+            let u = three(i++, x += 1, i);
+            t + ";" + u;
+            "#,
+    )?;
+    assert_eq!(
+        realm.format_value(other_exprs_in_args),
+        "v1|2|undefined;10|2|11"
+    );
+    Ok(())
+}
