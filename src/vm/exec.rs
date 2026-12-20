@@ -131,10 +131,10 @@ impl Vm {
         }
     }
 
-    fn maybe_promote_tier1(&mut self, proto_id: u32) {
+    fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
         let is_hot = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
-                return;
+                return false;
             };
             proto.hotness = proto.hotness.saturating_add(1);
             if proto.hotness >= self.hot_threshold && optimize_proto(proto) {
@@ -146,80 +146,7 @@ impl Vm {
         if is_hot {
             self.maybe_compile_native_jit(proto_id);
         }
-        #[cfg(not(feature = "jit"))]
-        let _ = is_hot;
-    }
-
-    #[cfg(feature = "jit")]
-    fn maybe_compile_native_jit(&mut self, proto_id: u32) {
-        if self.jit_cache.contains_key(&proto_id) {
-            return;
-        }
-        let Some(compiler) = self.jit_compiler.as_ref() else {
-            return;
-        };
-        let Some(proto) = self.protos.get(proto_id as usize) else {
-            return;
-        };
-        let compiled = compiler.compile(proto);
-        if compiled.is_some() {
-            self.stats.native_jit_compilations += 1;
-        }
-        self.jit_cache.insert(proto_id, compiled);
-    }
-
-    #[cfg(feature = "jit")]
-    fn try_exec_native_jit(
-        &mut self,
-        proto_id: u32,
-        args: &[JsValue],
-    ) -> Option<EcmaResult<JsValue>> {
-        let compiled = self.jit_cache.get(&proto_id)?.as_ref()?;
-        let param_count = compiled.param_count();
-        if args.len() < param_count {
-            return None;
-        }
-        let mut inline_params = [0i64; 8];
-        let mut heap_params = Vec::new();
-        let params: &[i64] = if param_count <= inline_params.len() {
-            for (slot, arg) in inline_params.iter_mut().zip(args.iter()).take(param_count) {
-                *slot = i64::from(arg.as_int()?);
-            }
-            &inline_params[..param_count]
-        } else {
-            heap_params.reserve(param_count);
-            for arg in args.iter().take(param_count) {
-                heap_params.push(i64::from(arg.as_int()?));
-            }
-            &heap_params
-        };
-        let saved_fuel = self.fuel;
-        match compiled.execute(params, &mut self.fuel) {
-            crate::jit::JitOutcome::Int(n) => {
-                self.stats.native_jit_executions += 1;
-                let val = match i32::try_from(n) {
-                    Ok(i) => JsValue::from_int(i),
-                    Err(_) => JsValue::from_f64(n as f64),
-                };
-                Some(Ok(val))
-            }
-            crate::jit::JitOutcome::Bool(b) => {
-                self.stats.native_jit_executions += 1;
-                Some(Ok(JsValue::from_bool(b)))
-            }
-            crate::jit::JitOutcome::Undefined => {
-                self.stats.native_jit_executions += 1;
-                Some(Ok(JsValue::undefined()))
-            }
-            crate::jit::JitOutcome::FuelExhausted => {
-                self.stats.native_jit_executions += 1;
-                Some(Err(EcmaError::FuelExhausted))
-            }
-            crate::jit::JitOutcome::Bailout => {
-                self.fuel = saved_fuel;
-                None
-            }
-        }
+        is_hot
     }
 
     pub(super) fn read_const_string(&self, proto_id: u32, idx: u16) -> String {
@@ -617,7 +544,13 @@ impl Vm {
             }
             OpCode::LoopBack { target } => {
                 self.consume_fuel()?;
-                self.maybe_promote_tier1(proto_id);
+                let is_hot = self.maybe_promote_tier1(proto_id);
+                #[cfg(feature = "jit")]
+                if is_hot && let Some(res) = self.try_exec_osr(frame_idx, proto_id, target) {
+                    return Ok(Some(res?));
+                }
+                #[cfg(not(feature = "jit"))]
+                let _ = is_hot;
                 if let Some(f) = self.frames.get_mut(frame_idx) {
                     f.ip = target as usize;
                 }

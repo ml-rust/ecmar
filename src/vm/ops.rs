@@ -59,12 +59,16 @@ impl Vm {
         } else if let Some(h) = val.as_handle() {
             match h.kind() {
                 HeapKind::String => "string",
+                HeapKind::Symbol => "symbol",
                 HeapKind::Function | HeapKind::NativeFn => "function",
                 HeapKind::Object
                 | HeapKind::Array
                 | HeapKind::Promise
                 | HeapKind::Map
-                | HeapKind::Set => "object",
+                | HeapKind::Set
+                | HeapKind::ArrayBuffer
+                | HeapKind::TypedArray
+                | HeapKind::RegExp => "object",
             }
         } else {
             "undefined"
@@ -182,6 +186,70 @@ impl Vm {
                 }
                 self.get_proto_property(self.set_proto, name)
             }
+            HeapKind::Symbol => {
+                if name == "description" {
+                    let desc = match self.heap.get(handle) {
+                        Some(HeapObject::Symbol(sym)) => sym.description.clone(),
+                        _ => None,
+                    };
+                    return match desc {
+                        Some(s) => self.heap.alloc_string(s),
+                        None => Ok(JsValue::undefined()),
+                    };
+                }
+                self.get_proto_property(self.symbol_proto, name)
+            }
+            HeapKind::ArrayBuffer => {
+                if name == "byteLength" {
+                    let len = match self.heap.get(handle) {
+                        Some(HeapObject::ArrayBuffer(b)) => b.len(),
+                        _ => 0,
+                    };
+                    return Ok(Self::number_to_value(len as f64));
+                }
+                self.get_proto_property(self.object_proto, name)
+            }
+            HeapKind::TypedArray => {
+                if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
+                    if name == "length" {
+                        return Ok(Self::number_to_value(ta.length as f64));
+                    }
+                    if name == "byteLength" {
+                        return Ok(Self::number_to_value(
+                            ta.length.saturating_mul(ta.kind.byte_width()) as f64,
+                        ));
+                    }
+                    if name == "buffer" {
+                        return Ok(JsValue::from_handle(ta.buffer));
+                    }
+                }
+                if let Ok(idx) = name.parse::<usize>() {
+                    return Ok(crate::builtins::typed_array_get(&self.heap, handle, idx)
+                        .unwrap_or_else(JsValue::undefined));
+                }
+                self.get_proto_property(self.typed_array_proto, name)
+            }
+            HeapKind::RegExp => {
+                if let Some(HeapObject::RegExp(re)) = self.heap.get(handle) {
+                    match name {
+                        "source" => {
+                            let s = re.source.clone();
+                            return self.heap.alloc_string(s);
+                        }
+                        "flags" => {
+                            let f = re.flags.clone();
+                            return self.heap.alloc_string(f);
+                        }
+                        "ignoreCase" => return Ok(JsValue::from_bool(re.ignore_case)),
+                        "multiline" => return Ok(JsValue::from_bool(re.multiline)),
+                        "dotAll" => return Ok(JsValue::from_bool(re.dot_all)),
+                        "global" => return Ok(JsValue::from_bool(re.global)),
+                        "lastIndex" => return Ok(Self::number_to_value(re.last_index as f64)),
+                        _ => {}
+                    }
+                }
+                self.get_proto_property(self.regexp_proto, name)
+            }
             HeapKind::Function => {
                 if name == "prototype"
                     && let Some(HeapObject::Function(f)) = self.heap.get(handle)
@@ -280,6 +348,27 @@ impl Vm {
                 }
                 Ok(())
             }
+            HeapKind::TypedArray => {
+                if let Ok(idx) = name.parse::<usize>() {
+                    let num = self.to_number(val);
+                    crate::builtins::typed_array_set_num(&mut self.heap, handle, idx, num);
+                }
+                Ok(())
+            }
+            HeapKind::RegExp => {
+                if name == "lastIndex" {
+                    let n = self.to_number(val);
+                    let next = if n.is_finite() && n >= 0.0 {
+                        n as usize
+                    } else {
+                        0
+                    };
+                    if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
+                        re.last_index = next;
+                    }
+                }
+                Ok(())
+            }
             HeapKind::Function => {
                 if name == "prototype" {
                     if let Some(ph) = val.as_handle()
@@ -353,6 +442,31 @@ impl Vm {
                 }
                 Ok(JsValue::undefined())
             }
+            HeapKind::TypedArray => {
+                if let Some(num) = key.as_number()
+                    && num.is_finite()
+                    && num >= 0.0
+                    && num.fract() == 0.0
+                    && num <= usize::MAX as f64
+                {
+                    return Ok(
+                        crate::builtins::typed_array_get(&self.heap, handle, num as usize)
+                            .unwrap_or_else(JsValue::undefined),
+                    );
+                }
+                let name = self.format_value(key);
+                if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
+                    if name == "length" {
+                        return Ok(Self::number_to_value(ta.length as f64));
+                    }
+                    if name == "byteLength" {
+                        return Ok(Self::number_to_value(
+                            ta.length.saturating_mul(ta.kind.byte_width()) as f64,
+                        ));
+                    }
+                }
+                self.get_proto_property(self.typed_array_proto, &name)
+            }
             HeapKind::Object => {
                 let name = self.format_value(key);
                 if let Some(val) = self.heap.get_own_property(handle, &name, &self.shapes) {
@@ -380,6 +494,14 @@ impl Vm {
                 } else {
                     Ok(())
                 }
+            }
+            HeapKind::TypedArray => {
+                let idx = self.to_number(key);
+                if idx.is_finite() && idx >= 0.0 && idx <= usize::MAX as f64 {
+                    let num = self.to_number(val);
+                    crate::builtins::typed_array_set_num(&mut self.heap, handle, idx as usize, num);
+                }
+                Ok(())
             }
             HeapKind::Object => {
                 let name = self.format_value(key);

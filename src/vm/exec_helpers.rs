@@ -190,6 +190,45 @@ impl Vm {
             HeapKind::Promise => self.promise_proto,
             HeapKind::Map => self.map_proto,
             HeapKind::Set => self.set_proto,
+            HeapKind::Symbol => {
+                if key == "description" {
+                    return true;
+                }
+                self.symbol_proto
+            }
+            HeapKind::ArrayBuffer => {
+                if key == "byteLength" {
+                    return true;
+                }
+                self.object_proto
+            }
+            HeapKind::TypedArray => {
+                if key == "length" || key == "byteLength" || key == "buffer" {
+                    return true;
+                }
+                if let Ok(idx) = key.parse::<usize>()
+                    && let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle)
+                    && idx < ta.length
+                {
+                    return true;
+                }
+                self.typed_array_proto
+            }
+            HeapKind::RegExp => {
+                if matches!(
+                    key.as_str(),
+                    "source"
+                        | "flags"
+                        | "ignoreCase"
+                        | "multiline"
+                        | "dotAll"
+                        | "global"
+                        | "lastIndex"
+                ) {
+                    return true;
+                }
+                self.regexp_proto
+            }
             HeapKind::NativeFn => None,
         };
         let mut cur = proto;
@@ -341,5 +380,139 @@ impl Vm {
             PromiseState::Rejected(r) => Err(EcmaError::Thrown(self.format_value(r))),
             PromiseState::Pending => Ok(JsValue::undefined()),
         }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn finish_jit_outcome(
+        &mut self,
+        outcome: crate::jit::JitOutcome,
+        saved_fuel: u64,
+    ) -> Option<EcmaResult<JsValue>> {
+        match outcome {
+            crate::jit::JitOutcome::Int(n) => {
+                self.stats.native_jit_executions += 1;
+                let val = match i32::try_from(n) {
+                    Ok(i) => JsValue::from_int(i),
+                    Err(_) => JsValue::from_f64(n as f64),
+                };
+                Some(Ok(val))
+            }
+            crate::jit::JitOutcome::Bool(b) => {
+                self.stats.native_jit_executions += 1;
+                Some(Ok(JsValue::from_bool(b)))
+            }
+            crate::jit::JitOutcome::Undefined => {
+                self.stats.native_jit_executions += 1;
+                Some(Ok(JsValue::undefined()))
+            }
+            crate::jit::JitOutcome::FuelExhausted => {
+                self.stats.native_jit_executions += 1;
+                Some(Err(EcmaError::FuelExhausted))
+            }
+            crate::jit::JitOutcome::Bailout => {
+                self.fuel = saved_fuel;
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn try_exec_osr(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        target: u32,
+    ) -> Option<EcmaResult<JsValue>> {
+        let (has_boxed, has_try) = self
+            .frames
+            .get(frame_idx)
+            .map(|f| (f.has_boxed, !f.try_stack.is_empty()))?;
+        if has_boxed || has_try {
+            return None;
+        }
+        let key = (proto_id, target);
+        if !self.osr_cache.contains_key(&key) {
+            let compiler = self.jit_compiler.as_ref()?;
+            let proto = self.protos.get(proto_id as usize)?;
+            let compiled = compiler.compile_osr(proto, target);
+            self.osr_cache.insert(key, compiled);
+        }
+        let compiled = self.osr_cache.get(&key)?.as_ref()?;
+        let reg_count = self.protos.get(proto_id as usize)?.reg_count as usize;
+        if compiled.param_count() != reg_count.checked_mul(2)? {
+            return None;
+        }
+        let mut params = vec![0i64; reg_count * 2];
+        let frame = self.frames.get(frame_idx)?;
+        for r in 0..reg_count {
+            let val = frame
+                .regs
+                .get(r)
+                .copied()
+                .unwrap_or_else(JsValue::undefined);
+            if let Some(i) = val.as_int() {
+                params[r] = i64::from(i);
+                params[reg_count + r] = 0;
+            } else if let Some(b) = val.as_bool() {
+                params[r] = i64::from(b);
+                params[reg_count + r] = 1;
+            } else if val.is_undefined() {
+                params[r] = 0;
+                params[reg_count + r] = 2;
+            } else {
+                return None;
+            }
+        }
+        let saved_fuel = self.fuel;
+        let outcome = compiled.execute(&params, &mut self.fuel);
+        self.finish_jit_outcome(outcome, saved_fuel)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
+        if self.jit_cache.contains_key(&proto_id) {
+            return;
+        }
+        let Some(compiler) = self.jit_compiler.as_ref() else {
+            return;
+        };
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return;
+        };
+        let compiled = compiler.compile(proto);
+        if compiled.is_some() {
+            self.stats.native_jit_compilations += 1;
+        }
+        self.jit_cache.insert(proto_id, compiled);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn try_exec_native_jit(
+        &mut self,
+        proto_id: u32,
+        args: &[JsValue],
+    ) -> Option<EcmaResult<JsValue>> {
+        let compiled = self.jit_cache.get(&proto_id)?.as_ref()?;
+        let param_count = compiled.param_count();
+        if args.len() < param_count {
+            return None;
+        }
+        let mut inline_params = [0i64; 8];
+        let mut heap_params = Vec::new();
+        let params: &[i64] = if param_count <= inline_params.len() {
+            for (slot, arg) in inline_params.iter_mut().zip(args.iter()).take(param_count) {
+                *slot = i64::from(arg.as_int()?);
+            }
+            &inline_params[..param_count]
+        } else {
+            heap_params.reserve(param_count);
+            for arg in args.iter().take(param_count) {
+                heap_params.push(i64::from(arg.as_int()?));
+            }
+            &heap_params
+        };
+        let saved_fuel = self.fuel;
+        let outcome = compiled.execute(params, &mut self.fuel);
+        self.finish_jit_outcome(outcome, saved_fuel)
     }
 }

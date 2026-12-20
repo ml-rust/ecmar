@@ -590,3 +590,126 @@ fn cranelift_native_jit_hot_loop_and_fuel_preemption() -> EcmaResult<()> {
     assert!(fuel_realm.stats().native_jit_executions > exec_before);
     Ok(())
 }
+
+#[test]
+fn date_symbol_typed_arrays_and_regexp_builtins() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    // Date.now() returns a positive Unix millisecond timestamp.
+    let now = realm.eval("Date.now();")?;
+    assert!(now.as_number().is_some_and(|n| n > 0.0));
+
+    // Symbol creates unique identities with typeof "symbol".
+    let sym_out = realm.eval(
+        r#"
+            let a = Symbol("x");
+            let b = Symbol("x");
+            `${a === b}:${a === a}:${typeof a}:${a.description}:${a.toString()}`;
+            "#,
+    )?;
+    assert_eq!(realm.format_value(sym_out), "false:true:symbol:x:Symbol(x)");
+
+    // ArrayBuffer, Uint8Array, Float32Array.
+    let ta_out = realm.eval(
+        r#"
+            let ab = new ArrayBuffer(16);
+            let u = new Uint8Array([10, 20, 300, -1]);
+            u[1] = 25;
+            let uLen = u.length;
+            let uBytes = u.byteLength;
+            let uVals = `${u[0]},${u[1]},${u[2]},${u[3]}`;
+            u.fill(7);
+
+            let f = new Float32Array(3);
+            f[0] = 1.5;
+            f[1] = 2.25;
+            let fBytes = f.byteLength;
+            let fSum = f[0] + f[1] + f[2];
+            `${ab.byteLength}:${uLen}:${uBytes}:${uVals}:${u[0]}:${f.length}:${fBytes}:${fSum}`;
+            "#,
+    )?;
+    assert_eq!(
+        realm.format_value(ta_out),
+        "16:4:4:10,25,44,255:7:3:12:3.75"
+    );
+
+    // ArrayBuffer respects max_heap_bytes.
+    let mut tiny = Realm::with_config(VmConfig {
+        max_heap_bytes: 16 * 1024,
+        ..VmConfig::default()
+    })?;
+    assert_eq!(
+        tiny.eval("new ArrayBuffer(1024 * 1024);"),
+        Err(EcmaError::OutOfMemory)
+    );
+
+    // RegExp test/exec powered by regexr (i/m/s/g flags, captures, lookaround).
+    let re_out = realm.eval(
+        r#"
+            let re = new RegExp("hello\\s+(\\w+)", "i");
+            let t1 = re.test("Say HELLO world!");
+            let m = re.exec("Say HELLO world!");
+            let caps = `${m[0]}|${m[1]}`;
+
+            let multi = new RegExp("^beta", "m");
+            let t2 = multi.test("alpha\nbeta\ngamma");
+
+            let dotall = new RegExp("a.b", "s");
+            let t3 = dotall.test("a\nb");
+
+            let global = new RegExp("\\d+", "g");
+            let g1 = global.exec("x12 y34");
+            let g2 = global.exec("x12 y34");
+            let g3 = global.exec("x12 y34");
+
+            let look = new RegExp("(?<=foo)\\d+");
+            let lm = look.exec("foo42");
+
+            `${t1}:${caps}:${t2}:${t3}:${g1[0]},${g2[0]},${g3}:${lm[0]}`;
+            "#,
+    )?;
+    assert_eq!(
+        realm.format_value(re_out),
+        "true:HELLO world|world:true:true:12,34,null:42"
+    );
+
+    // Bounded backtracking on backreference ReDoS patterns.
+    let redos_err = realm.eval(
+        r#"
+            let redos = new RegExp("(a+)\\1+b");
+            redos.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!");
+            "#,
+    );
+    assert!(
+        matches!(redos_err, Ok(v) if v.as_bool() == Some(false))
+            || matches!(redos_err, Err(EcmaError::RangeError(_)))
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn cranelift_single_call_hot_loop_osr() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 4,
+        fuel: 5_000_000,
+        ..VmConfig::default()
+    })?;
+
+    let result = realm.eval(
+        r#"
+            function singleCallSum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = s + i;
+                }
+                return s;
+            }
+            singleCallSum(5000);
+            "#,
+    )?;
+    assert_eq!(result.as_int(), Some(12_497_500));
+    assert!(realm.stats().native_jit_compilations > 0);
+    assert!(realm.stats().native_jit_executions > 0);
+    Ok(())
+}

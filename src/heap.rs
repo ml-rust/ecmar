@@ -98,6 +98,69 @@ pub struct JsSet {
     pub entries: Vec<JsValue>,
 }
 
+/// Unique ECMAScript `Symbol` value.
+#[derive(Debug, Clone)]
+pub struct JsSymbol {
+    /// Monotonically assigned symbol identifier.
+    pub id: u64,
+    /// Optional human-readable description string.
+    pub description: Option<String>,
+}
+
+/// Element layout for a typed array view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    /// Unsigned 8-bit integer elements (`Uint8Array`).
+    Uint8,
+    /// IEEE-754 32-bit floating-point elements (`Float32Array`).
+    Float32,
+}
+
+impl TypedArrayKind {
+    /// Returns the element size in bytes.
+    #[inline]
+    pub const fn byte_width(self) -> usize {
+        match self {
+            Self::Uint8 => 1,
+            Self::Float32 => 4,
+        }
+    }
+}
+
+/// View over an [`HeapObject::ArrayBuffer`].
+#[derive(Debug, Clone, Copy)]
+pub struct JsTypedArray {
+    /// Element interpretation (`Uint8` or `Float32`).
+    pub kind: TypedArrayKind,
+    /// Backing `ArrayBuffer` heap handle.
+    pub buffer: Handle,
+    /// Byte offset into the backing buffer.
+    pub byte_offset: usize,
+    /// Number of elements exposed by this view.
+    pub length: usize,
+}
+
+/// ECMAScript `RegExp` object backed by a compiled `regexr::Regex`.
+#[derive(Debug, Clone)]
+pub struct JsRegExp {
+    /// Original pattern source string.
+    pub source: String,
+    /// Normalized flags string (`g`, `i`, `m`, `s`).
+    pub flags: String,
+    /// Whether case-insensitive matching (`i`) is enabled.
+    pub ignore_case: bool,
+    /// Whether multiline matching (`m`) is enabled.
+    pub multiline: bool,
+    /// Whether dot-all matching (`s`) is enabled.
+    pub dot_all: bool,
+    /// Whether global sticky progression (`g`) is enabled.
+    pub global: bool,
+    /// Current `lastIndex` offset (byte index in UTF-8 input) for `g` mode.
+    pub last_index: usize,
+    /// Compiled `regexr` matcher.
+    pub regex: std::sync::Arc<regexr::Regex>,
+}
+
 /// Heap-allocated object variants managed by [`Heap`].
 #[derive(Debug, Clone)]
 pub enum HeapObject {
@@ -117,6 +180,14 @@ pub enum HeapObject {
     Map(JsMap),
     /// Set collection.
     Set(JsSet),
+    /// Unique symbol value.
+    Symbol(JsSymbol),
+    /// Raw byte buffer (`ArrayBuffer`).
+    ArrayBuffer(Vec<u8>),
+    /// Typed array view (`Uint8Array`, `Float32Array`).
+    TypedArray(JsTypedArray),
+    /// Regular expression (`RegExp`).
+    RegExp(JsRegExp),
 }
 
 impl HeapObject {
@@ -131,6 +202,10 @@ impl HeapObject {
             Self::Promise(_) => HeapKind::Promise,
             Self::Map(_) => HeapKind::Map,
             Self::Set(_) => HeapKind::Set,
+            Self::Symbol(_) => HeapKind::Symbol,
+            Self::ArrayBuffer(_) => HeapKind::ArrayBuffer,
+            Self::TypedArray(_) => HeapKind::TypedArray,
+            Self::RegExp(_) => HeapKind::RegExp,
         }
     }
 
@@ -146,6 +221,10 @@ impl HeapObject {
                 Self::Promise(p) => p.reactions.len().saturating_mul(24),
                 Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
                 Self::Set(s) => s.entries.len().saturating_mul(VALUE_BYTES),
+                Self::Symbol(sym) => 8 + sym.description.as_ref().map_or(0, String::len),
+                Self::ArrayBuffer(buf) => buf.len(),
+                Self::TypedArray(_) => 24,
+                Self::RegExp(re) => re.source.len().saturating_add(re.flags.len()),
             }
     }
 }
@@ -449,7 +528,14 @@ impl Heap {
         worklist: &mut VecDeque<Handle>,
     ) {
         match obj {
-            HeapObject::String(_) | HeapObject::NativeFn(_) => {}
+            HeapObject::String(_)
+            | HeapObject::NativeFn(_)
+            | HeapObject::Symbol(_)
+            | HeapObject::ArrayBuffer(_)
+            | HeapObject::RegExp(_) => {}
+            HeapObject::TypedArray(ta) => {
+                worklist.push_back(ta.buffer);
+            }
             HeapObject::Object(o) => {
                 if let Some(proto) = o.proto {
                     worklist.push_back(proto);

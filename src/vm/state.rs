@@ -189,12 +189,21 @@ pub struct Vm {
     pub(crate) map_proto: Option<Handle>,
     /// Cached `Set.prototype` handle.
     pub(crate) set_proto: Option<Handle>,
+    /// Cached `Symbol.prototype` handle.
+    pub(crate) symbol_proto: Option<Handle>,
+    /// Cached `TypedArray.prototype` handle.
+    pub(crate) typed_array_proto: Option<Handle>,
+    /// Cached `RegExp.prototype` handle.
+    pub(crate) regexp_proto: Option<Handle>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
     /// Cache mapping `proto_id` to compiled native code (`None` means ineligible/failed).
     #[cfg(feature = "jit")]
     pub(crate) jit_cache: HashMap<u32, Option<crate::jit::CompiledNativeFn>>,
+    /// Cache mapping `(proto_id, loop_header_pc)` to compiled OSR native entry points.
+    #[cfg(feature = "jit")]
+    pub(crate) osr_cache: HashMap<(u32, u32), Option<crate::jit::CompiledNativeFn>>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -230,6 +239,9 @@ impl Vm {
             promise_proto: None,
             map_proto: None,
             set_proto: None,
+            symbol_proto: None,
+            typed_array_proto: None,
+            regexp_proto: None,
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
@@ -238,6 +250,8 @@ impl Vm {
             },
             #[cfg(feature = "jit")]
             jit_cache: HashMap::new(),
+            #[cfg(feature = "jit")]
+            osr_cache: HashMap::new(),
         }
     }
 
@@ -255,6 +269,7 @@ impl Vm {
             } else {
                 self.jit_compiler = None;
                 self.jit_cache.clear();
+                self.osr_cache.clear();
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -343,6 +358,9 @@ impl Vm {
             self.promise_proto,
             self.map_proto,
             self.set_proto,
+            self.symbol_proto,
+            self.typed_array_proto,
+            self.regexp_proto,
         ]
         .into_iter()
         .flatten()
@@ -434,6 +452,21 @@ impl Vm {
                 Some(HeapObject::Promise(_)) => "[object Promise]".into(),
                 Some(HeapObject::Map(_)) => "[object Map]".into(),
                 Some(HeapObject::Set(_)) => "[object Set]".into(),
+                Some(HeapObject::Symbol(sym)) => match &sym.description {
+                    Some(desc) => format!("Symbol({desc})"),
+                    None => "Symbol()".into(),
+                },
+                Some(HeapObject::ArrayBuffer(_)) => "[object ArrayBuffer]".into(),
+                Some(HeapObject::TypedArray(ta)) => {
+                    let mut parts = Vec::with_capacity(ta.length);
+                    for i in 0..ta.length {
+                        if let Some(v) = crate::builtins::typed_array_get(&self.heap, h, i) {
+                            parts.push(self.format_value(v));
+                        }
+                    }
+                    parts.join(",")
+                }
+                Some(HeapObject::RegExp(re)) => format!("/{}/{}", re.source, re.flags),
                 None => "undefined".into(),
             };
         }

@@ -1,6 +1,8 @@
 //! Installs all built-in prototypes, constructors, and globals onto a [`Vm`].
 
-use crate::builtins::{array, collections, json, object_math, string};
+use crate::builtins::{
+    array, collections, date_symbol_regex, json, object_math, string, typed_array,
+};
 use crate::error::EcmaResult;
 use crate::value::JsValue;
 use crate::vm::Vm;
@@ -30,6 +32,21 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let set_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.set_proto = Some(set_proto);
     collections::install_set(vm, set_proto)?;
+
+    let symbol_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.symbol_proto = Some(symbol_proto);
+    date_symbol_regex::install_symbol(vm, symbol_proto)?;
+
+    let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.typed_array_proto = Some(typed_array_proto);
+    typed_array::install_array_buffer(vm)?;
+    typed_array::install_typed_arrays(vm, typed_array_proto)?;
+
+    let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.regexp_proto = Some(regexp_proto);
+    date_symbol_regex::install_regexp(vm, regexp_proto)?;
+
+    date_symbol_regex::install_date(vm)?;
 
     object_math::install_object(vm, obj_proto)?;
     object_math::install_math(vm, obj_proto)?;

@@ -134,13 +134,33 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        let code_bytes = self.emit_machine_code(proto)?;
+        let code_bytes = self.emit_machine_code(proto, None)?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
         Some(CompiledNativeFn { mem, code_size })
     }
 
-    fn emit_machine_code(&self, proto: &FunctionProto) -> Option<Vec<u8>> {
+    /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
+    ///
+    /// The returned function expects `reg_count * 2` `i64` slots in `params`:
+    /// register values at `[0..reg_count]` and runtime type tags at `[reg_count..2*reg_count]`.
+    pub fn compile_osr(&self, proto: &FunctionProto, entry_pc: u32) -> Option<CompiledNativeFn> {
+        if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
+            return None;
+        }
+        let reg_count = proto.reg_count as usize;
+        let param_slots = reg_count.checked_mul(2)?;
+        let code_bytes = self.emit_machine_code(proto, Some(entry_pc as usize))?;
+        let code_size = code_bytes.len();
+        let mem = ExecMem::from_code(&code_bytes, param_slots).ok()?;
+        Some(CompiledNativeFn { mem, code_size })
+    }
+
+    fn emit_machine_code(
+        &self,
+        proto: &FunctionProto,
+        osr_entry: Option<usize>,
+    ) -> Option<Vec<u8>> {
         let mut ctx = Context::new();
         let ptr_ty = self.isa.pointer_type();
         let call_conv = self.isa.frontend_config().default_call_conv;
@@ -154,7 +174,7 @@ impl JitCompiler {
         let mut fb_ctx = FunctionBuilderContext::new();
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-            build_ir(&mut builder, proto)?;
+            build_ir(&mut builder, proto, osr_entry)?;
             builder.seal_all_blocks();
             builder.finalize(self.isa.frontend_config());
         }
@@ -227,9 +247,12 @@ struct IrState {
     bailout_block: Block,
 }
 
-fn collect_block_starts(code: &[OpCode]) -> HashSet<usize> {
+fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<usize> {
     let mut starts = HashSet::new();
     starts.insert(0);
+    if let Some(pc) = osr_entry {
+        starts.insert(pc);
+    }
     for (idx, op) in code.iter().enumerate() {
         match *op {
             OpCode::Jump { target } | OpCode::LoopBack { target } => {
@@ -253,14 +276,18 @@ fn collect_block_starts(code: &[OpCode]) -> HashSet<usize> {
     starts
 }
 
-fn build_ir(builder: &mut FunctionBuilder<'_>, proto: &FunctionProto) -> Option<()> {
+fn build_ir(
+    builder: &mut FunctionBuilder<'_>,
+    proto: &FunctionProto,
+    osr_entry: Option<usize>,
+) -> Option<()> {
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
 
     let fuel_exhausted_block = builder.create_block();
     let bailout_block = builder.create_block();
 
-    let starts = collect_block_starts(&proto.code);
+    let starts = collect_block_starts(&proto.code, osr_entry);
     let mut blocks: Vec<Option<Block>> = vec![None; proto.code.len()];
     for &idx in &starts {
         if let Some(slot) = blocks.get_mut(idx) {
@@ -282,24 +309,45 @@ fn build_ir(builder: &mut FunctionBuilder<'_>, proto: &FunctionProto) -> Option<
     let fuel_ptr = *entry_params.get(1)?;
     let out_ptr = *entry_params.get(2)?;
 
-    let zero_i64 = builder.ins().iconst(types::I64, 0);
-    let tag_int = builder.ins().iconst(types::I8, i64::from(TAG_INT));
-    let tag_undef = builder.ins().iconst(types::I8, i64::from(TAG_UNDEF));
-    for r in 0..reg_count {
-        if r < proto.param_count as usize {
-            let offset = (r * 8) as i32;
-            let val = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), params_ptr, offset);
+    if let Some(osr_pc) = osr_entry {
+        for r in 0..reg_count {
+            let val_offset = (r * 8) as i32;
+            let tag_offset = ((reg_count + r) * 8) as i32;
+            let val =
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), params_ptr, val_offset);
+            let tag_i64 =
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), params_ptr, tag_offset);
+            let tag = builder.ins().ireduce(types::I8, tag_i64);
             builder.def_var(val_vars[r], val);
-            builder.def_var(tag_vars[r], tag_int);
-        } else {
-            builder.def_var(val_vars[r], zero_i64);
-            builder.def_var(tag_vars[r], tag_undef);
+            builder.def_var(tag_vars[r], tag);
         }
+        let target_block = blocks.get(osr_pc).copied().flatten()?;
+        builder.ins().jump(target_block, &[]);
+    } else {
+        let zero_i64 = builder.ins().iconst(types::I64, 0);
+        let tag_int = builder.ins().iconst(types::I8, i64::from(TAG_INT));
+        let tag_undef = builder.ins().iconst(types::I8, i64::from(TAG_UNDEF));
+        for r in 0..reg_count {
+            if r < proto.param_count as usize {
+                let offset = (r * 8) as i32;
+                let val =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), params_ptr, offset);
+                builder.def_var(val_vars[r], val);
+                builder.def_var(tag_vars[r], tag_int);
+            } else {
+                builder.def_var(val_vars[r], zero_i64);
+                builder.def_var(tag_vars[r], tag_undef);
+            }
+        }
+        let first_block = blocks.first().copied().flatten()?;
+        builder.ins().jump(first_block, &[]);
     }
-    let first_block = blocks.first().copied().flatten()?;
-    builder.ins().jump(first_block, &[]);
 
     builder.switch_to_block(fuel_exhausted_block);
     let fuel_code = builder

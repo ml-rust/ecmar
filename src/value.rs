@@ -52,6 +52,14 @@ pub enum HeapKind {
     Map = 6,
     /// ECMAScript `Set`.
     Set = 7,
+    /// ECMAScript `Symbol`.
+    Symbol = 8,
+    /// ECMAScript `ArrayBuffer`.
+    ArrayBuffer = 9,
+    /// ECMAScript typed array view (`Uint8Array`, `Float32Array`).
+    TypedArray = 10,
+    /// ECMAScript `RegExp`.
+    RegExp = 11,
 }
 
 impl HeapKind {
@@ -66,6 +74,10 @@ impl HeapKind {
             5 => Some(Self::Promise),
             6 => Some(Self::Map),
             7 => Some(Self::Set),
+            8 => Some(Self::Symbol),
+            9 => Some(Self::ArrayBuffer),
+            10 => Some(Self::TypedArray),
+            11 => Some(Self::RegExp),
             _ => None,
         }
     }
