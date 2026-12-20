@@ -1,0 +1,127 @@
+//! High-level ECMAScript execution [`Realm`] facade.
+
+use crate::builtins::install_builtins;
+use crate::bytecode::OpCode;
+use crate::compiler::Compiler;
+use crate::error::EcmaResult;
+use crate::parser::Parser;
+use crate::shape::ShapeTable;
+use crate::value::JsValue;
+use crate::vm::{ConsoleEntry, HostFn, Vm, VmConfig, VmStats};
+
+/// Isolated ECMAScript realm owning a heap, shape table, bytecode prototypes, and VM.
+pub struct Realm {
+    vm: Vm,
+}
+
+impl std::fmt::Debug for Realm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Realm").field("vm", &self.vm).finish()
+    }
+}
+
+impl Realm {
+    /// Creates a new realm with default heap, fuel, and Tier-1 thresholds.
+    pub fn new() -> EcmaResult<Self> {
+        Self::with_config(VmConfig::default())
+    }
+
+    /// Creates a new realm using the supplied [`VmConfig`].
+    pub fn with_config(config: VmConfig) -> EcmaResult<Self> {
+        let mut vm = Vm::new(config);
+        install_builtins(&mut vm)?;
+        Ok(Self { vm })
+    }
+
+    /// Lexes, parses, compiles, and evaluates an ECMAScript source string.
+    pub fn eval(&mut self, source: &str) -> EcmaResult<JsValue> {
+        let program = Parser::parse_source(source)?;
+        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
+        let base_id = self.vm.protos.len() as u32;
+        if base_id > 0 {
+            for proto in &mut new_protos {
+                for op in &mut proto.code {
+                    if let OpCode::MakeClosure { proto_id, .. } = op {
+                        *proto_id = proto_id.saturating_add(base_id);
+                    }
+                }
+            }
+        }
+        self.vm.protos.extend(new_protos);
+        self.vm.run_script(base_id + entry_id)
+    }
+
+    /// Runs all queued Promise microtask jobs in FIFO order.
+    pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
+        self.vm.drain_microtasks()
+    }
+
+    /// Registers a Rust host callback as a global binding in this realm.
+    pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
+        self.vm.register_host_fn(name, f)
+    }
+
+    /// Runs tracing mark-sweep garbage collection and returns bytes reclaimed.
+    pub fn collect_garbage(&mut self) -> usize {
+        self.vm.collect_garbage()
+    }
+
+    /// Returns the number of live heap bytes currently accounted against the cap.
+    #[inline]
+    pub fn live_bytes(&self) -> usize {
+        self.vm.heap.live_bytes()
+    }
+
+    /// Returns the strict maximum heap limit in bytes.
+    #[inline]
+    pub fn max_heap_bytes(&self) -> usize {
+        self.vm.heap.max_heap_bytes()
+    }
+
+    /// Sets the remaining cooperative fuel budget.
+    #[inline]
+    pub fn set_fuel(&mut self, fuel: u64) {
+        self.vm.fuel = fuel;
+    }
+
+    /// Returns the remaining cooperative fuel budget.
+    #[inline]
+    pub fn fuel(&self) -> u64 {
+        self.vm.fuel
+    }
+
+    /// Returns accumulated VM execution telemetry.
+    #[inline]
+    pub fn stats(&self) -> VmStats {
+        self.vm.stats
+    }
+
+    /// Formats a [`JsValue`] into its human-readable ECMAScript string form.
+    pub fn format_value(&self, val: JsValue) -> String {
+        self.vm.format_value(val)
+    }
+
+    /// Returns all console entries emitted via `console.{log,warn,error}`.
+    #[inline]
+    pub fn console_output(&self) -> &[ConsoleEntry] {
+        &self.vm.console
+    }
+
+    /// Borrows the realm's hidden-class [`ShapeTable`].
+    #[inline]
+    pub fn shapes(&self) -> &ShapeTable {
+        &self.vm.shapes
+    }
+
+    /// Borrows the underlying [`Vm`].
+    #[inline]
+    pub fn vm(&self) -> &Vm {
+        &self.vm
+    }
+
+    /// Mutably borrows the underlying [`Vm`].
+    #[inline]
+    pub fn vm_mut(&mut self) -> &mut Vm {
+        &mut self.vm
+    }
+}

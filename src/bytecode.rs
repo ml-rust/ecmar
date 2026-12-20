@@ -1,0 +1,604 @@
+//! Register bytecode definitions, function prototypes, and inline-cache slots.
+
+use crate::ic::PropertyIc;
+
+/// Execution tier of a compiled function prototype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// Baseline register bytecode interpreter.
+    Tier0,
+    /// Optimized bytecode with specialized integer fast paths and superinstructions.
+    Tier1,
+}
+
+/// Constant pool entry stored inside a [`FunctionProto`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    /// IEEE-754 floating-point literal.
+    Number(f64),
+    /// String literal or property/identifier name.
+    String(String),
+}
+
+/// Describes how a closure captures a variable from an enclosing scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpvalueDesc {
+    /// Captures a local register in the immediate enclosing frame.
+    Local(u16),
+    /// Captures an upvalue already captured by the immediate enclosing frame.
+    Upvalue(u16),
+}
+
+/// Compact register-machine instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpCode {
+    /// Loads a constant pool entry into `dst`.
+    LoadConst {
+        /// Destination register.
+        dst: u16,
+        /// Constant pool index.
+        idx: u16,
+    },
+    /// Loads an immediate 32-bit signed integer into `dst`.
+    LoadSmi {
+        /// Destination register.
+        dst: u16,
+        /// Signed integer literal.
+        val: i32,
+    },
+    /// Loads `undefined` into `dst`.
+    LoadUndef {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Loads `null` into `dst`.
+    LoadNull {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Loads a boolean literal into `dst`.
+    LoadBool {
+        /// Destination register.
+        dst: u16,
+        /// Boolean value.
+        val: bool,
+    },
+    /// Loads the current call frame's `this` binding into `dst`.
+    LoadThis {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Copies `src` into `dst`.
+    Move {
+        /// Destination register.
+        dst: u16,
+        /// Source register.
+        src: u16,
+    },
+    /// Reads a global binding by name constant index.
+    GetGlobal {
+        /// Destination register.
+        dst: u16,
+        /// Name constant index.
+        name_idx: u16,
+    },
+    /// Writes a global binding by name constant index.
+    SetGlobal {
+        /// Name constant index.
+        name_idx: u16,
+        /// Source register.
+        src: u16,
+    },
+    /// Reads a captured upvalue cell into `dst`.
+    GetUpvalue {
+        /// Destination register.
+        dst: u16,
+        /// Upvalue table index.
+        idx: u16,
+    },
+    /// Writes `src` into a captured upvalue cell.
+    SetUpvalue {
+        /// Upvalue table index.
+        idx: u16,
+        /// Source register.
+        src: u16,
+    },
+    /// Boxes a local register into a fresh upvalue cell (if not yet boxed).
+    BoxLocal {
+        /// Register index to ensure is backed by a shared cell.
+        reg: u16,
+    },
+    /// Creates a closure from `proto_id` capturing current scope upvalues.
+    MakeClosure {
+        /// Destination register.
+        dst: u16,
+        /// Function prototype identifier.
+        proto_id: u32,
+    },
+    /// Reads a named property using an inline cache slot.
+    GetPropIc {
+        /// Destination register.
+        dst: u16,
+        /// Receiver object register.
+        obj: u16,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index in `FunctionProto::ics`.
+        ic_idx: u16,
+    },
+    /// Writes a named property using an inline cache slot.
+    SetPropIc {
+        /// Receiver object register.
+        obj: u16,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Value register.
+        val: u16,
+        /// Inline cache slot index in `FunctionProto::ics`.
+        ic_idx: u16,
+    },
+    /// Reads a computed property `obj[key]`.
+    GetIndex {
+        /// Destination register.
+        dst: u16,
+        /// Receiver register.
+        obj: u16,
+        /// Key register.
+        key: u16,
+    },
+    /// Writes a computed property `obj[key] = val`.
+    SetIndex {
+        /// Receiver register.
+        obj: u16,
+        /// Key register.
+        key: u16,
+        /// Value register.
+        val: u16,
+    },
+    /// Allocates an empty ordinary object into `dst`.
+    NewObject {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Allocates an array from contiguous registers `[start..start+count]`.
+    NewArray {
+        /// Destination register.
+        dst: u16,
+        /// First element register.
+        start: u16,
+        /// Element count.
+        count: u16,
+    },
+    /// Pushes `val` onto array `arr`.
+    ArrayPush {
+        /// Array register.
+        arr: u16,
+        /// Value register.
+        val: u16,
+    },
+    /// Appends all elements from iterable/array `src` onto array `arr`.
+    ArraySpread {
+        /// Destination array register.
+        arr: u16,
+        /// Source iterable register.
+        src: u16,
+    },
+    /// Copies enumerable own properties from `src` onto object `dst`.
+    ObjectSpread {
+        /// Destination object register.
+        dst: u16,
+        /// Source object register.
+        src: u16,
+    },
+    /// Produces an array of enumerable own property keys for `for..in`.
+    ObjectKeys {
+        /// Destination register receiving key array.
+        dst: u16,
+        /// Object register.
+        obj: u16,
+    },
+    /// Attaches a method to a class constructor or its `.prototype`.
+    AttachMethod {
+        /// Constructor closure register.
+        ctor: u16,
+        /// Method name constant index.
+        name_idx: u16,
+        /// Method closure register.
+        func: u16,
+        /// `true` for `static` methods.
+        is_static: bool,
+    },
+    /// Links a subclass constructor to its superclass constructor.
+    InheritClass {
+        /// Subclass constructor register.
+        sub_ctor: u16,
+        /// Superclass constructor register.
+        super_ctor: u16,
+    },
+    /// Generic `+` (numeric addition or string concatenation).
+    Add {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Tier-1 specialized `Smi` addition with generic fallback.
+    AddInt {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Tier-1 superinstruction incrementing integer local `dst` by 1.
+    IncLocal {
+        /// Register incremented in place.
+        dst: u16,
+    },
+    /// Subtraction `a - b`.
+    Sub {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Multiplication `a * b`.
+    Mul {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Division `a / b`.
+    Div {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Modulo `a % b`.
+    Mod {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Exponentiation `a ** b`.
+    Pow {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Bitwise AND.
+    BitAnd {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Bitwise OR.
+    BitOr {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Bitwise XOR.
+    BitXor {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Left shift.
+    Shl {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Arithmetic right shift.
+    Shr {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Logical right shift.
+    UShr {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Abstract equality `==`.
+    EqEq {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Abstract inequality `!=`.
+    BangEq {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Strict equality `===`.
+    StrictEq {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Strict inequality `!==`.
+    StrictNe {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Less-than `<`.
+    Lt {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Tier-1 specialized `Smi` less-than with generic fallback.
+    LessInt {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Less-than-or-equal `<=`.
+    LtEq {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Greater-than `>`.
+    Gt {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Greater-than-or-equal `>=`.
+    GtEq {
+        /// Destination register.
+        dst: u16,
+        /// Left operand register.
+        a: u16,
+        /// Right operand register.
+        b: u16,
+    },
+    /// Property existence test `key in obj`.
+    In {
+        /// Destination register.
+        dst: u16,
+        /// Property key register.
+        a: u16,
+        /// Target object register.
+        b: u16,
+    },
+    /// Prototype chain check `obj instanceof ctor`.
+    Instanceof {
+        /// Destination register.
+        dst: u16,
+        /// Candidate instance register.
+        a: u16,
+        /// Constructor register.
+        b: u16,
+    },
+    /// Unary negation `-src`.
+    Neg {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
+    /// Unary numeric coercion `+src`.
+    Pos {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
+    /// Logical negation `!src`.
+    Not {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
+    /// Bitwise negation `~src`.
+    BitNot {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
+    /// ECMAScript `typeof src`.
+    Typeof {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
+    /// Unconditional forward/arbitrary jump.
+    Jump {
+        /// Target instruction index.
+        target: u32,
+    },
+    /// Loop back-edge jump triggering fuel check and Tier-1 hotness profiling.
+    LoopBack {
+        /// Target loop header instruction index.
+        target: u32,
+    },
+    /// Jumps to `target` when `cond` is falsy.
+    JumpIfFalse {
+        /// Condition register.
+        cond: u16,
+        /// Target instruction index.
+        target: u32,
+    },
+    /// Jumps to `target` when `cond` is truthy.
+    JumpIfTrue {
+        /// Condition register.
+        cond: u16,
+        /// Target instruction index.
+        target: u32,
+    },
+    /// Jumps to `target` when `val` is `null` or `undefined`.
+    JumpIfNullish {
+        /// Value register.
+        val: u16,
+        /// Target instruction index.
+        target: u32,
+    },
+    /// Calls `callee` with arguments `[base..base+argc]`.
+    Call {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Callee register.
+        callee: u16,
+        /// First argument register.
+        base: u16,
+        /// Number of arguments.
+        argc: u16,
+    },
+    /// Calls method `callee` with explicit `this` register.
+    CallMethod {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Receiver `this` register.
+        this_reg: u16,
+        /// Callee register.
+        callee: u16,
+        /// First argument register.
+        base: u16,
+        /// Number of arguments.
+        argc: u16,
+    },
+    /// Constructs a new instance with `new callee(args...)`.
+    New {
+        /// Destination register receiving the constructed instance.
+        dst: u16,
+        /// Constructor register.
+        callee: u16,
+        /// First argument register.
+        base: u16,
+        /// Number of arguments.
+        argc: u16,
+    },
+    /// Returns `src` from the current call frame.
+    Return {
+        /// Return value register.
+        src: u16,
+    },
+    /// Throws `src` as an exception.
+    Throw {
+        /// Thrown value register.
+        src: u16,
+    },
+    /// Pushes an exception handler entry.
+    PushTry {
+        /// Instruction index of catch handler (`u32::MAX` if absent).
+        catch_target: u32,
+        /// Register receiving thrown value in catch handler.
+        catch_reg: u16,
+        /// Instruction index of finally handler (`u32::MAX` if absent).
+        finally_target: u32,
+    },
+    /// Pops the top exception handler entry.
+    PopTry,
+    /// Completes a `finally` block, rethrowing any pending exception targeting it.
+    EndFinally {
+        /// Start instruction index of the matching `finally` handler.
+        finally_target: u32,
+    },
+    /// Suspends/unwraps a promise value inside an `async` function.
+    Await {
+        /// Destination register receiving fulfilled value.
+        dst: u16,
+        /// Source expression register.
+        src: u16,
+    },
+    /// No-op emitted after superinstruction fusion.
+    Nop,
+}
+
+/// Compiled bytecode prototype for a script or function.
+#[derive(Debug, Clone)]
+pub struct FunctionProto {
+    /// Optional function name for debugging/errors.
+    pub name: Option<String>,
+    /// Number of named formal parameters (excluding rest).
+    pub param_count: u16,
+    /// Whether the final parameter is a `...rest` parameter.
+    pub has_rest: bool,
+    /// Total register frame size required.
+    pub reg_count: u16,
+    /// Whether this function is declared `async`.
+    pub is_async: bool,
+    /// Whether this function uses lexical `this` (arrow function).
+    pub is_arrow: bool,
+    /// Instruction stream.
+    pub code: Vec<OpCode>,
+    /// Constant pool.
+    pub constants: Vec<Constant>,
+    /// Upvalue capture descriptors.
+    pub upvalues: Vec<UpvalueDesc>,
+    /// Inline property caches indexed by `ic_idx`.
+    pub ics: Vec<PropertyIc>,
+    /// Current execution tier.
+    pub tier: Tier,
+    /// Hotness counter incremented on calls and loop back-edges.
+    pub hotness: u32,
+}

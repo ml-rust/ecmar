@@ -1,0 +1,23 @@
+[package]
+name = "ecmar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Standalone pure-Rust ECMAScript engine with NaN-boxing, hidden classes, inline caches, Tier-0/Tier-1 register VM, bounded GC, and fuel preemption."
+repository = "https://github.com/ml-rust/ecmar"
+
+[features]
+default = []
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"

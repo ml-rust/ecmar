@@ -1,0 +1,13 @@
+//! Tier-0/Tier-1 register bytecode virtual machine.
+
+mod exec;
+mod exec_helpers;
+mod ops;
+mod promise;
+mod state;
+
+pub(crate) use state::BuiltinFn;
+pub use state::{
+    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, MAX_CONSOLE_ENTRIES, Microtask, Vm,
+    VmConfig, VmStats,
+};

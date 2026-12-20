@@ -1,0 +1,452 @@
+//! Core VM state, configuration, telemetry, call frames, and host-function dispatch.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::bytecode::FunctionProto;
+use crate::error::{EcmaError, EcmaResult};
+use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
+use crate::shape::ShapeTable;
+use crate::value::{Handle, JsValue};
+
+/// Default cooperative fuel budget (50 million loop/call ticks).
+pub const DEFAULT_FUEL: u64 = 50_000_000;
+
+/// Default hotness threshold before promoting a function from Tier-0 to Tier-1.
+pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
+
+/// Default maximum JavaScript call-stack depth before raising `RangeError`.
+pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
+
+/// Maximum number of entries retained in [`Vm::console`].
+pub const MAX_CONSOLE_ENTRIES: usize = 1024;
+
+/// Log severity recorded by `console.{log,warn,error}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleLevel {
+    /// `console.log`
+    Log,
+    /// `console.warn`
+    Warn,
+    /// `console.error`
+    Error,
+}
+
+/// Captured console output entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleEntry {
+    /// Severity level.
+    pub level: ConsoleLevel,
+    /// Formatted message text.
+    pub message: String,
+}
+
+/// Runtime telemetry reported by the VM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmStats {
+    /// Number of functions promoted to Tier-1.
+    pub tier1_compilations: u64,
+    /// Total inline property cache hits across all IC sites.
+    pub ic_hits: u64,
+    /// Total inline property cache misses across all IC sites.
+    pub ic_misses: u64,
+    /// Total completed mark-sweep garbage collection runs.
+    pub gc_runs: u64,
+    /// Total bytecode instructions executed.
+    pub instructions_executed: u64,
+}
+
+/// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmConfig {
+    /// Strict maximum heap allocation limit in bytes.
+    pub max_heap_bytes: usize,
+    /// Cooperative fuel budget decremented on calls and loop back-edges.
+    pub fuel: u64,
+    /// Hotness count required to promote a function to Tier-1.
+    pub hot_threshold: u32,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: DEFAULT_FUEL,
+            hot_threshold: DEFAULT_HOT_THRESHOLD,
+        }
+    }
+}
+
+/// Host callback signature registered via `Realm::register_host_fn`.
+pub type HostFn = Box<dyn FnMut(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
+
+/// Internal native function implementation.
+pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+
+/// Stored native callable variant.
+pub(crate) enum NativeCallable {
+    Builtin(BuiltinFn),
+    Host(HostFn),
+}
+
+/// Queued microtask job executed in FIFO order by `drain_microtasks`.
+#[derive(Debug, Clone)]
+pub enum Microtask {
+    /// Invokes a promise reaction handler and settles `result_promise`.
+    RunReaction {
+        /// Derived promise to settle.
+        result_promise: Handle,
+        /// Optional callback function.
+        handler: Option<JsValue>,
+        /// Fulfillment value or rejection reason.
+        value: JsValue,
+        /// `true` if settling from a fulfillment, `false` from rejection.
+        is_fulfill: bool,
+    },
+}
+
+/// Exception handler frame inside a [`CallFrame`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TryHandler {
+    pub(crate) catch_target: u32,
+    pub(crate) catch_reg: u16,
+    pub(crate) finally_target: u32,
+}
+
+/// Active bytecode call frame.
+#[derive(Debug, Clone)]
+pub(crate) struct CallFrame {
+    pub(crate) proto_id: u32,
+    pub(crate) ip: usize,
+    pub(crate) regs: Vec<JsValue>,
+    pub(crate) boxed: Vec<Option<UpvalueId>>,
+    pub(crate) has_boxed: bool,
+    pub(crate) upvalues: Vec<UpvalueId>,
+    pub(crate) this_val: JsValue,
+    pub(crate) try_stack: Vec<TryHandler>,
+    pub(crate) pending_throws: Vec<(u32, EcmaError)>,
+}
+
+impl CallFrame {
+    pub(crate) fn new(
+        proto_id: u32,
+        reg_count: u16,
+        upvalues: Vec<UpvalueId>,
+        this_val: JsValue,
+    ) -> Self {
+        Self {
+            proto_id,
+            ip: 0,
+            regs: vec![JsValue::undefined(); reg_count as usize],
+            boxed: Vec::new(),
+            has_boxed: false,
+            upvalues,
+            this_val,
+            try_stack: Vec::new(),
+            pending_throws: Vec::new(),
+        }
+    }
+}
+
+/// Core ECMAScript execution engine.
+pub struct Vm {
+    /// Bounded mark-sweep heap.
+    pub heap: Heap,
+    /// Hidden-class transition table.
+    pub shapes: ShapeTable,
+    /// Compiled function prototypes.
+    pub(crate) protos: Vec<FunctionProto>,
+    /// Global environment bindings.
+    pub(crate) globals: HashMap<String, JsValue>,
+    /// Native and host-registered callables.
+    pub(crate) natives: Vec<NativeCallable>,
+    /// FIFO Promise microtask queue.
+    pub(crate) microtasks: VecDeque<Microtask>,
+    /// Captured console messages.
+    pub console: Vec<ConsoleEntry>,
+    /// Execution telemetry.
+    pub stats: VmStats,
+    /// Remaining cooperative fuel budget.
+    pub fuel: u64,
+    /// Tier-1 promotion threshold.
+    pub hot_threshold: u32,
+    /// Active call stack.
+    pub(crate) frames: Vec<CallFrame>,
+    /// Temporary GC roots held across Rust-side callbacks into JS.
+    pub(crate) temp_roots: Vec<JsValue>,
+    /// Cached `Object.prototype` handle.
+    pub(crate) object_proto: Option<Handle>,
+    /// Cached `Array.prototype` handle.
+    pub(crate) array_proto: Option<Handle>,
+    /// Cached `String.prototype` handle.
+    pub(crate) string_proto: Option<Handle>,
+    /// Cached `Promise.prototype` handle.
+    pub(crate) promise_proto: Option<Handle>,
+    /// Cached `Map.prototype` handle.
+    pub(crate) map_proto: Option<Handle>,
+    /// Cached `Set.prototype` handle.
+    pub(crate) set_proto: Option<Handle>,
+}
+
+impl std::fmt::Debug for Vm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vm")
+            .field("live_bytes", &self.heap.live_bytes())
+            .field("max_heap_bytes", &self.heap.max_heap_bytes())
+            .field("fuel", &self.fuel)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl Vm {
+    /// Creates a new VM with the supplied configuration.
+    pub fn new(config: VmConfig) -> Self {
+        Self {
+            heap: Heap::new(config.max_heap_bytes),
+            shapes: ShapeTable::new(),
+            protos: Vec::new(),
+            globals: HashMap::new(),
+            natives: Vec::new(),
+            microtasks: VecDeque::new(),
+            console: Vec::new(),
+            stats: VmStats::default(),
+            fuel: config.fuel,
+            hot_threshold: config.hot_threshold,
+            frames: Vec::new(),
+            temp_roots: Vec::new(),
+            object_proto: None,
+            array_proto: None,
+            string_proto: None,
+            promise_proto: None,
+            map_proto: None,
+            set_proto: None,
+        }
+    }
+
+    /// Registers a builtin native function and returns its callable [`JsValue`].
+    pub(crate) fn alloc_builtin(&mut self, f: BuiltinFn) -> EcmaResult<JsValue> {
+        let id = crate::heap::NativeFnId(self.natives.len() as u32);
+        self.natives.push(NativeCallable::Builtin(f));
+        let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Registers a host function as a global binding.
+    pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
+        let id = crate::heap::NativeFnId(self.natives.len() as u32);
+        self.natives.push(NativeCallable::Host(f));
+        let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        self.globals
+            .insert(name.to_owned(), JsValue::from_handle(handle));
+        Ok(())
+    }
+
+    /// Decrements fuel by 1, returning [`EcmaError::FuelExhausted`] when depleted.
+    #[inline]
+    pub(crate) fn consume_fuel(&mut self) -> EcmaResult<()> {
+        if self.fuel == 0 {
+            return Err(EcmaError::FuelExhausted);
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+
+    /// Saves the current temporary GC root stack depth.
+    #[inline]
+    pub(crate) fn save_roots(&self) -> usize {
+        self.temp_roots.len()
+    }
+
+    /// Restores the temporary GC root stack to a previously saved depth.
+    #[inline]
+    pub(crate) fn restore_roots(&mut self, mark: usize) {
+        self.temp_roots.truncate(mark);
+    }
+
+    /// Pushes a value onto the temporary GC root stack if it holds a heap handle.
+    #[inline]
+    pub(crate) fn push_root(&mut self, val: JsValue) {
+        if val.as_handle().is_some() {
+            self.temp_roots.push(val);
+        }
+    }
+
+    /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
+    pub fn collect_garbage(&mut self) -> usize {
+        let mut roots: Vec<JsValue> = self.globals.values().copied().collect();
+        roots.extend(self.temp_roots.iter().copied());
+        for frame in &self.frames {
+            roots.extend(frame.regs.iter().copied());
+            roots.push(frame.this_val);
+            for uv in frame.boxed.iter().flatten() {
+                roots.push(self.heap.get_upvalue(*uv));
+            }
+            for uv in &frame.upvalues {
+                roots.push(self.heap.get_upvalue(*uv));
+            }
+        }
+        for task in &self.microtasks {
+            let Microtask::RunReaction {
+                result_promise,
+                handler,
+                value,
+                ..
+            } = task;
+            roots.push(JsValue::from_handle(*result_promise));
+            if let Some(h) = handler {
+                roots.push(*h);
+            }
+            roots.push(*value);
+        }
+        for proto in [
+            self.object_proto,
+            self.array_proto,
+            self.string_proto,
+            self.promise_proto,
+            self.map_proto,
+            self.set_proto,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            roots.push(JsValue::from_handle(proto));
+        }
+
+        let reclaimed = self.heap.collect_garbage(&roots);
+        self.stats.gc_runs = self.heap.gc_runs();
+        reclaimed
+    }
+
+    /// Reads a register from the active frame, dereferencing any boxed upvalue cell.
+    #[inline]
+    pub(crate) fn read_reg(&self, frame_idx: usize, reg: u16) -> JsValue {
+        let Some(frame) = self.frames.get(frame_idx) else {
+            return JsValue::undefined();
+        };
+        if frame.has_boxed
+            && let Some(Some(uv)) = frame.boxed.get(reg as usize)
+        {
+            return self.heap.get_upvalue(*uv);
+        }
+        frame
+            .regs
+            .get(reg as usize)
+            .copied()
+            .unwrap_or_else(JsValue::undefined)
+    }
+
+    /// Writes a register in the active frame, updating any boxed upvalue cell.
+    #[inline]
+    pub(crate) fn write_reg(&mut self, frame_idx: usize, reg: u16, val: JsValue) {
+        let boxed_uv = self
+            .frames
+            .get(frame_idx)
+            .filter(|f| f.has_boxed)
+            .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
+        if let Some(uv) = boxed_uv {
+            self.heap.set_upvalue(uv, val);
+        }
+        if let Some(frame) = self.frames.get_mut(frame_idx)
+            && let Some(slot) = frame.regs.get_mut(reg as usize)
+        {
+            *slot = val;
+        }
+    }
+
+    /// Formats a [`JsValue`] into its human-readable ECMAScript string representation.
+    pub fn format_value(&self, val: JsValue) -> String {
+        if let Some(i) = val.as_int() {
+            return i.to_string();
+        }
+        if let Some(b) = val.as_bool() {
+            return if b { "true".into() } else { "false".into() };
+        }
+        if val.is_null() {
+            return "null".into();
+        }
+        if val.is_undefined() {
+            return "undefined".into();
+        }
+        if let Some(f) = val.as_f64() {
+            if f.is_nan() {
+                return "NaN".into();
+            }
+            if f.is_infinite() {
+                return if f.is_sign_positive() {
+                    "Infinity".into()
+                } else {
+                    "-Infinity".into()
+                };
+            }
+            if f == 0.0 {
+                return "0".into();
+            }
+            return format!("{f}");
+        }
+        if let Some(h) = val.as_handle() {
+            return match self.heap.get(h) {
+                Some(HeapObject::String(s)) => s.clone(),
+                Some(HeapObject::Array(elems)) => elems
+                    .iter()
+                    .map(|e| self.format_value(*e))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                Some(HeapObject::Object(_)) => "[object Object]".into(),
+                Some(HeapObject::Function(_) | HeapObject::NativeFn(_)) => "[Function]".into(),
+                Some(HeapObject::Promise(_)) => "[object Promise]".into(),
+                Some(HeapObject::Map(_)) => "[object Map]".into(),
+                Some(HeapObject::Set(_)) => "[object Set]".into(),
+                None => "undefined".into(),
+            };
+        }
+        "undefined".into()
+    }
+
+    /// Converts a [`JsValue`] into a numeric `f64` following basic JS coercion.
+    pub fn to_number(&self, val: JsValue) -> f64 {
+        if let Some(n) = val.as_number() {
+            return n;
+        }
+        if let Some(b) = val.as_bool() {
+            return if b { 1.0 } else { 0.0 };
+        }
+        if val.is_null() {
+            return 0.0;
+        }
+        if val.is_undefined() {
+            return f64::NAN;
+        }
+        if let Some(s) = self.heap.as_str(val) {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return 0.0;
+            }
+            return trimmed.parse::<f64>().unwrap_or(f64::NAN);
+        }
+        f64::NAN
+    }
+
+    /// Evaluates ECMAScript truthiness with heap string-length check.
+    pub fn is_truthy(&self, val: JsValue) -> bool {
+        if let Some(s) = self.heap.as_str(val) {
+            !s.is_empty()
+        } else {
+            val.is_truthy_without_heap()
+        }
+    }
+
+    /// Converts an `f64` result back into `Smi` when exact, or boxed `f64` otherwise.
+    #[inline]
+    pub fn number_to_value(n: f64) -> JsValue {
+        if n.is_finite()
+            && n.fract() == 0.0
+            && n >= f64::from(i32::MIN)
+            && n <= f64::from(i32::MAX)
+            && (n != 0.0 || !n.is_sign_negative())
+        {
+            JsValue::from_int(n as i32)
+        } else {
+            JsValue::from_f64(n)
+        }
+    }
+}

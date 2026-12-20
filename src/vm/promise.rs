@@ -1,0 +1,164 @@
+//! Promise settlement, reactions, and FIFO microtask queue execution.
+
+use crate::error::EcmaResult;
+use crate::heap::{HeapObject, PromiseReaction, PromiseState};
+use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::state::{Microtask, Vm};
+
+impl Vm {
+    /// Fulfills a promise and enqueues any attached reactions in FIFO order.
+    pub(crate) fn fulfill_promise(&mut self, handle: Handle, value: JsValue) {
+        let reactions = match self.heap.get_mut(handle) {
+            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending) => {
+                p.state = PromiseState::Fulfilled(value);
+                std::mem::take(&mut p.reactions)
+            }
+            _ => return,
+        };
+        for r in reactions {
+            self.microtasks.push_back(Microtask::RunReaction {
+                result_promise: r.result_promise,
+                handler: r.on_fulfilled,
+                value,
+                is_fulfill: true,
+            });
+        }
+    }
+
+    /// Rejects a promise and enqueues any attached reactions in FIFO order.
+    pub(crate) fn reject_promise(&mut self, handle: Handle, reason: JsValue) {
+        let reactions = match self.heap.get_mut(handle) {
+            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending) => {
+                p.state = PromiseState::Rejected(reason);
+                std::mem::take(&mut p.reactions)
+            }
+            _ => return,
+        };
+        for r in reactions {
+            self.microtasks.push_back(Microtask::RunReaction {
+                result_promise: r.result_promise,
+                handler: r.on_rejected,
+                value: reason,
+                is_fulfill: false,
+            });
+        }
+    }
+
+    /// Attaches `then(on_fulfilled, on_rejected)` handlers to a promise.
+    pub(crate) fn promise_then(
+        &mut self,
+        promise: Handle,
+        on_fulfilled: Option<JsValue>,
+        on_rejected: Option<JsValue>,
+    ) -> EcmaResult<JsValue> {
+        let result_promise = self.heap.alloc_promise()?;
+        let state = match self.heap.get(promise) {
+            Some(HeapObject::Promise(p)) => p.state.clone(),
+            _ => PromiseState::Fulfilled(JsValue::undefined()),
+        };
+        match state {
+            PromiseState::Pending => {
+                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(promise) {
+                    p.reactions.push(PromiseReaction {
+                        result_promise,
+                        on_fulfilled,
+                        on_rejected,
+                    });
+                }
+            }
+            PromiseState::Fulfilled(v) => {
+                self.microtasks.push_back(Microtask::RunReaction {
+                    result_promise,
+                    handler: on_fulfilled,
+                    value: v,
+                    is_fulfill: true,
+                });
+            }
+            PromiseState::Rejected(r) => {
+                self.microtasks.push_back(Microtask::RunReaction {
+                    result_promise,
+                    handler: on_rejected,
+                    value: r,
+                    is_fulfill: false,
+                });
+            }
+        }
+        Ok(JsValue::from_handle(result_promise))
+    }
+
+    /// Executes all queued Promise microtask jobs in strict FIFO order.
+    pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
+        while let Some(task) = self.microtasks.pop_front() {
+            let Microtask::RunReaction {
+                result_promise,
+                handler,
+                value,
+                is_fulfill,
+            } = task;
+            let root_mark = self.save_roots();
+            self.push_root(JsValue::from_handle(result_promise));
+            if let Some(cb) = handler {
+                self.push_root(cb);
+            }
+            self.push_root(value);
+            let step_res = self.run_microtask(result_promise, handler, value, is_fulfill);
+            self.restore_roots(root_mark);
+            step_res?;
+        }
+        Ok(())
+    }
+
+    fn run_microtask(
+        &mut self,
+        result_promise: Handle,
+        handler: Option<JsValue>,
+        value: JsValue,
+        is_fulfill: bool,
+    ) -> EcmaResult<()> {
+        match handler {
+            Some(cb) => match self.call_value(cb, JsValue::undefined(), &[value]) {
+                Ok(out) => {
+                    if let Some(h) = out.as_handle()
+                        && h.kind() == HeapKind::Promise
+                    {
+                        let inner_state = match self.heap.get(h) {
+                            Some(HeapObject::Promise(p)) => p.state.clone(),
+                            _ => PromiseState::Fulfilled(JsValue::undefined()),
+                        };
+                        match inner_state {
+                            PromiseState::Fulfilled(v) => {
+                                self.fulfill_promise(result_promise, v);
+                            }
+                            PromiseState::Rejected(r) => {
+                                self.reject_promise(result_promise, r);
+                            }
+                            PromiseState::Pending => {
+                                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
+                                    p.reactions.push(PromiseReaction {
+                                        result_promise,
+                                        on_fulfilled: None,
+                                        on_rejected: None,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        self.fulfill_promise(result_promise, out);
+                    }
+                }
+                Err(err) => {
+                    let reason = self.heap.alloc_string(err.to_string())?;
+                    self.reject_promise(result_promise, reason);
+                }
+            },
+            None => {
+                if is_fulfill {
+                    self.fulfill_promise(result_promise, value);
+                } else {
+                    self.reject_promise(result_promise, value);
+                }
+            }
+        }
+        Ok(())
+    }
+}

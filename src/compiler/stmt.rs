@@ -1,0 +1,574 @@
+//! Statement bytecode compilation.
+
+use crate::ast::{ClassDecl, ForInit, FuncDecl, Stmt, TryStmt, VarKind};
+use crate::bytecode::{OpCode, UpvalueDesc};
+use crate::compiler::scope::{Compiler, FuncState, LoopCtx};
+use crate::error::EcmaResult;
+
+impl Compiler {
+    pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
+        match stmt {
+            Stmt::Empty => Ok(()),
+            Stmt::Expr(expr) => self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                c.compile_expr(expr, tmp)
+            }),
+            Stmt::Block(stmts) => {
+                self.push_scope()?;
+                for s in stmts {
+                    self.compile_stmt(s)?;
+                }
+                self.pop_scope()
+            }
+            Stmt::VarDecl { kind, name, init } => self.compile_var_decl(*kind, name, init.as_ref()),
+            Stmt::Function(func) => self.compile_func_stmt(func),
+            Stmt::Class(class) => self.compile_class_stmt(class),
+            Stmt::Return(expr) => self.with_saved_regs(|c| {
+                let reg = c.alloc_temp()?;
+                if let Some(e) = expr {
+                    c.compile_expr(e, reg)?;
+                } else {
+                    c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                }
+                c.cur_mut()?.emit(OpCode::Return { src: reg });
+                Ok(())
+            }),
+            Stmt::Throw(expr) => self.with_saved_regs(|c| {
+                let reg = c.alloc_temp()?;
+                c.compile_expr(expr, reg)?;
+                c.cur_mut()?.emit(OpCode::Throw { src: reg });
+                Ok(())
+            }),
+            Stmt::Break => {
+                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                if let Some(loop_ctx) = self.cur_mut()?.loops.last_mut() {
+                    loop_ctx.break_jumps.push(j);
+                }
+                Ok(())
+            }
+            Stmt::Continue => {
+                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                if let Some(loop_ctx) = self.cur_mut()?.loops.last_mut() {
+                    loop_ctx.continue_jumps.push(j);
+                }
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.compile_if(cond, then_branch, else_branch.as_deref()),
+            Stmt::While { cond, body } => self.compile_while(cond, body),
+            Stmt::DoWhile { body, cond } => self.compile_do_while(body, cond),
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => self.compile_for(init.as_ref(), cond.as_ref(), update.as_ref(), body),
+            Stmt::ForOf {
+                kind,
+                name,
+                iterable,
+                body,
+            } => self.compile_for_of(*kind, name, iterable, body),
+            Stmt::ForIn {
+                kind,
+                name,
+                object,
+                body,
+            } => self.compile_for_in(*kind, name, object, body),
+            Stmt::Try(try_stmt) => self.compile_try(try_stmt),
+        }
+    }
+
+    fn compile_var_decl(
+        &mut self,
+        kind: VarKind,
+        name: &str,
+        init: Option<&crate::ast::Expr>,
+    ) -> EcmaResult<()> {
+        if self.cur()?.is_script {
+            self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                if let Some(e) = init {
+                    c.compile_expr(e, tmp)?;
+                } else {
+                    c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                }
+                let name_idx = c.cur_mut()?.add_string_const(name)?;
+                c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                Ok(())
+            })
+        } else {
+            let reg = self.declare_local(name, kind == VarKind::Const)?;
+            if let Some(e) = init {
+                self.compile_expr(e, reg)?;
+            } else {
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+            }
+            Ok(())
+        }
+    }
+
+    fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
+        let name = func.name.clone().unwrap_or_default();
+        if self.cur()?.is_script {
+            self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                c.compile_func_value(func, tmp)?;
+                let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                Ok(())
+            })
+        } else {
+            let reg = self.declare_local(&name, false)?;
+            self.compile_func_value(func, reg)
+        }
+    }
+
+    pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
+        let mut state = FuncState::new(func.name.clone(), false, func.is_async, func.is_arrow);
+        state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
+        state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
+        self.funcs.push(state);
+
+        for param in &func.params {
+            let reg = self.declare_local(&param.name, false)?;
+            if let Some(default_expr) = &param.default {
+                let skip = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                    val: reg,
+                    target: 0,
+                });
+                let jump_over = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let default_start = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(skip, default_start);
+                self.compile_expr(default_expr, reg)?;
+                let end = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(jump_over, end);
+            }
+        }
+
+        for stmt in &func.body {
+            self.compile_stmt(stmt)?;
+        }
+
+        let ret_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
+        self.cur_mut()?.emit(OpCode::Return { src: ret_reg });
+
+        let Some(finished_state) = self.funcs.pop() else {
+            return Ok(());
+        };
+        let upvalue_descs = finished_state.upvalues.clone();
+        let proto_id = self.finished.len() as u32;
+        self.finished.push(finished_state.finish());
+
+        for desc in upvalue_descs {
+            if let UpvalueDesc::Local(reg) = desc {
+                self.cur_mut()?.emit(OpCode::BoxLocal { reg });
+            }
+        }
+        self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+        Ok(())
+    }
+
+    fn compile_class_stmt(&mut self, class: &ClassDecl) -> EcmaResult<()> {
+        let name = class.name.clone().unwrap_or_default();
+        if self.cur()?.is_script {
+            self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                c.compile_class_value(class, tmp)?;
+                let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                Ok(())
+            })
+        } else {
+            let reg = self.declare_local(&name, false)?;
+            self.compile_class_value(class, reg)
+        }
+    }
+
+    pub(super) fn compile_class_value(&mut self, class: &ClassDecl, dst: u16) -> EcmaResult<()> {
+        let ctor_decl = class
+            .methods
+            .iter()
+            .find(|m| m.name == "constructor" && !m.is_static)
+            .map(|m| m.func.clone())
+            .unwrap_or_else(|| FuncDecl {
+                name: class.name.clone(),
+                params: Vec::new(),
+                body: Vec::new(),
+                is_async: false,
+                is_arrow: false,
+            });
+        self.compile_func_value(&ctor_decl, dst)?;
+
+        if let Some(super_expr) = &class.super_class {
+            self.with_saved_regs(|c| {
+                let super_reg = c.alloc_temp()?;
+                c.compile_expr(super_expr, super_reg)?;
+                c.cur_mut()?.emit(OpCode::InheritClass {
+                    sub_ctor: dst,
+                    super_ctor: super_reg,
+                });
+                Ok(())
+            })?;
+        }
+
+        for method in &class.methods {
+            if method.name == "constructor" && !method.is_static {
+                continue;
+            }
+            self.with_saved_regs(|c| {
+                let mreg = c.alloc_temp()?;
+                c.compile_func_value(&method.func, mreg)?;
+                let name_idx = c.cur_mut()?.add_string_const(&method.name)?;
+                c.cur_mut()?.emit(OpCode::AttachMethod {
+                    ctor: dst,
+                    name_idx,
+                    func: mreg,
+                    is_static: method.is_static,
+                });
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn compile_if(
+        &mut self,
+        cond: &crate::ast::Expr,
+        then_branch: &Stmt,
+        else_branch: Option<&Stmt>,
+    ) -> EcmaResult<()> {
+        let cond_reg = self.alloc_temp()?;
+        self.compile_expr(cond, cond_reg)?;
+        let j_else = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cond_reg,
+            target: 0,
+        });
+        self.compile_stmt(then_branch)?;
+        if let Some(els) = else_branch {
+            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let else_start = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_else, else_start);
+            self.compile_stmt(els)?;
+            let end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_end, end);
+        } else {
+            let end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_else, end);
+        }
+        Ok(())
+    }
+
+    fn compile_while(&mut self, cond: &crate::ast::Expr, body: &Stmt) -> EcmaResult<()> {
+        let loop_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+        });
+
+        let cond_reg = self.alloc_temp()?;
+        self.compile_expr(cond, cond_reg)?;
+        let j_exit = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cond_reg,
+            target: 0,
+        });
+        self.compile_stmt(body)?;
+        self.cur_mut()?
+            .emit(OpCode::LoopBack { target: loop_start });
+        let loop_end = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_exit, loop_end);
+
+        if let Some(ctx) = self.cur_mut()?.loops.pop() {
+            for j in ctx.break_jumps {
+                self.cur_mut()?.patch_jump(j, loop_end);
+            }
+            for j in ctx.continue_jumps {
+                self.cur_mut()?.patch_jump(j, loop_start);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_do_while(&mut self, body: &Stmt, cond: &crate::ast::Expr) -> EcmaResult<()> {
+        let loop_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+        });
+
+        self.compile_stmt(body)?;
+        let cond_start = self.cur()?.code.len() as u32;
+        let cond_reg = self.alloc_temp()?;
+        self.compile_expr(cond, cond_reg)?;
+        let j_exit = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cond_reg,
+            target: 0,
+        });
+        self.cur_mut()?
+            .emit(OpCode::LoopBack { target: loop_start });
+        let loop_end = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_exit, loop_end);
+
+        if let Some(ctx) = self.cur_mut()?.loops.pop() {
+            for j in ctx.break_jumps {
+                self.cur_mut()?.patch_jump(j, loop_end);
+            }
+            for j in ctx.continue_jumps {
+                self.cur_mut()?.patch_jump(j, cond_start);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_for(
+        &mut self,
+        init: Option<&ForInit>,
+        cond: Option<&crate::ast::Expr>,
+        update: Option<&crate::ast::Expr>,
+        body: &Stmt,
+    ) -> EcmaResult<()> {
+        self.push_scope()?;
+        match init {
+            Some(ForInit::Var(kind, name, init_expr)) => {
+                self.compile_var_decl(*kind, name, init_expr.as_ref())?;
+            }
+            Some(ForInit::Expr(e)) => {
+                self.with_saved_regs(|c| {
+                    let tmp = c.alloc_temp()?;
+                    c.compile_expr(e, tmp)
+                })?;
+            }
+            None => {}
+        }
+
+        let loop_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+        });
+
+        let j_exit = if let Some(c) = cond {
+            let cond_reg = self.alloc_temp()?;
+            self.compile_expr(c, cond_reg)?;
+            Some(self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: cond_reg,
+                target: 0,
+            }))
+        } else {
+            None
+        };
+
+        self.compile_stmt(body)?;
+        let update_start = self.cur()?.code.len() as u32;
+        if let Some(u) = update {
+            self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                c.compile_expr(u, tmp)
+            })?;
+        }
+        self.cur_mut()?
+            .emit(OpCode::LoopBack { target: loop_start });
+        let loop_end = self.cur()?.code.len() as u32;
+        if let Some(j) = j_exit {
+            self.cur_mut()?.patch_jump(j, loop_end);
+        }
+
+        if let Some(ctx) = self.cur_mut()?.loops.pop() {
+            for j in ctx.break_jumps {
+                self.cur_mut()?.patch_jump(j, loop_end);
+            }
+            for j in ctx.continue_jumps {
+                self.cur_mut()?.patch_jump(j, update_start);
+            }
+        }
+        self.pop_scope()
+    }
+
+    fn compile_for_of(
+        &mut self,
+        kind: Option<VarKind>,
+        name: &str,
+        iterable: &crate::ast::Expr,
+        body: &Stmt,
+    ) -> EcmaResult<()> {
+        self.push_scope()?;
+        let arr_reg = self.alloc_temp()?;
+        self.compile_expr(iterable, arr_reg)?;
+        self.compile_array_iter_loop(kind, name, arr_reg, body)?;
+        self.pop_scope()
+    }
+
+    fn compile_for_in(
+        &mut self,
+        kind: Option<VarKind>,
+        name: &str,
+        object: &crate::ast::Expr,
+        body: &Stmt,
+    ) -> EcmaResult<()> {
+        self.push_scope()?;
+        let obj_reg = self.alloc_temp()?;
+        self.compile_expr(object, obj_reg)?;
+        let keys_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::ObjectKeys {
+            dst: keys_reg,
+            obj: obj_reg,
+        });
+        self.compile_array_iter_loop(kind, name, keys_reg, body)?;
+        self.pop_scope()
+    }
+
+    fn compile_array_iter_loop(
+        &mut self,
+        kind: Option<VarKind>,
+        name: &str,
+        arr_reg: u16,
+        body: &Stmt,
+    ) -> EcmaResult<()> {
+        let idx_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadSmi {
+            dst: idx_reg,
+            val: 0,
+        });
+        let len_reg = self.alloc_temp()?;
+        let len_name = self.cur_mut()?.add_string_const("length")?;
+        let len_ic = self.cur_mut()?.add_ic()?;
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: len_reg,
+            obj: arr_reg,
+            name_idx: len_name,
+            ic_idx: len_ic,
+        });
+
+        let item_reg = if let Some(k) = kind {
+            if !self.cur()?.is_script {
+                Some(self.declare_local(name, k == VarKind::Const)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let loop_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+        });
+
+        let cond_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::Lt {
+            dst: cond_reg,
+            a: idx_reg,
+            b: len_reg,
+        });
+        let j_exit = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cond_reg,
+            target: 0,
+        });
+
+        let val_reg = item_reg.unwrap_or(self.alloc_temp()?);
+        self.cur_mut()?.emit(OpCode::GetIndex {
+            dst: val_reg,
+            obj: arr_reg,
+            key: idx_reg,
+        });
+        if item_reg.is_none() {
+            self.emit_assign_ident(name, val_reg)?;
+        }
+
+        self.compile_stmt(body)?;
+        let update_start = self.cur()?.code.len() as u32;
+        let one = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadSmi { dst: one, val: 1 });
+        self.cur_mut()?.emit(OpCode::Add {
+            dst: idx_reg,
+            a: idx_reg,
+            b: one,
+        });
+        self.cur_mut()?
+            .emit(OpCode::LoopBack { target: loop_start });
+        let loop_end = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_exit, loop_end);
+
+        if let Some(ctx) = self.cur_mut()?.loops.pop() {
+            for j in ctx.break_jumps {
+                self.cur_mut()?.patch_jump(j, loop_end);
+            }
+            for j in ctx.continue_jumps {
+                self.cur_mut()?.patch_jump(j, update_start);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_try(&mut self, try_stmt: &TryStmt) -> EcmaResult<()> {
+        let has_finally = try_stmt.finally_body.is_some();
+        let catch_reg = self.alloc_temp()?;
+        let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg,
+            finally_target: u32::MAX,
+        });
+
+        for s in &try_stmt.block {
+            self.compile_stmt(s)?;
+        }
+        self.cur_mut()?.emit(OpCode::PopTry);
+        let j_after_try = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+
+        let mut catch_target = u32::MAX;
+        if let Some(catch_body) = &try_stmt.catch_body {
+            catch_target = self.cur()?.code.len() as u32;
+            self.push_scope()?;
+            if let Some(param) = &try_stmt.catch_param {
+                if self.cur()?.is_script {
+                    let name_idx = self.cur_mut()?.add_string_const(param)?;
+                    self.cur_mut()?.emit(OpCode::SetGlobal {
+                        name_idx,
+                        src: catch_reg,
+                    });
+                } else {
+                    let local_reg = self.declare_local(param, false)?;
+                    self.cur_mut()?.emit(OpCode::Move {
+                        dst: local_reg,
+                        src: catch_reg,
+                    });
+                }
+            }
+            for s in catch_body {
+                self.compile_stmt(s)?;
+            }
+            self.pop_scope()?;
+            if has_finally {
+                self.cur_mut()?.emit(OpCode::PopTry);
+            }
+        }
+
+        let after_catch = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_after_try, after_catch);
+
+        let mut finally_target = u32::MAX;
+        if let Some(finally_body) = &try_stmt.finally_body {
+            finally_target = self.cur()?.code.len() as u32;
+            for s in finally_body {
+                self.compile_stmt(s)?;
+            }
+            self.cur_mut()?.emit(OpCode::EndFinally { finally_target });
+        }
+
+        if let Some(OpCode::PushTry {
+            catch_target: ct,
+            finally_target: ft,
+            ..
+        }) = self.cur_mut()?.code.get_mut(push_idx)
+        {
+            *ct = catch_target;
+            *ft = finally_target;
+        }
+        Ok(())
+    }
+}

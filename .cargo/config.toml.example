@@ -1,0 +1,4 @@
+[build]
+target-dir = "/mnt/target-shared/ecmar"
+[env]
+TMPDIR = "/mnt/tmp"

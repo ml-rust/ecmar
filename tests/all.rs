@@ -1,0 +1,463 @@
+//! Consolidated integration tests for `ecmar`.
+
+use ecmar::{
+    EcmaError, EcmaResult, Handle, HeapKind, IcState, JsValue, PropertyIc, Realm, ShapeId,
+    ShapeTable, VmConfig,
+};
+
+#[test]
+fn nan_boxing_round_trip() {
+    // IEEE-754 floats including -0.0, NaN, Infinity, -Infinity.
+    let neg_zero = JsValue::from_f64(-0.0);
+    assert!(
+        neg_zero
+            .as_f64()
+            .is_some_and(|v| v == 0.0 && v.is_sign_negative())
+    );
+
+    let nan = JsValue::from_f64(f64::NAN);
+    assert!(nan.as_f64().is_some_and(f64::is_nan));
+    let other_nan = JsValue::from_f64(f64::from_bits(0x7ff8_0000_0000_0042));
+    assert_eq!(nan.to_bits(), other_nan.to_bits());
+
+    let inf = JsValue::from_f64(f64::INFINITY);
+    assert_eq!(inf.as_f64(), Some(f64::INFINITY));
+
+    let neg_inf = JsValue::from_f64(f64::NEG_INFINITY);
+    assert_eq!(neg_inf.as_f64(), Some(f64::NEG_INFINITY));
+
+    let pi = JsValue::from_f64(std::f64::consts::PI);
+    assert_eq!(pi.as_f64(), Some(std::f64::consts::PI));
+
+    // Signed 32-bit integers.
+    for n in [0, 1, -1, 42, -42, i32::MIN, i32::MAX] {
+        let v = JsValue::from_int(n);
+        assert_eq!(v.as_int(), Some(n));
+        assert!(v.is_number());
+        assert_eq!(v.as_number(), Some(f64::from(n)));
+    }
+
+    // Booleans, null, undefined.
+    assert_eq!(JsValue::from_bool(true).as_bool(), Some(true));
+    assert_eq!(JsValue::from_bool(false).as_bool(), Some(false));
+    assert!(JsValue::null().is_null());
+    assert!(JsValue::undefined().is_undefined());
+
+    // Typed heap handles across all HeapKind variants.
+    let kinds = [
+        HeapKind::String,
+        HeapKind::Object,
+        HeapKind::Array,
+        HeapKind::Function,
+        HeapKind::NativeFn,
+        HeapKind::Promise,
+        HeapKind::Map,
+        HeapKind::Set,
+    ];
+    for (idx, kind) in kinds.into_iter().enumerate() {
+        let h = Handle::new(kind, idx as u32 + 10);
+        let v = JsValue::from_handle(h);
+        assert_eq!(v.as_handle(), Some(h));
+    }
+}
+
+#[test]
+fn shape_transitions_and_property_ic_hits() -> EcmaResult<()> {
+    let mut shapes = ShapeTable::new();
+    let (s1, slot_a, new_a) = shapes.transition(ShapeId::ROOT, "x");
+    assert!(new_a);
+    assert_eq!(slot_a, 0);
+    let (s2, slot_b, new_b) = shapes.transition(s1, "y");
+    assert!(new_b);
+    assert_eq!(slot_b, 1);
+
+    // Repeating the same transition reuses the exact shape ID.
+    let (s1_again, _, _) = shapes.transition(ShapeId::ROOT, "x");
+    let (s2_again, _, _) = shapes.transition(s1_again, "y");
+    assert_eq!(s2, s2_again);
+
+    // PropertyIc state machine: Uninitialized -> Monomorphic -> Polymorphic -> Megamorphic.
+    let mut ic = PropertyIc::new();
+    assert_eq!(ic.state(), IcState::Uninitialized);
+    assert_eq!(ic.lookup(s1), None);
+    ic.record(s1, 0);
+    assert_eq!(ic.state(), IcState::Monomorphic);
+    assert_eq!(ic.lookup(s1), Some(0));
+
+    ic.record(s2, 1);
+    assert_eq!(ic.state(), IcState::Polymorphic);
+    assert_eq!(ic.lookup(s2), Some(1));
+
+    for i in 3..8 {
+        ic.record(ShapeId(i), i);
+    }
+    assert_eq!(ic.state(), IcState::Megamorphic);
+    assert_eq!(ic.lookup(s1), None);
+    assert_eq!(ic.stats().hits, 2);
+
+    // End-to-end IC hits in a tight JS property-access loop.
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            let p = { x: 3, y: 7 };
+            let sum = 0;
+            for (let i = 0; i < 200; i++) {
+                sum = sum + p.x + p.y;
+            }
+            sum;
+            "#,
+    )?;
+    assert_eq!(out.as_int(), Some(2000));
+    assert!(realm.stats().ic_hits > 100);
+    Ok(())
+}
+
+#[test]
+fn closures_classes_exceptions_json_and_array_methods() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // Lexical closures & upvalue mutation.
+            function makeCounter(start) {
+                let count = start;
+                return function(step) {
+                    count = count + step;
+                    return count;
+                };
+            }
+            let inc = makeCounter(10);
+            let c1 = inc(5);
+            let c2 = inc(3);
+
+            // Classes, constructors, and `this`.
+            class Point {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                }
+                sum() {
+                    return this.x + this.y;
+                }
+            }
+            let pt = new Point(c1, c2);
+
+            // try / catch / finally.
+            let caught = "";
+            let fin = 0;
+            try {
+                throw "boom";
+            } catch (e) {
+                caught = e;
+            } finally {
+                fin = 1;
+            }
+
+            // Array map / filter / reduce.
+            let nums = [1, 2, 3, 4, 5];
+            let total = nums
+                .map(x => x * 2)
+                .filter(x => x >= 6)
+                .reduce((a, b) => a + b, 0);
+
+            // JSON parse / stringify.
+            let obj = JSON.parse('{"a": 2, "b": "ok"}');
+            let s = JSON.stringify({ pt: pt.sum(), caught: caught, fin: fin, total: total, b: obj.b });
+            s;
+            "#,
+    )?;
+
+    assert_eq!(
+        realm.format_value(out),
+        r#"{"pt":33,"caught":"boom","fin":1,"total":24,"b":"ok"}"#
+    );
+    Ok(())
+}
+
+#[test]
+fn promise_chaining_and_async_await_microtask_ordering() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+            let order = [];
+            Promise.resolve(10)
+                .then(v => {
+                    order.push("then1:" + v);
+                    return v + 5;
+                })
+                .then(v => {
+                    order.push("then2:" + v);
+                    return v * 2;
+                });
+            order.push("sync");
+            "#,
+    )?;
+    realm.drain_microtasks()?;
+    let order = realm.eval("order.join(',');")?;
+    assert_eq!(realm.format_value(order), "sync,then1:10,then2:15");
+
+    let _async_out = realm.eval(
+        r#"
+            async function compute() {
+                let a = await Promise.resolve(20);
+                let b = await Promise.resolve(22);
+                return a + b;
+            }
+            let result = 0;
+            compute().then(v => { result = v; });
+            "#,
+    )?;
+    realm.drain_microtasks()?;
+    let final_val = realm.eval("result;")?;
+    assert_eq!(final_val.as_int(), Some(42));
+    Ok(())
+}
+
+#[test]
+fn bounded_gc_reclamation_and_oom() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        max_heap_bytes: 256 * 1024,
+        ..VmConfig::default()
+    })?;
+
+    let baseline = realm.live_bytes();
+    realm.eval(
+        r#"
+            for (let i = 0; i < 500; i++) {
+                let temp = { id: i, label: "ephemeral-item-" + i };
+            }
+            "#,
+    )?;
+    let before_gc = realm.live_bytes();
+    assert!(before_gc > baseline);
+
+    let reclaimed = realm.collect_garbage();
+    let after_gc = realm.live_bytes();
+    assert!(reclaimed > 0);
+    assert!(after_gc < before_gc);
+    assert!(realm.stats().gc_runs >= 1);
+
+    // Fail-closed OutOfMemory when exceeding max_heap_bytes.
+    let mut tiny = Realm::with_config(VmConfig {
+        max_heap_bytes: 8 * 1024,
+        ..VmConfig::default()
+    })?;
+    let err = tiny.eval(
+        r#"
+        let keep = [];
+        for (let i = 0; i < 500; i++) {
+            keep.push({ payload: "abcdefghijklmnopqrstuvwxyz0123456789" });
+        }
+        "#,
+    );
+    assert_eq!(err, Err(EcmaError::OutOfMemory));
+    Ok(())
+}
+
+#[test]
+fn cooperative_fuel_preemption() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        fuel: 500,
+        ..VmConfig::default()
+    })?;
+    let err = realm.eval("while (true) {}");
+    assert_eq!(err, Err(EcmaError::FuelExhausted));
+    Ok(())
+}
+
+#[test]
+fn tier1_promotion_and_speedometer_todo_workload() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 10,
+        ..VmConfig::default()
+    })?;
+
+    let out = realm.eval(
+        r#"
+            function sumRange(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i += 1) {
+                    acc = acc + i;
+                }
+                return acc;
+            }
+            let total = sumRange(100);
+
+            // Speedometer-style todo list workload.
+            let todos = [];
+            for (let i = 0; i < 50; i += 1) {
+                todos.push({ id: i, title: `item-${i}`, done: i % 2 === 0 });
+            }
+            let completed = todos.filter(t => t.done);
+            for (let i = 0; i < completed.length; i += 1) {
+                completed[i].title = completed[i].title.toUpperCase();
+            }
+            let summary = `${total}:${todos.length}:${completed.length}:${completed[0].title}`;
+            summary;
+            "#,
+    )?;
+
+    assert_eq!(realm.format_value(out), "4950:50:25:ITEM-0");
+    assert!(realm.stats().tier1_compilations > 0);
+    Ok(())
+}
+
+#[test]
+fn host_fn_console_map_set_and_optional_chaining() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.register_host_fn(
+        "hostAdd",
+        Box::new(|_vm, args| {
+            let a = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+            let b = args.get(1).and_then(|v| v.as_int()).unwrap_or(0);
+            Ok(JsValue::from_int(a + b))
+        }),
+    )?;
+
+    let out = realm.eval(
+        r#"
+            let m = new Map();
+            m.set("k", hostAdd(19, 23));
+            let s = new Set();
+            s.add(1);
+            s.add(1);
+            s.add(2);
+            let missing = null;
+            let opt = missing?.deep?.value ?? "fallback";
+            console.log("result", m.get("k"), s.size, opt);
+            `${m.get("k")}:${s.size}:${opt}`;
+            "#,
+    )?;
+
+    assert_eq!(realm.format_value(out), "42:2:fallback");
+    assert_eq!(realm.console_output().len(), 1);
+    assert_eq!(realm.console_output()[0].message, "result 42 2 fallback");
+    Ok(())
+}
+
+#[test]
+fn recursion_depth_and_json_guards() -> EcmaResult<()> {
+    // Infinite JS recursion returns RangeError.
+    let mut realm = Realm::new()?;
+    let err = realm.eval("function f() { return f(); } f();");
+    assert!(matches!(err, Err(EcmaError::RangeError(_))));
+
+    // Deep parser nesting returns SyntaxError.
+    let deep_expr = format!("{}{}", "(".repeat(300), ")".repeat(300));
+    let parse_err = realm.eval(&deep_expr);
+    assert!(matches!(parse_err, Err(EcmaError::SyntaxError(_))));
+
+    // Deep JSON.parse nesting returns SyntaxError.
+    let deep_json = format!("{}0{}", "[".repeat(300), "]".repeat(300));
+    let json_parse_err = realm.eval(&format!("JSON.parse('{deep_json}');"));
+    assert!(matches!(json_parse_err, Err(EcmaError::SyntaxError(_))));
+
+    // Deep JSON.stringify nesting returns RangeError.
+    let stringify_depth_err = realm.eval(
+        r#"
+            let a = [];
+            for (let i = 0; i < 270; i++) {
+                a = [a];
+            }
+            JSON.stringify(a);
+            "#,
+    );
+    assert!(matches!(stringify_depth_err, Err(EcmaError::RangeError(_))));
+
+    // Cyclic JSON.stringify returns TypeError.
+    let cycle_err = realm.eval(
+        r#"
+            let o = {};
+            o.self = o;
+            JSON.stringify(o);
+            "#,
+    );
+    assert!(matches!(cycle_err, Err(EcmaError::TypeError(_))));
+
+    // RFC 8259 control character escaping.
+    let escaped = realm.eval(r#"JSON.stringify("\u0000\b\f\n\r\t");"#)?;
+    assert_eq!(realm.format_value(escaped), r#""\u0000\b\f\n\r\t""#);
+    Ok(())
+}
+
+#[test]
+fn try_finally_rethrow_static_methods_logical_assign_and_nan_collections() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    // try / finally runs finally and rethrows unhandled exception.
+    let rethrow_err = realm.eval(
+        r#"
+            let finRan = false;
+            try {
+                throw "uncaught";
+            } finally {
+                finRan = true;
+            }
+            "#,
+    );
+    assert_eq!(rethrow_err, Err(EcmaError::Thrown("uncaught".into())));
+    assert_eq!(realm.eval("finRan;")?.as_bool(), Some(true));
+
+    // try / catch / finally runs finally and rethrows if catch throws.
+    let catch_rethrow = realm.eval(
+        r#"
+            let finRan2 = false;
+            try {
+                throw "first";
+            } catch (e) {
+                throw "second";
+            } finally {
+                finRan2 = true;
+            }
+            "#,
+    );
+    assert_eq!(catch_rethrow, Err(EcmaError::Thrown("second".into())));
+    assert_eq!(realm.eval("finRan2;")?.as_bool(), Some(true));
+
+    // Static class methods coexist with instance methods.
+    let static_out = realm.eval(
+        r#"
+            class Counter {
+                constructor(v) { this.v = v; }
+                static create(v) { return v * 2; }
+                get() { return this.v + 1; }
+            }
+            let c = new Counter(Counter.create(5));
+            c.get();
+            "#,
+    )?;
+    assert_eq!(static_out.as_int(), Some(11));
+
+    // Logical assignments short-circuit before evaluating RHS.
+    let logic_out = realm.eval(
+        r#"
+            let calls = 0;
+            function bump(v) { calls = calls + 1; return v; }
+            let a = false;
+            a &&= bump(true);
+            let b = true;
+            b ||= bump(false);
+            let c = 7;
+            c ??= bump(99);
+            let d = null;
+            d ??= bump(42);
+            `${calls}:${a}:${b}:${c}:${d}`;
+            "#,
+    )?;
+    assert_eq!(realm.format_value(logic_out), "1:false:true:7:42");
+
+    // Set and Map match NaN using SameValueZero.
+    let nan_out = realm.eval(
+        r#"
+            let s = new Set();
+            s.add(0 / 0);
+            s.add(0 / 0);
+            let m = new Map();
+            m.set(0 / 0, 1);
+            m.set(0 / 0, 99);
+            let arr = [10, 20];
+            `${s.size}:${s.has(0 / 0)}:${m.size}:${m.get(0 / 0)}:${arr[0 / 0]}`;
+            "#,
+    )?;
+    assert_eq!(realm.format_value(nan_out), "1:true:1:99:undefined");
+    Ok(())
+}
