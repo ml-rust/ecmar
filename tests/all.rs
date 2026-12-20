@@ -531,3 +531,62 @@ fn ternary_nullish_coercion_and_multi_arg_call_registers() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn cranelift_native_jit_hot_loop_and_fuel_preemption() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 4,
+        fuel: 5_000_000,
+        ..VmConfig::default()
+    })?;
+
+    realm.eval(
+        r#"
+            function sum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = s + i;
+                }
+                return s;
+            }
+            "#,
+    )?;
+
+    // First call runs long enough to cross hot_threshold and trigger Cranelift compilation.
+    let first = realm.eval("sum(10000);")?;
+    assert_eq!(first.as_int(), Some(49_995_000));
+    assert!(realm.stats().native_jit_compilations > 0);
+
+    // Subsequent calls execute directly through the compiled native machine code.
+    let second = realm.eval("sum(10000);")?;
+    assert_eq!(second.as_int(), Some(49_995_000));
+    let third = realm.eval("sum(100);")?;
+    assert_eq!(third.as_int(), Some(4950));
+    assert!(realm.stats().native_jit_executions >= 2);
+
+    // Cooperative fuel exhaustion inside native JIT loop.
+    let mut fuel_realm = Realm::with_config(VmConfig {
+        hot_threshold: 2,
+        fuel: 5_000,
+        ..VmConfig::default()
+    })?;
+    fuel_realm.eval(
+        r#"
+            function loopSum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = s + i;
+                }
+                return s;
+            }
+            loopSum(10);
+            "#,
+    )?;
+    assert!(fuel_realm.stats().native_jit_compilations > 0);
+    let exec_before = fuel_realm.stats().native_jit_executions;
+    let err = fuel_realm.eval("loopSum(1000000);");
+    assert_eq!(err, Err(EcmaError::FuelExhausted));
+    assert!(fuel_realm.stats().native_jit_executions > exec_before);
+    Ok(())
+}

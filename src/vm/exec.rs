@@ -84,6 +84,10 @@ impl Vm {
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };
         self.maybe_promote_tier1(proto_id);
+        #[cfg(feature = "jit")]
+        if let Some(res) = self.try_exec_native_jit(proto_id, args) {
+            return res;
+        }
         let (reg_count, param_count, has_rest) = match self.protos.get(proto_id as usize) {
             Some(p) => (p.reg_count, p.param_count as usize, p.has_rest),
             None => return Err(EcmaError::TypeError("Missing function prototype".into())),
@@ -128,12 +132,83 @@ impl Vm {
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) {
-        let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+        let is_hot = {
+            let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+                return;
+            };
+            proto.hotness = proto.hotness.saturating_add(1);
+            if proto.hotness >= self.hot_threshold && optimize_proto(proto) {
+                self.stats.tier1_compilations += 1;
+            }
+            proto.hotness >= self.hot_threshold
+        };
+        #[cfg(feature = "jit")]
+        if is_hot {
+            self.maybe_compile_native_jit(proto_id);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = is_hot;
+    }
+
+    #[cfg(feature = "jit")]
+    fn maybe_compile_native_jit(&mut self, proto_id: u32) {
+        if self.jit_cache.contains_key(&proto_id) {
+            return;
+        }
+        let Some(compiler) = self.jit_compiler.as_ref() else {
             return;
         };
-        proto.hotness = proto.hotness.saturating_add(1);
-        if proto.hotness >= self.hot_threshold && optimize_proto(proto) {
-            self.stats.tier1_compilations += 1;
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return;
+        };
+        let compiled = compiler.compile(proto);
+        if compiled.is_some() {
+            self.stats.native_jit_compilations += 1;
+        }
+        self.jit_cache.insert(proto_id, compiled);
+    }
+
+    #[cfg(feature = "jit")]
+    fn try_exec_native_jit(
+        &mut self,
+        proto_id: u32,
+        args: &[JsValue],
+    ) -> Option<EcmaResult<JsValue>> {
+        let compiled = self.jit_cache.get(&proto_id)?.as_ref()?;
+        let param_count = compiled.param_count();
+        if args.len() < param_count {
+            return None;
+        }
+        let mut params = Vec::with_capacity(param_count);
+        for arg in args.iter().take(param_count) {
+            params.push(i64::from(arg.as_int()?));
+        }
+        let saved_fuel = self.fuel;
+        match compiled.execute(&params, &mut self.fuel) {
+            crate::jit::JitOutcome::Int(n) => {
+                self.stats.native_jit_executions += 1;
+                let val = match i32::try_from(n) {
+                    Ok(i) => JsValue::from_int(i),
+                    Err(_) => JsValue::from_f64(n as f64),
+                };
+                Some(Ok(val))
+            }
+            crate::jit::JitOutcome::Bool(b) => {
+                self.stats.native_jit_executions += 1;
+                Some(Ok(JsValue::from_bool(b)))
+            }
+            crate::jit::JitOutcome::Undefined => {
+                self.stats.native_jit_executions += 1;
+                Some(Ok(JsValue::undefined()))
+            }
+            crate::jit::JitOutcome::FuelExhausted => {
+                self.stats.native_jit_executions += 1;
+                Some(Err(EcmaError::FuelExhausted))
+            }
+            crate::jit::JitOutcome::Bailout => {
+                self.fuel = saved_fuel;
+                None
+            }
         }
     }
 

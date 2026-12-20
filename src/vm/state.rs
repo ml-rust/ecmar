@@ -45,6 +45,10 @@ pub struct ConsoleEntry {
 pub struct VmStats {
     /// Number of functions promoted to Tier-1.
     pub tier1_compilations: u64,
+    /// Number of functions compiled to native machine code by the Cranelift JIT.
+    pub native_jit_compilations: u64,
+    /// Number of invocations executed through Cranelift-compiled native machine code.
+    pub native_jit_executions: u64,
     /// Total inline property cache hits across all IC sites.
     pub ic_hits: u64,
     /// Total inline property cache misses across all IC sites.
@@ -185,6 +189,12 @@ pub struct Vm {
     pub(crate) map_proto: Option<Handle>,
     /// Cached `Set.prototype` handle.
     pub(crate) set_proto: Option<Handle>,
+    /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
+    /// Cache mapping `proto_id` to compiled native code (`None` means ineligible/failed).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache: HashMap<u32, Option<crate::jit::CompiledNativeFn>>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -220,6 +230,10 @@ impl Vm {
             promise_proto: None,
             map_proto: None,
             set_proto: None,
+            #[cfg(feature = "jit")]
+            jit_compiler: crate::jit::JitCompiler::new().ok(),
+            #[cfg(feature = "jit")]
+            jit_cache: HashMap::new(),
         }
     }
 

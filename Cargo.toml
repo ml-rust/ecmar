@@ -9,9 +9,20 @@ repository = "https://github.com/ml-rust/ecmar"
 
 [features]
 default = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:target-lexicon",
+    "dep:libc",
+]
+
+[dependencies]
+cranelift-codegen = { version = "0.137.4", optional = true }
+cranelift-frontend = { version = "0.137.4", optional = true }
+target-lexicon = { version = "0.13.5", optional = true }
+libc = { version = "0.2", optional = true }
 
 [lints.rust]
-unsafe_code = "forbid"
 missing_docs = "deny"
 
 [lints.clippy]

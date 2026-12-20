@@ -6,6 +6,9 @@
 //! mark-sweep garbage collector, a FIFO Promise microtask queue, and
 //! cooperative fuel preemption.
 
+#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
+#![cfg_attr(feature = "jit", deny(unsafe_code))]
+
 pub mod ast;
 pub mod builtins;
 pub mod bytecode;
@@ -13,6 +16,8 @@ pub mod compiler;
 pub mod error;
 pub mod heap;
 pub mod ic;
+#[cfg(feature = "jit")]
+pub mod jit;
 pub mod lexer;
 pub mod parser;
 pub mod runtime;
