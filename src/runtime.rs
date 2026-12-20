@@ -84,6 +84,12 @@ impl Realm {
         self.vm.fuel = fuel;
     }
 
+    /// Enables or disables native JIT compilation and execution for this realm.
+    #[inline]
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.vm.set_jit_enabled(enabled);
+    }
+
     /// Returns the remaining cooperative fuel budget.
     #[inline]
     pub fn fuel(&self) -> u64 {

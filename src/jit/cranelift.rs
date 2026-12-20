@@ -406,8 +406,8 @@ fn emit_op(
         }
         OpCode::StrictEq { dst, a, b } => emit_strict_eq(builder, state, dst, a, b, false),
         OpCode::StrictNe { dst, a, b } => emit_strict_eq(builder, state, dst, a, b, true),
-        OpCode::EqEq { dst, a, b } => emit_cmp(builder, state, dst, a, b, IntCC::Equal),
-        OpCode::BangEq { dst, a, b } => emit_cmp(builder, state, dst, a, b, IntCC::NotEqual),
+        OpCode::EqEq { dst, a, b } => emit_abstract_eq(builder, state, dst, a, b, false),
+        OpCode::BangEq { dst, a, b } => emit_abstract_eq(builder, state, dst, a, b, true),
         OpCode::Jump { target } => {
             let blk = blocks.get(target as usize).copied().flatten()?;
             builder.ins().jump(blk, &[]);
@@ -638,6 +638,46 @@ fn emit_strict_eq(
     } else {
         eq
     };
+    let res = builder.ins().uextend(types::I64, cmp);
+    let t = builder.ins().iconst(types::I8, i64::from(TAG_BOOL));
+    builder.def_var(*state.val_vars.get(dst as usize)?, res);
+    builder.def_var(*state.tag_vars.get(dst as usize)?, t);
+    Some(false)
+}
+
+fn check_int_or_bool(builder: &mut FunctionBuilder<'_>, state: &IrState, reg: u16) -> Option<()> {
+    let tag = builder.use_var(*state.tag_vars.get(reg as usize)?);
+    let is_int = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_INT));
+    let is_bool = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_BOOL));
+    let valid = builder.ins().bor(is_int, is_bool);
+    let ok = builder.create_block();
+    builder.ins().brif(valid, ok, &[], state.bailout_block, &[]);
+    builder.switch_to_block(ok);
+    Some(())
+}
+
+fn emit_abstract_eq(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState,
+    dst: u16,
+    a_reg: u16,
+    b_reg: u16,
+    negate: bool,
+) -> Option<bool> {
+    check_int_or_bool(builder, state, a_reg)?;
+    check_int_or_bool(builder, state, b_reg)?;
+    let a = builder.use_var(*state.val_vars.get(a_reg as usize)?);
+    let b = builder.use_var(*state.val_vars.get(b_reg as usize)?);
+    let cc = if negate {
+        IntCC::NotEqual
+    } else {
+        IntCC::Equal
+    };
+    let cmp = builder.ins().icmp(cc, a, b);
     let res = builder.ins().uextend(types::I64, cmp);
     let t = builder.ins().iconst(types::I8, i64::from(TAG_BOOL));
     builder.def_var(*state.val_vars.get(dst as usize)?, res);

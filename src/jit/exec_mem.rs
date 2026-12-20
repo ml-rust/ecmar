@@ -10,6 +10,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Hard upper bound (16 MiB) for a single compiled native function buffer.
@@ -19,6 +20,53 @@ pub const MAX_JIT_CODE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOTAL_JIT_CODE_BYTES: usize = 64 * 1024 * 1024;
 
 static TOTAL_JIT_CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Probes once per process whether strict W^X executable memory (`mmap` RW -> `mprotect` RX)
+/// is permitted by the OS and any active seccomp sandbox.
+pub fn probe_wx_support() -> bool {
+    static WX_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *WX_SUPPORTED.get_or_init(probe_wx_support_uncached)
+}
+
+#[cfg(unix)]
+fn probe_wx_support_uncached() -> bool {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw_page <= 0 {
+        return false;
+    }
+    let page_size = raw_page as usize;
+
+    // SAFETY: `page_size` is non-zero and page-aligned. `PROT_READ | PROT_WRITE` enforces W^X.
+    let mapped = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            page_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED || mapped.is_null() {
+        return false;
+    }
+
+    // SAFETY: `mapped` is a live anonymous mapping of length `page_size`.
+    let rc = unsafe { libc::mprotect(mapped, page_size, libc::PROT_READ | libc::PROT_EXEC) };
+    let ok = rc == 0;
+
+    // SAFETY: `mapped` was returned by `mmap` with length `page_size` and is released once.
+    unsafe {
+        let _ = libc::munmap(mapped, page_size);
+    }
+    ok
+}
+
+#[cfg(not(unix))]
+fn probe_wx_support_uncached() -> bool {
+    false
+}
 
 fn reserve_total_jit_bytes(bytes: usize) -> Result<(), String> {
     let mut current = TOTAL_JIT_CODE_BYTES.load(Ordering::Relaxed);

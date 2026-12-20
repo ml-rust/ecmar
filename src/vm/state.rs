@@ -231,10 +231,34 @@ impl Vm {
             map_proto: None,
             set_proto: None,
             #[cfg(feature = "jit")]
-            jit_compiler: crate::jit::JitCompiler::new().ok(),
+            jit_compiler: if crate::jit::probe_wx_support() {
+                crate::jit::JitCompiler::new().ok()
+            } else {
+                None
+            },
             #[cfg(feature = "jit")]
             jit_cache: HashMap::new(),
         }
+    }
+
+    /// Enables or disables native JIT compilation and execution for this VM.
+    ///
+    /// When the `jit` feature is disabled, or when the process cannot map W^X executable
+    /// memory (for example under a seccomp filter), enabling the JIT is a no-op.
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        #[cfg(feature = "jit")]
+        {
+            if enabled {
+                if self.jit_compiler.is_none() && crate::jit::probe_wx_support() {
+                    self.jit_compiler = crate::jit::JitCompiler::new().ok();
+                }
+            } else {
+                self.jit_compiler = None;
+                self.jit_cache.clear();
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = enabled;
     }
 
     /// Registers a builtin native function and returns its callable [`JsValue`].

@@ -85,7 +85,7 @@ impl Vm {
         };
         self.maybe_promote_tier1(proto_id);
         #[cfg(feature = "jit")]
-        if let Some(res) = self.try_exec_native_jit(proto_id, args) {
+        if !is_async && let Some(res) = self.try_exec_native_jit(proto_id, args) {
             return res;
         }
         let (reg_count, param_count, has_rest) = match self.protos.get(proto_id as usize) {
@@ -179,12 +179,22 @@ impl Vm {
         if args.len() < param_count {
             return None;
         }
-        let mut params = Vec::with_capacity(param_count);
-        for arg in args.iter().take(param_count) {
-            params.push(i64::from(arg.as_int()?));
-        }
+        let mut inline_params = [0i64; 8];
+        let mut heap_params = Vec::new();
+        let params: &[i64] = if param_count <= inline_params.len() {
+            for (slot, arg) in inline_params.iter_mut().zip(args.iter()).take(param_count) {
+                *slot = i64::from(arg.as_int()?);
+            }
+            &inline_params[..param_count]
+        } else {
+            heap_params.reserve(param_count);
+            for arg in args.iter().take(param_count) {
+                heap_params.push(i64::from(arg.as_int()?));
+            }
+            &heap_params
+        };
         let saved_fuel = self.fuel;
-        match compiled.execute(&params, &mut self.fuel) {
+        match compiled.execute(params, &mut self.fuel) {
             crate::jit::JitOutcome::Int(n) => {
                 self.stats.native_jit_executions += 1;
                 let val = match i32::try_from(n) {
