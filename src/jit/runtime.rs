@@ -6,7 +6,7 @@ use std::slice;
 
 use crate::error::EcmaError;
 use crate::value::JsValue;
-use crate::vm::state::Vm;
+use crate::vm::Vm;
 
 /// Execution context passed as the sole argument to every Cranelift-compiled entry point.
 #[repr(C)]
@@ -278,7 +278,7 @@ pub extern "C" fn jit_set_index(
 }
 
 /// Invokes a JS or native callable, syncing cooperative fuel with `ctx.fuel`.
-pub extern "C" fn jit_call(
+pub(crate) extern "C" fn jit_call(
     ctx: *mut JitContext,
     callee_bits: u64,
     this_bits: u64,
@@ -300,7 +300,7 @@ pub extern "C" fn jit_call(
     // Sync fuel from JIT context into VM before calling out, then back after return.
     // SAFETY: `ctx` is valid and exclusively accessed for this trampoline call.
     let saved_fuel = unsafe { (*ctx).fuel };
-    let out = with_ctx_vm_rooted(
+    with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
@@ -316,8 +316,7 @@ pub extern "C" fn jit_call(
             }
             Ok(res?.to_bits())
         },
-    );
-    out
+    )
 }
 
 /// Reads a frame register, dereferencing its heap upvalue cell when boxed.

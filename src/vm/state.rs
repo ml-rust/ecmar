@@ -257,6 +257,8 @@ pub struct Vm {
     pub(crate) frames: Vec<CallFrame>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
+    /// Type-indexed opaque host state attached to this VM by embedders.
+    pub(crate) host_states: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
     /// Cached `Object.prototype` handle.
     pub(crate) object_proto: Option<Handle>,
     /// Cached `Array.prototype` handle.
@@ -363,6 +365,7 @@ impl Vm {
             watchdog: config.watchdog,
             frames: Vec::new(),
             temp_roots: Vec::new(),
+            host_states: HashMap::new(),
             object_proto: None,
             array_proto: None,
             string_proto: None,
@@ -446,7 +449,7 @@ impl Vm {
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string.
-    pub(crate) fn eval_source(&mut self, source: &str) -> EcmaResult<JsValue> {
+    pub fn eval_source(&mut self, source: &str) -> EcmaResult<JsValue> {
         let program = Parser::parse_source(source)?;
         let (mut new_protos, entry_id) = Compiler::compile(&program)?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
@@ -480,14 +483,69 @@ impl Vm {
         Ok(JsValue::from_handle(handle))
     }
 
-    /// Registers a host function as a global binding.
-    pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
+    /// Allocates a host function callable and returns its [`JsValue`].
+    pub fn alloc_host_fn(&mut self, f: HostFn) -> EcmaResult<JsValue> {
         let id = crate::heap::NativeFnId(self.natives.len() as u32);
         self.natives.push(NativeCallable::Host(f));
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
-        self.globals
-            .insert(name.to_owned(), JsValue::from_handle(handle));
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Registers a host function as a global binding.
+    pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
+        let val = self.alloc_host_fn(f)?;
+        self.globals.insert(name.to_owned(), val);
         Ok(())
+    }
+
+    /// Reads a global binding by name.
+    pub fn get_global(&self, name: &str) -> Option<JsValue> {
+        self.globals.get(name).copied()
+    }
+
+    /// Sets or overwrites a global binding by name.
+    pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
+        self.globals.insert(name.into(), value);
+    }
+
+    /// Returns the cached `Object.prototype` handle for this VM.
+    pub const fn object_proto(&self) -> Option<Handle> {
+        self.object_proto
+    }
+
+    /// Returns the cached `Array.prototype` handle for this VM.
+    pub const fn array_proto(&self) -> Option<Handle> {
+        self.array_proto
+    }
+
+    /// Reads property `key` from `receiver` through prototype chains, getters, and proxies.
+    pub fn get_property(&mut self, receiver: JsValue, key: &str) -> EcmaResult<JsValue> {
+        self.get_prop_ic(receiver, key, u32::MAX, 0)
+    }
+
+    /// Writes property `key` on `receiver` through setters, descriptors, and proxies.
+    pub fn set_property(&mut self, receiver: JsValue, key: &str, value: JsValue) -> EcmaResult<()> {
+        self.set_prop_ic(receiver, key, value, u32::MAX, 0)
+    }
+
+    /// Stores opaque embedder host state of type `T` on this VM.
+    pub fn set_host_state<T: 'static>(&mut self, data: T) {
+        self.host_states
+            .insert(std::any::TypeId::of::<T>(), Box::new(data));
+    }
+
+    /// Borrows opaque embedder host state of type `T` from this VM.
+    pub fn host_state<T: 'static>(&self) -> Option<&T> {
+        self.host_states
+            .get(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+    }
+
+    /// Mutably borrows opaque embedder host state of type `T` from this VM.
+    pub fn host_state_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.host_states
+            .get_mut(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut::<T>())
     }
 
     /// Allocates a `this`-receiving host method callable and returns its [`JsValue`].
