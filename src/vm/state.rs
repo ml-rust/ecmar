@@ -322,6 +322,10 @@ pub struct Vm {
     pub(crate) error_protos: HashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
     pub(crate) native_props: HashMap<u32, Handle>,
+    /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
+    pub(crate) native_protos: HashMap<u32, Handle>,
+    /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
+    pub(crate) array_props: HashMap<Handle, Handle>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -408,6 +412,8 @@ impl Vm {
             symbol_reverse_registry: HashMap::new(),
             error_protos: HashMap::new(),
             native_props: HashMap::new(),
+            native_protos: HashMap::new(),
+            array_props: HashMap::new(),
             pending_exception: None,
             async_continuations: HashMap::new(),
             next_async_id: 1,
@@ -583,6 +589,14 @@ impl Vm {
         Ok(JsValue::from_handle(handle))
     }
 
+    /// Allocates a re-entrancy-safe stateless `this`-receiving native method.
+    pub fn alloc_stateless_method(
+        &mut self,
+        f: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+    ) -> EcmaResult<JsValue> {
+        self.alloc_builtin(f)
+    }
+
     /// Resolves `obj` to its backing property bag (`native_props` for `NativeFn`,
     /// `f.props` for JS `Function`, or `obj` itself for ordinary objects).
     pub(crate) fn resolve_prop_target(&mut self, obj: Handle) -> EcmaResult<Handle> {
@@ -611,6 +625,14 @@ impl Vm {
                 if let Some(HeapObject::Function(f)) = self.heap.get_mut(obj) {
                     f.props = Some(bag);
                 }
+                Ok(bag)
+            }
+            crate::value::HeapKind::Array => {
+                if let Some(bag) = self.array_props.get(&obj).copied() {
+                    return Ok(bag);
+                }
+                let bag = self.heap.alloc_object(self.object_proto)?;
+                self.array_props.insert(obj, bag);
                 Ok(bag)
             }
             _ => Ok(obj),
@@ -886,6 +908,12 @@ impl Vm {
         for bag in self.native_props.values() {
             roots.push(JsValue::from_handle(*bag));
         }
+        for proto in self.native_protos.values() {
+            roots.push(JsValue::from_handle(*proto));
+        }
+        for bag in self.array_props.values() {
+            roots.push(JsValue::from_handle(*bag));
+        }
         if let Some(exc) = self.pending_exception {
             roots.push(exc);
         }
@@ -898,6 +926,8 @@ impl Vm {
         }
 
         let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_finalizers(&roots);
+        self.array_props
+            .retain(|arr, _| self.heap.get(*arr).is_some());
         for (callback, held_value) in pending_finalizers {
             self.microtasks.push_back(Microtask::RunFinalizer {
                 callback,

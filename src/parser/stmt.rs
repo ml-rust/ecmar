@@ -115,9 +115,26 @@ impl Parser {
         }
     }
 
+    pub(super) fn is_contextual_ident(tok: &TokenKind) -> bool {
+        matches!(
+            tok,
+            TokenKind::Ident(_)
+                | TokenKind::Of
+                | TokenKind::Async
+                | TokenKind::Static
+                | TokenKind::Await
+                | TokenKind::Yield
+        )
+    }
+
     pub(super) fn expect_ident(&mut self) -> EcmaResult<String> {
         match self.advance() {
             TokenKind::Ident(s) => Ok(s),
+            TokenKind::Of => Ok("of".into()),
+            TokenKind::Async => Ok("async".into()),
+            TokenKind::Static => Ok("static".into()),
+            TokenKind::Await => Ok("await".into()),
+            TokenKind::Yield => Ok("yield".into()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected identifier, got {other:?}"
             ))),

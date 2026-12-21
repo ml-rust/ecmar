@@ -112,6 +112,8 @@ pub struct JsClosure {
     pub props: Option<Handle>,
     /// Parent constructor handle for `class extends`.
     pub super_ctor: Option<Handle>,
+    /// Custom prototype handle (`[[Prototype]]`) for class static inheritance / `Object.setPrototypeOf`.
+    pub proto: Option<Handle>,
     /// Bound `this` value (used by arrow functions).
     pub bound_this: Option<JsValue>,
 }
@@ -1600,6 +1602,9 @@ impl Heap {
                 }
                 if let Some(sup) = f.super_ctor {
                     worklist.push_back(sup);
+                }
+                if let Some(proto) = f.proto {
+                    worklist.push_back(proto);
                 }
                 if let Some(this_val) = f.bound_this
                     && let Some(h) = this_val.as_handle()

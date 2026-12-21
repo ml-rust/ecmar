@@ -184,6 +184,11 @@ impl Vm {
                 {
                     return Ok(a.get(idx).copied().unwrap_or_else(JsValue::undefined));
                 }
+                if let Some(bag) = self.array_props.get(&handle).copied()
+                    && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                {
+                    return Ok(val);
+                }
                 self.get_proto_property(self.array_proto, obj, name)
             }
             HeapKind::String => {
@@ -371,15 +376,31 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                if let Some(HeapObject::Function(f)) = self.heap.get(handle)
-                    && let Some(props) = f.props
+                let (props, fn_proto, proto_id) = match self.heap.get(handle) {
+                    Some(HeapObject::Function(f)) => (f.props, f.proto, f.proto_id),
+                    _ => return Ok(JsValue::undefined()),
+                };
+                if let Some(props) = props
                     && let Some(val) = self.heap.get_own_property(props, name, &self.shapes)
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.function_proto.or(self.object_proto), obj, name)
+                if name == "name" {
+                    let fn_name = self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.name.clone())
+                        .unwrap_or_default();
+                    return self.heap.alloc_string(fn_name);
+                }
+                self.get_function_proto_property(
+                    fn_proto.or(self.function_proto).or(self.object_proto),
+                    obj,
+                    name,
+                )
             }
             HeapKind::NativeFn => {
+                let mut next_proto = self.function_proto.or(self.object_proto);
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
                     if name == "prototype" {
@@ -400,11 +421,14 @@ impl Vm {
                     {
                         return Ok(val);
                     }
+                    if let Some(cp) = self.native_protos.get(&nid).copied() {
+                        next_proto = Some(cp);
+                    }
                 }
                 if name == "prototype" {
                     return Ok(JsValue::undefined());
                 }
-                self.get_proto_property(self.function_proto.or(self.object_proto), obj, name)
+                self.get_function_proto_property(next_proto, obj, name)
             }
         }
     }
@@ -437,7 +461,9 @@ impl Vm {
         Ok(val.unwrap_or_else(JsValue::undefined))
     }
 
-    pub(crate) fn get_proto_property(
+    /// Walks a prototype chain that may contain ordinary objects, JS functions,
+    /// and native functions (supporting class static method inheritance).
+    fn get_function_proto_property(
         &mut self,
         mut proto: Option<Handle>,
         receiver: JsValue,
@@ -449,16 +475,57 @@ impl Vm {
                 break;
             }
             guard += 1;
-            let (found_slot, next_proto) = match self.heap.get(h) {
-                Some(HeapObject::Object(o)) => (self.shapes.lookup(o.shape, name), o.proto),
-                _ => (None, None),
-            };
-            if let Some(slot) = found_slot {
-                return self.read_object_slot(h, slot, receiver);
+            match self.heap.get(h) {
+                Some(HeapObject::Object(o)) => {
+                    if let Some(slot) = self.shapes.lookup(o.shape, name) {
+                        return self.read_object_slot(h, slot, receiver);
+                    }
+                    proto = o.proto;
+                }
+                Some(HeapObject::Function(f)) => {
+                    let (props, fn_proto, proto_id) = (f.props, f.proto, f.proto_id);
+                    if let Some(props) = props
+                        && let Some(val) = self.heap.get_own_property(props, name, &self.shapes)
+                    {
+                        return Ok(val);
+                    }
+                    if name == "name" {
+                        let fn_name = self
+                            .protos
+                            .get(proto_id as usize)
+                            .and_then(|p| p.name.clone())
+                            .unwrap_or_default();
+                        return self.heap.alloc_string(fn_name);
+                    }
+                    proto = fn_proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::NativeFn(id)) => {
+                    let nid = id.0;
+                    if let Some(bag) = self.native_props.get(&nid).copied()
+                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                    {
+                        return Ok(val);
+                    }
+                    proto = self
+                        .native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(self.function_proto)
+                        .or(self.object_proto);
+                }
+                _ => break,
             }
-            proto = next_proto;
         }
         Ok(JsValue::undefined())
+    }
+
+    pub(crate) fn get_proto_property(
+        &mut self,
+        proto: Option<Handle>,
+        receiver: JsValue,
+        name: &str,
+    ) -> EcmaResult<JsValue> {
+        self.get_function_proto_property(proto, receiver, name)
     }
 
     /// Finds an accessor setter on `handle` or its prototype chain.
@@ -558,6 +625,10 @@ impl Vm {
             HeapKind::Array => {
                 if let Ok(idx) = name.parse::<usize>() {
                     return self.set_array_index(handle, idx, val);
+                }
+                if name != "length" {
+                    let bag = self.resolve_prop_target(handle)?;
+                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
@@ -734,6 +805,10 @@ impl Vm {
                 }
                 self.get_proto_property(proto.or(self.object_proto), obj, &name)
             }
+            HeapKind::Function | HeapKind::NativeFn => {
+                let name = self.format_value(key);
+                self.get_prop_ic(obj, &name, u32::MAX, 0)
+            }
             _ => Ok(JsValue::undefined()),
         }
     }
@@ -805,6 +880,10 @@ impl Vm {
                     .set_property(handle, &name, val, &mut self.shapes)?;
                 Ok(())
             }
+            HeapKind::Function => {
+                let prop = self.format_value(key);
+                self.set_prop_ic(obj, &prop, val, u32::MAX, 0)
+            }
             HeapKind::NativeFn => {
                 let prop = self.format_value(key);
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
@@ -860,6 +939,16 @@ impl Vm {
                 })
                 .unwrap_or_default(),
             Some(HeapObject::Array(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
+            Some(HeapObject::Function(f)) => f
+                .props
+                .map(|p| self.own_keys(JsValue::from_handle(p)))
+                .unwrap_or_default(),
+            Some(HeapObject::NativeFn(id)) => self
+                .native_props
+                .get(&id.0)
+                .copied()
+                .map(|p| self.own_keys(JsValue::from_handle(p)))
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -891,6 +980,36 @@ impl Vm {
                 }
                 self.array_proto
             }
+            Some(HeapObject::Function(f)) => {
+                if key_str == "prototype" || key_str == "name" {
+                    return true;
+                }
+                if let Some(props) = f.props
+                    && self
+                        .heap
+                        .get_own_property(props, &key_str, &self.shapes)
+                        .is_some()
+                {
+                    return true;
+                }
+                f.proto.or(self.function_proto).or(self.object_proto)
+            }
+            Some(HeapObject::NativeFn(id)) => {
+                let nid = id.0;
+                if let Some(bag) = self.native_props.get(&nid).copied()
+                    && self
+                        .heap
+                        .get_own_property(bag, &key_str, &self.shapes)
+                        .is_some()
+                {
+                    return true;
+                }
+                self.native_protos
+                    .get(&nid)
+                    .copied()
+                    .or(self.function_proto)
+                    .or(self.object_proto)
+            }
             _ => self.object_proto,
         };
         let mut guard = 0usize;
@@ -899,17 +1018,50 @@ impl Vm {
                 break;
             }
             guard += 1;
-            if self
-                .heap
-                .get_own_property(h, &key_str, &self.shapes)
-                .is_some()
-            {
-                return true;
+            match self.heap.get(h) {
+                Some(HeapObject::Object(o)) => {
+                    if self
+                        .heap
+                        .get_own_property(h, &key_str, &self.shapes)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    cur = o.proto;
+                }
+                Some(HeapObject::Function(f)) => {
+                    if key_str == "prototype" || key_str == "name" {
+                        return true;
+                    }
+                    if let Some(props) = f.props
+                        && self
+                            .heap
+                            .get_own_property(props, &key_str, &self.shapes)
+                            .is_some()
+                    {
+                        return true;
+                    }
+                    cur = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::NativeFn(id)) => {
+                    let nid = id.0;
+                    if let Some(bag) = self.native_props.get(&nid).copied()
+                        && self
+                            .heap
+                            .get_own_property(bag, &key_str, &self.shapes)
+                            .is_some()
+                    {
+                        return true;
+                    }
+                    cur = self
+                        .native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(self.function_proto)
+                        .or(self.object_proto);
+                }
+                _ => break,
             }
-            cur = match self.heap.get(h) {
-                Some(HeapObject::Object(o)) => o.proto,
-                _ => None,
-            };
         }
         false
     }

@@ -82,11 +82,20 @@ impl Vm {
                 if id >= self.natives.len() {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
                 }
+                // Fast path: stateless builtin function pointers are Copy and re-entrancy safe.
+                if let Some(NativeCallable::Builtin(f)) = self.natives.get(id) {
+                    let f = *f;
+                    return f(self, this_val, args);
+                }
                 // Temporarily swap out callable to satisfy borrow checker with zero unsafe.
                 let Some(slot) = self.natives.get_mut(id) else {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
                 };
-                let dummy = NativeCallable::Builtin(|_, _, _| Ok(JsValue::undefined()));
+                let dummy = NativeCallable::Builtin(|_, _, _| {
+                    Err(EcmaError::TypeError(
+                        "Re-entrant call to native host function".into(),
+                    ))
+                });
                 let mut callable = std::mem::replace(slot, dummy);
                 let res = match &mut callable {
                     NativeCallable::Builtin(f) => f(self, this_val, args),

@@ -365,7 +365,19 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => vm.iterator_proto,
-        HeapKind::Function | HeapKind::NativeFn => vm.function_proto.or(vm.object_proto),
+        HeapKind::Function => match vm.heap.get(h) {
+            Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto).or(vm.object_proto),
+            _ => vm.function_proto.or(vm.object_proto),
+        },
+        HeapKind::NativeFn => match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => vm
+                .native_protos
+                .get(&id.0)
+                .copied()
+                .or(vm.function_proto)
+                .or(vm.object_proto),
+            _ => vm.function_proto.or(vm.object_proto),
+        },
         HeapKind::Proxy => vm.object_proto,
     }
 }
@@ -1161,30 +1173,43 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     Ok(JsValue::from_bool(frozen))
 }
 
+fn is_object_like_handle(h: Handle) -> bool {
+    !matches!(
+        h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    )
+}
+
+fn validate_proto_arg(proto_val: JsValue) -> EcmaResult<Option<Handle>> {
+    if proto_val.is_null() {
+        return Ok(None);
+    }
+    if let Some(h) = proto_val.as_handle().filter(|h| is_object_like_handle(*h)) {
+        return Ok(Some(h));
+    }
+    Err(EcmaError::TypeError(
+        "Object prototype may only be an Object or null".into(),
+    ))
+}
+
 fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let proto_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let proto = if proto_val.is_null() {
-        None
-    } else if let Some(h) = proto_val
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::Object)
-    {
-        Some(h)
-    } else {
-        return Err(EcmaError::TypeError(
-            "Object prototype may only be an Object or null".into(),
-        ));
-    };
+    let proto = validate_proto_arg(proto_val)?;
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(props) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        let Some(props_h) = props.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) else {
             return Err(EcmaError::TypeError(
                 "Properties argument must be an object".into(),
             ));
         };
         let keys = vm.own_keys(props);
         for key in keys {
-            if let Some(desc_val) = vm.heap.get_own_property(props_h, &key, &vm.shapes) {
+            let desc_val = if props_h.kind() == HeapKind::Object {
+                vm.heap.get_own_property(props_h, &key, &vm.shapes)
+            } else {
+                Some(vm.get_property(props, &key)?)
+            };
+            if let Some(desc_val) = desc_val {
                 apply_define_property(vm, obj, &key, desc_val)?;
             }
         }
@@ -1214,21 +1239,12 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         ));
     }
     let proto_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let proto = if proto_val.is_null() {
-        None
-    } else if let Some(ph) = proto_val
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::Object)
-    {
-        Some(ph)
-    } else {
-        return Err(EcmaError::TypeError(
-            "Object prototype may only be an Object or null".into(),
-        ));
-    };
+    let proto = validate_proto_arg(proto_val)?;
     if let Some(th) = target.as_handle() {
         let current = match vm.heap.get(th) {
             Some(HeapObject::Object(o)) => Some((o.proto, o.frozen)),
+            Some(HeapObject::Function(f)) => Some((f.proto, false)),
+            Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
             _ => None,
         };
         if let Some((cur_proto, frozen)) = current {
@@ -1252,11 +1268,27 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                 guard += 1;
                 walk = match vm.heap.get(p) {
                     Some(HeapObject::Object(o)) => o.proto,
+                    Some(HeapObject::Function(f)) => f.proto,
+                    Some(HeapObject::NativeFn(id)) => vm.native_protos.get(&id.0).copied(),
                     _ => None,
                 };
             }
-            if let Some(HeapObject::Object(o)) = vm.heap.get_mut(th) {
-                o.proto = proto;
+            match vm.heap.get_mut(th) {
+                Some(HeapObject::Object(o)) => {
+                    o.proto = proto;
+                }
+                Some(HeapObject::Function(f)) => {
+                    f.proto = proto;
+                }
+                Some(HeapObject::NativeFn(id)) => {
+                    let nid = id.0;
+                    if let Some(p) = proto {
+                        vm.native_protos.insert(nid, p);
+                    } else {
+                        vm.native_protos.remove(&nid);
+                    }
+                }
+                _ => {}
             }
         }
     }

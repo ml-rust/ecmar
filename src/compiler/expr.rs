@@ -692,8 +692,148 @@ impl Compiler {
                 self.cur_mut()?.next_reg = saved_regs;
                 Ok(())
             }
+            Expr::Array(elems) => {
+                self.compile_expr(value, dst)?;
+                self.emit_assign_array_target(elems, dst)
+            }
+            Expr::Object(props) => {
+                self.compile_expr(value, dst)?;
+                self.emit_assign_object_target(props, dst)
+            }
             _ => Err(EcmaError::SyntaxError("Invalid assignment target".into())),
         }
+    }
+
+    fn emit_assign_array_target(&mut self, elems: &[ArrayElem], arr_reg: u16) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
+        for (i, elem) in elems.iter().enumerate() {
+            match elem {
+                ArrayElem::Spread(target) => {
+                    let rest_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::ArraySlice {
+                        dst: rest_reg,
+                        arr: arr_reg,
+                        start: i as u16,
+                    });
+                    self.emit_write_target(target, rest_reg)?;
+                    break;
+                }
+                ArrayElem::Value(Expr::Ident(name)) if name == "undefined" => {}
+                ArrayElem::Value(expr) => {
+                    let idx_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::LoadSmi {
+                        dst: idx_reg,
+                        val: i as i32,
+                    });
+                    let elem_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::GetIndex {
+                        dst: elem_reg,
+                        obj: arr_reg,
+                        key: idx_reg,
+                    });
+                    if let Expr::Assign {
+                        op: AssignOp::Assign,
+                        target,
+                        value: default,
+                    } = expr
+                    {
+                        self.emit_default_if_undef(elem_reg, default)?;
+                        self.emit_write_target(target, elem_reg)?;
+                    } else {
+                        self.emit_write_target(expr, elem_reg)?;
+                    }
+                    self.cur_mut()?.next_reg = saved_regs;
+                }
+            }
+        }
+        self.cur_mut()?.next_reg = saved_regs;
+        Ok(())
+    }
+
+    fn emit_assign_object_target(&mut self, props: &[ObjectProp], obj_reg: u16) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
+        let has_rest = props.iter().any(|p| matches!(p, ObjectProp::Spread(_)));
+        let exclude_arr = if has_rest {
+            let arr = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::NewArray {
+                dst: arr,
+                start: 0,
+                count: 0,
+            });
+            Some(arr)
+        } else {
+            None
+        };
+        let prop_base = self.cur()?.next_reg;
+        for prop in props {
+            match prop {
+                ObjectProp::KeyValue {
+                    key,
+                    value,
+                    computed,
+                } => {
+                    let val_reg = self.alloc_temp()?;
+                    if !computed && let Expr::String(name) = key {
+                        let name_idx = self.cur_mut()?.add_string_const(name)?;
+                        let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::GetPropIc {
+                            dst: val_reg,
+                            obj: obj_reg,
+                            name_idx,
+                            ic_idx,
+                        });
+                        if let Some(arr) = exclude_arr {
+                            let k_reg = self.alloc_temp()?;
+                            self.cur_mut()?.emit(OpCode::LoadConst {
+                                dst: k_reg,
+                                idx: name_idx,
+                            });
+                            self.cur_mut()?.emit(OpCode::ArrayPush { arr, val: k_reg });
+                        }
+                    } else {
+                        let key_reg = self.alloc_temp()?;
+                        self.compile_expr(key, key_reg)?;
+                        self.cur_mut()?.emit(OpCode::GetIndex {
+                            dst: val_reg,
+                            obj: obj_reg,
+                            key: key_reg,
+                        });
+                        if let Some(arr) = exclude_arr {
+                            self.cur_mut()?
+                                .emit(OpCode::ArrayPush { arr, val: key_reg });
+                        }
+                    }
+                    if let Expr::Assign {
+                        op: AssignOp::Assign,
+                        target,
+                        value: default,
+                    } = value
+                    {
+                        self.emit_default_if_undef(val_reg, default)?;
+                        self.emit_write_target(target, val_reg)?;
+                    } else {
+                        self.emit_write_target(value, val_reg)?;
+                    }
+                    self.cur_mut()?.next_reg = prop_base;
+                }
+                ObjectProp::Spread(target) => {
+                    let rest_reg = self.alloc_temp()?;
+                    let excl = exclude_arr.unwrap_or(0);
+                    self.cur_mut()?.emit(OpCode::ObjectRest {
+                        dst: rest_reg,
+                        src: obj_reg,
+                        exclude_arr: excl,
+                    });
+                    self.emit_write_target(target, rest_reg)?;
+                    self.cur_mut()?.next_reg = prop_base;
+                }
+                ObjectProp::Accessor { .. } => {
+                    return Err(EcmaError::SyntaxError("Invalid assignment target".into()));
+                }
+            }
+        }
+        self.cur_mut()?.next_reg = saved_regs;
+        Ok(())
     }
 
     fn compile_assign(
@@ -885,6 +1025,8 @@ impl Compiler {
                 });
                 Ok(())
             }
+            Expr::Array(elems) => self.emit_assign_array_target(elems, val_reg),
+            Expr::Object(props) => self.emit_assign_object_target(props, val_reg),
             _ => Err(EcmaError::SyntaxError("Invalid assignment target".into())),
         }
     }

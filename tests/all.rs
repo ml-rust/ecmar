@@ -2434,3 +2434,51 @@ fn regexp_js_character_class_and_flags() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), r#"a\[b\]\(c\)|true|false|true"#);
     Ok(())
 }
+
+#[test]
+fn class_static_inheritance_fn_index_and_es_syntax_batch() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Class static inheritance + prototype.constructor + .name
+            class Base {
+                static scoreDescription() { return "base-score"; }
+            }
+            class Sub extends Base {}
+            const inst = new Sub();
+            const classOk = `${inst.constructor === Sub}|${inst.constructor.name}|${inst.constructor.scoreDescription()}`;
+
+            // 2. Computed bracket properties on functions (jQuery S.extend)
+            function S() {}
+            S["each"] = (x) => x * 2;
+            const fnIdxOk = `${S.each(21)}|${S["each"](3)}|${"each" in S}|${Object.keys(S).includes("each")}`;
+
+            // 3. Object.create / Object.setPrototypeOf with Function prototype
+            const fnChild = Object.create(S);
+            const protoOk = fnChild.each(5) === 10;
+
+            // 4. Tagged template literals with .raw
+            function tag(strs, ...vals) {
+                return `${strs[0]}|${strs.raw[0]}|${vals[0]}|${strs[1]}`;
+            }
+            const tagged = tag`a\nb${42}c`;
+
+            // 5. Lexer/parser fixes: unicode ident, 1..toString, ?.25, surrogate pair, contextual `of`, elided array, destructuring assign
+            const \u0275prov = 7;
+            const dotNum = 1..toString();
+            const cond = true?.25:0;
+            const emoji = "\uD83C\uDF6A";
+            function takeOf(of) { return of + 1; }
+            const [, second] = [10, 20];
+            let dx = 0, dy = 0;
+            ({ x: dx = 5, y: dy = 9 } = { x: 3 });
+
+            `${classOk}||${fnIdxOk}||${protoOk}||${tagged}||${\u0275prov}|${dotNum}|${cond}|${emoji.length > 0}|${takeOf(4)}|${second}|${dx},${dy}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|Sub|base-score||42|6|true|true||true||a\nb|a\\nb|42|c||7|1|0.25|true|5|20|3,9"
+    );
+    Ok(())
+}

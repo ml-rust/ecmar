@@ -10,7 +10,7 @@ impl Parser {
         self.with_depth(|p| match p.peek() {
             TokenKind::LBracket => p.parse_array_pattern(),
             TokenKind::LBrace => p.parse_object_pattern(),
-            TokenKind::Ident(_) => Ok(Pattern::Ident(p.expect_ident()?)),
+            tok if Parser::is_contextual_ident(tok) => Ok(Pattern::Ident(p.expect_ident()?)),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected binding pattern, got {other:?}"
             ))),

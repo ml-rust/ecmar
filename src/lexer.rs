@@ -22,13 +22,33 @@ pub enum TokenKind {
     /// String literal content (unescaped).
     String(String),
     /// Template literal without interpolation: `` `hello` ``.
-    TemplateNoSub(String),
+    TemplateNoSub {
+        /// Unescaped string value.
+        cooked: String,
+        /// Raw source text with escape sequences preserved.
+        raw: String,
+    },
     /// Opening chunk of an interpolated template literal: `` `hello ${ ``.
-    TemplateHead(String),
+    TemplateHead {
+        /// Unescaped string value.
+        cooked: String,
+        /// Raw source text with escape sequences preserved.
+        raw: String,
+    },
     /// Middle chunk of an interpolated template literal: `` } mid ${ ``.
-    TemplateMiddle(String),
+    TemplateMiddle {
+        /// Unescaped string value.
+        cooked: String,
+        /// Raw source text with escape sequences preserved.
+        raw: String,
+    },
     /// Closing chunk of an interpolated template literal: `` } tail` ``.
-    TemplateTail(String),
+    TemplateTail {
+        /// Unescaped string value.
+        cooked: String,
+        /// Raw source text with escape sequences preserved.
+        raw: String,
+    },
     /// Regular expression literal `/pattern/flags`.
     RegExp {
         /// Pattern source without delimiting slashes.
@@ -452,11 +472,18 @@ impl<'a> Lexer<'a> {
             return Ok(Token { kind, span });
         }
 
-        if ch == '#' && self.peek_at(1).is_some_and(is_ident_start) {
+        if ch == '#'
+            && (self.peek_at(1).is_some_and(is_ident_start)
+                || (self.peek_at(1) == Some('\\') && self.peek_at(2) == Some('u')))
+        {
             self.advance();
             let mut s = String::from("#");
             while let Some(c) = self.peek() {
-                if is_ident_part(c) {
+                if c == '\\' && self.peek_at(1) == Some('u') {
+                    self.advance();
+                    self.advance();
+                    s.push(self.read_unicode_escape()?);
+                } else if is_ident_part(c) {
                     s.push(c);
                     self.advance();
                 } else {
@@ -475,8 +502,8 @@ impl<'a> Lexer<'a> {
             return Ok(Token { kind, span });
         }
 
-        if is_ident_start(ch) {
-            let kind = self.read_ident_or_keyword();
+        if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
+            let kind = self.read_ident_or_keyword()?;
             self.regex_allowed = token_allows_regex(&kind);
             return Ok(Token { kind, span });
         }
@@ -592,7 +619,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_unicode_escape(&mut self) -> EcmaResult<char> {
-        let hex = if self.peek() == Some('{') {
+        let is_braced = self.peek() == Some('{');
+        let hex = if is_braced {
             self.advance();
             let mut s = String::new();
             while let Some(c) = self.advance() {
@@ -614,6 +642,41 @@ impl<'a> Lexer<'a> {
         };
         let code = u32::from_str_radix(&hex, 16)
             .map_err(|_| EcmaError::SyntaxError(format!("Invalid unicode escape: {hex}")))?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if !is_braced && self.peek() == Some('\\') && self.peek_at(1) == Some('u') {
+                let saved_pos = self.pos;
+                let saved_line = self.line;
+                let saved_col = self.col;
+                self.advance();
+                self.advance();
+                if self.peek() != Some('{') {
+                    let mut lo_hex = String::with_capacity(4);
+                    let mut ok = true;
+                    for _ in 0..4 {
+                        if let Some(c) = self.advance() {
+                            lo_hex.push(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok
+                        && let Ok(lo) = u32::from_str_radix(&lo_hex, 16)
+                        && (0xDC00..=0xDFFF).contains(&lo)
+                    {
+                        let combined = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+                        return Ok(char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    }
+                }
+                self.pos = saved_pos;
+                self.line = saved_line;
+                self.col = saved_col;
+            }
+            return Ok(char::REPLACEMENT_CHARACTER);
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            return Ok(char::REPLACEMENT_CHARACTER);
+        }
         char::from_u32(code)
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
@@ -635,27 +698,34 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_template_chunk(&mut self, is_head: bool) -> EcmaResult<TokenKind> {
-        let mut out = String::new();
+        let mut cooked = String::new();
+        let mut raw = String::new();
         while let Some(ch) = self.advance() {
             if ch == '`' {
                 if !is_head {
                     self.template_braces.pop();
-                    return Ok(TokenKind::TemplateTail(out));
+                    return Ok(TokenKind::TemplateTail { cooked, raw });
                 }
-                return Ok(TokenKind::TemplateNoSub(out));
+                return Ok(TokenKind::TemplateNoSub { cooked, raw });
             }
             if ch == '$' && self.peek() == Some('{') {
                 self.advance();
                 if is_head {
                     self.template_braces.push(0);
-                    return Ok(TokenKind::TemplateHead(out));
+                    return Ok(TokenKind::TemplateHead { cooked, raw });
                 }
-                return Ok(TokenKind::TemplateMiddle(out));
+                return Ok(TokenKind::TemplateMiddle { cooked, raw });
             }
             if ch == '\\' {
-                out.push(self.read_escape()?);
+                raw.push('\\');
+                let esc_start = self.pos;
+                cooked.push(self.read_escape()?);
+                for &rc in &self.chars[esc_start..self.pos] {
+                    raw.push(rc);
+                }
             } else {
-                out.push(ch);
+                cooked.push(ch);
+                raw.push(ch);
             }
         }
         Err(EcmaError::SyntaxError(
@@ -699,7 +769,7 @@ impl<'a> Lexer<'a> {
                 .map_err(|_| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
             return Ok(TokenKind::BigInt(val));
         }
-        if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
+        if self.peek() == Some('.') {
             s.push('.');
             self.advance();
             while let Some(c) = self.peek() {
@@ -761,17 +831,26 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(val as f64))
     }
 
-    fn read_ident_or_keyword(&mut self) -> TokenKind {
+    fn read_ident_or_keyword(&mut self) -> EcmaResult<TokenKind> {
         let mut s = String::new();
+        let mut has_escape = false;
         while let Some(c) = self.peek() {
-            if is_ident_part(c) {
+            if c == '\\' && self.peek_at(1) == Some('u') {
+                has_escape = true;
+                self.advance();
+                self.advance();
+                s.push(self.read_unicode_escape()?);
+            } else if is_ident_part(c) {
                 s.push(c);
                 self.advance();
             } else {
                 break;
             }
         }
-        match s.as_str() {
+        if has_escape {
+            return Ok(TokenKind::Ident(s));
+        }
+        Ok(match s.as_str() {
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
@@ -812,7 +891,7 @@ impl<'a> Lexer<'a> {
             "delete" => TokenKind::Delete,
             "instanceof" => TokenKind::Instanceof,
             _ => TokenKind::Ident(s),
-        }
+        })
     }
 
     fn read_punct_or_op(&mut self) -> EcmaResult<TokenKind> {
@@ -961,6 +1040,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 TokenKind::Nullish
             }
+            ('?', Some('.'), Some(d)) if d.is_ascii_digit() => TokenKind::Question,
             ('?', Some('.'), _) => {
                 self.advance();
                 TokenKind::QuestionDot
@@ -1000,11 +1080,11 @@ impl<'a> Lexer<'a> {
 }
 
 fn is_ident_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_' || ch == '$'
+    ch.is_alphabetic() || ch == '_' || ch == '$'
 }
 
 fn is_ident_part(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
 fn token_allows_regex(kind: &TokenKind) -> bool {
@@ -1074,7 +1154,7 @@ fn token_allows_regex(kind: &TokenKind) -> bool {
             | TokenKind::Yield
             | TokenKind::Else
             | TokenKind::Do
-            | TokenKind::TemplateHead(_)
-            | TokenKind::TemplateMiddle(_)
+            | TokenKind::TemplateHead { .. }
+            | TokenKind::TemplateMiddle { .. }
     )
 }

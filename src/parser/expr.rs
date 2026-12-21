@@ -76,7 +76,9 @@ impl Parser {
         };
 
         let params_opt = match self.peek() {
-            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Arrow) => {
+            tok if Parser::is_contextual_ident(tok)
+                && matches!(self.peek_at(1), TokenKind::Arrow) =>
+            {
                 let name = self.expect_ident()?;
                 Some(vec![Param {
                     pattern: Pattern::Ident(name),
@@ -310,22 +312,51 @@ impl Parser {
 
     pub(super) fn parse_left_hand_expr(&mut self) -> EcmaResult<Expr> {
         let mut expr = if self.eat(&TokenKind::New) {
-            let callee = self.parse_member_base()?;
-            let args = if matches!(self.peek(), TokenKind::LParen) {
-                self.parse_arg_list()?
+            if self.eat(&TokenKind::Dot) {
+                let prop = self.expect_ident()?;
+                if prop != "target" {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Expected 'target' after 'new.', got '{prop}'"
+                    )));
+                }
+                Expr::Ident("undefined".into())
             } else {
-                Vec::new()
-            };
-            Expr::New {
-                callee: Box::new(callee),
-                args,
+                let callee = self.parse_member_base()?;
+                let args = if matches!(self.peek(), TokenKind::LParen) {
+                    self.parse_arg_list()?
+                } else {
+                    Vec::new()
+                };
+                Expr::New {
+                    callee: Box::new(callee),
+                    args,
+                }
             }
         } else {
             self.parse_primary()?
         };
 
         loop {
-            match self.peek() {
+            match self.peek().clone() {
+                TokenKind::TemplateNoSub { cooked, raw } => {
+                    self.advance();
+                    let args =
+                        Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                        optional: false,
+                    };
+                }
+                TokenKind::TemplateHead { cooked, raw } => {
+                    let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
+                    let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                        optional: false,
+                    };
+                }
                 TokenKind::Dot => {
                     self.advance();
                     let property = match self.peek().clone() {
@@ -522,14 +553,17 @@ impl Parser {
                 self.advance();
                 Ok(Expr::RegExp { pattern, flags })
             }
-            TokenKind::TemplateNoSub(s) => {
+            TokenKind::TemplateNoSub { cooked, .. } => {
                 self.advance();
                 Ok(Expr::Template {
-                    parts: vec![s],
+                    parts: vec![cooked],
                     exprs: Vec::new(),
                 })
             }
-            TokenKind::TemplateHead(head) => self.parse_template(head),
+            TokenKind::TemplateHead { cooked, raw } => {
+                let (parts, _, exprs) = self.parse_template_parts(cooked, raw)?;
+                Ok(Expr::Template { parts, exprs })
+            }
             TokenKind::True => {
                 self.advance();
                 Ok(Expr::Bool(true))
@@ -572,6 +606,14 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Ident(s))
             }
+            TokenKind::Of => {
+                self.advance();
+                Ok(Expr::Ident("of".into()))
+            }
+            TokenKind::Static => {
+                self.advance();
+                Ok(Expr::Ident("static".into()))
+            }
             TokenKind::LParen => {
                 self.advance();
                 let expr = self.parse_expr()?;
@@ -585,6 +627,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Function(self.parse_func_decl(true, false)?))
             }
+            TokenKind::Async => {
+                self.advance();
+                Ok(Expr::Ident("async".into()))
+            }
             TokenKind::Class => Ok(Expr::Class(self.parse_class_decl(false)?)),
             other => Err(EcmaError::SyntaxError(format!(
                 "Unexpected token in expression: {other:?}"
@@ -592,16 +638,25 @@ impl Parser {
         }
     }
 
-    fn parse_template(&mut self, head: String) -> EcmaResult<Expr> {
+    fn parse_template_parts(
+        &mut self,
+        head_cooked: String,
+        head_raw: String,
+    ) -> EcmaResult<(Vec<String>, Vec<String>, Vec<Expr>)> {
         self.advance();
-        let mut parts = vec![head];
+        let mut parts = vec![head_cooked];
+        let mut raw_parts = vec![head_raw];
         let mut exprs = Vec::new();
         loop {
             exprs.push(self.parse_expr()?);
             match self.advance() {
-                TokenKind::TemplateMiddle(mid) => parts.push(mid),
-                TokenKind::TemplateTail(tail) => {
-                    parts.push(tail);
+                TokenKind::TemplateMiddle { cooked, raw } => {
+                    parts.push(cooked);
+                    raw_parts.push(raw);
+                }
+                TokenKind::TemplateTail { cooked, raw } => {
+                    parts.push(cooked);
+                    raw_parts.push(raw);
                     break;
                 }
                 other => {
@@ -611,13 +666,71 @@ impl Parser {
                 }
             }
         }
-        Ok(Expr::Template { parts, exprs })
+        Ok((parts, raw_parts, exprs))
+    }
+
+    fn build_tagged_template_args(
+        parts: Vec<String>,
+        raw_parts: Vec<String>,
+        exprs: Vec<Expr>,
+    ) -> Vec<CallArg> {
+        let cooked_arr = Expr::Array(
+            parts
+                .into_iter()
+                .map(|s| ArrayElem::Value(Expr::String(s)))
+                .collect(),
+        );
+        let raw_arr = Expr::Array(
+            raw_parts
+                .into_iter()
+                .map(|s| ArrayElem::Value(Expr::String(s)))
+                .collect(),
+        );
+        let param_name = "__tpl".to_string();
+        let helper = Expr::Function(FuncDecl {
+            name: None,
+            params: vec![Param {
+                pattern: Pattern::Ident(param_name.clone()),
+                default: None,
+                is_rest: false,
+            }],
+            body: vec![
+                Stmt::Expr(Expr::Assign {
+                    op: AssignOp::Assign,
+                    target: Box::new(Expr::Member {
+                        object: Box::new(Expr::Ident(param_name.clone())),
+                        property: "raw".into(),
+                        optional: false,
+                    }),
+                    value: Box::new(raw_arr),
+                }),
+                Stmt::Return(Some(Expr::Ident(param_name))),
+            ],
+            is_async: false,
+            is_generator: false,
+            is_arrow: true,
+        });
+        let template_obj = Expr::Call {
+            callee: Box::new(helper),
+            args: vec![CallArg::Value(cooked_arr)],
+            optional: false,
+        };
+        let mut args = Vec::with_capacity(1 + exprs.len());
+        args.push(CallArg::Value(template_obj));
+        for e in exprs {
+            args.push(CallArg::Value(e));
+        }
+        args
     }
 
     fn parse_array_literal(&mut self) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LBracket)?;
         let mut elems = Vec::new();
         while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+            if self.eat(&TokenKind::Comma) {
+                elems.push(ArrayElem::Value(Expr::Ident("undefined".into())));
+                continue;
+            }
             if self.eat(&TokenKind::Ellipsis) {
                 elems.push(ArrayElem::Spread(self.parse_assign_expr()?));
             } else {
@@ -652,7 +765,11 @@ impl Parser {
         let is_non_modifier_next = |tok: &TokenKind| {
             matches!(
                 tok,
-                TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
+                TokenKind::Colon
+                    | TokenKind::Comma
+                    | TokenKind::RBrace
+                    | TokenKind::LParen
+                    | TokenKind::Eq
             )
         };
         let is_async =
@@ -736,6 +853,18 @@ impl Parser {
             Ok(ObjectProp::KeyValue {
                 key,
                 value,
+                computed: false,
+            })
+        } else if self.eat(&TokenKind::Eq) {
+            let name = fn_name.unwrap_or_default();
+            let default = self.parse_assign_expr()?;
+            Ok(ObjectProp::KeyValue {
+                key,
+                value: Expr::Assign {
+                    op: AssignOp::Assign,
+                    target: Box::new(Expr::Ident(name)),
+                    value: Box::new(default),
+                },
                 computed: false,
             })
         } else {
