@@ -643,6 +643,59 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_simple_assign(&mut self, target: &Expr, value: &Expr, dst: u16) -> EcmaResult<()> {
+        // ECMA-262 13.15.2: evaluate LeftHandSideExpression reference (object / key)
+        // before evaluating AssignmentExpression (RHS).
+        match target {
+            Expr::Ident(name) => {
+                self.compile_expr(value, dst)?;
+                self.emit_assign_ident(name, dst)
+            }
+            Expr::Member {
+                object, property, ..
+            } => {
+                let saved_regs = self.cur()?.next_reg;
+                let obj_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.compile_expr(value, dst)?;
+                let name_idx = self.cur_mut()?.add_string_const(property)?;
+                if property.starts_with('#') {
+                    self.cur_mut()?.emit(OpCode::SetPrivate {
+                        obj: obj_reg,
+                        name_idx,
+                        val: dst,
+                    });
+                } else {
+                    let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: obj_reg,
+                        name_idx,
+                        val: dst,
+                        ic_idx,
+                    });
+                }
+                self.cur_mut()?.next_reg = saved_regs;
+                Ok(())
+            }
+            Expr::Index { object, index, .. } => {
+                let saved_regs = self.cur()?.next_reg;
+                let obj_reg = self.alloc_temp()?;
+                let key_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.compile_expr(index, key_reg)?;
+                self.compile_expr(value, dst)?;
+                self.cur_mut()?.emit(OpCode::SetIndex {
+                    obj: obj_reg,
+                    key: key_reg,
+                    val: dst,
+                });
+                self.cur_mut()?.next_reg = saved_regs;
+                Ok(())
+            }
+            _ => Err(EcmaError::SyntaxError("Invalid assignment target".into())),
+        }
+    }
+
     fn compile_assign(
         &mut self,
         op: AssignOp,
@@ -651,8 +704,7 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         if op == AssignOp::Assign {
-            self.compile_expr(value, dst)?;
-            return self.emit_write_target(target, dst);
+            return self.compile_simple_assign(target, value, dst);
         }
 
         let j_skip = match op {

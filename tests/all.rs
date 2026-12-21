@@ -2393,3 +2393,26 @@ fn array_buffer_slice_and_function_proto_methods() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "4|30|60|2|8|2|AXP|105|112|112");
     Ok(())
 }
+
+#[test]
+fn assign_evaluates_lhs_before_rhs() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // React createContext pattern: LHS assigns `e`, RHS reads `e`.
+            let e = 42;
+            (e = { _currentValue: e }).Provider = { _context: e };
+            const ctxOk = e.Provider._context === e && e.Provider._context._currentValue === 42;
+
+            // Computed index: object and key evaluate before RHS.
+            const log = [];
+            const arr = [0, 0, 0];
+            let i = 0;
+            (log.push("obj"), arr)[(log.push("key"), i++)] = (log.push("rhs"), i * 10);
+
+            `${ctxOk}|${arr[0]}|${arr[1]}|${log.join(",")}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true|10|0|obj,key,rhs");
+    Ok(())
+}
