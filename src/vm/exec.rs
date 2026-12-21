@@ -479,13 +479,22 @@ impl Vm {
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
+        let should_collect = self
+            .protos
+            .get(proto_id as usize)
+            .is_some_and(|p| p.hotness.saturating_add(1) == self.hot_threshold);
+        let captured_locals = if should_collect {
+            self.collect_captured_local_regs(proto_id)
+        } else {
+            Vec::new()
+        };
         let (crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
             proto.hotness = proto.hotness.saturating_add(1);
             let crossed = proto.hotness == self.hot_threshold;
-            if crossed && optimize_proto(proto) {
+            if crossed && optimize_proto(proto, &captured_locals) {
                 self.stats.tier1_compilations += 1;
             }
             (crossed, proto.hotness >= self.hot_threshold)

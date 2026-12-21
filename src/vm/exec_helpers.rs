@@ -1692,8 +1692,7 @@ impl Vm {
         }
     }
 
-    #[cfg(feature = "jit")]
-    fn collect_captured_local_regs(&self, proto_id: u32) -> Vec<u16> {
+    pub(super) fn collect_captured_local_regs(&self, proto_id: u32) -> Vec<u16> {
         let Some(proto) = self.protos.get(proto_id as usize) else {
             return Vec::new();
         };
