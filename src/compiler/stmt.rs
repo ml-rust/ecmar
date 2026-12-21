@@ -1,11 +1,11 @@
 //! Statement bytecode compilation.
 
 use crate::ast::{
-    ClassDecl, ClassField, ClassMethod, ForInit, FuncDecl, MethodKind, Pattern, Stmt, SwitchCase,
-    TryStmt, VarKind,
+    CallArg, ClassDecl, ClassField, ClassMethod, Expr, ForInit, FuncDecl, MethodKind, Param,
+    Pattern, Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
-use crate::compiler::scope::{Compiler, FuncState, LoopCtx};
+use crate::compiler::scope::{Compiler, FuncState, LoopCtx, next_super_name};
 use crate::error::{EcmaError, EcmaResult};
 
 impl Compiler {
@@ -363,9 +363,19 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None)
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, None)
     }
 
+    fn compile_func_value_with_super(
+        &mut self,
+        func: &FuncDecl,
+        dst: u16,
+        super_ctx: Option<(String, bool)>,
+    ) -> EcmaResult<()> {
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compile_func_value_with_inits(
         &mut self,
         func: &FuncDecl,
@@ -374,7 +384,15 @@ impl Compiler {
         private_methods: &[&ClassMethod],
         extra_stmts: &[Vec<Stmt>],
         bind_this_as: Option<&str>,
+        super_ctx: Option<(String, bool)>,
     ) -> EcmaResult<()> {
+        let effective_super = if super_ctx.is_some() {
+            super_ctx
+        } else if func.is_arrow {
+            self.funcs.last().and_then(|f| f.super_ctx.clone())
+        } else {
+            None
+        };
         let mut state = FuncState::new(
             func.name.clone(),
             false,
@@ -382,6 +400,7 @@ impl Compiler {
             func.is_generator,
             func.is_arrow,
         );
+        state.super_ctx = effective_super.clone();
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
@@ -438,7 +457,7 @@ impl Compiler {
             }
             for pm in private_methods {
                 let mreg = self.alloc_temp()?;
-                self.compile_func_value(&pm.func, mreg)?;
+                self.compile_func_value_with_super(&pm.func, mreg, effective_super.clone())?;
                 let name_idx = self.cur_mut()?.add_string_const(&pm.name)?;
                 self.cur_mut()?.emit(OpCode::InitPrivate {
                     obj: this_reg,
@@ -524,6 +543,34 @@ impl Compiler {
             None
         };
 
+        let mut pushed_super_scope = false;
+        let super_binding: Option<(String, Option<u16>)> =
+            if let Some(super_expr) = &class.super_class {
+                let super_name = next_super_name();
+                if self.cur()?.is_script {
+                    self.with_saved_regs(|c| {
+                        let tmp = c.alloc_temp()?;
+                        c.compile_expr(super_expr, tmp)?;
+                        let name_idx = c.cur_mut()?.add_string_const(&super_name)?;
+                        c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                        Ok(())
+                    })?;
+                    Some((super_name, None))
+                } else {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                    let sreg = self.declare_local(&super_name, true)?;
+                    self.compile_expr(super_expr, sreg)?;
+                    Some((super_name, Some(sreg)))
+                }
+            } else {
+                None
+            };
+        let inst_super_ctx = super_binding
+            .as_ref()
+            .map(|(name, _)| (name.clone(), false));
+        let static_super_ctx = super_binding.as_ref().map(|(name, _)| (name.clone(), true));
+
         let ctor_decl = class
             .methods
             .iter()
@@ -531,13 +578,34 @@ impl Compiler {
                 m.computed_key.is_none() && m.name == "constructor" && !m.is_static && !m.is_private
             })
             .map(|m| m.func.clone())
-            .unwrap_or_else(|| FuncDecl {
-                name: class.name.clone(),
-                params: Vec::new(),
-                body: Vec::new(),
-                is_async: false,
-                is_generator: false,
-                is_arrow: false,
+            .unwrap_or_else(|| {
+                if class.super_class.is_some() {
+                    FuncDecl {
+                        name: class.name.clone(),
+                        params: vec![Param {
+                            pattern: Pattern::Ident("__ecmar_super_args".into()),
+                            default: None,
+                            is_rest: true,
+                        }],
+                        body: vec![Stmt::Expr(Expr::Call {
+                            callee: Box::new(Expr::Super),
+                            args: vec![CallArg::Spread(Expr::Ident("__ecmar_super_args".into()))],
+                            optional: false,
+                        })],
+                        is_async: false,
+                        is_generator: false,
+                        is_arrow: false,
+                    }
+                } else {
+                    FuncDecl {
+                        name: class.name.clone(),
+                        params: Vec::new(),
+                        body: Vec::new(),
+                        is_async: false,
+                        is_generator: false,
+                        is_arrow: false,
+                    }
+                }
             });
         let inst_fields: Vec<ClassField> = class
             .fields
@@ -557,18 +625,26 @@ impl Compiler {
             &inst_private_methods,
             &[],
             None,
+            inst_super_ctx.clone(),
         )?;
 
-        if let Some(super_expr) = &class.super_class {
-            self.with_saved_regs(|c| {
-                let super_reg = c.alloc_temp()?;
-                c.compile_expr(super_expr, super_reg)?;
-                c.cur_mut()?.emit(OpCode::InheritClass {
+        if let Some((super_name, local_reg)) = &super_binding {
+            if let Some(sreg) = local_reg {
+                self.cur_mut()?.emit(OpCode::InheritClass {
                     sub_ctor: dst,
-                    super_ctor: super_reg,
+                    super_ctor: *sreg,
                 });
-                Ok(())
-            })?;
+            } else {
+                self.with_saved_regs(|c| {
+                    let sreg = c.alloc_temp()?;
+                    c.emit_read_ident(super_name, sreg)?;
+                    c.cur_mut()?.emit(OpCode::InheritClass {
+                        sub_ctor: dst,
+                        super_ctor: sreg,
+                    });
+                    Ok(())
+                })?;
+            }
         }
 
         for method in &class.methods {
@@ -579,9 +655,14 @@ impl Compiler {
             {
                 continue;
             }
+            let method_super = if method.is_static {
+                static_super_ctx.clone()
+            } else {
+                inst_super_ctx.clone()
+            };
             self.with_saved_regs(|c| {
                 let mreg = c.alloc_temp()?;
-                c.compile_func_value(&method.func, mreg)?;
+                c.compile_func_value_with_super(&method.func, mreg, method_super)?;
                 if let Some(key_expr) = &method.computed_key {
                     let key_reg = c.alloc_temp()?;
                     c.compile_expr(key_expr, key_reg)?;
@@ -704,6 +785,7 @@ impl Compiler {
                     &static_private_methods,
                     &class.static_blocks,
                     static_self_name,
+                    static_super_ctx.clone(),
                 )?;
                 let ignore_dst = c.alloc_temp()?;
                 c.cur_mut()?.emit(OpCode::CallMethod {
@@ -717,6 +799,9 @@ impl Compiler {
             })?;
         }
         if inner_binding_reg.is_some() {
+            self.pop_scope()?;
+        }
+        if pushed_super_scope {
             self.pop_scope()?;
         }
         Ok(())
@@ -1208,6 +1293,64 @@ mod tests {
                 "#,
             )
             .expect("eval class expr");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn const_reassignment_in_untaken_branch_does_not_throw() {
+        let mut realm = Realm::new().expect("create realm");
+        let v = realm
+            .eval("const x = 1; if (false) { x = 2; } x")
+            .expect("eval const dead branch");
+        assert_eq!(v.as_int(), Some(1));
+    }
+
+    #[test]
+    fn const_reassignment_throws_runtime_type_error() {
+        let mut realm = Realm::new().expect("create realm");
+        let v = realm
+            .eval("function f() { const x = 1; try { x = 2; } catch (e) { return e.name; } } f()")
+            .expect("eval const reassignment catch");
+        assert_eq!(realm.vm().format_value(v), "TypeError");
+    }
+
+    #[test]
+    fn class_super_constructor_and_method_call() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                class A {
+                    constructor(x) { this.x = x; }
+                    getX() { return this.x; }
+                    static kind() { return 'A'; }
+                }
+                class B extends A {
+                    constructor(x, y) { super(x); this.y = y; }
+                    getX() { return super.getX() + this.y; }
+                }
+                const b = new B(10, 5);
+                b.getX() === 15 && (b instanceof A) && (b instanceof B);
+                "#,
+            )
+            .expect("eval super class");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn default_derived_constructor_forwards_args() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                class A {
+                    constructor(x) { this.x = x; }
+                }
+                class C extends A {}
+                new C(7).x === 7;
+                "#,
+            )
+            .expect("eval default derived ctor");
         assert_eq!(ok.as_bool(), Some(true));
     }
 }

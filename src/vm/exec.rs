@@ -1271,6 +1271,10 @@ impl Vm {
                     .unwrap_or_else(|| self.format_value(val));
                 return Err(EcmaError::Thrown(msg));
             }
+            OpCode::ThrowTypeError { msg_idx } => {
+                let msg = self.read_const_string(proto_id, msg_idx);
+                return Err(EcmaError::TypeError(msg));
+            }
             OpCode::PushTry {
                 catch_target,
                 catch_reg,

@@ -7,17 +7,22 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 31] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 36] = [
         ("push", arr_push),
         ("pop", arr_pop),
+        ("unshift", arr_unshift),
+        ("shift", arr_shift),
         ("map", arr_map),
         ("filter", arr_filter),
         ("reduce", arr_reduce),
+        ("reduceRight", arr_reduce_right),
         ("forEach", arr_for_each),
         ("slice", arr_slice),
         ("join", arr_join),
+        ("toString", arr_to_string),
         ("includes", arr_includes),
         ("indexOf", arr_index_of),
+        ("lastIndexOf", arr_last_index_of),
         ("find", arr_find),
         ("findIndex", arr_find_index),
         ("findLast", arr_find_last),
@@ -220,6 +225,39 @@ fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
     }
 }
 
+fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (h, _) = clone_elements(vm, this)?;
+    vm.heap.grow_accounting(args.len().saturating_mul(8))?;
+    let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+        if !args.is_empty() {
+            elems.splice(0..0, args.iter().copied());
+        }
+        elems.len()
+    } else {
+        0
+    };
+    Ok(JsValue::from_int(len as i32))
+}
+
+fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (h, _) = clone_elements(vm, this)?;
+    let shifted = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+        if elems.is_empty() {
+            None
+        } else {
+            Some(elems.remove(0))
+        }
+    } else {
+        None
+    };
+    if let Some(val) = shifted {
+        vm.heap.shrink_accounting(8);
+        Ok(val)
+    } else {
+        Ok(JsValue::undefined())
+    }
+}
+
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, elems) = clone_elements(vm, this)?;
     let cb = args
@@ -327,6 +365,47 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     Ok(acc)
 }
 
+fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, elems) = clone_elements(vm, this)?;
+    let cb = args
+        .first()
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Array.reduceRight requires a callback".into()))?;
+    let (mut acc, start_exclusive) = if let Some(init) = args.get(1).copied() {
+        (init, elems.len())
+    } else if let Some(last) = elems.last().copied() {
+        (last, elems.len() - 1)
+    } else {
+        return Err(EcmaError::TypeError(
+            "Reduce of empty array with no initial value".into(),
+        ));
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cb);
+    vm.push_root(acc);
+    for elem in &elems {
+        vm.push_root(*elem);
+    }
+    for i in (0..start_exclusive).rev() {
+        let elem = elems[i];
+        acc = match vm.call_value(
+            cb,
+            JsValue::undefined(),
+            &[acc, elem, JsValue::from_int(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                vm.restore_roots(root_mark);
+                return Err(err);
+            }
+        };
+        vm.push_root(acc);
+    }
+    vm.restore_roots(root_mark);
+    Ok(acc)
+}
+
 fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, elems) = clone_elements(vm, this)?;
     let cb = args
@@ -396,6 +475,10 @@ fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     vm.heap.alloc_string(joined)
 }
 
+fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    arr_join(vm, this, &[])
+}
+
 fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, elems) = clone_elements(vm, this)?;
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -412,6 +495,37 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .map(|i| i as i32)
         .unwrap_or(-1);
     Ok(JsValue::from_int(pos))
+}
+
+fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, elems) = clone_elements(vm, this)?;
+    if elems.is_empty() {
+        return Ok(JsValue::from_int(-1));
+    }
+    let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let len = elems.len() as isize;
+    let start = if let Some(from) = args.get(1).copied() {
+        let n = vm.to_number(from);
+        if n.is_nan() || n == 0.0 {
+            0
+        } else if n.is_infinite() {
+            if n > 0.0 { len - 1 } else { -1 }
+        } else {
+            let i = n.trunc() as isize;
+            if i >= 0 { i.min(len - 1) } else { len + i }
+        }
+    } else {
+        len - 1
+    };
+    if start < 0 {
+        return Ok(JsValue::from_int(-1));
+    }
+    for i in (0..=start as usize).rev() {
+        if vm.strict_eq(elems[i], needle) {
+            return Ok(JsValue::from_int(i as i32));
+        }
+    }
+    Ok(JsValue::from_int(-1))
 }
 
 fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -826,4 +940,64 @@ fn arr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         source: IteratorSource::Array { array: h, index: 0 },
     }))?;
     Ok(JsValue::from_handle(it))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::Realm;
+
+    fn eval_str(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm init");
+        let val = realm.eval(src).expect("eval ok");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn unshift_prepends_in_order_and_returns_length() {
+        assert_eq!(
+            eval_str("const a = [2, 3]; const len = a.unshift(0, 1); len + ':' + a.join(',')"),
+            "4:0,1,2,3"
+        );
+        assert_eq!(eval_str("const a = [1, 2]; a.unshift()"), "2");
+        assert_eq!(
+            eval_str("const a = []; a.unshift('x', 'y') + ':' + a.join(',')"),
+            "2:x,y"
+        );
+    }
+
+    #[test]
+    fn shift_removes_first_or_returns_undefined() {
+        assert_eq!(
+            eval_str("const a = [10, 20, 30]; a.shift() + ':' + a.join(',')"),
+            "10:20,30"
+        );
+        assert_eq!(eval_str("[].shift()"), "undefined");
+    }
+
+    #[test]
+    fn to_string_joins_with_comma() {
+        assert_eq!(eval_str("[1, null, undefined, 4].toString()"), "1,,,4");
+    }
+
+    #[test]
+    fn last_index_of_searches_backward() {
+        assert_eq!(eval_str("[1, 2, 3, 2, 1].lastIndexOf(2)"), "3");
+        assert_eq!(eval_str("[1, 2, 3, 2, 1].lastIndexOf(2, 2)"), "1");
+        assert_eq!(eval_str("[1, 2, 3, 2, 1].lastIndexOf(2, -3)"), "1");
+        assert_eq!(eval_str("[1, 2, 3].lastIndexOf(9)"), "-1");
+        assert_eq!(eval_str("[].lastIndexOf(1)"), "-1");
+    }
+
+    #[test]
+    fn reduce_right_folds_from_end() {
+        assert_eq!(
+            eval_str("['a', 'b', 'c'].reduceRight((acc, x) => acc + x)"),
+            "cba"
+        );
+        assert_eq!(
+            eval_str("[1, 2, 3].reduceRight((acc, x) => acc + x, 10)"),
+            "16"
+        );
+    }
 }

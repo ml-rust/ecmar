@@ -685,6 +685,11 @@ pub enum OpCode {
         /// Thrown value register.
         src: u16,
     },
+    /// Throws a runtime `TypeError` with message constant index `msg_idx`.
+    ThrowTypeError {
+        /// Message constant index.
+        msg_idx: u16,
+    },
     /// Pushes an exception handler entry.
     PushTry {
         /// Instruction index of catch handler (`u32::MAX` if absent).

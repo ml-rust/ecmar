@@ -67,6 +67,9 @@ impl Compiler {
                 Ok(())
             }
             Expr::Super => {
+                if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
+                    return self.emit_read_ident(&super_ctx.0, dst);
+                }
                 let idx = self.cur_mut()?.add_string_const("super")?;
                 self.cur_mut()?
                     .emit(OpCode::GetGlobal { dst, name_idx: idx });
@@ -277,13 +280,30 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_super_base(&mut self, super_ctx: &(String, bool), dst: u16) -> EcmaResult<()> {
+        self.emit_read_ident(&super_ctx.0, dst)?;
+        if !super_ctx.1 {
+            let name_idx = self.cur_mut()?.add_string_const("prototype")?;
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst,
+                obj: dst,
+                name_idx,
+                ic_idx,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_assign_ident(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, is_const)) = self.resolve_local_at(frame_idx, name) {
             if is_const {
-                return Err(EcmaError::TypeError(format!(
-                    "Assignment to constant variable '{name}'"
-                )));
+                let msg_idx = self
+                    .cur_mut()?
+                    .add_string_const(&format!("Assignment to constant variable '{name}'"))?;
+                self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+                return Ok(());
             }
             if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
@@ -826,7 +846,13 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let obj_reg = self.alloc_temp()?;
-        self.compile_expr(object, obj_reg)?;
+        if matches!(object, Expr::Super)
+            && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+        {
+            self.emit_super_base(&super_ctx, obj_reg)?;
+        } else {
+            self.compile_expr(object, obj_reg)?;
+        }
         let j_null = if optional {
             Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                 val: obj_reg,
@@ -872,7 +898,13 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let obj_reg = self.alloc_temp()?;
-        self.compile_expr(object, obj_reg)?;
+        if matches!(object, Expr::Super)
+            && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+        {
+            self.emit_super_base(&super_ctx, obj_reg)?;
+        } else {
+            self.compile_expr(object, obj_reg)?;
+        }
         let j_null = if optional {
             Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                 val: obj_reg,
@@ -948,16 +980,194 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         match callee {
+            Expr::Super if !optional => {
+                if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
+                    let fn_reg = self.alloc_temp()?;
+                    self.emit_read_ident(&super_ctx.0, fn_reg)?;
+                    let this_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                    if has_spread {
+                        let args_arr = self.alloc_temp()?;
+                        self.compile_call_args_array(args, args_arr)?;
+                        self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                            dst,
+                            this_reg,
+                            callee: fn_reg,
+                            args_arr,
+                        });
+                    } else {
+                        let base = self.cur()?.next_reg;
+                        for arg in args {
+                            let r = self.alloc_temp()?;
+                            if let CallArg::Value(expr) = arg {
+                                self.compile_expr(expr, r)?;
+                            }
+                        }
+                        self.cur_mut()?.emit(OpCode::CallMethod {
+                            dst,
+                            this_reg,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                        });
+                        self.cur_mut()?.next_reg = base;
+                    }
+                    return Ok(());
+                }
+                let fn_reg = self.alloc_temp()?;
+                self.compile_expr(callee, fn_reg)?;
+                if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    self.cur_mut()?.emit(OpCode::CallSpread {
+                        dst,
+                        callee: fn_reg,
+                        args_arr,
+                    });
+                } else {
+                    let base = self.cur()?.next_reg;
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    self.cur_mut()?.emit(OpCode::Call {
+                        dst,
+                        callee: fn_reg,
+                        base,
+                        argc: args.len() as u16,
+                    });
+                    self.cur_mut()?.next_reg = base;
+                }
+                Ok(())
+            }
+            Expr::Index {
+                object,
+                index,
+                optional: idx_opt,
+            } if matches!(object.as_ref(), Expr::Super) => {
+                let Some(super_ctx) = self.cur()?.super_ctx.clone() else {
+                    let fn_reg = self.alloc_temp()?;
+                    self.compile_expr(callee, fn_reg)?;
+                    let j_null = if optional {
+                        Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: fn_reg,
+                            target: 0,
+                        }))
+                    } else {
+                        None
+                    };
+                    if has_spread {
+                        let args_arr = self.alloc_temp()?;
+                        self.compile_call_args_array(args, args_arr)?;
+                        self.cur_mut()?.emit(OpCode::CallSpread {
+                            dst,
+                            callee: fn_reg,
+                            args_arr,
+                        });
+                    } else {
+                        let base = self.cur()?.next_reg;
+                        for arg in args {
+                            let r = self.alloc_temp()?;
+                            if let CallArg::Value(expr) = arg {
+                                self.compile_expr(expr, r)?;
+                            }
+                        }
+                        self.cur_mut()?.emit(OpCode::Call {
+                            dst,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                        });
+                        self.cur_mut()?.next_reg = base;
+                    }
+                    if let Some(j) = j_null {
+                        let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let null_target = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j, null_target);
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+                        let end = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_end, end);
+                    }
+                    return Ok(());
+                };
+                let this_reg = self.alloc_temp()?;
+                let base_reg = self.alloc_temp()?;
+                self.emit_super_base(&super_ctx, base_reg)?;
+                self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                let j_null = if *idx_opt || optional {
+                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                        val: base_reg,
+                        target: 0,
+                    }))
+                } else {
+                    None
+                };
+                let key_reg = self.alloc_temp()?;
+                self.compile_expr(index, key_reg)?;
+                let fn_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::GetIndex {
+                    dst: fn_reg,
+                    obj: base_reg,
+                    key: key_reg,
+                });
+                if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                        dst,
+                        this_reg,
+                        callee: fn_reg,
+                        args_arr,
+                    });
+                } else {
+                    let base = self.cur()?.next_reg;
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    self.cur_mut()?.emit(OpCode::CallMethod {
+                        dst,
+                        this_reg,
+                        callee: fn_reg,
+                        base,
+                        argc: args.len() as u16,
+                    });
+                    self.cur_mut()?.next_reg = base;
+                }
+                if let Some(j) = j_null {
+                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                    let null_target = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j, null_target);
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+                    let end = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_end, end);
+                }
+                Ok(())
+            }
             Expr::Member {
                 object,
                 property,
                 optional: mem_opt,
             } => {
                 let this_reg = self.alloc_temp()?;
-                self.compile_expr(object, this_reg)?;
+                let lookup_reg = if matches!(object.as_ref(), Expr::Super)
+                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                {
+                    let base_reg = self.alloc_temp()?;
+                    self.emit_super_base(&super_ctx, base_reg)?;
+                    self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                    base_reg
+                } else {
+                    self.compile_expr(object, this_reg)?;
+                    this_reg
+                };
                 let j_null = if *mem_opt || optional {
                     Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                        val: this_reg,
+                        val: lookup_reg,
                         target: 0,
                     }))
                 } else {
@@ -968,14 +1178,14 @@ impl Compiler {
                 if property.starts_with('#') {
                     self.cur_mut()?.emit(OpCode::GetPrivate {
                         dst: fn_reg,
-                        obj: this_reg,
+                        obj: lookup_reg,
                         name_idx,
                     });
                 } else {
                     let ic_idx = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::GetPropIc {
                         dst: fn_reg,
-                        obj: this_reg,
+                        obj: lookup_reg,
                         name_idx,
                         ic_idx,
                     });

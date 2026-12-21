@@ -1,6 +1,14 @@
 //! Compiler state, register allocation, lexical scopes, and upvalue resolution.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SUPER_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn next_super_name() -> String {
+    let id = NEXT_SUPER_ID.fetch_add(1, Ordering::Relaxed);
+    format!("__ecmar_super_{id}")
+}
 
 use crate::ast::{Expr, Program, Stmt};
 use crate::bytecode::{Constant, FunctionProto, OpCode, Tier, UpvalueDesc};
@@ -46,6 +54,8 @@ pub(super) struct FuncState {
     pub(super) max_reg: u16,
     pub(super) loops: Vec<LoopCtx>,
     pub(super) pending_labels: Vec<String>,
+    /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
+    pub(super) super_ctx: Option<(String, bool)>,
 }
 
 impl FuncState {
@@ -74,6 +84,7 @@ impl FuncState {
             max_reg: 0,
             loops: Vec::new(),
             pending_labels: Vec::new(),
+            super_ctx: None,
         }
     }
 
