@@ -170,9 +170,10 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         self.consume_fuel()?;
         if self.frames.len() >= self.max_call_depth {
-            return Err(EcmaError::RangeError(
-                "maximum call stack size exceeded".into(),
-            ));
+            return Err(EcmaError::RangeError(format!(
+                "maximum call stack size exceeded{}",
+                self.format_stack_suffix()
+            )));
         }
         let Some(handle) = callee.as_handle() else {
             return Err(EcmaError::TypeError(self.format_not_a_function(callee)));
