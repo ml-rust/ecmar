@@ -164,6 +164,8 @@ pub struct JsObject {
     pub frozen: bool,
     /// Whether new properties may be added to this object.
     pub extensible: bool,
+    /// Whether this object has been installed as a prototype of another object or builtin.
+    pub is_prototype: bool,
     /// Optional opaque Rust state attached by the embedder.
     pub host_data: Option<Box<dyn HostData>>,
 }
@@ -179,6 +181,7 @@ impl std::fmt::Debug for JsObject {
             .field("has_private_fields", &self.private_fields.is_some())
             .field("frozen", &self.frozen)
             .field("extensible", &self.extensible)
+            .field("is_prototype", &self.is_prototype)
             .field("has_host_data", &self.host_data.is_some())
             .finish()
     }
@@ -1405,8 +1408,17 @@ impl Heap {
             private_fields: None,
             frozen: false,
             extensible: true,
+            is_prototype: false,
             host_data: None,
         }))
+    }
+
+    /// Marks an ordinary object as having been installed as a prototype.
+    #[inline]
+    pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.is_prototype = true;
+        }
     }
 
     /// Allocates a dense array object.

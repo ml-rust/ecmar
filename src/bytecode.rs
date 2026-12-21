@@ -1,5 +1,7 @@
 //! Register bytecode definitions, function prototypes, and inline-cache slots.
 
+use std::sync::Arc;
+
 use crate::ic::PropertyIc;
 
 /// Execution tier of a compiled function prototype.
@@ -19,7 +21,7 @@ pub enum Constant {
     /// Arbitrary/128-bit integer literal (`BigInt`).
     BigInt(i128),
     /// String literal or property/identifier name.
-    String(String),
+    String(Arc<str>),
 }
 
 /// Cached tagged template site descriptor stored on [`FunctionProto`].

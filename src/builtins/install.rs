@@ -13,45 +13,56 @@ use crate::vm::Vm;
 /// Installs all standard ECMAScript built-ins onto `vm`.
 pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let obj_proto = vm.heap.alloc_object(None)?;
+    vm.heap.mark_as_prototype(obj_proto);
     vm.object_proto = Some(obj_proto);
 
     let iter_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(iter_proto);
     vm.iterator_proto = Some(iter_proto);
     iterator::install(vm, iter_proto)?;
 
     let arr_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(arr_proto);
     vm.array_proto = Some(arr_proto);
     array::install(vm, arr_proto)?;
 
     let str_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(str_proto);
     vm.string_proto = Some(str_proto);
     string::install(vm, str_proto)?;
 
     let number_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(number_proto);
     vm.number_proto = Some(number_proto);
     number::install(vm, number_proto)?;
 
     let promise_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(promise_proto);
     vm.promise_proto = Some(promise_proto);
     collections::install_promise(vm, promise_proto)?;
 
     let map_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(map_proto);
     vm.map_proto = Some(map_proto);
     collections::install_map(vm, map_proto)?;
 
     let set_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(set_proto);
     vm.set_proto = Some(set_proto);
     collections::install_set(vm, set_proto)?;
 
     let symbol_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(symbol_proto);
     vm.symbol_proto = Some(symbol_proto);
     date_symbol_regex::install_symbol(vm, symbol_proto)?;
 
     let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(bigint_proto);
     vm.bigint_proto = Some(bigint_proto);
     bigint::install(vm, bigint_proto)?;
 
     let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(typed_array_proto);
     vm.typed_array_proto = Some(typed_array_proto);
     typed_array::install_array_buffer(vm)?;
     typed_array::install_typed_arrays(vm, typed_array_proto)?;
@@ -60,6 +71,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     install_symbol_iterators(vm)?;
 
     let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(regexp_proto);
     vm.regexp_proto = Some(regexp_proto);
     date_symbol_regex::install_regexp(vm, regexp_proto)?;
 
@@ -70,6 +82,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 
     let gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     let async_gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
+    vm.heap.mark_as_prototype(gen_proto);
+    vm.heap.mark_as_prototype(async_gen_proto);
     vm.generator_proto = Some(gen_proto);
     vm.async_generator_proto = Some(async_gen_proto);
     generator::install(vm, gen_proto, async_gen_proto)?;

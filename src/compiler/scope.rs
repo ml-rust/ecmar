@@ -148,7 +148,7 @@ impl FuncState {
     }
 
     pub(super) fn add_string_const(&mut self, s: &str) -> EcmaResult<u16> {
-        self.add_const(Constant::String(s.to_owned()))
+        self.add_const(Constant::String(std::sync::Arc::from(s)))
     }
 
     pub(super) fn add_ic(&mut self) -> EcmaResult<u16> {

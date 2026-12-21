@@ -280,6 +280,8 @@ pub struct Vm {
     pub(crate) globals: FxHashMap<String, JsValue>,
     /// Monotonic epoch incremented on every global mutation and GC run.
     pub(crate) global_epoch: u64,
+    /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
+    pub(crate) proto_epoch: u64,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -458,6 +460,7 @@ impl Vm {
             protos: Vec::new(),
             globals: FxHashMap::default(),
             global_epoch: 1,
+            proto_epoch: 0,
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             microtasks: VecDeque::new(),
@@ -604,6 +607,7 @@ impl Vm {
             None => {
                 let h = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(native_id, h);
+                self.bump_proto_epoch();
                 h
             }
         };
@@ -653,6 +657,12 @@ impl Vm {
         if self.global_epoch == 0 {
             self.global_epoch = 1;
         }
+    }
+
+    /// Advances `proto_epoch` to invalidate cached prototype-chain inline cache entries.
+    #[inline]
+    pub(crate) fn bump_proto_epoch(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
     }
 
     /// Returns raw pointer and length for `proto_global_ic[proto_id]`.
@@ -745,6 +755,7 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(nid, bag);
+                self.bump_proto_epoch();
                 Ok(bag)
             }
             crate::value::HeapKind::Function => {
@@ -767,6 +778,7 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, bag);
+                self.bump_proto_epoch();
                 Ok(bag)
             }
             _ => Ok(obj),
@@ -1132,6 +1144,28 @@ impl Vm {
             .collect_garbage_with_finalizers(&roots, &root_upvalues);
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
+        let mut cleared_proto_ic = false;
+        for proto in &mut self.protos {
+            for ic in &mut proto.ics {
+                if let Some(entry) = ic.proto_entry() {
+                    let holder_dead = self.heap.get(entry.holder_handle).is_none();
+                    let expected_proto_dead = entry
+                        .expected_proto
+                        .is_some_and(|h| self.heap.get(h).is_none());
+                    let getter_dead = entry
+                        .getter
+                        .and_then(JsValue::as_handle)
+                        .is_some_and(|h| self.heap.get(h).is_none());
+                    if holder_dead || expected_proto_dead || getter_dead {
+                        ic.clear_proto();
+                        cleared_proto_ic = true;
+                    }
+                }
+            }
+        }
+        if cleared_proto_ic {
+            self.bump_proto_epoch();
+        }
         for (callback, held_value) in pending_finalizers {
             self.microtasks.push_back(Microtask::RunFinalizer {
                 callback,
@@ -1162,7 +1196,7 @@ impl Vm {
             return Ok(h);
         }
         let s = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
-            Some(Constant::String(s)) => s.clone(),
+            Some(Constant::String(s)) => s.to_string(),
             _ => String::new(),
         };
         let val = self.heap.alloc_string(s)?;

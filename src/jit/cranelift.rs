@@ -2726,7 +2726,7 @@ mod tests {
                 OpCode::LoadConst { dst: 0, idx: 0 },
                 OpCode::Return { src: 0 },
             ],
-            vec![Constant::String("hello".to_owned())],
+            vec![Constant::String(std::sync::Arc::from("hello"))],
         );
         let (vm, outcome) = run_proto(proto, &[], JsValue::undefined());
         let JitOutcome::Value(bits) = outcome else {
@@ -3067,7 +3067,7 @@ mod tests {
                 },
                 OpCode::Return { src: 1 },
             ],
-            vec![Constant::String("x".to_owned())],
+            vec![Constant::String(std::sync::Arc::from("x"))],
         );
         get_proto.ics.push(ic.clone());
 
@@ -3083,7 +3083,7 @@ mod tests {
                 },
                 OpCode::Return { src: 1 },
             ],
-            vec![Constant::String("x".to_owned())],
+            vec![Constant::String(std::sync::Arc::from("x"))],
         );
         set_proto.ics.push(ic);
 
@@ -3307,8 +3307,8 @@ mod tests {
                 OpCode::Return { src: 0 },
             ],
             vec![
-                Constant::String("x".to_owned()),
-                Constant::String("a".to_owned()),
+                Constant::String(std::sync::Arc::from("x")),
+                Constant::String(std::sync::Arc::from("a")),
             ],
         );
 

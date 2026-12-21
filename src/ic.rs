@@ -1,6 +1,7 @@
 //! Inline property caches (ICs) accelerating shape-to-slot lookups.
 
 use crate::shape::ShapeId;
+use crate::value::{Handle, HeapKind, JsValue};
 
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
 pub const MAX_POLY_ENTRIES: usize = 4;
@@ -27,6 +28,25 @@ pub struct IcEntry {
     pub slot: u32,
 }
 
+/// Cached prototype-chain property lookup entry for a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtoIcEntry {
+    /// Expected heap kind of the receiver.
+    pub receiver_kind: HeapKind,
+    /// Expected hidden class of the receiver (relevant for `HeapKind::Object`).
+    pub receiver_shape: ShapeId,
+    /// Expected direct prototype handle of the receiver (relevant for `HeapKind::Object`).
+    pub expected_proto: Option<Handle>,
+    /// Prototype object handle that holds the cached property.
+    pub holder_handle: Handle,
+    /// Slot index inside `holder_handle`'s slot vector.
+    pub holder_slot: u32,
+    /// Getter function to invoke directly on accessor hits, or `None` for plain data slots.
+    pub getter: Option<JsValue>,
+    /// Global prototype epoch at which this entry was recorded.
+    pub proto_epoch: u64,
+}
+
 /// Hit/miss counters for an inline cache site or aggregated across a VM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IcStats {
@@ -43,6 +63,7 @@ pub struct PropertyIc {
     entries: [IcEntry; MAX_POLY_ENTRIES],
     len: u8,
     stats: IcStats,
+    proto_entry: Option<ProtoIcEntry>,
 }
 
 impl Default for PropertyIc {
@@ -63,7 +84,26 @@ impl PropertyIc {
             entries: [EMPTY; MAX_POLY_ENTRIES],
             len: 0,
             stats: IcStats { hits: 0, misses: 0 },
+            proto_entry: None,
         }
+    }
+
+    /// Returns the cached prototype-chain entry, if any.
+    #[inline]
+    pub const fn proto_entry(&self) -> Option<ProtoIcEntry> {
+        self.proto_entry
+    }
+
+    /// Records a prototype-chain cache entry for this site.
+    #[inline]
+    pub fn record_proto(&mut self, entry: ProtoIcEntry) {
+        self.proto_entry = Some(entry);
+    }
+
+    /// Clears the cached prototype-chain entry for this site.
+    #[inline]
+    pub fn clear_proto(&mut self) {
+        self.proto_entry = None;
     }
 
     /// Returns the current cache state.

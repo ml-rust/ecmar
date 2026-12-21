@@ -118,7 +118,119 @@ impl Vm {
         Ok(v)
     }
 
-    /// Attempts a zero-allocation inline cache read for a plain data property on an ordinary object.
+    #[inline]
+    fn match_proto_ic_receiver(&self, entry: &crate::ic::ProtoIcEntry, handle: Handle) -> bool {
+        if entry.proto_epoch != self.proto_epoch || entry.receiver_kind != handle.kind() {
+            return false;
+        }
+        match handle.kind() {
+            HeapKind::Object => matches!(
+                self.heap.get(handle),
+                Some(HeapObject::Object(o))
+                    if o.dict.is_none()
+                        && o.shape == entry.receiver_shape
+                        && o.proto == entry.expected_proto
+            ),
+            HeapKind::Array => !self.array_props.contains_key(&handle),
+            HeapKind::String => true,
+            _ => false,
+        }
+    }
+
+    fn resolve_proto_ic_holder(
+        &self,
+        mut proto: Option<Handle>,
+        name: &str,
+    ) -> Option<(Handle, u32, Option<JsValue>)> {
+        let mut guard = 0usize;
+        while let Some(h) = proto {
+            if guard > 64 {
+                return None;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::Proxy(_)) => return None,
+                Some(HeapObject::Object(o)) => {
+                    if o.dict.is_some() {
+                        return None;
+                    }
+                    if let Some(slot) = self.shapes.lookup(o.shape, name) {
+                        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                            && let PropertyKind::Accessor { getter, .. } = desc.kind
+                        {
+                            return getter.map(|g| (h, slot, Some(g)));
+                        }
+                        return Some((h, slot, None));
+                    }
+                    proto = o.proto;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn try_hit_proto_accessor_ic(
+        &mut self,
+        handle: Handle,
+        receiver: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> Option<EcmaResult<JsValue>> {
+        let entry = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ics.get(ic_idx as usize))
+            .and_then(|ic| ic.proto_entry())?;
+        let getter = entry.getter?;
+        if !self.match_proto_ic_receiver(&entry, handle) {
+            return None;
+        }
+        if !matches!(
+            self.heap.get(entry.holder_handle),
+            Some(HeapObject::Object(h)) if h.dict.is_none()
+        ) {
+            return None;
+        }
+        self.stats.ic_hits += 1;
+        Some(self.call_value(getter, receiver, &[]))
+    }
+
+    fn record_proto_ic(
+        &mut self,
+        handle: Handle,
+        (receiver_shape, expected_proto): (crate::shape::ShapeId, Option<Handle>),
+        walk_proto: Option<Handle>,
+        name: &str,
+        proto_id: u32,
+        ic_idx: u16,
+    ) {
+        let Some((holder_handle, holder_slot, getter)) =
+            self.resolve_proto_ic_holder(walk_proto, name)
+        else {
+            return;
+        };
+        let entry = crate::ic::ProtoIcEntry {
+            receiver_kind: handle.kind(),
+            receiver_shape,
+            expected_proto,
+            holder_handle,
+            holder_slot,
+            getter,
+            proto_epoch: self.proto_epoch,
+        };
+        if let Some(ic) = self
+            .protos
+            .get_mut(proto_id as usize)
+            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+        {
+            ic.record_proto(entry);
+        }
+    }
+
+    /// Attempts a zero-allocation inline cache read for a plain data property on an ordinary object
+    /// or its cached prototype chain.
     #[inline]
     pub(crate) fn try_get_prop_ic_fast(
         &mut self,
@@ -127,27 +239,52 @@ impl Vm {
         ic_idx: u16,
     ) -> Option<JsValue> {
         let handle = obj.as_handle()?;
-        if handle.kind() != HeapKind::Object {
+        if handle.kind() == HeapKind::Object {
+            let shape = match self.heap.get(handle) {
+                Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+                _ => return None,
+            };
+            if let Some(slot) = self
+                .protos
+                .get_mut(proto_id as usize)
+                .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                .and_then(|ic| ic.lookup(shape))
+            {
+                let val = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => {
+                        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                            && matches!(desc.kind, PropertyKind::Accessor { .. })
+                        {
+                            return None;
+                        }
+                        o.slots.get(slot as usize).copied()?
+                    }
+                    _ => return None,
+                };
+                self.stats.ic_hits += 1;
+                return Some(val);
+            }
+        }
+        // Prototype-chain data-slot fast path.
+        let entry = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ics.get(ic_idx as usize))
+            .and_then(|ic| ic.proto_entry())?;
+        if entry.getter.is_some() || !self.match_proto_ic_receiver(&entry, handle) {
             return None;
         }
-        let shape = match self.heap.get(handle) {
-            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
-            _ => return None,
-        };
-        let slot = self
-            .protos
-            .get_mut(proto_id as usize)?
-            .ics
-            .get_mut(ic_idx as usize)?
-            .lookup(shape)?;
-        let val = match self.heap.get(handle) {
-            Some(HeapObject::Object(o)) => {
-                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+        let val = match self.heap.get(entry.holder_handle) {
+            Some(HeapObject::Object(h)) if h.dict.is_none() => {
+                if let Some(desc) = h
+                    .descriptors
+                    .as_ref()
+                    .and_then(|d| d.get(&entry.holder_slot))
                     && matches!(desc.kind, PropertyKind::Accessor { .. })
                 {
                     return None;
                 }
-                o.slots.get(slot as usize).copied()?
+                h.slots.get(entry.holder_slot as usize).copied()?
             }
             _ => return None,
         };
@@ -267,6 +404,20 @@ impl Vm {
                     Some(HeapObject::Object(o)) => o.proto,
                     _ => None,
                 };
+                if !is_dict {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (shape, proto),
+                        proto.or(self.object_proto),
+                        name,
+                        proto_id,
+                        ic_idx,
+                    );
+                }
                 self.get_proto_property(proto.or(self.object_proto), obj, name)
             }
             HeapKind::Array => {
@@ -291,6 +442,20 @@ impl Vm {
                 {
                     return Ok(val);
                 }
+                if !self.array_props.contains_key(&handle) {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.array_proto),
+                        self.array_proto,
+                        name,
+                        proto_id,
+                        ic_idx,
+                    );
+                }
                 self.get_proto_property(self.array_proto, obj, name)
             }
             HeapKind::String => {
@@ -302,6 +467,17 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
+                if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
+                    return res;
+                }
+                self.record_proto_ic(
+                    handle,
+                    (crate::shape::ShapeId::ROOT, self.string_proto),
+                    self.string_proto,
+                    name,
+                    proto_id,
+                    ic_idx,
+                );
                 self.get_proto_property(self.string_proto, obj, name)
             }
             HeapKind::Promise => self.get_proto_property(self.promise_proto, obj, name),
@@ -681,6 +857,14 @@ impl Vm {
                         .or(self.function_proto)
                         .or(self.object_proto);
                 }
+                Some(HeapObject::Proxy(_)) => {
+                    let key = self.heap.alloc_string(name)?;
+                    return if let Some(kh) = key.as_handle() {
+                        crate::builtins::proxy_get_with_handle(self, h, kh, receiver)
+                    } else {
+                        crate::builtins::proxy_get(self, h, key, receiver)
+                    };
+                }
                 _ => break,
             }
         }
@@ -788,13 +972,17 @@ impl Vm {
                 let slot = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
-                let (new_shape, cacheable) = match self.heap.get(handle) {
+                let (new_shape, cacheable, bump_proto) = match self.heap.get(handle) {
                     Some(HeapObject::Object(o)) => (
                         o.shape,
                         o.dict.is_none() && o.descriptors.is_none() && !o.frozen,
+                        o.is_prototype && (o.shape != shape || o.dict.is_some()),
                     ),
-                    _ => (shape, false),
+                    _ => (shape, false, false),
                 };
+                if bump_proto {
+                    self.bump_proto_epoch();
+                }
                 if cacheable
                     && let Some(ic) = self
                         .protos
@@ -849,10 +1037,17 @@ impl Vm {
             HeapKind::Generator => Ok(()),
             HeapKind::Function => {
                 if name == "prototype" {
-                    if let Some(ph) = val.as_handle()
-                        && let Some(HeapObject::Function(f)) = self.heap.get_mut(handle)
-                    {
-                        f.prototype = Some(ph);
+                    if let Some(ph) = val.as_handle() {
+                        let updated =
+                            if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle) {
+                                f.prototype = Some(ph);
+                                true
+                            } else {
+                                false
+                            };
+                        if updated {
+                            self.heap.mark_as_prototype(ph);
+                        }
                     }
                     return Ok(());
                 }
@@ -884,6 +1079,7 @@ impl Vm {
                             self.natives.get_mut(nid as usize)
                     {
                         *prototype = ph;
+                        self.heap.mark_as_prototype(ph);
                         return Ok(());
                     }
                     self.set_native_prop(nid, name, val)?;
@@ -1135,9 +1331,20 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                let prev_shape = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => o.shape,
+                    _ => return Ok(()),
+                };
                 let _ = self
                     .heap
                     .set_property(handle, &name, val, &mut self.shapes)?;
+                if matches!(
+                    self.heap.get(handle),
+                    Some(HeapObject::Object(o))
+                        if o.is_prototype && (o.shape != prev_shape || o.dict.is_some())
+                ) {
+                    self.bump_proto_epoch();
+                }
                 Ok(())
             }
             HeapKind::Function => {
@@ -1369,9 +1576,222 @@ impl Vm {
             HeapKind::Proxy => crate::builtins::proxy_delete_property(self, h, key),
             HeapKind::Object => {
                 let k = self.to_property_key(key);
-                self.heap.remove_property(h, &k, &mut self.shapes)
+                let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
+                if deleted
+                    && matches!(self.heap.get(h), Some(HeapObject::Object(o)) if o.is_prototype)
+                {
+                    self.bump_proto_epoch();
+                }
+                Ok(deleted)
             }
             _ => Ok(true),
         }
+    }
+}
+
+#[cfg(test)]
+mod proto_ic_tests {
+    use crate::Realm;
+    use crate::error::EcmaResult;
+
+    #[test]
+    fn proto_ic_same_shape_different_prototypes() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const protoA = { x: 10 };
+            const protoB = { x: 20 };
+            const a = Object.create(protoA);
+            const b = Object.create(protoB);
+            function readX(o) { return o.x; }
+            readX(a) * 100 + readX(b) + readX(a)
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(1030.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_array_own_prop_shadows_prototype() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const arr = [1, 2, 3];
+            function callPush(a) { return a.push(4); }
+            const r1 = callPush(arr);
+            arr.push = () => 99;
+            const r2 = callPush(arr);
+            r1 * 1000 + r2
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(4099.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_proxy_in_chain_not_bypassed() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            let hits = 0;
+            const target = { x: 7 };
+            const proxy = new Proxy(target, {
+                get(t, k, r) {
+                    if (k === "x") hits++;
+                    return Reflect.get(t, k, r);
+                }
+            });
+            const obj = Object.create(proxy);
+            function readX(o) { return o.x; }
+            const sum = readX(obj) + readX(obj) + readX(obj);
+            hits * 100 + sum
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(321.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_invalidated_by_set_prototype_of() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const protoA = { v: 1 };
+            const protoB = { v: 2 };
+            const obj = Object.create(protoA);
+            function readV(o) { return o.v; }
+            const r1 = readV(obj);
+            const r2 = readV(obj);
+            Object.setPrototypeOf(obj, protoB);
+            const r3 = readV(obj);
+            r1 * 100 + r2 * 10 + r3
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(112.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_invalidated_by_delete_and_reconfigure() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const proto = { v: 5 };
+            const obj = Object.create(proto);
+            function readV(o) { return o.v; }
+            const r1 = readV(obj);
+            delete proto.v;
+            const r2 = readV(obj) === undefined ? 1 : 0;
+            Object.defineProperty(proto, "v", {
+                get() { return 42; },
+                configurable: true
+            });
+            const r3 = readV(obj);
+            Object.defineProperty(proto, "v", {
+                value: 9,
+                writable: true,
+                configurable: true
+            });
+            const r4 = readV(obj);
+            r1 * 10000 + r2 * 1000 + r3 * 10 + r4
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(51429.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_weak_cleared_on_gc_sweep() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let r1 = realm.eval(
+            r#"
+            function makeAndRead() {
+                const proto = { k: 77 };
+                const obj = Object.create(proto);
+                return obj.k;
+            }
+            makeAndRead()
+            "#,
+        )?;
+        assert_eq!(r1.as_number(), Some(77.0));
+        let _reclaimed = realm.collect_garbage();
+        let vm = realm.vm();
+        let has_stale_entry = vm.protos.iter().any(|p| {
+            p.ics.iter().any(|ic| {
+                ic.proto_entry()
+                    .is_some_and(|e| vm.heap.get(e.holder_handle).is_none())
+            })
+        });
+        assert!(!has_stale_entry);
+        let r2 = realm.eval("makeAndRead()")?;
+        assert_eq!(r2.as_number(), Some(77.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_invalidated_on_constructor_prototype_delete() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            function Foo() {}
+            Foo.prototype.x = 10;
+            const inst = new Foo();
+            function readX(o) { return o.x; }
+            const r1 = readX(inst);
+            const r2 = readX(inst);
+            delete Foo.prototype.x;
+            const r3 = readX(inst) === undefined ? 1 : 0;
+            Foo.prototype.x = 25;
+            const r4 = readX(inst);
+            r1 * 10000 + r2 * 1000 + r3 * 100 + r4
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(110125.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_invalidated_on_set_index_shadowing() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const proto = { x: 10 };
+            const mid = Object.create(proto);
+            const obj = Object.create(mid);
+            function readX(o) { return o.x; }
+            const r1 = readX(obj);
+            const r2 = readX(obj);
+            const key = "x";
+            mid[key] = 20;
+            const r3 = readX(obj);
+            r1 * 10000 + r2 * 100 + r3
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(101020.0));
+        Ok(())
+    }
+
+    #[test]
+    fn proto_ic_invalidated_on_dict_mode_prototype() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const proto = { target: 7 };
+            const obj = Object.create(proto);
+            function readTarget(o) { return o.target; }
+            const r1 = readTarget(obj);
+            for (let i = 0; i < 70; i++) {
+                proto["p" + i] = i;
+            }
+            const r2 = readTarget(obj);
+            proto.target = 42;
+            const r3 = readTarget(obj);
+            delete proto.target;
+            const r4 = readTarget(obj) === undefined ? 1 : 0;
+            r1 * 10000 + r2 * 1000 + r3 * 10 + r4
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(77421.0));
+        Ok(())
     }
 }

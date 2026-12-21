@@ -161,6 +161,9 @@ impl Vm {
             crate::property::PropertyDescriptor::accessor(getter, setter, attrs),
             &mut self.shapes,
         )?;
+        if matches!(self.heap.get(target), Some(HeapObject::Object(o)) if o.is_prototype) {
+            self.bump_proto_epoch();
+        }
         Ok(())
     }
 
@@ -176,9 +179,13 @@ impl Vm {
     ) -> EcmaResult<()> {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.read_const_string(proto_id, name_idx);
+        let name_arc = self.read_const_str_arc(proto_id, name_idx);
+        let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
+            let _ = self.heap.set_property(t, name, fn_v, &mut self.shapes)?;
+            if matches!(self.heap.get(t), Some(HeapObject::Object(o)) if o.is_prototype) {
+                self.bump_proto_epoch();
+            }
         }
         Ok(())
     }
@@ -198,6 +205,9 @@ impl Vm {
         let name = self.to_property_key(key_v);
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
+            if matches!(self.heap.get(t), Some(HeapObject::Object(o)) if o.is_prototype) {
+                self.bump_proto_epoch();
+            }
         }
         Ok(())
     }
@@ -216,9 +226,10 @@ impl Vm {
     ) -> EcmaResult<()> {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.read_const_string(proto_id, name_idx);
+        let name_arc = self.read_const_str_arc(proto_id, name_idx);
+        let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            self.attach_accessor_on(t, &name, fn_v, is_setter)?;
+            self.attach_accessor_on(t, name, fn_v, is_setter)?;
         }
         Ok(())
     }
@@ -377,10 +388,12 @@ impl Vm {
                     .and_then(|v| v.as_handle()),
                 _ => None,
             };
-            if let (Some(sp), Some(supp)) = (sub_proto, sup_proto)
-                && let Some(HeapObject::Object(o)) = self.heap.get_mut(sp)
-            {
-                o.proto = Some(supp);
+            if let (Some(sp), Some(supp)) = (sub_proto, sup_proto) {
+                self.heap.mark_as_prototype(supp);
+                if let Some(HeapObject::Object(o)) = self.heap.get_mut(sp) {
+                    o.proto = Some(supp);
+                }
+                self.bump_proto_epoch();
             }
             if let Some(HeapObject::Function(f)) = self.heap.get_mut(sub_h) {
                 f.super_ctor = Some(sup_h);
@@ -421,15 +434,16 @@ impl Vm {
             self.write_reg(frame_idx, dst, JsValue::from_bool(false));
             return Ok(());
         }
-        let name = self.read_const_string(proto_id, name_idx);
+        let name_arc = self.read_const_str_arc(proto_id, name_idx);
+        let name = name_arc.as_deref().unwrap_or("");
         for obj in stack.into_iter().rev() {
             let has = if let Some(h) = obj.as_handle()
                 && h.kind() == HeapKind::Proxy
             {
-                let key = self.heap.alloc_string(name.clone())?;
+                let key = self.heap.alloc_string(name.to_owned())?;
                 crate::builtins::proxy_has(self, h, key)?
             } else {
-                self.has_property_str(obj, &name)
+                self.has_property_str(obj, name)
             };
             if has {
                 self.write_reg(frame_idx, out_obj, obj);
@@ -845,6 +859,7 @@ impl Vm {
                 } else {
                     proto
                 };
+                self.heap.mark_as_prototype(final_proto);
                 let instance = self.heap.alloc_object(Some(final_proto))?;
                 let inst_val = JsValue::from_handle(instance);
                 let root_mark = self.save_roots();
@@ -878,6 +893,9 @@ impl Vm {
         } else {
             ctor_proto.or(self.object_proto)
         };
+        if let Some(p) = proto {
+            self.heap.mark_as_prototype(p);
+        }
         let nt = new_target.unwrap_or(ctor);
         let instance = self.heap.alloc_object(proto)?;
         let inst_val = JsValue::from_handle(instance);
@@ -1491,9 +1509,13 @@ impl Vm {
         } else {
             return;
         };
+        if let Some(p) = target {
+            self.heap.mark_as_prototype(p);
+        }
         if let Some(HeapObject::Object(o)) = self.heap.get_mut(oh) {
             o.proto = target;
         }
+        self.bump_proto_epoch();
     }
 
     #[cfg(feature = "jit")]

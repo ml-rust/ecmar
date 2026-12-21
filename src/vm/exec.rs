@@ -311,12 +311,14 @@ impl Vm {
                 for op in proto.code[start..call_ip].iter().rev() {
                     match *op {
                         OpCode::GetPropIc { dst, name_idx, .. } if dst == reg => {
-                            let key = self.read_const_string(frame.proto_id, name_idx);
+                            let key_arc = self.read_const_str_arc(frame.proto_id, name_idx);
+                            let key = key_arc.as_deref().unwrap_or("");
                             hint = format!(" (property '{key}')");
                             break;
                         }
                         OpCode::GetGlobal { dst, name_idx } if dst == reg => {
-                            let key = self.read_const_string(frame.proto_id, name_idx);
+                            let key_arc = self.read_const_str_arc(frame.proto_id, name_idx);
+                            let key = key_arc.as_deref().unwrap_or("");
                             hint = format!(" (global '{key}')");
                             break;
                         }
@@ -517,15 +519,18 @@ impl Vm {
         is_hot
     }
 
-    pub(crate) fn read_const_string(&self, proto_id: u32, idx: u16) -> String {
+    pub(crate) fn read_const_str_arc(
+        &self,
+        proto_id: u32,
+        idx: u16,
+    ) -> Option<std::sync::Arc<str>> {
         self.protos
             .get(proto_id as usize)
             .and_then(|p| p.constants.get(idx as usize))
             .and_then(|c| match c {
-                Constant::String(s) => Some(s.clone()),
+                Constant::String(s) => Some(std::sync::Arc::clone(s)),
                 Constant::Number(_) | Constant::BigInt(_) => None,
             })
-            .unwrap_or_default()
     }
 
     pub(super) fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<FrameExit> {
@@ -718,7 +723,7 @@ impl Vm {
                             .get(p_idx)
                             .and_then(|p| p.constants.get(n_idx))
                             .and_then(|c| match c {
-                                Constant::String(s) => Some(s.as_str()),
+                                Constant::String(s) => Some(s.as_ref()),
                                 Constant::Number(_) | Constant::BigInt(_) => None,
                             })
                             .unwrap_or("");
@@ -785,7 +790,7 @@ impl Vm {
                         .get(proto_id as usize)
                         .and_then(|p| p.constants.get(name_idx as usize))
                         .and_then(|c| match c {
-                            Constant::String(s) => Some(s.as_str()),
+                            Constant::String(s) => Some(s.as_ref()),
                             Constant::Number(_) | Constant::BigInt(_) => None,
                         })
                         .unwrap_or("");
@@ -1878,6 +1883,7 @@ impl Vm {
                         && no.proto != Some(op)
                     {
                         no.proto = Some(op);
+                        self.heap.mark_as_prototype(op);
                     }
                     if let Some(frame) = self.frames.get_mut(frame_idx) {
                         frame.this_val = val;
@@ -1889,7 +1895,8 @@ impl Vm {
                 self.write_reg(frame_idx, dst, v);
             }
             OpCode::GetGlobal { dst, name_idx } => {
-                let name = self.read_const_string(proto_id, name_idx);
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                let name = name_arc.as_deref().unwrap_or("");
                 let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
                     self.modules
                         .get(mod_url)
@@ -1898,14 +1905,15 @@ impl Vm {
                         .unwrap_or_else(JsValue::undefined)
                 } else {
                     self.globals
-                        .get(&name)
+                        .get(name)
                         .copied()
                         .unwrap_or_else(JsValue::undefined)
                 };
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetGlobal { name_idx, src } => {
-                let name = self.read_const_string(proto_id, name_idx);
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                let name = name_arc.as_deref().unwrap_or("").to_owned();
                 let val = self.read_reg(frame_idx, src);
                 self.globals.insert(name, val);
                 self.bump_global_epoch();
@@ -1955,8 +1963,9 @@ impl Vm {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
                     crate::builtins::proxy_get_with_handle(self, h, key_h, receiver)?
                 } else {
-                    let name = self.read_const_string(proto_id, name_idx);
-                    self.get_prop_ic(receiver, &name, proto_id, ic_idx)?
+                    let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                    let name = name_arc.as_deref().unwrap_or("");
+                    self.get_prop_ic(receiver, name, proto_id, ic_idx)?
                 };
                 self.write_reg(frame_idx, dst, val);
             }
@@ -1974,8 +1983,9 @@ impl Vm {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
                     let _ = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
                 } else {
-                    let name = self.read_const_string(proto_id, name_idx);
-                    self.set_prop_ic(receiver, &name, v, proto_id, ic_idx)?;
+                    let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                    let name = name_arc.as_deref().unwrap_or("");
+                    self.set_prop_ic(receiver, name, v, proto_id, ic_idx)?;
                 }
             }
             OpCode::GetIndex { dst, obj, key } => {
@@ -2123,33 +2133,37 @@ impl Vm {
                 pattern_idx,
                 flags_idx,
             } => {
-                let pattern = self.read_const_string(proto_id, pattern_idx);
-                let flags = self.read_const_string(proto_id, flags_idx);
-                let re_val = crate::builtins::alloc_regexp(self, &pattern, &flags)?;
+                let pattern_arc = self.read_const_str_arc(proto_id, pattern_idx);
+                let flags_arc = self.read_const_str_arc(proto_id, flags_idx);
+                let re_val = crate::builtins::alloc_regexp(
+                    self,
+                    pattern_arc.as_deref().unwrap_or(""),
+                    flags_arc.as_deref().unwrap_or(""),
+                )?;
                 self.write_reg(frame_idx, dst, re_val);
             }
             OpCode::GetPrivate { dst, obj, name_idx } => {
                 let o = self.read_reg(frame_idx, obj);
-                let name = self.read_const_string(proto_id, name_idx);
-                let val = self.exec_get_private(o, &name)?;
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                let val = self.exec_get_private(o, name_arc.as_deref().unwrap_or(""))?;
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetPrivate { obj, name_idx, val } => {
                 let o = self.read_reg(frame_idx, obj);
                 let v = self.read_reg(frame_idx, val);
-                let name = self.read_const_string(proto_id, name_idx);
-                self.exec_set_private(o, &name, v)?;
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                self.exec_set_private(o, name_arc.as_deref().unwrap_or(""), v)?;
             }
             OpCode::InitPrivate { obj, name_idx, val } => {
                 let o = self.read_reg(frame_idx, obj);
                 let v = self.read_reg(frame_idx, val);
-                let name = self.read_const_string(proto_id, name_idx);
-                self.exec_init_private(o, &name, v)?;
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                self.exec_init_private(o, name_arc.as_deref().unwrap_or(""), v)?;
             }
             OpCode::HasPrivate { dst, obj, name_idx } => {
                 let o = self.read_reg(frame_idx, obj);
-                let name = self.read_const_string(proto_id, name_idx);
-                let has = self.exec_has_private(o, &name);
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                let has = self.exec_has_private(o, name_arc.as_deref().unwrap_or(""));
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
             OpCode::AttachAccessor {
@@ -2643,7 +2657,11 @@ impl Vm {
                 return Err(EcmaError::Thrown(msg));
             }
             OpCode::ThrowTypeError { msg_idx } => {
-                let msg = self.read_const_string(proto_id, msg_idx);
+                let msg = self
+                    .read_const_str_arc(proto_id, msg_idx)
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_owned();
                 return Err(EcmaError::TypeError(msg));
             }
             OpCode::PushTry {

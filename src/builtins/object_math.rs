@@ -81,6 +81,7 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 
 fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
     let bool_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(bool_proto);
     let to_string_fn = vm.alloc_builtin(bool_to_string)?;
     let value_of_fn = vm.alloc_builtin(bool_value_of)?;
     let _ = vm
@@ -294,6 +295,7 @@ fn obj_proto_property_is_enumerable(
 
 pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
     let fn_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(fn_proto);
     let call_fn = vm.alloc_builtin(fn_call)?;
     let apply_fn = vm.alloc_builtin(fn_apply)?;
     let bind_fn = vm.alloc_builtin(fn_bind)?;
@@ -474,9 +476,13 @@ fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     } else {
         return Ok(JsValue::undefined());
     };
+    if let Some(p) = target_proto {
+        vm.heap.mark_as_prototype(p);
+    }
     if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
         o.proto = target_proto;
     }
+    vm.bump_proto_epoch();
     Ok(JsValue::undefined())
 }
 
@@ -809,6 +815,9 @@ fn apply_define_property(
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
     }
+    if matches!(vm.heap.get(target), Some(HeapObject::Object(o)) if o.is_prototype) {
+        vm.bump_proto_epoch();
+    }
     Ok(())
 }
 
@@ -848,6 +857,7 @@ fn resolve_define_target(
             }
             let bag = vm.heap.alloc_object(vm.object_proto)?;
             vm.native_props.insert(id, bag);
+            vm.bump_proto_epoch();
             Ok(Some(bag))
         }
         HeapKind::Proxy => {
@@ -1599,6 +1609,9 @@ fn validate_proto_arg(proto_val: JsValue) -> EcmaResult<Option<Handle>> {
 fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let proto_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let proto = validate_proto_arg(proto_val)?;
+    if let Some(p) = proto {
+        vm.heap.mark_as_prototype(p);
+    }
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(props) = args.get(1).copied().filter(|v| !v.is_undefined()) {
         let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) else {
@@ -1677,6 +1690,10 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                     _ => None,
                 };
             }
+            if let Some(p) = proto {
+                vm.heap.mark_as_prototype(p);
+            }
+            vm.bump_proto_epoch();
             match vm.heap.get_mut(th) {
                 Some(HeapObject::Object(o)) => {
                     o.proto = proto;

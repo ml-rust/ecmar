@@ -235,7 +235,8 @@ pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
             let p_idx = proto_id as usize;
             let n_idx = name_idx as usize;
             let epoch = vm.global_epoch;
-            let name = vm.read_const_string(proto_id, name_idx as u16);
+            let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+            let name = name_arc.as_deref().unwrap_or("");
             let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
                 vm.modules
                     .get(mod_url)
@@ -245,7 +246,7 @@ pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
             } else {
                 let v = vm
                     .globals
-                    .get(&name)
+                    .get(name)
                     .copied()
                     .unwrap_or_else(JsValue::undefined);
                 if vm.proto_global_ic.len() <= p_idx {
@@ -285,7 +286,8 @@ pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
 /// Writes a global binding by constant-pool index `name_idx`.
 pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: u64) -> i32 {
     with_ctx_vm(ctx, 1, |vm, _frame_idx, proto_id| {
-        let name = vm.read_const_string(proto_id, name_idx as u16);
+        let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+        let name = name_arc.as_deref().unwrap_or("").to_owned();
         vm.globals.insert(name, JsValue::from_bits(val_bits));
         vm.bump_global_epoch();
         Ok(0)
@@ -308,8 +310,9 @@ pub extern "C" fn jit_get_prop(
                 if vm.heap.should_collect() {
                     vm.collect_garbage();
                 }
-                let name = vm.read_const_string(proto_id, name_idx as u16);
-                let val = vm.get_prop_ic(obj, &name, proto_id, ic_idx as u16)?;
+                let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+                let name = name_arc.as_deref().unwrap_or("");
+                let val = vm.get_prop_ic(obj, name, proto_id, ic_idx as u16)?;
                 if let Some(h) = obj.as_handle()
                     && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
                 {
@@ -336,8 +339,9 @@ pub extern "C" fn jit_set_prop(
             if vm.heap.should_collect() {
                 vm.collect_garbage();
             }
-            let name = vm.read_const_string(proto_id, name_idx as u16);
-            vm.set_prop_ic(obj, &name, val, proto_id, ic_idx as u16)?;
+            let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+            let name = name_arc.as_deref().unwrap_or("");
+            vm.set_prop_ic(obj, name, val, proto_id, ic_idx as u16)?;
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
