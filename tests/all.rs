@@ -2333,3 +2333,25 @@ fn jit_mul_preserves_negative_zero() -> EcmaResult<()> {
     assert_eq!(jit_out.as_bool(), Some(true));
     Ok(())
 }
+
+#[test]
+fn string_and_number_prototype_methods() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            [
+                (255).toString(16).padStart(2, "0"),
+                (0).toString(16).padStart(2, "0"),
+                (1.5).toFixed(1),
+                (0.5).toFixed(1),
+                "a".padEnd(3, "xy"),
+                "ab".repeat(3),
+                "hello".substring(4, 1),
+                "A".charCodeAt(0),
+                "ababa".lastIndexOf("ba"),
+            ].join("|");
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "ff|00|1.5|0.5|axy|ababab|ell|65|3");
+    Ok(())
+}

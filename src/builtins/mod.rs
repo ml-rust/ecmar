@@ -12,6 +12,7 @@ mod install;
 mod intl;
 mod iterator;
 mod json;
+mod number;
 mod object_math;
 mod proxy;
 mod string;

@@ -2,7 +2,7 @@
 
 use crate::builtins::{
     array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator, intl,
-    iterator, json, object_math, proxy, string, typed_array, weak,
+    iterator, json, number, object_math, proxy, string, typed_array, weak,
 };
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
@@ -25,6 +25,10 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let str_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.string_proto = Some(str_proto);
     string::install(vm, str_proto)?;
+
+    let number_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.number_proto = Some(number_proto);
+    number::install(vm, number_proto)?;
 
     let promise_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.promise_proto = Some(promise_proto);

@@ -265,6 +265,8 @@ pub struct Vm {
     pub(crate) array_proto: Option<Handle>,
     /// Cached `String.prototype` handle.
     pub(crate) string_proto: Option<Handle>,
+    /// Cached `Number.prototype` handle.
+    pub(crate) number_proto: Option<Handle>,
     /// Cached `Promise.prototype` handle.
     pub(crate) promise_proto: Option<Handle>,
     /// Cached `Map.prototype` handle.
@@ -371,6 +373,7 @@ impl Vm {
             object_proto: None,
             array_proto: None,
             string_proto: None,
+            number_proto: None,
             promise_proto: None,
             map_proto: None,
             set_proto: None,
@@ -819,6 +822,7 @@ impl Vm {
             self.object_proto,
             self.array_proto,
             self.string_proto,
+            self.number_proto,
             self.promise_proto,
             self.map_proto,
             self.set_proto,

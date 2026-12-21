@@ -6,10 +6,14 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 15] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 29] = [
         ("slice", str_slice),
         ("split", str_split),
         ("trim", str_trim),
+        ("trimStart", str_trim_start),
+        ("trimLeft", str_trim_start),
+        ("trimEnd", str_trim_end),
+        ("trimRight", str_trim_end),
         ("toLowerCase", str_to_lower),
         ("toUpperCase", str_to_upper),
         ("includes", str_includes),
@@ -19,9 +23,19 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("matchAll", str_match_all),
         ("search", str_search),
         ("indexOf", str_index_of),
+        ("lastIndexOf", str_last_index_of),
         ("startsWith", str_starts_with),
         ("endsWith", str_ends_with),
         ("charAt", str_char_at),
+        ("charCodeAt", str_char_code_at),
+        ("codePointAt", str_code_point_at),
+        ("at", str_at),
+        ("concat", str_concat),
+        ("padStart", str_pad_start),
+        ("padEnd", str_pad_end),
+        ("repeat", str_repeat),
+        ("substring", str_substring),
+        ("substr", str_substr),
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
@@ -596,4 +610,261 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         .map(|c| c.to_string())
         .unwrap_or_default();
     vm.heap.alloc_string(ch)
+}
+
+fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    vm.heap.alloc_string(s.trim_start().to_owned())
+}
+
+fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    vm.heap.alloc_string(s.trim_end().to_owned())
+}
+
+fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> EcmaResult<JsValue> {
+    const MAX_PAD_CHARS: usize = 16 * 1024 * 1024;
+    let s = receiver_str(vm, this)?;
+    let target_f = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let target_len = if target_f.is_nan() || target_f <= 0.0 {
+        0usize
+    } else if target_f.is_infinite() || target_f > MAX_PAD_CHARS as f64 {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    } else {
+        target_f.trunc() as usize
+    };
+    let current_len = s.chars().count();
+    if target_len <= current_len {
+        return vm.heap.alloc_string(s);
+    }
+    let pad_str = match args.get(1).copied() {
+        None => " ".to_owned(),
+        Some(v) if v.is_undefined() => " ".to_owned(),
+        Some(v) => vm.format_value(v),
+    };
+    if pad_str.is_empty() {
+        return vm.heap.alloc_string(s);
+    }
+    let pad_chars: Vec<char> = pad_str.chars().collect();
+    let fill_len = target_len - current_len;
+    let mut filler = String::with_capacity(fill_len);
+    for i in 0..fill_len {
+        filler.push(pad_chars[i % pad_chars.len()]);
+    }
+    let out = if is_start {
+        let mut buf = filler;
+        buf.push_str(&s);
+        buf
+    } else {
+        let mut buf = s;
+        buf.push_str(&filler);
+        buf
+    };
+    vm.heap.alloc_string(out)
+}
+
+fn str_pad_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    str_pad(vm, this, args, true)
+}
+
+fn str_pad_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    str_pad(vm, this, args, false)
+}
+
+fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    const MAX_REPEAT_BYTES: usize = 64 * 1024 * 1024;
+    let s = receiver_str(vm, this)?;
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = if n.is_nan() { 0.0 } else { n };
+    if n < 0.0 || n.is_infinite() {
+        return Err(EcmaError::RangeError("Invalid count value".into()));
+    }
+    let count = n.trunc() as usize;
+    if s.is_empty() || count == 0 {
+        return vm.heap.alloc_string(String::new());
+    }
+    if s.len()
+        .checked_mul(count)
+        .is_none_or(|bytes| bytes > MAX_REPEAT_BYTES)
+    {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    }
+    vm.heap.alloc_string(s.repeat(count))
+}
+
+fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let clamp = |val: Option<&JsValue>, default: usize| -> usize {
+        let Some(v) = val else {
+            return default;
+        };
+        if v.is_undefined() {
+            return default;
+        }
+        let n = vm.to_number(*v);
+        if n.is_nan() || n <= 0.0 {
+            0
+        } else if n.is_infinite() || n >= len as f64 {
+            len
+        } else {
+            n.trunc() as usize
+        }
+    };
+    let mut start = clamp(args.first(), 0);
+    let mut end = clamp(args.get(1), len);
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    let out: String = chars[start..end].iter().collect();
+    vm.heap.alloc_string(out)
+}
+
+fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as isize;
+    let raw_start = match args.first() {
+        None => 0isize,
+        Some(v) if v.is_undefined() => 0isize,
+        Some(v) => {
+            let n = vm.to_number(*v);
+            if n.is_nan() {
+                0
+            } else if n.is_infinite() {
+                if n < 0.0 { 0 } else { len }
+            } else {
+                n.trunc().clamp(-(len as f64), len as f64) as isize
+            }
+        }
+    };
+    let start = if raw_start < 0 {
+        (len + raw_start).max(0) as usize
+    } else {
+        raw_start.min(len) as usize
+    };
+    let count = match args.get(1) {
+        None => len.max(0) as usize,
+        Some(v) if v.is_undefined() => len.max(0) as usize,
+        Some(v) => {
+            let n = vm.to_number(*v);
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() || n >= len as f64 {
+                len.max(0) as usize
+            } else {
+                n.trunc() as usize
+            }
+        }
+    };
+    let end = start.saturating_add(count).min(chars.len());
+    let out: String = chars[start..end].iter().collect();
+    vm.heap.alloc_string(out)
+}
+
+fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let idx = if n.is_nan() {
+        0usize
+    } else if n.is_infinite() || n < 0.0 {
+        return Ok(JsValue::from_f64(f64::NAN));
+    } else {
+        n.trunc() as usize
+    };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    match units.get(idx) {
+        Some(&u) => Ok(JsValue::from_int(i32::from(u))),
+        None => Ok(JsValue::from_f64(f64::NAN)),
+    }
+}
+
+fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let idx = if n.is_nan() {
+        0usize
+    } else if n.is_infinite() || n < 0.0 {
+        return Ok(JsValue::undefined());
+    } else {
+        n.trunc() as usize
+    };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let Some(&first) = units.get(idx) else {
+        return Ok(JsValue::undefined());
+    };
+    if (0xD800..=0xDBFF).contains(&first)
+        && let Some(&second) = units.get(idx + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        let cp = ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00) + 0x10000;
+        return Ok(JsValue::from_int(cp as i32));
+    }
+    Ok(JsValue::from_int(i32::from(first)))
+}
+
+fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let needle = args
+        .first()
+        .map(|v| vm.format_value(*v))
+        .unwrap_or_default();
+    let s_chars: Vec<char> = s.chars().collect();
+    let n_chars: Vec<char> = needle.chars().collect();
+    let s_len = s_chars.len();
+    let max_pos = match args.get(1) {
+        None => s_len,
+        Some(v) if v.is_undefined() => s_len,
+        Some(v) => {
+            let n = vm.to_number(*v);
+            if n.is_nan() || (n.is_infinite() && n > 0.0) {
+                s_len
+            } else if n <= 0.0 {
+                0
+            } else {
+                (n.trunc() as usize).min(s_len)
+            }
+        }
+    };
+    if n_chars.is_empty() {
+        return Ok(JsValue::from_int(max_pos as i32));
+    }
+    if n_chars.len() > s_len {
+        return Ok(JsValue::from_int(-1));
+    }
+    let start_limit = max_pos.min(s_len - n_chars.len());
+    for i in (0..=start_limit).rev() {
+        if s_chars[i..i + n_chars.len()] == n_chars[..] {
+            return Ok(JsValue::from_int(i as i32));
+        }
+    }
+    Ok(JsValue::from_int(-1))
+}
+
+fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = receiver_str(vm, this)?;
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as isize;
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let rel = if n.is_nan() || n == 0.0 {
+        0isize
+    } else if n.is_infinite() {
+        return Ok(JsValue::undefined());
+    } else {
+        n.trunc() as isize
+    };
+    let k = if rel >= 0 { rel } else { len + rel };
+    if k < 0 || k >= len {
+        return Ok(JsValue::undefined());
+    }
+    vm.heap.alloc_string(chars[k as usize].to_string())
+}
+
+fn str_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mut out = receiver_str(vm, this)?;
+    for &v in args {
+        out.push_str(&vm.format_value(v));
+    }
+    vm.heap.alloc_string(out)
 }

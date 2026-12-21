@@ -126,6 +126,9 @@ impl Vm {
         }
 
         let Some(handle) = obj.as_handle() else {
+            if obj.is_number() {
+                return self.get_proto_property(self.number_proto, obj, name);
+            }
             return Ok(JsValue::undefined());
         };
 
@@ -618,6 +621,10 @@ impl Vm {
 
     pub(crate) fn get_index(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<JsValue> {
         let Some(handle) = obj.as_handle() else {
+            if obj.is_number() {
+                let name = self.format_value(key);
+                return self.get_proto_property(self.number_proto, obj, &name);
+            }
             return Ok(JsValue::undefined());
         };
         match handle.kind() {
