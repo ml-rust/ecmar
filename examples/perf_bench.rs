@@ -3,7 +3,7 @@
 //! Run with:
 //! - `cargo run --release --example perf_bench`
 //! - `cargo run --release --features jit --example perf_bench`
-//! - Optional flags: `--jit`, `--no-jit`, `--filter <substr>`
+//! - Optional flags: `--jit`, `--no-jit`, `--fresh`, `--warm`, `--filter <substr>`
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -48,13 +48,17 @@ fn build_cold_glue_source() -> String {
             "function glue_{i}(n, x) {{ var t = touch(n, {i}); return (t + x) | 0; }}"
         );
     }
-    let _ = writeln!(s, "var acc = 0;");
-    let _ = writeln!(s, "for (var r = 0; r < 20; r++) {{");
+    let _ = writeln!(s, "function run() {{");
+    let _ = writeln!(s, "  node.count = 0;");
+    let _ = writeln!(s, "  var acc = 0;");
+    let _ = writeln!(s, "  for (var r = 0; r < 20; r++) {{");
     for i in 0..200 {
-        let _ = writeln!(s, "  acc = (acc + glue_{i}(node, r)) | 0;");
+        let _ = writeln!(s, "    acc = (acc + glue_{i}(node, r)) | 0;");
     }
+    let _ = writeln!(s, "  }}");
+    let _ = writeln!(s, "  return acc;");
     let _ = writeln!(s, "}}");
-    let _ = writeln!(s, "acc;");
+    let _ = writeln!(s, "run();");
     s
 }
 
@@ -362,8 +366,32 @@ fn make_config(spec: &BenchSpec) -> VmConfig {
     cfg
 }
 
-fn parse_args() -> Result<(bool, Option<String>), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchMode {
+    Fresh,
+    Warm,
+}
+
+impl BenchMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Warm => "warm",
+        }
+    }
+}
+
+fn format_checksum(val: ecmar::JsValue) -> String {
+    match val.as_number() {
+        Some(n) if n.fract() == 0.0 && n.abs() < (i64::MAX as f64) => format!("{}", n as i64),
+        Some(n) => format!("{n}"),
+        None => format!("0x{:x}", val.to_bits()),
+    }
+}
+
+fn parse_args() -> Result<(bool, BenchMode, Option<String>), String> {
     let mut jit_enabled = cfg!(feature = "jit");
+    let mut mode = BenchMode::Fresh;
     let mut filter: Option<String> = None;
     let mut args = std::env::args().skip(1);
 
@@ -378,6 +406,8 @@ fn parse_args() -> Result<(bool, Option<String>), String> {
                 jit_enabled = true;
             }
             "--no-jit" => jit_enabled = false,
+            "--fresh" => mode = BenchMode::Fresh,
+            "--warm" => mode = BenchMode::Warm,
             "--filter" => {
                 let value = args
                     .next()
@@ -390,18 +420,19 @@ fn parse_args() -> Result<(bool, Option<String>), String> {
         }
     }
 
-    Ok((jit_enabled, filter))
+    Ok((jit_enabled, mode, filter))
 }
 
 fn main() -> Result<(), String> {
-    let (jit_enabled, filter) = parse_args()?;
+    let (jit_enabled, mode, filter) = parse_args()?;
     let benchmarks = build_benchmarks();
 
     println!(
-        "ecmar perf_bench (jit_enabled={jit_enabled}, warmup={WARMUP_RUNS}, runs={MEASURED_RUNS})"
+        "ecmar perf_bench (mode={}, jit_enabled={jit_enabled}, warmup={WARMUP_RUNS}, runs={MEASURED_RUNS})",
+        mode.as_str()
     );
     println!(
-        "{:<4} {:<18} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9}",
+        "{:<4} {:<18} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
         "id",
         "name",
         "median_ms",
@@ -412,7 +443,8 @@ fn main() -> Result<(), String> {
         "ic_hits",
         "ic_miss",
         "gc",
-        "live_kb"
+        "live_kb",
+        "checksum"
     );
 
     let mut sum_median_ms = 0.0_f64;
@@ -427,40 +459,93 @@ fn main() -> Result<(), String> {
 
         let mut failed: Option<&'static str> = None;
         let mut expected_bits: Option<u64> = None;
+        let mut checksum = String::new();
         let mut samples_ms = Vec::with_capacity(MEASURED_RUNS);
         let mut last_stats = None;
         let mut last_live_bytes = 0usize;
 
-        for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-            let cfg = make_config(spec);
-            let mut realm = Realm::with_config(cfg)
-                .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
-            realm.set_jit_enabled(jit_enabled);
+        match mode {
+            BenchMode::Fresh => {
+                for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
+                    let cfg = make_config(spec);
+                    let mut realm = Realm::with_config(cfg)
+                        .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
+                    realm.set_jit_enabled(jit_enabled);
 
-            let start = Instant::now();
-            let res = realm.eval(&spec.source);
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let start = Instant::now();
+                    let res = realm.eval(&spec.source);
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-            match res {
-                Ok(val) => {
-                    let bits = val.to_bits();
-                    if let Some(expected) = expected_bits {
-                        if bits != expected {
-                            failed = Some("ChecksumMismatch");
+                    match res {
+                        Ok(val) => {
+                            let bits = val.to_bits();
+                            if let Some(expected) = expected_bits {
+                                if bits != expected {
+                                    failed = Some("ChecksumMismatch");
+                                    break;
+                                }
+                            } else {
+                                expected_bits = Some(bits);
+                                checksum = format_checksum(val);
+                            }
+                            if run_idx >= WARMUP_RUNS {
+                                samples_ms.push(elapsed_ms);
+                                last_stats = Some(realm.stats());
+                                last_live_bytes = realm.live_bytes();
+                            }
+                        }
+                        Err(err) => {
+                            failed = Some(error_variant(&err));
                             break;
                         }
-                    } else {
-                        expected_bits = Some(bits);
-                    }
-                    if run_idx >= WARMUP_RUNS {
-                        samples_ms.push(elapsed_ms);
-                        last_stats = Some(realm.stats());
-                        last_live_bytes = realm.live_bytes();
                     }
                 }
-                Err(err) => {
-                    failed = Some(error_variant(&err));
-                    break;
+            }
+            BenchMode::Warm => {
+                let cfg = make_config(spec);
+                let fuel = spec.fuel.map(|_| cfg.fuel);
+                let mut realm = Realm::with_config(cfg)
+                    .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
+                realm.set_jit_enabled(jit_enabled);
+
+                match realm.eval(&spec.source) {
+                    Ok(val) => {
+                        expected_bits = Some(val.to_bits());
+                        checksum = format_checksum(val);
+                    }
+                    Err(err) => {
+                        failed = Some(error_variant(&err));
+                    }
+                }
+
+                if failed.is_none() {
+                    for _ in 0..MEASURED_RUNS {
+                        if let Some(f) = fuel {
+                            realm.set_fuel(f);
+                        }
+                        let start = Instant::now();
+                        let res = realm.eval("run();");
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+                        match res {
+                            Ok(val) => {
+                                let bits = val.to_bits();
+                                if let Some(expected) = expected_bits
+                                    && bits != expected
+                                {
+                                    failed = Some("ChecksumMismatch");
+                                    break;
+                                }
+                                samples_ms.push(elapsed_ms);
+                                last_stats = Some(realm.stats());
+                                last_live_bytes = realm.live_bytes();
+                            }
+                            Err(err) => {
+                                failed = Some(error_variant(&err));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -480,7 +565,7 @@ fn main() -> Result<(), String> {
         let live_kb = last_live_bytes as f64 / 1024.0;
 
         println!(
-            "{:<4} {:<18} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1}",
+            "{:<4} {:<18} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
             spec.id,
             spec.name,
             median_ms,
@@ -491,7 +576,8 @@ fn main() -> Result<(), String> {
             stats.ic_hits,
             stats.ic_misses,
             stats.gc_runs,
-            live_kb
+            live_kb,
+            checksum
         );
     }
 
