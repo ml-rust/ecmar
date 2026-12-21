@@ -1219,10 +1219,12 @@ impl Compiler {
                         });
                         self.cur_mut()?.restore_regs(base);
                     }
+                    self.cur_mut()?.emit(OpCode::BindSuperThis { src: dst });
                     if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
                     {
                         self.emit_instance_inits(&fields, &priv_methods)?;
                     }
+                    self.cur_mut()?.emit(OpCode::LoadThis { dst });
                     return Ok(());
                 }
                 let fn_reg = self.alloc_temp()?;

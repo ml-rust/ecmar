@@ -70,6 +70,11 @@ pub enum OpCode {
         /// Destination register.
         dst: u16,
     },
+    /// Updates the current frame's `this` binding if `src` holds an object-like value.
+    BindSuperThis {
+        /// Source register holding the `super(...)` return value.
+        src: u16,
+    },
     /// Copies `src` into `dst`.
     Move {
         /// Destination register.

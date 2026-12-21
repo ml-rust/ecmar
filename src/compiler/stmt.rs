@@ -715,7 +715,11 @@ impl Compiler {
         }
 
         let ret_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
+        if is_derived_ctor {
+            self.cur_mut()?.emit(OpCode::LoadThis { dst: ret_reg });
+        } else {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
+        }
         self.cur_mut()?.emit(OpCode::Return { src: ret_reg });
 
         let Some(finished_state) = self.funcs.pop() else {

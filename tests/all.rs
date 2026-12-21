@@ -2760,9 +2760,10 @@ fn native_class_extends_array_to_number_split_boundary_and_per_iter_loop_closure
     let mut realm = Realm::new()?;
     let out = realm.eval(
         r#"
-            // 1. Extending a native constructor preserves prototype chain (WebComponents HTMLElement)
+            // 1. Extending a native constructor preserves prototype chain AND `super()` return value
             class MyErr extends Error {
-                tag() { return "err:ok"; }
+                #tag = "err:";
+                tag() { return this.#tag + this.message; }
             }
             const me = new MyErr("boom");
             const extOk = `${me instanceof Error}|${me instanceof MyErr}|${me.tag()}`;
@@ -2792,7 +2793,7 @@ fn native_class_extends_array_to_number_split_boundary_and_per_iter_loop_closure
     )?;
     assert_eq!(
         realm.format_value(out),
-        "true|true|err:ok||3|2|0|7||inline|*||10,20,30|0,1,2"
+        "true|true|err:boom||3|2|0|7||inline|*||10,20,30|0,1,2"
     );
     Ok(())
 }

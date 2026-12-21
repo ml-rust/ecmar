@@ -632,6 +632,34 @@ impl Vm {
                     .unwrap_or_else(JsValue::undefined);
                 self.write_reg(frame_idx, dst, t);
             }
+            OpCode::BindSuperThis { src } => {
+                let val = self.read_reg(frame_idx, src);
+                if let Some(new_h) = val.as_handle()
+                    && !matches!(
+                        new_h.kind(),
+                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                    )
+                {
+                    let old_proto = self
+                        .frames
+                        .get(frame_idx)
+                        .and_then(|f| f.this_val.as_handle())
+                        .and_then(|oh| match self.heap.get(oh) {
+                            Some(HeapObject::Object(o)) => o.proto,
+                            _ => None,
+                        });
+                    if let Some(op) = old_proto
+                        && new_h.kind() == HeapKind::Object
+                        && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
+                        && no.proto != Some(op)
+                    {
+                        no.proto = Some(op);
+                    }
+                    if let Some(frame) = self.frames.get_mut(frame_idx) {
+                        frame.this_val = val;
+                    }
+                }
+            }
             OpCode::Move { dst, src } => {
                 let v = self.read_reg(frame_idx, src);
                 self.write_reg(frame_idx, dst, v);
