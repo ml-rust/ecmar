@@ -579,6 +579,18 @@ impl Compiler {
         self.with_saved_regs(|c| {
             let this_reg = c.alloc_temp()?;
             c.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+            // ECMA-262 InitializeInstanceElements: install private methods before
+            // evaluating instance field initializers (which may call `this.#method()`).
+            for pm in private_methods {
+                let mreg = c.alloc_temp()?;
+                c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
+                let name_idx = c.cur_mut()?.add_string_const(&pm.name)?;
+                c.cur_mut()?.emit(OpCode::InitPrivate {
+                    obj: this_reg,
+                    name_idx,
+                    val: mreg,
+                });
+            }
             for field in fields {
                 let val_reg = c.alloc_temp()?;
                 if let Some(init) = &field.init {
@@ -602,16 +614,6 @@ impl Compiler {
                         ic_idx,
                     });
                 }
-            }
-            for pm in private_methods {
-                let mreg = c.alloc_temp()?;
-                c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
-                let name_idx = c.cur_mut()?.add_string_const(&pm.name)?;
-                c.cur_mut()?.emit(OpCode::InitPrivate {
-                    obj: this_reg,
-                    name_idx,
-                    val: mreg,
-                });
             }
             Ok(())
         })
@@ -1519,9 +1521,11 @@ impl Compiler {
             loop_depth,
         });
 
+        self.push_scope()?;
         for s in &try_stmt.block {
             self.compile_stmt(s)?;
         }
+        self.pop_scope()?;
         self.cur_mut()?.emit(OpCode::PopTry);
         let j_after_try = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
 
@@ -1568,9 +1572,11 @@ impl Compiler {
         let mut finally_target = u32::MAX;
         if let Some(finally_body) = &try_stmt.finally_body {
             finally_target = self.cur()?.code.len() as u32;
+            self.push_scope()?;
             for s in finally_body {
                 self.compile_stmt(s)?;
             }
+            self.pop_scope()?;
             self.cur_mut()?.emit(OpCode::EndFinally { finally_target });
         }
 

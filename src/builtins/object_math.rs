@@ -1592,8 +1592,8 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             _ => false,
         },
         HeapKind::Map | HeapKind::Set => key == "size",
+        HeapKind::Proxy => get_own_descriptor_for(vm, h, &key, 0)?.is_some(),
         HeapKind::Promise
-        | HeapKind::Proxy
         | HeapKind::WeakMap
         | HeapKind::WeakSet
         | HeapKind::WeakRef

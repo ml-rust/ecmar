@@ -2825,3 +2825,38 @@ fn unique_symbol_keys_native_fn_to_string_and_generic_array_slice() -> EcmaResul
     assert_eq!(realm.format_value(out), "route|0|true|0||true||y,z");
     Ok(())
 }
+
+#[test]
+fn private_method_before_field_proxy_has_own_and_try_block_scope() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Private methods installed before instance field initializers (Lit)
+            class ListStore {
+                #items = this.#init();
+                #init() { return [1, 2, 3]; }
+                count() { return this.#items.length; }
+            }
+            const litOk = new ListStore().count();
+
+            // 2. Object.prototype.hasOwnProperty on Proxy (Vue 3 Options API)
+            const p = new Proxy({ todos: [10, 20] }, {});
+            const proxyOwnOk = `${Object.prototype.hasOwnProperty.call(p, "todos")}|${Object.prototype.hasOwnProperty.call(p, "missing")}`;
+
+            // 3. try { let t = ... } must NOT overwrite outer let t (Next.js)
+            function nextHydrate() {
+                let t = undefined;
+                try {
+                    let { component: t } = { component: "AppComponent" };
+                    if (t !== "AppComponent") return "inner-wrong";
+                } catch (e) {}
+                return t === undefined ? "outer-preserved" : "outer-clobbered:" + t;
+            }
+            const nextOk = nextHydrate();
+
+            `${litOk}||${proxyOwnOk}||${nextOk}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "3||true|false||outer-preserved");
+    Ok(())
+}
