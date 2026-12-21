@@ -272,12 +272,20 @@ fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool)> {
     let mut multiline = false;
     let mut dot_all = false;
     let mut global = false;
+    let mut unicode = false;
+    let mut sticky = false;
+    let mut indices = false;
+    let mut unicode_sets = false;
     for ch in raw.chars() {
         match ch {
             'i' if !ignore_case => ignore_case = true,
             'm' if !multiline => multiline = true,
             's' if !dot_all => dot_all = true,
             'g' if !global => global = true,
+            'u' if !unicode => unicode = true,
+            'y' if !sticky => sticky = true,
+            'd' if !indices => indices = true,
+            'v' if !unicode_sets => unicode_sets = true,
             other => {
                 return Err(EcmaError::SyntaxError(format!(
                     "Invalid or duplicate RegExp flag '{other}'"
@@ -305,14 +313,84 @@ fn format_flags(global: bool, ignore_case: bool, multiline: bool, dot_all: bool)
     out
 }
 
+fn translate_js_pattern(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len() + 8);
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_class {
+            match ch {
+                '\\' if i + 1 < chars.len() => {
+                    let next = chars[i + 1];
+                    if next == '/' {
+                        out.push('/');
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    i += 2;
+                }
+                '[' => {
+                    // JS character classes do not nest; unescaped `[` is literal.
+                    out.push_str("\\[");
+                    i += 1;
+                }
+                ']' => {
+                    in_class = false;
+                    out.push(']');
+                    i += 1;
+                }
+                _ => {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+        } else {
+            match ch {
+                '\\' if i + 1 < chars.len() => {
+                    let next = chars[i + 1];
+                    if next == '/' {
+                        out.push('/');
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    i += 2;
+                }
+                '[' => {
+                    if i + 1 < chars.len() && chars[i + 1] == ']' {
+                        out.push_str("(?:[^\u{0000}-\u{10ffff}])");
+                        i += 2;
+                    } else if i + 2 < chars.len() && chars[i + 1] == '^' && chars[i + 2] == ']' {
+                        out.push_str("[\\s\\S]");
+                        i += 3;
+                    } else {
+                        in_class = true;
+                        out.push('[');
+                        i += 1;
+                    }
+                }
+                _ => {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn build_effective_pattern(
     source: &str,
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
 ) -> String {
+    let translated = translate_js_pattern(source);
     if !ignore_case && !multiline && !dot_all {
-        return source.to_owned();
+        return translated;
     }
     let mut prefix = String::from("(?");
     if ignore_case {
@@ -325,7 +403,7 @@ fn build_effective_pattern(
         prefix.push('s');
     }
     prefix.push(')');
-    prefix.push_str(source);
+    prefix.push_str(&translated);
     prefix
 }
 

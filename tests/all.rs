@@ -2416,3 +2416,21 @@ fn assign_evaluates_lhs_before_rhs() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "true|10|0|obj,key,rhs");
     Ok(())
 }
+
+#[test]
+fn regexp_js_character_class_and_flags() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // React Router escapeRegExp pattern: unescaped `[` inside `[...]`.
+            const re = /[\\.*+^$?{}|()[\]]/g;
+            const escaped = "a[b](c)".replace(re, "\\$&");
+            const anyChar = /[^]/.test("\n");
+            const noMatch = /[]/.test("a");
+            const uFlag = /foo/gu.test("foo");
+            `${escaped}|${anyChar}|${noMatch}|${uFlag}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), r#"a\[b\]\(c\)|true|false|true"#);
+    Ok(())
+}
