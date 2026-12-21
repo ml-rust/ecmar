@@ -465,18 +465,15 @@ pub(crate) extern "C" fn jit_call(
                     .get(callee_proto_id as usize)
                     .is_some_and(|p| p.is_arrow);
                 let mut effective_this = bound_this.unwrap_or(this_val);
-                if !is_arrow
-                    && effective_this.is_nullish()
-                    && let Some(global_this) = vm.globals.get("globalThis").copied()
-                {
-                    effective_this = global_this;
+                if !is_arrow && effective_this.is_nullish() && !vm.global_this.is_undefined() {
+                    effective_this = vm.global_this;
                 }
                 match vm.consume_fuel() {
                     Ok(()) => match vm.try_exec_native_jit(
                         callee_proto_id,
                         args,
                         effective_this,
-                        &upvalues,
+                        upvalues.as_ref(),
                     ) {
                         Some(r) => r,
                         None => vm.call_value(callee, this_val, args),
@@ -534,7 +531,7 @@ pub extern "C" fn jit_get_upvalue(ctx: *mut JitContext, idx: u32) -> u64 {
             let uv = vm
                 .frames
                 .get(frame_idx)
-                .and_then(|f| f.upvalues.get(idx as usize).copied());
+                .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
             let val = uv
                 .map(|u| vm.heap.get_upvalue(u))
                 .unwrap_or_else(JsValue::undefined);
@@ -549,7 +546,7 @@ pub extern "C" fn jit_set_upvalue(ctx: *mut JitContext, idx: u32, val_bits: u64)
         let uv = vm
             .frames
             .get(frame_idx)
-            .and_then(|f| f.upvalues.get(idx as usize).copied());
+            .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
         if let Some(u) = uv {
             vm.heap.set_upvalue(u, JsValue::from_bits(val_bits));
         }

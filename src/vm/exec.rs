@@ -123,15 +123,15 @@ impl Vm {
             .get(entry_id as usize)
             .map(|p| (p.reg_count, p.is_async))
             .unwrap_or((1, false));
-        let global_this = match self.globals.get("globalThis").copied() {
-            Some(v) => v,
-            None => {
-                let h = self.heap.alloc_object(self.object_proto)?;
-                let v = JsValue::from_handle(h);
-                self.globals.insert("globalThis".to_owned(), v);
-                self.bump_global_epoch();
-                v
-            }
+        let global_this = if !self.global_this.is_undefined() {
+            self.global_this
+        } else {
+            let h = self.heap.alloc_object(self.object_proto)?;
+            let v = JsValue::from_handle(h);
+            self.global_this = v;
+            self.globals.insert("globalThis".to_owned(), v);
+            self.bump_global_epoch();
+            v
         };
         let regs = self.alloc_regs(reg_count);
         let mut frame = CallFrame {
@@ -140,7 +140,7 @@ impl Vm {
             regs,
             boxed: Vec::new(),
             has_boxed: false,
-            upvalues: Vec::new(),
+            upvalues: None,
             this_val: global_this,
             new_target: JsValue::undefined(),
             try_stack: Vec::new(),
@@ -252,7 +252,17 @@ impl Vm {
                     } => {
                         let t = *target;
                         let this = *this_arg;
-                        let mut full_args = Vec::with_capacity(bound_args.len() + args.len());
+                        let total = bound_args.len() + args.len();
+                        if total <= 8 {
+                            let mut buf = [JsValue::undefined(); 8];
+                            buf[..bound_args.len()].copy_from_slice(bound_args);
+                            buf[bound_args.len()..total].copy_from_slice(args);
+                            if let Some(slot_back) = self.natives.get_mut(id) {
+                                *slot_back = callable;
+                            }
+                            return self.call_value(t, this, &buf[..total]);
+                        }
+                        let mut full_args = Vec::with_capacity(total);
                         full_args.extend_from_slice(bound_args);
                         full_args.extend_from_slice(args);
                         if let Some(slot_back) = self.natives.get_mut(id) {
@@ -366,11 +376,8 @@ impl Vm {
                 None => return Err(EcmaError::TypeError("Missing function prototype".into())),
             };
         let mut effective_this = bound_this.unwrap_or(this_val);
-        if !is_arrow
-            && effective_this.is_nullish()
-            && let Some(global_this) = self.globals.get("globalThis").copied()
-        {
-            effective_this = global_this;
+        if !is_arrow && effective_this.is_nullish() && !self.global_this.is_undefined() {
+            effective_this = self.global_this;
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         if !is_generator {
@@ -379,7 +386,7 @@ impl Vm {
             if !is_async
                 && effective_new_target.is_undefined()
                 && let Some(res) =
-                    self.try_exec_native_jit(proto_id, args, effective_this, &upvalues)
+                    self.try_exec_native_jit(proto_id, args, effective_this, upvalues.as_ref())
             {
                 return res;
             }
@@ -1750,11 +1757,19 @@ impl Vm {
             } => {
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let args = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => vec.clone(),
-                    _ => Vec::new(),
+                let mut buf = [JsValue::undefined(); 8];
+                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        self.call_value(f, JsValue::undefined(), &buf[..len])?
+                    }
+                    Some(HeapObject::Array(vec)) => {
+                        let args = vec.clone();
+                        self.call_value(f, JsValue::undefined(), &args)?
+                    }
+                    _ => self.call_value(f, JsValue::undefined(), &[])?,
                 };
-                let out = self.call_value(f, JsValue::undefined(), &args)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::CallMethodSpread {
@@ -1766,11 +1781,19 @@ impl Vm {
                 let this_val = self.read_reg(frame_idx, this_reg);
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let args = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => vec.clone(),
-                    _ => Vec::new(),
+                let mut buf = [JsValue::undefined(); 8];
+                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        self.call_value(f, this_val, &buf[..len])?
+                    }
+                    Some(HeapObject::Array(vec)) => {
+                        let args = vec.clone();
+                        self.call_value(f, this_val, &args)?
+                    }
+                    _ => self.call_value(f, this_val, &[])?,
                 };
-                let out = self.call_value(f, this_val, &args)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::SuperCallSpread {
@@ -1787,11 +1810,19 @@ impl Vm {
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let args = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => vec.clone(),
-                    _ => Vec::new(),
+                let mut buf = [JsValue::undefined(); 8];
+                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        self.call_value_with_new_target(f, this_val, &buf[..len], nt)?
+                    }
+                    Some(HeapObject::Array(vec)) => {
+                        let args = vec.clone();
+                        self.call_value_with_new_target(f, this_val, &args, nt)?
+                    }
+                    _ => self.call_value_with_new_target(f, this_val, &[], nt)?,
                 };
-                let out = self.call_value_with_new_target(f, this_val, &args, nt)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::NewSpread {
@@ -1801,11 +1832,19 @@ impl Vm {
             } => {
                 let ctor = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let args = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => vec.clone(),
-                    _ => Vec::new(),
+                let mut buf = [JsValue::undefined(); 8];
+                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        self.exec_new(ctor, &buf[..len])?
+                    }
+                    Some(HeapObject::Array(vec)) => {
+                        let args = vec.clone();
+                        self.exec_new(ctor, &args)?
+                    }
+                    _ => self.exec_new(ctor, &[])?,
                 };
-                let out = self.exec_new(ctor, &args)?;
                 self.write_reg(frame_idx, dst, out);
             }
             _ => {}
@@ -1930,7 +1969,7 @@ impl Vm {
                 let uv = self
                     .frames
                     .get(frame_idx)
-                    .and_then(|f| f.upvalues.get(idx as usize).copied());
+                    .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
                 let val = uv
                     .map(|u| self.heap.get_upvalue(u))
                     .unwrap_or_else(JsValue::undefined);
@@ -1941,7 +1980,7 @@ impl Vm {
                 let uv = self
                     .frames
                     .get(frame_idx)
-                    .and_then(|f| f.upvalues.get(idx as usize).copied());
+                    .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
                 if let Some(u) = uv {
                     self.heap.set_upvalue(u, val);
                 }

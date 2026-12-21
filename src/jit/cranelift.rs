@@ -2662,12 +2662,8 @@ mod tests {
         let reg_count = proto.reg_count as usize;
         vm.protos.push(proto.clone());
         let frame_idx = vm.frames.len();
-        vm.frames.push(CallFrame::new(
-            proto_id,
-            proto.reg_count,
-            Vec::new(),
-            this_val,
-        ));
+        vm.frames
+            .push(CallFrame::new(proto_id, proto.reg_count, None, this_val));
 
         let compiler = JitCompiler::new().expect("host JIT compiler");
         assert!(is_eligible(&proto), "expected proto to be JIT-eligible");
@@ -2999,7 +2995,7 @@ mod tests {
         vm.frames.push(CallFrame::new(
             proto_id,
             reg_count as u16,
-            Vec::new(),
+            None,
             JsValue::undefined(),
         ));
         for (i, arg) in args.iter().enumerate() {

@@ -766,7 +766,7 @@ impl Vm {
                     if let Some(uv) = self
                         .frames
                         .get(frame_idx)
-                        .and_then(|f| f.upvalues.get(uv_idx as usize).copied())
+                        .and_then(|f| f.upvalues.as_deref()?.get(uv_idx as usize).copied())
                     {
                         captured.push(uv);
                     }
@@ -790,7 +790,11 @@ impl Vm {
         };
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
-            upvalues: captured,
+            upvalues: if captured.is_empty() {
+                None
+            } else {
+                Some(std::rc::Rc::from(captured))
+            },
             is_async,
             is_generator,
             prototype: proto_obj,
@@ -1773,7 +1777,7 @@ impl Vm {
         proto_id: u32,
         args: &[JsValue],
         this_val: JsValue,
-        upvalues: &[crate::heap::UpvalueId],
+        upvalues: Option<&std::rc::Rc<[crate::heap::UpvalueId]>>,
     ) -> Option<EcmaResult<JsValue>> {
         let compiled = self
             .jit_table
@@ -1801,7 +1805,7 @@ impl Vm {
             regs: frame_regs,
             boxed: Vec::new(),
             has_boxed: false,
-            upvalues: upvalues.to_vec(),
+            upvalues: upvalues.cloned(),
             this_val,
             new_target: JsValue::undefined(),
             try_stack: Vec::new(),

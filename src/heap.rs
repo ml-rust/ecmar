@@ -219,8 +219,8 @@ fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
 pub struct JsClosure {
     /// Index into the VM's function prototype table.
     pub proto_id: u32,
-    /// Captured upvalue cell identifiers.
-    pub upvalues: Vec<UpvalueId>,
+    /// Captured upvalue cell identifiers (`None` when 0 upvalues are captured).
+    pub upvalues: Option<std::rc::Rc<[UpvalueId]>>,
     /// Whether this function is declared `async`.
     pub is_async: bool,
     /// Whether this function is declared as a generator (`function*`).
@@ -295,8 +295,8 @@ pub struct JsGenerator {
     pub boxed: Vec<Option<UpvalueId>>,
     /// Whether any local in `boxed` is captured.
     pub has_boxed: bool,
-    /// Captured upvalues from enclosing scopes.
-    pub upvalues: Vec<UpvalueId>,
+    /// Captured upvalues from enclosing scopes (`None` when 0 upvalues are captured).
+    pub upvalues: Option<std::rc::Rc<[UpvalueId]>>,
     /// Bound `this` value.
     pub this_val: JsValue,
     /// Saved exception handler stack: `(catch_target, catch_reg, finally_target)`.
@@ -1058,7 +1058,10 @@ impl HeapObject {
                         .saturating_mul(VALUE_BYTES)
                 }
                 Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
-                Self::Function(f) => f.upvalues.len().saturating_mul(8),
+                Self::Function(f) => f
+                    .upvalues
+                    .as_deref()
+                    .map_or(0, |uvs| uvs.len().saturating_mul(8)),
                 Self::NativeFn(_) => 8,
                 Self::Promise(p) => p.reactions.len().saturating_mul(24),
                 Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
@@ -2572,7 +2575,7 @@ impl Heap {
                 {
                     worklist.push_back(h);
                 }
-                for uv in &f.upvalues {
+                for uv in f.upvalues.as_deref().unwrap_or(&[]) {
                     if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
                         && !*m
                     {
@@ -2624,7 +2627,12 @@ impl Heap {
                 if let Some(h) = g.this_val.as_handle() {
                     worklist.push_back(h);
                 }
-                for uv in g.boxed.iter().flatten().chain(g.upvalues.iter()) {
+                for uv in g
+                    .boxed
+                    .iter()
+                    .flatten()
+                    .chain(g.upvalues.as_deref().unwrap_or(&[]).iter())
+                {
                     if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
                         && !*m
                     {

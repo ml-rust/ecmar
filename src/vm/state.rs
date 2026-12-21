@@ -211,7 +211,7 @@ pub(crate) struct CallFrame {
     pub(crate) regs: Vec<JsValue>,
     pub(crate) boxed: Vec<Option<UpvalueId>>,
     pub(crate) has_boxed: bool,
-    pub(crate) upvalues: Vec<UpvalueId>,
+    pub(crate) upvalues: Option<std::rc::Rc<[UpvalueId]>>,
     pub(crate) this_val: JsValue,
     pub(crate) new_target: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
@@ -227,7 +227,7 @@ impl CallFrame {
     pub(crate) fn new(
         proto_id: u32,
         reg_count: u16,
-        upvalues: Vec<UpvalueId>,
+        upvalues: Option<std::rc::Rc<[UpvalueId]>>,
         this_val: JsValue,
     ) -> Self {
         Self {
@@ -278,6 +278,8 @@ pub struct Vm {
     pub(crate) protos: Vec<FunctionProto>,
     /// Global environment bindings.
     pub(crate) globals: FxHashMap<String, JsValue>,
+    /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
+    pub(crate) global_this: JsValue,
     /// Monotonic epoch incremented on every global mutation and GC run.
     pub(crate) global_epoch: u64,
     /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
@@ -459,6 +461,7 @@ impl Vm {
             shapes: ShapeTable::new(),
             protos: Vec::new(),
             globals: FxHashMap::default(),
+            global_this: JsValue::undefined(),
             global_epoch: 1,
             proto_epoch: 0,
             proto_global_ic: Vec::new(),
@@ -967,6 +970,9 @@ impl Vm {
     /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots: Vec<JsValue> = self.globals.values().copied().collect();
+        if self.global_this.as_handle().is_some() {
+            roots.push(self.global_this);
+        }
         let mut root_upvalues: Vec<UpvalueId> = Vec::new();
         roots.extend(self.temp_roots.iter().copied());
         for frame in &self.frames {
@@ -978,7 +984,7 @@ impl Vm {
                 root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
             }
-            for uv in &frame.upvalues {
+            for uv in frame.upvalues.as_deref().unwrap_or(&[]) {
                 root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
             }
@@ -1035,7 +1041,7 @@ impl Vm {
                 .boxed
                 .iter()
                 .flatten()
-                .chain(cont.frame.upvalues.iter())
+                .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
             {
                 root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
