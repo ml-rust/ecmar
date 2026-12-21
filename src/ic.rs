@@ -40,7 +40,8 @@ pub struct IcStats {
 #[derive(Debug, Clone)]
 pub struct PropertyIc {
     state: IcState,
-    entries: Vec<IcEntry>,
+    entries: [IcEntry; MAX_POLY_ENTRIES],
+    len: u8,
     stats: IcStats,
 }
 
@@ -53,9 +54,14 @@ impl Default for PropertyIc {
 impl PropertyIc {
     /// Creates an uninitialized inline cache.
     pub const fn new() -> Self {
+        const EMPTY: IcEntry = IcEntry {
+            shape: ShapeId(0),
+            slot: 0,
+        };
         Self {
             state: IcState::Uninitialized,
-            entries: Vec::new(),
+            entries: [EMPTY; MAX_POLY_ENTRIES],
+            len: 0,
             stats: IcStats { hits: 0, misses: 0 },
         }
     }
@@ -72,6 +78,22 @@ impl PropertyIc {
         self.stats
     }
 
+    /// Returns the active cached shape-to-slot entries.
+    #[inline]
+    pub fn entries(&self) -> &[IcEntry] {
+        &self.entries[..self.len as usize]
+    }
+
+    /// Returns the sole cached entry when this site is in [`IcState::Monomorphic`].
+    #[inline]
+    pub fn monomorphic_entry(&self) -> Option<IcEntry> {
+        if self.state == IcState::Monomorphic && self.len == 1 {
+            Some(self.entries[0])
+        } else {
+            None
+        }
+    }
+
     /// Looks up `shape` in this cache.
     #[inline]
     pub fn lookup(&mut self, shape: ShapeId) -> Option<u32> {
@@ -79,7 +101,8 @@ impl PropertyIc {
             self.stats.misses += 1;
             return None;
         }
-        for entry in &self.entries {
+        let len = self.len as usize;
+        for entry in &self.entries[..len] {
             if entry.shape == shape {
                 self.stats.hits += 1;
                 return Some(entry.slot);
@@ -94,7 +117,8 @@ impl PropertyIc {
         if self.state == IcState::Megamorphic {
             return;
         }
-        for entry in &mut self.entries {
+        let len = self.len as usize;
+        for entry in &mut self.entries[..len] {
             if entry.shape == shape {
                 entry.slot = slot;
                 return;
@@ -102,15 +126,17 @@ impl PropertyIc {
         }
         match self.state {
             IcState::Uninitialized => {
-                self.entries.push(IcEntry { shape, slot });
+                self.entries[0] = IcEntry { shape, slot };
+                self.len = 1;
                 self.state = IcState::Monomorphic;
             }
             IcState::Monomorphic | IcState::Polymorphic => {
-                if self.entries.len() < MAX_POLY_ENTRIES {
-                    self.entries.push(IcEntry { shape, slot });
+                if len < MAX_POLY_ENTRIES {
+                    self.entries[len] = IcEntry { shape, slot };
+                    self.len = (len + 1) as u8;
                     self.state = IcState::Polymorphic;
                 } else {
-                    self.entries.clear();
+                    self.len = 0;
                     self.state = IcState::Megamorphic;
                 }
             }

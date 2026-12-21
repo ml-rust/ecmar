@@ -387,9 +387,9 @@ pub struct Vm {
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
-    /// Cache mapping `proto_id` to compiled native code (`None` means ineligible/failed).
+    /// Flat O(1) table mapping `proto_id` to compiled native code (`Some(None)` means ineligible/failed).
     #[cfg(feature = "jit")]
-    pub(crate) jit_cache: FxHashMap<u32, Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
+    pub(crate) jit_table: Vec<Option<Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>>,
     /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to compiled OSR native entry points.
     #[cfg(feature = "jit")]
     pub(crate) osr_cache:
@@ -480,7 +480,7 @@ impl Vm {
                 None
             },
             #[cfg(feature = "jit")]
-            jit_cache: FxHashMap::default(),
+            jit_table: Vec::new(),
             #[cfg(feature = "jit")]
             osr_cache: FxHashMap::default(),
         }
@@ -499,7 +499,7 @@ impl Vm {
                 }
             } else {
                 self.jit_compiler = None;
-                self.jit_cache.clear();
+                self.jit_table.clear();
                 self.osr_cache.clear();
             }
         }

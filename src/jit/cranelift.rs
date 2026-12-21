@@ -20,6 +20,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use target_lexicon::Triple;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
+use crate::heap::{FAST_META_ARRAY, FastSlotMeta};
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::runtime::{JitContext, JitHelpers};
 use crate::value::JsValue;
@@ -50,6 +51,10 @@ const TAG_INT: i64 = 0xfff9_0000_0000_0000_u64 as i64;
 const TAG_BOOL: i64 = 0xfffa_0000_0000_0000_u64 as i64;
 const TAG_NULL: i64 = 0xfffb_0000_0000_0000_u64 as i64;
 const TAG_UNDEFINED: i64 = 0xfffc_0000_0000_0000_u64 as i64;
+const TAG_EMPTY: i64 = 0xfffe_0000_0000_0000_u64 as i64;
+const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
+const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
+const INT_TAG_PREFIX: i64 = 0xfff9_0000_u32 as i64;
 
 /// Outcome of executing a [`CompiledNativeFn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +154,7 @@ impl JitCompiler {
             .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
         let mut flag_builder = settings::builder();
         flag_builder
-            .set("opt_level", "speed")
+            .set("opt_level", "none")
             .map_err(|err| format!("failed to configure Cranelift opt_level: {err}"))?;
         let flags = settings::Flags::new(flag_builder);
         let isa = isa_builder
@@ -385,7 +390,6 @@ struct HelperSigs {
     get_upvalue: SigRef,
     set_upvalue: SigRef,
     box_local: SigRef,
-    load_this: SigRef,
     load_const_str: SigRef,
     typeof_val: SigRef,
     new_object: SigRef,
@@ -433,7 +437,6 @@ impl HelperSigs {
             set_upvalue: builder
                 .import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
             box_local: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
-            load_this: builder.import_signature(mk(&[ptr_ty], types::I64)),
             load_const_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -1113,11 +1116,12 @@ fn emit_load_this(
     pc: u32,
     dst: u16,
 ) -> Option<bool> {
-    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_this));
-    let inst = builder
-        .ins()
-        .call_indirect(state.sigs.load_this, fn_ptr, &[state.ctx_ptr]);
-    let val = *builder.inst_results(inst).first()?;
+    let val = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, this_bits) as i32,
+    );
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
 }
@@ -1280,6 +1284,74 @@ fn emit_box_local(
     Some(false)
 }
 
+/// Checks that `obj_v` carries `expected_prefix` and is in-bounds of `fast_meta`,
+/// branching to `slow_block` on failure. Returns `(entry_ptr, shape_or_tag, len)`.
+fn emit_load_fast_meta_entry(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    obj_v: Value,
+    expected_prefix: i64,
+    slow_block: Block,
+) -> (Value, Value, Value) {
+    let shift_32 = builder.ins().iconst(types::I64, 32);
+    let prefix = builder.ins().ushr(obj_v, shift_32);
+    let want_prefix = builder.ins().iconst(types::I64, expected_prefix);
+    let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+
+    let bounds_check = builder.create_block();
+    builder
+        .ins()
+        .brif(prefix_ok, bounds_check, &[], slow_block, &[]);
+
+    builder.switch_to_block(bounds_check);
+    let slot_i32 = builder.ins().ireduce(types::I32, obj_v);
+    let slot_idx = if state.ptr_ty == types::I32 {
+        slot_i32
+    } else {
+        builder.ins().uextend(state.ptr_ty, slot_i32)
+    };
+    let meta_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, fast_meta_ptr) as i32,
+    );
+    let meta_len = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, fast_meta_len) as i32,
+    );
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, slot_idx, meta_len);
+
+    let load_meta = builder.create_block();
+    builder
+        .ins()
+        .brif(in_bounds, load_meta, &[], slow_block, &[]);
+
+    builder.switch_to_block(load_meta);
+    let stride = builder
+        .ins()
+        .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
+    let entry_off = builder.ins().imul(slot_idx, stride);
+    let entry_ptr = builder.ins().iadd(meta_ptr, entry_off);
+    let actual_shape = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastSlotMeta, shape_or_tag) as i32,
+    );
+    let actual_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastSlotMeta, len) as i32,
+    );
+    (entry_ptr, actual_shape, actual_len)
+}
+
 fn emit_get_prop(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -1290,6 +1362,86 @@ fn emit_get_prop(
     ic_idx: u16,
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
+    let ic_entries = state
+        .proto
+        .ics
+        .get(ic_idx as usize)
+        .map(|ic| ic.entries())
+        .unwrap_or(&[]);
+
+    if ic_entries.is_empty() {
+        state.emit_flush_regs(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
+        let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+        let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+        let inst = builder.ins().call_indirect(
+            state.sigs.get_prop,
+            fn_ptr,
+            &[state.ctx_ptr, obj_v, name_v, ic_v],
+        );
+        let val = *builder.inst_results(inst).first()?;
+        state.check_helper_error(builder, pc + 1);
+        state.write_reg(builder, dst, val, pc + 1)?;
+        return Some(false);
+    }
+
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+
+    let (entry_ptr, actual_shape, actual_len) =
+        emit_load_fast_meta_entry(builder, state, obj_v, OBJECT_HANDLE_PREFIX, slow_block);
+
+    for entry in ic_entries {
+        let Some(byte_off) = entry
+            .slot
+            .checked_mul(8)
+            .and_then(|v| i32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let want_shape = builder.ins().iconst(types::I32, i64::from(entry.shape.0));
+        let slot_const = builder.ins().iconst(types::I32, i64::from(entry.slot));
+        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+        let slot_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, slot_const, actual_len);
+        let hit = builder.ins().band(shape_ok, slot_ok);
+
+        let hit_block = builder.create_block();
+        let next_check = builder.create_block();
+        builder.ins().brif(hit, hit_block, &[], next_check, &[]);
+
+        builder.switch_to_block(hit_block);
+        let data_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            entry_ptr,
+            offset_of!(FastSlotMeta, data_ptr) as i32,
+        );
+        let val = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), data_ptr, byte_off);
+        let hits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            hits_next,
+            state.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+        builder.def_var(state.tmp_i64, val);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(next_check);
+    }
+    builder.ins().jump(slow_block, &[]);
+
+    builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
@@ -1299,9 +1451,14 @@ fn emit_get_prop(
         fn_ptr,
         &[state.ctx_ptr, obj_v, name_v, ic_v],
     );
-    let val = *builder.inst_results(inst).first()?;
+    let slow_val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
-    state.write_reg(builder, dst, val, pc + 1)?;
+    builder.def_var(state.tmp_i64, slow_val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
+    let merged_val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, merged_val, pc + 1)?;
     Some(false)
 }
 
@@ -1316,6 +1473,83 @@ fn emit_set_prop(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
+    let ic_entries = state
+        .proto
+        .ics
+        .get(ic_idx as usize)
+        .map(|ic| ic.entries())
+        .unwrap_or(&[]);
+
+    if ic_entries.is_empty() {
+        state.emit_flush_regs(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
+        let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+        let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+        let _ = builder.ins().call_indirect(
+            state.sigs.set_prop,
+            fn_ptr,
+            &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
+        );
+        state.check_helper_error(builder, pc + 1);
+        return Some(false);
+    }
+
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+
+    let (entry_ptr, actual_shape, actual_len) =
+        emit_load_fast_meta_entry(builder, state, obj_v, OBJECT_HANDLE_PREFIX, slow_block);
+
+    for entry in ic_entries {
+        let Some(byte_off) = entry
+            .slot
+            .checked_mul(8)
+            .and_then(|v| i32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let want_shape = builder.ins().iconst(types::I32, i64::from(entry.shape.0));
+        let slot_const = builder.ins().iconst(types::I32, i64::from(entry.slot));
+        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+        let slot_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, slot_const, actual_len);
+        let hit = builder.ins().band(shape_ok, slot_ok);
+
+        let hit_block = builder.create_block();
+        let next_check = builder.create_block();
+        builder.ins().brif(hit, hit_block, &[], next_check, &[]);
+
+        builder.switch_to_block(hit_block);
+        let data_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            entry_ptr,
+            offset_of!(FastSlotMeta, data_ptr) as i32,
+        );
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), val_v, data_ptr, byte_off);
+        let hits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            hits_next,
+            state.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(next_check);
+    }
+    builder.ins().jump(slow_block, &[]);
+
+    builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
@@ -1326,6 +1560,9 @@ fn emit_set_prop(
         &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
     );
     state.check_helper_error(builder, pc + 1);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
     Some(false)
 }
 
@@ -1339,15 +1576,80 @@ fn emit_get_index(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let key_v = state.read_reg(builder, key, pc)?;
+
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+
+    let shift_32 = builder.ins().iconst(types::I64, 32);
+    let key_prefix = builder.ins().ushr(key_v, shift_32);
+    let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
+    let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
+    let key_i32 = builder.ins().ireduce(types::I32, key_v);
+    let is_non_neg = builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
+    let key_ok = builder.ins().band(is_int_key, is_non_neg);
+
+    let arr_check = builder.create_block();
+    builder.ins().brif(key_ok, arr_check, &[], slow_block, &[]);
+
+    builder.switch_to_block(arr_check);
+    let (entry_ptr, tag, arr_len) =
+        emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
+    let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+    let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+    let in_arr = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
+    let fast_ok = builder.ins().band(is_arr, in_arr);
+
+    let hit_block = builder.create_block();
+    builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(hit_block);
+    let data_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastSlotMeta, data_ptr) as i32,
+    );
+    let key_ptr = if state.ptr_ty == types::I32 {
+        key_i32
+    } else {
+        builder.ins().uextend(state.ptr_ty, key_i32)
+    };
+    let eight = builder.ins().iconst(state.ptr_ty, 8);
+    let byte_off = builder.ins().imul(key_ptr, eight);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
+    let val = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+    let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
+    let not_hole = builder.ins().icmp(IntCC::NotEqual, val, hole);
+    let fast_store = builder.create_block();
+    builder
+        .ins()
+        .brif(not_hole, fast_store, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_store);
+    builder.def_var(state.tmp_i64, val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_index));
     let inst =
         builder
             .ins()
             .call_indirect(state.sigs.get_index, fn_ptr, &[state.ctx_ptr, obj_v, key_v]);
-    let val = *builder.inst_results(inst).first()?;
+    let slow_val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
-    state.write_reg(builder, dst, val, pc + 1)?;
+    builder.def_var(state.tmp_i64, slow_val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
+    let merged_val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, merged_val, pc + 1)?;
     Some(false)
 }
 
@@ -1362,6 +1664,57 @@ fn emit_set_index(
     let obj_v = state.read_reg(builder, obj, pc)?;
     let key_v = state.read_reg(builder, key, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
+
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+
+    let shift_32 = builder.ins().iconst(types::I64, 32);
+    let key_prefix = builder.ins().ushr(key_v, shift_32);
+    let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
+    let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
+    let key_i32 = builder.ins().ireduce(types::I32, key_v);
+    let is_non_neg = builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
+    let key_ok = builder.ins().band(is_int_key, is_non_neg);
+
+    let arr_check = builder.create_block();
+    builder.ins().brif(key_ok, arr_check, &[], slow_block, &[]);
+
+    builder.switch_to_block(arr_check);
+    let (entry_ptr, tag, arr_len) =
+        emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
+    let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+    let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+    let in_arr = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
+    let fast_ok = builder.ins().band(is_arr, in_arr);
+
+    let hit_block = builder.create_block();
+    builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(hit_block);
+    let data_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastSlotMeta, data_ptr) as i32,
+    );
+    let key_ptr = if state.ptr_ty == types::I32 {
+        key_i32
+    } else {
+        builder.ins().uextend(state.ptr_ty, key_i32)
+    };
+    let eight = builder.ins().iconst(state.ptr_ty, 8);
+    let byte_off = builder.ins().imul(key_ptr, eight);
+    let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), val_v, elem_ptr, 0);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
     let _ = builder.ins().call_indirect(
@@ -1370,6 +1723,9 @@ fn emit_set_index(
         &[state.ctx_ptr, obj_v, key_v, val_v],
     );
     state.check_helper_error(builder, pc + 1);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
     Some(false)
 }
 
@@ -2017,6 +2373,7 @@ mod tests {
         for (i, arg) in args.iter().enumerate() {
             regs[i] = arg.to_bits();
         }
+        let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let mut ctx = JitContext {
             vm: &mut vm,
             frame_idx,
@@ -2028,6 +2385,10 @@ mod tests {
             out_bits: 0,
             resume_pc: 0,
             helpers: &DEFAULT_JIT_HELPERS,
+            this_bits: this_val.to_bits(),
+            fast_meta_ptr,
+            fast_meta_len,
+            ic_hits: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -2315,5 +2676,240 @@ mod tests {
             }
             other => panic!("expected array, got {other:?}"),
         }
+    }
+
+    fn exec_on_vm(
+        vm: &mut Vm,
+        compiled: &CompiledNativeFn,
+        proto_id: u32,
+        reg_count: usize,
+        args: &[JsValue],
+    ) -> JitOutcome {
+        let frame_idx = vm.frames.len();
+        vm.frames.push(CallFrame::new(
+            proto_id,
+            reg_count as u16,
+            Vec::new(),
+            JsValue::undefined(),
+        ));
+        let mut regs = vec![JsValue::undefined().to_bits(); reg_count];
+        for (i, arg) in args.iter().enumerate() {
+            regs[i] = arg.to_bits();
+        }
+        let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
+        let mut ctx = JitContext {
+            vm,
+            frame_idx,
+            proto_id,
+            has_error: 0,
+            regs_ptr: regs.as_mut_ptr(),
+            reg_count,
+            fuel: 1000,
+            out_bits: 0,
+            resume_pc: 0,
+            helpers: &DEFAULT_JIT_HELPERS,
+            this_bits: JsValue::undefined().to_bits(),
+            fast_meta_ptr,
+            fast_meta_len,
+            ic_hits: 0,
+            pending_error: None,
+        };
+        let outcome = compiled.execute(&mut ctx);
+        vm.frames.pop();
+        outcome
+    }
+
+    #[test]
+    fn jit_get_and_set_prop_ic_fast_path_and_fallbacks() {
+        use crate::ic::PropertyIc;
+
+        let mut vm = Vm::new(VmConfig::default());
+        let o1_h = vm.heap.alloc_object(None).expect("alloc o1");
+        let o1 = JsValue::from_handle(o1_h);
+        vm.set_prop_ic(o1, "x", JsValue::from_int(10), 0, 0).ok();
+        let (o1_shape, o1_slot) = match vm.heap.get(o1_h) {
+            Some(HeapObject::Object(o)) => (o.shape, 0_u32),
+            other => panic!("expected object, got {other:?}"),
+        };
+        // Populate fast meta directly via refresh_fast_meta.
+        vm.heap.refresh_fast_meta(o1_h);
+
+        let mut ic = PropertyIc::new();
+        ic.record(o1_shape, o1_slot);
+
+        let mut get_proto = make_proto(
+            1,
+            2,
+            vec![
+                OpCode::GetPropIc {
+                    dst: 1,
+                    obj: 0,
+                    name_idx: 0,
+                    ic_idx: 0,
+                },
+                OpCode::Return { src: 1 },
+            ],
+            vec![Constant::String("x".to_owned())],
+        );
+        get_proto.ics.push(ic.clone());
+
+        let mut set_proto = make_proto(
+            2,
+            3,
+            vec![
+                OpCode::SetPropIc {
+                    obj: 0,
+                    name_idx: 0,
+                    val: 1,
+                    ic_idx: 0,
+                },
+                OpCode::Return { src: 1 },
+            ],
+            vec![Constant::String("x".to_owned())],
+        );
+        set_proto.ics.push(ic);
+
+        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let get_fn = compiler.compile(&get_proto).expect("compile get_prop");
+        let set_fn = compiler.compile(&set_proto).expect("compile set_prop");
+
+        let get_id = vm.protos.len() as u32;
+        vm.protos.push(get_proto);
+        let set_id = vm.protos.len() as u32;
+        vm.protos.push(set_proto);
+
+        // Fast-path hit on matching shape.
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),
+            JitOutcome::Value(JsValue::from_int(10).to_bits())
+        );
+
+        // Fast-path write on matching shape, visible to subsequent read.
+        assert_eq!(
+            exec_on_vm(&mut vm, &set_fn, set_id, 3, &[o1, JsValue::from_int(42)]),
+            JitOutcome::Value(JsValue::from_int(42).to_bits())
+        );
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),
+            JitOutcome::Value(JsValue::from_int(42).to_bits())
+        );
+
+        // Shape mismatch falls back to slow path.
+        let o2_h = vm.heap.alloc_object(None).expect("alloc o2");
+        let o2 = JsValue::from_handle(o2_h);
+        vm.set_property(o2, "y", JsValue::from_int(1))
+            .expect("set o2.y");
+        vm.set_property(o2, "x", JsValue::from_int(77))
+            .expect("set o2.x");
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o2]),
+            JitOutcome::Value(JsValue::from_int(77).to_bits())
+        );
+
+        // Frozen object invalidates fast meta and falls back to slow path.
+        vm.heap.freeze_object(o1_h, &vm.shapes).expect("freeze o1");
+        vm.heap.refresh_fast_meta(o1_h);
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),
+            JitOutcome::Value(JsValue::from_int(42).to_bits())
+        );
+        let _ = exec_on_vm(&mut vm, &set_fn, set_id, 3, &[o1, JsValue::from_int(999)]);
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),
+            JitOutcome::Value(JsValue::from_int(42).to_bits())
+        );
+    }
+
+    #[test]
+    fn jit_array_index_fast_path_and_fallbacks() {
+        let mut vm = Vm::new(VmConfig::default());
+        let arr_h = vm
+            .heap
+            .alloc_array(vec![
+                JsValue::from_int(10),
+                JsValue::from_int(20),
+                JsValue::from_int(30),
+            ])
+            .expect("alloc array");
+        vm.heap.refresh_fast_meta(arr_h);
+        let arr = JsValue::from_handle(arr_h);
+
+        let get_proto = make_proto(
+            2,
+            3,
+            vec![
+                OpCode::GetIndex {
+                    dst: 2,
+                    obj: 0,
+                    key: 1,
+                },
+                OpCode::Return { src: 2 },
+            ],
+            Vec::new(),
+        );
+        let set_proto = make_proto(
+            3,
+            3,
+            vec![
+                OpCode::SetIndex {
+                    obj: 0,
+                    key: 1,
+                    val: 2,
+                },
+                OpCode::Return { src: 2 },
+            ],
+            Vec::new(),
+        );
+
+        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let get_fn = compiler.compile(&get_proto).expect("compile get_index");
+        let set_fn = compiler.compile(&set_proto).expect("compile set_index");
+
+        let get_id = vm.protos.len() as u32;
+        vm.protos.push(get_proto);
+        let set_id = vm.protos.len() as u32;
+        vm.protos.push(set_proto);
+
+        // Dense hit read and write.
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(1)]),
+            JitOutcome::Value(JsValue::from_int(20).to_bits())
+        );
+        assert_eq!(
+            exec_on_vm(
+                &mut vm,
+                &set_fn,
+                set_id,
+                3,
+                &[arr, JsValue::from_int(1), JsValue::from_int(55)],
+            ),
+            JitOutcome::Value(JsValue::from_int(55).to_bits())
+        );
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(1)]),
+            JitOutcome::Value(JsValue::from_int(55).to_bits())
+        );
+
+        // Out-of-bounds miss falls back to slow path.
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(5)]),
+            JitOutcome::Value(JsValue::undefined().to_bits())
+        );
+
+        // Negative index miss falls back to slow path.
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(-1)]),
+            JitOutcome::Value(JsValue::undefined().to_bits())
+        );
+
+        // Sparse hole (`TAG_EMPTY`) miss falls back to slow path and yields `undefined`.
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h) {
+            a[1] = JsValue::empty();
+        }
+        vm.heap.refresh_fast_meta(arr_h);
+        assert_eq!(
+            exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(1)]),
+            JitOutcome::Value(JsValue::undefined().to_bits())
+        );
     }
 }

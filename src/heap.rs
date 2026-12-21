@@ -1078,10 +1078,40 @@ impl HeapObject {
     }
 }
 
+/// Sentinel `shape_or_tag` meaning slow-path (dict-mode, descriptors, frozen, or non-fast object).
+pub const FAST_META_SLOW: u32 = u32::MAX;
+
+/// Sentinel `shape_or_tag` meaning a mutable, non-frozen array with direct `elements` pointer.
+pub const FAST_META_ARRAY: u32 = u32::MAX - 1;
+
+/// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FastSlotMeta {
+    /// `JsObject::shape.0` for plain mutable objects, `FAST_META_ARRAY` for arrays, or `FAST_META_SLOW`.
+    pub shape_or_tag: u32,
+    /// Number of valid `u64` elements at `data_ptr`.
+    pub len: u32,
+    /// Direct pointer to `JsValue` (`u64`) backing buffer (`JsObject::slots` or array elements).
+    pub data_ptr: *mut u64,
+}
+
+impl Default for FastSlotMeta {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            shape_or_tag: FAST_META_SLOW,
+            len: 0,
+            data_ptr: std::ptr::null_mut(),
+        }
+    }
+}
+
 /// Bounded mark-sweep heap for ECMAScript objects and mutable upvalue cells.
 #[derive(Debug)]
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
+    fast_meta: Vec<FastSlotMeta>,
     marks: Vec<bool>,
     string_is_ascii: Vec<bool>,
     free_list: Vec<u32>,
@@ -1104,6 +1134,7 @@ impl Heap {
     pub fn new(max_heap_bytes: usize) -> Self {
         Self {
             slots: Vec::new(),
+            fast_meta: Vec::new(),
             marks: Vec::new(),
             string_is_ascii: Vec::new(),
             free_list: Vec::new(),
@@ -1114,6 +1145,57 @@ impl Heap {
             max_heap_bytes,
             gc_runs: 0,
         }
+    }
+
+    /// Computes the [`FastSlotMeta`] descriptor for `obj`.
+    #[inline]
+    pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
+        match obj {
+            HeapObject::Object(o)
+                if !o.frozen
+                    && o.dict.is_none()
+                    && o.descriptors.is_none()
+                    && o.shape.0 < FAST_META_ARRAY =>
+            {
+                let Ok(len) = u32::try_from(o.slots.len()) else {
+                    return FastSlotMeta::default();
+                };
+                FastSlotMeta {
+                    shape_or_tag: o.shape.0,
+                    len,
+                    data_ptr: o.slots.as_mut_ptr().cast::<u64>(),
+                }
+            }
+            HeapObject::Array(a) => {
+                let Ok(len) = u32::try_from(a.len()) else {
+                    return FastSlotMeta::default();
+                };
+                FastSlotMeta {
+                    shape_or_tag: FAST_META_ARRAY,
+                    len,
+                    data_ptr: a.as_mut_ptr().cast::<u64>(),
+                }
+            }
+            _ => FastSlotMeta::default(),
+        }
+    }
+
+    /// Recomputes `fast_meta` for `handle` from its current slot contents.
+    #[inline]
+    pub(crate) fn refresh_fast_meta(&mut self, handle: Handle) {
+        let idx = handle.index() as usize;
+        if let Some(Some(obj)) = self.slots.get_mut(idx) {
+            let meta = Self::compute_fast_meta(obj);
+            if let Some(dst) = self.fast_meta.get_mut(idx) {
+                *dst = meta;
+            }
+        }
+    }
+
+    /// Returns the raw pointer and length of the parallel `fast_meta` side-table.
+    #[inline]
+    pub(crate) fn fast_meta_raw(&self) -> (*const FastSlotMeta, usize) {
+        (self.fast_meta.as_ptr(), self.fast_meta.len())
     }
 
     /// Returns the number of bytes currently considered live on the heap.
@@ -1160,6 +1242,13 @@ impl Heap {
         let index = if let Some(idx) = self.free_list.pop() {
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
+                let meta = slot
+                    .as_mut()
+                    .map(Self::compute_fast_meta)
+                    .unwrap_or_default();
+                if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
+                    *fm = meta;
+                }
             }
             if let Some(mark) = self.marks.get_mut(idx as usize) {
                 *mark = false;
@@ -1171,6 +1260,13 @@ impl Heap {
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
             self.slots.push(Some(obj));
+            let meta = self
+                .slots
+                .last_mut()
+                .and_then(Option::as_mut)
+                .map(Self::compute_fast_meta)
+                .unwrap_or_default();
+            self.fast_meta.push(meta);
             self.marks.push(false);
             self.string_is_ascii.push(is_ascii);
             idx
@@ -1264,9 +1360,16 @@ impl Heap {
     }
 
     /// Mutably borrows a heap object by handle.
+    ///
+    /// Invalidates its `fast_meta` entry to [`FAST_META_SLOW`] before returning so callers
+    /// cannot leave a stale `data_ptr` or `shape_or_tag` visible to native JIT code.
     #[inline]
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
-        self.slots.get_mut(handle.index() as usize)?.as_mut()
+        let idx = handle.index() as usize;
+        if let Some(fm) = self.fast_meta.get_mut(idx) {
+            *fm = FastSlotMeta::default();
+        }
+        self.slots.get_mut(idx)?.as_mut()
     }
 
     /// Returns the string contents if `handle` references a string object.
@@ -1475,6 +1578,7 @@ impl Heap {
                     }
                 }
             }
+            self.refresh_fast_meta(handle);
             return Ok(slot);
         }
         if frozen || !extensible {
@@ -1528,6 +1632,7 @@ impl Heap {
                 *s = value;
             }
         }
+        self.refresh_fast_meta(handle);
         Ok(slot)
     }
 
@@ -1674,6 +1779,7 @@ impl Heap {
                 map.remove(&slot);
             }
         }
+        self.refresh_fast_meta(handle);
         Ok(slot)
     }
 
@@ -1823,6 +1929,7 @@ impl Heap {
                 Some(Box::new(new_descs))
             };
         }
+        self.refresh_fast_meta(handle);
         self.shrink_accounting(VALUE_BYTES);
         Ok(true)
     }
@@ -2143,6 +2250,9 @@ impl Heap {
         for idx in 0..self.slots.len() {
             let is_marked = self.marks.get(idx).copied().unwrap_or(false);
             if !is_marked && let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
+                if let Some(fm) = self.fast_meta.get_mut(idx) {
+                    *fm = FastSlotMeta::default();
+                }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
                 if let Ok(i) = u32::try_from(idx) {
                     self.free_list.push(i);
@@ -2460,5 +2570,92 @@ impl Heap {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_slot_meta_lifecycle_and_invalidation() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+
+        // Plain object starts fast with ROOT shape and len 0.
+        let obj = heap.alloc_object(None).expect("alloc_object");
+        let meta = heap.fast_meta[obj.index() as usize];
+        assert_eq!(meta.shape_or_tag, ShapeId::ROOT.0);
+        assert_eq!(meta.len, 0);
+
+        // set_property updates shape, len, and keeps fast_meta valid.
+        let _ = heap
+            .set_property(obj, "x", JsValue::from_int(7), &mut shapes)
+            .expect("set_property");
+        let meta = heap.fast_meta[obj.index() as usize];
+        assert_ne!(meta.shape_or_tag, FAST_META_SLOW);
+        assert_ne!(meta.shape_or_tag, FAST_META_ARRAY);
+        assert_eq!(meta.len, 1);
+        assert!(!meta.data_ptr.is_null());
+
+        // get_mut defensively invalidates fast_meta to FAST_META_SLOW.
+        let _ = heap.get_mut(obj).expect("get_mut");
+        assert_eq!(
+            heap.fast_meta[obj.index() as usize].shape_or_tag,
+            FAST_META_SLOW
+        );
+        assert!(heap.fast_meta[obj.index() as usize].data_ptr.is_null());
+
+        // refresh_fast_meta restores the descriptor.
+        heap.refresh_fast_meta(obj);
+        let meta = heap.fast_meta[obj.index() as usize];
+        assert_ne!(meta.shape_or_tag, FAST_META_SLOW);
+        assert_eq!(meta.len, 1);
+
+        // Array gets FAST_META_ARRAY tag and element count.
+        let arr = heap
+            .alloc_array(vec![JsValue::from_int(1), JsValue::from_int(2)])
+            .expect("alloc_array");
+        let meta = heap.fast_meta[arr.index() as usize];
+        assert_eq!(meta.shape_or_tag, FAST_META_ARRAY);
+        assert_eq!(meta.len, 2);
+        assert!(!meta.data_ptr.is_null());
+
+        // Descriptor makes object slow-path.
+        let desc_obj = heap.alloc_object(None).expect("alloc_object desc");
+        let mut non_writable = PropertyDescriptor::data_default();
+        non_writable.attrs.writable = false;
+        let _ = heap
+            .define_property(
+                desc_obj,
+                "k",
+                JsValue::from_int(1),
+                non_writable,
+                &mut shapes,
+            )
+            .expect("define_property");
+        assert_eq!(
+            heap.fast_meta[desc_obj.index() as usize].shape_or_tag,
+            FAST_META_SLOW
+        );
+
+        // Dict-mode object is slow-path.
+        let dict_obj = heap.alloc_object(None).expect("alloc_object dict");
+        if let Some(HeapObject::Object(o)) = heap.get_mut(dict_obj) {
+            o.dict = Some(Box::new(DictProperties::default()));
+        }
+        heap.refresh_fast_meta(dict_obj);
+        assert_eq!(
+            heap.fast_meta[dict_obj.index() as usize].shape_or_tag,
+            FAST_META_SLOW
+        );
+
+        // Frozen object is slow-path.
+        heap.freeze_object(obj, &shapes).expect("freeze_object");
+        assert_eq!(
+            heap.fast_meta[obj.index() as usize].shape_or_tag,
+            FAST_META_SLOW
+        );
     }
 }

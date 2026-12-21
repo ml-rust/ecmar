@@ -5,7 +5,8 @@
 use std::slice;
 
 use crate::error::EcmaError;
-use crate::value::JsValue;
+use crate::heap::FastSlotMeta;
+use crate::value::{HeapKind, JsValue};
 use crate::vm::Vm;
 
 /// Execution context passed as the sole argument to every Cranelift-compiled entry point.
@@ -31,6 +32,14 @@ pub struct JitContext {
     pub resume_pc: u32,
     /// Pointer to the static table of `extern "C"` VM runtime helper trampolines.
     pub helpers: *const JitHelpers,
+    /// Active call frame's `this` binding encoded as raw NaN-boxed `JsValue` bits.
+    pub this_bits: u64,
+    /// Base pointer to the heap's parallel [`FastSlotMeta`] side-table.
+    pub fast_meta_ptr: *const FastSlotMeta,
+    /// Number of entries in `fast_meta_ptr`.
+    pub fast_meta_len: usize,
+    /// Number of native inline-cache hits accumulated during this JIT execution.
+    pub ic_hits: u64,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }
@@ -176,6 +185,12 @@ fn with_ctx_vm_rooted<R>(
     }
     let res = f(vm, frame_idx, proto_id);
     vm.restore_roots(root_mark);
+    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
+    unsafe {
+        (*ctx).fast_meta_ptr = fm_ptr;
+        (*ctx).fast_meta_len = fm_len;
+    }
     match res {
         Ok(v) => v,
         Err(err) => {
@@ -235,9 +250,14 @@ pub extern "C" fn jit_get_prop(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, proto_id| {
+            let obj = JsValue::from_bits(obj_bits);
             let name = vm.read_const_string(proto_id, name_idx as u16);
-            let val =
-                vm.get_prop_ic(JsValue::from_bits(obj_bits), &name, proto_id, ic_idx as u16)?;
+            let val = vm.get_prop_ic(obj, &name, proto_id, ic_idx as u16)?;
+            if let Some(h) = obj.as_handle()
+                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
             Ok(val.to_bits())
         },
     )
@@ -252,14 +272,20 @@ pub extern "C" fn jit_set_prop(
     ic_idx: u32,
 ) -> i32 {
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
+        let obj = JsValue::from_bits(obj_bits);
         let name = vm.read_const_string(proto_id, name_idx as u16);
         vm.set_prop_ic(
-            JsValue::from_bits(obj_bits),
+            obj,
             &name,
             JsValue::from_bits(val_bits),
             proto_id,
             ic_idx as u16,
         )?;
+        if let Some(h) = obj.as_handle()
+            && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+        {
+            vm.heap.refresh_fast_meta(h);
+        }
         Ok(0)
     })
 }
@@ -270,7 +296,13 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
-            let val = vm.get_index(JsValue::from_bits(obj_bits), JsValue::from_bits(key_bits))?;
+            let obj = JsValue::from_bits(obj_bits);
+            let val = vm.get_index(obj, JsValue::from_bits(key_bits))?;
+            if let Some(h) = obj.as_handle()
+                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
             Ok(val.to_bits())
         },
     )
@@ -284,11 +316,17 @@ pub extern "C" fn jit_set_index(
     val_bits: u64,
 ) -> i32 {
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, _proto_id| {
+        let obj = JsValue::from_bits(obj_bits);
         vm.set_index(
-            JsValue::from_bits(obj_bits),
+            obj,
             JsValue::from_bits(key_bits),
             JsValue::from_bits(val_bits),
         )?;
+        if let Some(h) = obj.as_handle()
+            && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+        {
+            vm.heap.refresh_fast_meta(h);
+        }
         Ok(0)
     })
 }

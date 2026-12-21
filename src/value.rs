@@ -145,6 +145,7 @@ impl Handle {
 }
 
 /// Compact 64-bit NaN-boxed ECMAScript value.
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JsValue(u64);
 
