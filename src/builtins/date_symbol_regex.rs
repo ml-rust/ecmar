@@ -453,6 +453,9 @@ fn try_unicode_prop_alias(
         ("Emoji_Modifier", false, true) => "\\u{1F3FB}-\\u{1F3FF}",
         ("Emoji_Modifier", false, false) => "[\\u{1F3FB}-\\u{1F3FF}]",
         ("Emoji_Modifier", true, false) => "[^\\u{1F3FB}-\\u{1F3FF}]",
+        ("Extended_Pictographic", false, true) => "\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}",
+        ("Extended_Pictographic", false, false) => "[\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}]",
+        ("Extended_Pictographic", true, false) => "[^\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}]",
         ("ASCII", false, true) => "\\x00-\\x7F",
         ("ASCII", false, false) => "[\\x00-\\x7F]",
         ("Hex_Digit", false, true) => "0-9A-Fa-f",
@@ -556,11 +559,30 @@ fn translate_js_pattern(source: &str) -> String {
                     let next = chars[i + 1];
                     if next == '/' {
                         out.push('/');
+                        i += 2;
+                    } else if matches!(next, 'p' | 'P' | 'u')
+                        && i + 2 < chars.len()
+                        && chars[i + 2] == '{'
+                    {
+                        let mut j = i + 3;
+                        while j < chars.len() && chars[j] != '}' {
+                            j += 1;
+                        }
+                        if j < chars.len() {
+                            for &c in &chars[i..=j] {
+                                out.push(c);
+                            }
+                            i = j + 1;
+                        } else {
+                            out.push('\\');
+                            out.push(next);
+                            i += 2;
+                        }
                     } else {
                         out.push('\\');
                         out.push(next);
+                        i += 2;
                     }
-                    i += 2;
                 }
                 '{' if !is_valid_quantifier_brace(&chars, i) => {
                     out.push_str("\\{");
