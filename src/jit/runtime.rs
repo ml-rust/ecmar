@@ -46,6 +46,8 @@ pub struct JitContext {
     pub global_ics_len: usize,
     /// Number of native inline-cache hits accumulated during this JIT execution.
     pub ic_hits: u64,
+    /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
+    pub typeof_bits: [u64; 8],
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }
@@ -94,6 +96,12 @@ pub struct JitHelpers {
     pub add_slow: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
     pub exec_single_op: extern "C" fn(*mut JitContext, u32) -> i32,
+    /// Compares two `HeapKind::String` handles for equality without allocating or throwing.
+    pub str_eq: extern "C" fn(*mut JitContext, u64, u64) -> i32,
+    /// Evaluates ECMAScript `ToBoolean` without allocating or throwing.
+    pub is_truthy: extern "C" fn(*mut JitContext, u64) -> i32,
+    /// Exact ECMAScript `ToInt32` wraparound modulo `2^32`.
+    pub to_int32: extern "C" fn(f64) -> i32,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -118,6 +126,9 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     new_array: jit_new_array,
     add_slow: jit_add_slow,
     exec_single_op: jit_exec_single_op,
+    str_eq: jit_str_eq,
+    is_truthy: jit_is_truthy,
+    to_int32: jit_to_int32,
 };
 
 #[inline]
@@ -730,6 +741,50 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
             })
         },
     )
+}
+
+/// Compares two `HeapKind::String` values for equality without allocating or throwing.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_str_eq(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` remain live and exclusively accessed
+    // for the duration of this synchronous trampoline call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this call frame; no references escape.
+    let vm = unsafe { &*vm_ptr };
+    let va = JsValue::from_bits(a_bits);
+    let vb = JsValue::from_bits(b_bits);
+    match (vm.heap.as_str(va), vm.heap.as_str(vb)) {
+        (Some(sa), Some(sb)) => i32::from(sa == sb),
+        _ => 0,
+    }
+}
+
+/// Evaluates ECMAScript `ToBoolean` for `val_bits` without allocating or throwing.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_is_truthy(ctx: *mut JitContext, val_bits: u64) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` remain live and exclusively accessed
+    // for the duration of this synchronous trampoline call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this call frame; no references escape.
+    let vm = unsafe { &*vm_ptr };
+    i32::from(vm.is_truthy(JsValue::from_bits(val_bits)))
+}
+
+/// Exact ECMAScript `ToInt32` conversion with wraparound modulo `2^32`.
+pub extern "C" fn jit_to_int32(x: f64) -> i32 {
+    crate::vm::f64_to_i32(x)
 }
 
 /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.

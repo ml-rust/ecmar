@@ -2389,8 +2389,8 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = self.to_number(va) as i32;
-                        let y = self.to_number(vb) as i32;
+                        let x = f64_to_i32(self.to_number(va));
+                        let y = f64_to_i32(self.to_number(vb));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x & y));
                     }
                 }
@@ -2409,8 +2409,8 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = self.to_number(va) as i32;
-                        let y = self.to_number(vb) as i32;
+                        let x = f64_to_i32(self.to_number(va));
+                        let y = f64_to_i32(self.to_number(vb));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x | y));
                     }
                 }
@@ -2429,8 +2429,8 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = self.to_number(va) as i32;
-                        let y = self.to_number(vb) as i32;
+                        let x = f64_to_i32(self.to_number(va));
+                        let y = f64_to_i32(self.to_number(vb));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x ^ y));
                     }
                 }
@@ -2449,8 +2449,8 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = self.to_number(va) as i32;
-                        let y = self.to_number(vb) as u32 & 31;
+                        let x = f64_to_i32(self.to_number(va));
+                        let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
                         self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shl(y)));
                     }
                 }
@@ -2469,8 +2469,8 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = self.to_number(va) as i32;
-                        let y = self.to_number(vb) as u32 & 31;
+                        let x = f64_to_i32(self.to_number(va));
+                        let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
                         self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shr(y)));
                     }
                 }
@@ -2483,8 +2483,8 @@ impl Vm {
                         "BigInts have no unsigned right shift".into(),
                     ));
                 }
-                let x = self.to_number(va) as u32;
-                let y = self.to_number(vb) as u32 & 31;
+                let x = f64_to_i32(self.to_number(va)) as u32;
+                let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
                 self.write_reg(
                     frame_idx,
                     dst,
@@ -2613,7 +2613,7 @@ impl Vm {
                     let r = self.heap.alloc_bigint(!bi)?;
                     self.write_reg(frame_idx, dst, r);
                 } else {
-                    let v = !(self.to_number(val) as i32);
+                    let v = !f64_to_i32(self.to_number(val));
                     self.write_reg(frame_idx, dst, JsValue::from_int(v));
                 }
             }
@@ -2798,6 +2798,16 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+}
+
+/// Converts an `f64` to `i32` using exact ECMAScript `ToInt32` wraparound semantics.
+#[inline]
+pub(crate) fn f64_to_i32(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        0
+    } else {
+        (x.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
     }
 }
 

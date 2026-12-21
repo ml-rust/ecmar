@@ -52,6 +52,7 @@ const TAG_INT: i64 = 0xfff9_0000_0000_0000_u64 as i64;
 const TAG_BOOL: i64 = 0xfffa_0000_0000_0000_u64 as i64;
 const TAG_NULL: i64 = 0xfffb_0000_0000_0000_u64 as i64;
 const TAG_UNDEFINED: i64 = 0xfffc_0000_0000_0000_u64 as i64;
+const TAG_HANDLE: i64 = 0xfffd_0000_0000_0000_u64 as i64;
 const TAG_EMPTY: i64 = 0xfffe_0000_0000_0000_u64 as i64;
 const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
 const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
@@ -553,6 +554,9 @@ struct HelperSigs {
     new_array: SigRef,
     add_slow: SigRef,
     exec_single_op: SigRef,
+    str_eq: SigRef,
+    is_truthy: SigRef,
+    to_int32: SigRef,
 }
 
 impl HelperSigs {
@@ -602,6 +606,9 @@ impl HelperSigs {
             new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             add_slow: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             exec_single_op: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
+            str_eq: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I32)),
+            is_truthy: builder.import_signature(mk(&[ptr_ty, types::I64], types::I32)),
+            to_int32: builder.import_signature(mk(&[types::F64], types::I32)),
         }
     }
 }
@@ -815,6 +822,73 @@ impl<'a> IrState<'a> {
         builder.ins().select(is_nan, canon, raw_bits)
     }
 
+    fn is_handle(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
+        let mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+        let tag = builder.ins().band(val, mask);
+        let handle_tag = builder.ins().iconst(types::I64, TAG_HANDLE);
+        builder.ins().icmp(IntCC::Equal, tag, handle_tag)
+    }
+
+    fn handle_kind(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
+        let shifted = builder.ins().ushr_imm_u(val, 32);
+        let mask = builder.ins().iconst(types::I64, 0xff);
+        builder.ins().band(shifted, mask)
+    }
+
+    fn unbox_to_i32_or_deopt(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        val: Value,
+        deopt_pc: u32,
+    ) -> Value {
+        let int_blk = builder.create_block();
+        let c_f64 = builder.create_block();
+        let f64_blk = builder.create_block();
+        let f64_fast = builder.create_block();
+        let f64_slow = builder.create_block();
+        let deopt_here = builder.create_block();
+        let done = builder.create_block();
+        let out_param = builder.append_block_param(done, types::I32);
+
+        let is_i = self.is_int(builder, val);
+        builder.ins().brif(is_i, int_blk, &[], c_f64, &[]);
+
+        builder.switch_to_block(int_blk);
+        let i32_v = builder.ins().ireduce(types::I32, val);
+        builder.ins().jump(done, &[i32_v.into()]);
+
+        builder.switch_to_block(c_f64);
+        let is_f = self.is_f64(builder, val);
+        builder.ins().brif(is_f, f64_blk, &[], deopt_here, &[]);
+
+        builder.switch_to_block(f64_blk);
+        let f = builder.ins().bitcast(types::F64, MemFlagsData::new(), val);
+        let min_f = builder.ins().f64const(-2_147_483_648.0);
+        let max_f = builder.ins().f64const(2_147_483_647.0);
+        let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, min_f);
+        let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, f, max_f);
+        let in_range = builder.ins().band(ge_min, le_max);
+        builder.ins().brif(in_range, f64_fast, &[], f64_slow, &[]);
+
+        builder.switch_to_block(f64_fast);
+        let conv = builder.ins().fcvt_to_sint(types::I32, f);
+        builder.ins().jump(done, &[conv.into()]);
+
+        builder.switch_to_block(f64_slow);
+        let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, to_int32));
+        let inst = builder
+            .ins()
+            .call_indirect(self.sigs.to_int32, fn_ptr, &[f]);
+        let wrapped = builder.inst_results(inst)[0];
+        builder.ins().jump(done, &[wrapped.into()]);
+
+        builder.switch_to_block(deopt_here);
+        self.jump_deopt(builder, deopt_pc);
+
+        builder.switch_to_block(done);
+        out_param
+    }
+
     fn eval_truthy_to_var(&self, builder: &mut FunctionBuilder<'_>, val: Value, pc: u32) {
         let done = builder.create_block();
         let int_blk = builder.create_block();
@@ -822,6 +896,10 @@ impl<'a> IrState<'a> {
         let bool_blk = builder.create_block();
         let c_nullish = builder.create_block();
         let nullish_blk = builder.create_block();
+        let c_handle = builder.create_block();
+        let handle_blk = builder.create_block();
+        let handle_true = builder.create_block();
+        let handle_helper = builder.create_block();
         let c_f64 = builder.create_block();
         let f64_blk = builder.create_block();
         let deopt_here = builder.create_block();
@@ -848,11 +926,47 @@ impl<'a> IrState<'a> {
 
         builder.switch_to_block(c_nullish);
         let is_n = self.is_nullish(builder, val);
-        builder.ins().brif(is_n, nullish_blk, &[], c_f64, &[]);
+        builder.ins().brif(is_n, nullish_blk, &[], c_handle, &[]);
 
         builder.switch_to_block(nullish_blk);
         let f_false = builder.ins().iconst(types::I8, 0);
         builder.def_var(self.tmp_bool, f_false);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(c_handle);
+        let is_h = self.is_handle(builder, val);
+        builder.ins().brif(is_h, handle_blk, &[], c_f64, &[]);
+
+        builder.switch_to_block(handle_blk);
+        let kind = self.handle_kind(builder, val);
+        let is_str = builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            kind,
+            i64::from(crate::value::HeapKind::String as u8),
+        );
+        let is_bi = builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            kind,
+            i64::from(crate::value::HeapKind::BigInt as u8),
+        );
+        let needs_helper = builder.ins().bor(is_str, is_bi);
+        builder
+            .ins()
+            .brif(needs_helper, handle_helper, &[], handle_true, &[]);
+
+        builder.switch_to_block(handle_true);
+        let t_true = builder.ins().iconst(types::I8, 1);
+        builder.def_var(self.tmp_bool, t_true);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(handle_helper);
+        let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, is_truthy));
+        let inst = builder
+            .ins()
+            .call_indirect(self.sigs.is_truthy, fn_ptr, &[self.ctx_ptr, val]);
+        let res_i32 = builder.inst_results(inst)[0];
+        let res_b = builder.ins().icmp_imm_s(IntCC::NotEqual, res_i32, 0);
+        builder.def_var(self.tmp_bool, res_b);
         builder.ins().jump(done, &[]);
 
         builder.switch_to_block(c_f64);
@@ -1415,13 +1529,68 @@ fn emit_typeof(
     src: u16,
 ) -> Option<bool> {
     let val = state.read_reg(builder, src, pc)?;
+    let num_blk = builder.create_block();
+    let c_bool = builder.create_block();
+    let bool_blk = builder.create_block();
+    let c_undef = builder.create_block();
+    let undef_blk = builder.create_block();
+    let c_null = builder.create_block();
+    let null_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    let out_param = builder.append_block_param(done_blk, types::I64);
+
+    let load_typeof = |b: &mut FunctionBuilder<'_>, idx: usize| {
+        b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (offset_of!(JitContext, typeof_bits) + idx * 8) as i32,
+        )
+    };
+
+    let is_num = state.is_number(builder, val);
+    builder.ins().brif(is_num, num_blk, &[], c_bool, &[]);
+
+    builder.switch_to_block(num_blk);
+    let num_ty = load_typeof(builder, 2);
+    builder.ins().jump(done_blk, &[num_ty.into()]);
+
+    builder.switch_to_block(c_bool);
+    let is_b = state.is_bool(builder, val);
+    builder.ins().brif(is_b, bool_blk, &[], c_undef, &[]);
+
+    builder.switch_to_block(bool_blk);
+    let bool_ty = load_typeof(builder, 1);
+    builder.ins().jump(done_blk, &[bool_ty.into()]);
+
+    builder.switch_to_block(c_undef);
+    let is_u = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_UNDEFINED);
+    builder.ins().brif(is_u, undef_blk, &[], c_null, &[]);
+
+    builder.switch_to_block(undef_blk);
+    let undef_ty = load_typeof(builder, 0);
+    builder.ins().jump(done_blk, &[undef_ty.into()]);
+
+    builder.switch_to_block(c_null);
+    let is_n = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_NULL);
+    builder.ins().brif(is_n, null_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(null_blk);
+    let null_ty = load_typeof(builder, 7);
+    builder.ins().jump(done_blk, &[null_ty.into()]);
+
+    builder.switch_to_block(slow_blk);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, typeof_val));
     let inst = builder
         .ins()
         .call_indirect(state.sigs.typeof_val, fn_ptr, &[state.ctx_ptr, val]);
     let ty = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
-    state.write_reg(builder, dst, ty, pc + 1)?;
+    builder.ins().jump(done_blk, &[ty.into()]);
+
+    builder.switch_to_block(done_blk);
+    state.write_reg(builder, dst, out_param, pc + 1)?;
     Some(false)
 }
 
@@ -2254,22 +2423,9 @@ fn emit_bitwise(
     let a = state.read_reg(builder, a_reg, pc)?;
     let b = state.read_reg(builder, b_reg, pc)?;
 
-    let both_int = {
-        let ia = state.is_int(builder, a);
-        let ib = state.is_int(builder, b);
-        builder.ins().band(ia, ib)
-    };
-    let int_blk = builder.create_block();
-    let deopt_here = builder.create_block();
     let done_blk = builder.create_block();
-    builder.ins().brif(both_int, int_blk, &[], deopt_here, &[]);
-
-    builder.switch_to_block(deopt_here);
-    state.jump_deopt(builder, pc);
-
-    builder.switch_to_block(int_blk);
-    let ai = builder.ins().ireduce(types::I32, a);
-    let bi = builder.ins().ireduce(types::I32, b);
+    let ai = state.unbox_to_i32_or_deopt(builder, a, pc);
+    let bi = state.unbox_to_i32_or_deopt(builder, b, pc);
     let boxed = match op {
         BitOp::And => {
             let res = builder.ins().band(ai, bi);
@@ -2360,16 +2516,7 @@ fn emit_bit_not(
     src: u16,
 ) -> Option<bool> {
     let a = state.read_reg(builder, src, pc)?;
-    let is_i = state.is_int(builder, a);
-    let int_blk = builder.create_block();
-    let deopt_here = builder.create_block();
-    builder.ins().brif(is_i, int_blk, &[], deopt_here, &[]);
-
-    builder.switch_to_block(deopt_here);
-    state.jump_deopt(builder, pc);
-
-    builder.switch_to_block(int_blk);
-    let ai = builder.ins().ireduce(types::I32, a);
+    let ai = state.unbox_to_i32_or_deopt(builder, a, pc);
     let res = builder.ins().bnot(ai);
     let boxed = state.box_i32(builder, res);
     state.write_reg(builder, dst, boxed, pc + 1)?;
@@ -2482,6 +2629,28 @@ fn emit_eq(
     builder.ins().brif(both_num, num_blk, &[], other_blk, &[]);
 
     builder.switch_to_block(num_blk);
+    let both_int = {
+        let ia = state.is_int(builder, a);
+        let ib = state.is_int(builder, b);
+        builder.ins().band(ia, ib)
+    };
+    let num_int_blk = builder.create_block();
+    let num_f64_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(both_int, num_int_blk, &[], num_f64_blk, &[]);
+
+    builder.switch_to_block(num_int_blk);
+    let icc = if negate {
+        IntCC::NotEqual
+    } else {
+        IntCC::Equal
+    };
+    let icmp = builder.ins().icmp(icc, a, b);
+    builder.def_var(state.tmp_bool, icmp);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(num_f64_blk);
     state.unbox_number_to_var(builder, a, state.tmp_f64_a, pc);
     state.unbox_number_to_var(builder, b, state.tmp_f64_b, pc);
     let fa = builder.use_var(state.tmp_f64_a);
@@ -2496,38 +2665,98 @@ fn emit_eq(
     builder.ins().jump(done_blk, &[]);
 
     builder.switch_to_block(other_blk);
-    let a_prim = {
-        let ab = state.is_bool(builder, a);
-        let an = state.is_nullish(builder, a);
-        builder.ins().bor(ab, an)
-    };
-    let b_prim = {
-        let bb = state.is_bool(builder, b);
-        let bn = state.is_nullish(builder, b);
-        builder.ins().bor(bb, bn)
-    };
-    let both_prim = builder.ins().band(a_prim, b_prim);
-    builder
-        .ins()
-        .brif(both_prim, simple_blk, &[], deopt_here, &[]);
+    if strict {
+        let same_bits = builder.ins().icmp(IntCC::Equal, a, b);
+        let eq_blk = builder.create_block();
+        let diff_blk = builder.create_block();
+        builder.ins().brif(same_bits, eq_blk, &[], diff_blk, &[]);
 
-    builder.switch_to_block(simple_blk);
-    let eq = if strict {
-        builder.ins().icmp(IntCC::Equal, a, b)
+        builder.switch_to_block(eq_blk);
+        let res_eq = builder.ins().iconst(types::I8, i64::from(!negate));
+        builder.def_var(state.tmp_bool, res_eq);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(diff_blk);
+        let ah = state.is_handle(builder, a);
+        let bh = state.is_handle(builder, b);
+        let ak = state.handle_kind(builder, a);
+        let bk = state.handle_kind(builder, b);
+        let str_k = i64::from(crate::value::HeapKind::String as u8);
+        let bi_k = i64::from(crate::value::HeapKind::BigInt as u8);
+        let a_str = {
+            let k = builder.ins().icmp_imm_s(IntCC::Equal, ak, str_k);
+            builder.ins().band(ah, k)
+        };
+        let b_str = {
+            let k = builder.ins().icmp_imm_s(IntCC::Equal, bk, str_k);
+            builder.ins().band(bh, k)
+        };
+        let both_str = builder.ins().band(a_str, b_str);
+        let str_blk = builder.create_block();
+        let c_bi = builder.create_block();
+        builder.ins().brif(both_str, str_blk, &[], c_bi, &[]);
+
+        builder.switch_to_block(str_blk);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, str_eq));
+        let inst = builder
+            .ins()
+            .call_indirect(state.sigs.str_eq, fn_ptr, &[state.ctx_ptr, a, b]);
+        let eq_i32 = builder.inst_results(inst)[0];
+        let s_eq = builder.ins().icmp_imm_s(IntCC::NotEqual, eq_i32, 0);
+        let s_cmp = if negate {
+            builder.ins().bxor_imm_u(s_eq, 1)
+        } else {
+            s_eq
+        };
+        builder.def_var(state.tmp_bool, s_cmp);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(c_bi);
+        let a_bi = {
+            let k = builder.ins().icmp_imm_s(IntCC::Equal, ak, bi_k);
+            builder.ins().band(ah, k)
+        };
+        let b_bi = {
+            let k = builder.ins().icmp_imm_s(IntCC::Equal, bk, bi_k);
+            builder.ins().band(bh, k)
+        };
+        let any_bi = builder.ins().bor(a_bi, b_bi);
+        builder.ins().brif(any_bi, deopt_here, &[], simple_blk, &[]);
+
+        builder.switch_to_block(simple_blk);
+        let res_ne = builder.ins().iconst(types::I8, i64::from(negate));
+        builder.def_var(state.tmp_bool, res_ne);
+        builder.ins().jump(done_blk, &[]);
     } else {
+        let a_prim = {
+            let ab = state.is_bool(builder, a);
+            let an = state.is_nullish(builder, a);
+            builder.ins().bor(ab, an)
+        };
+        let b_prim = {
+            let bb = state.is_bool(builder, b);
+            let bn = state.is_nullish(builder, b);
+            builder.ins().bor(bb, bn)
+        };
+        let both_prim = builder.ins().band(a_prim, b_prim);
+        builder
+            .ins()
+            .brif(both_prim, simple_blk, &[], deopt_here, &[]);
+
+        builder.switch_to_block(simple_blk);
         let same = builder.ins().icmp(IntCC::Equal, a, b);
         let an = state.is_nullish(builder, a);
         let bn = state.is_nullish(builder, b);
         let both_n = builder.ins().band(an, bn);
-        builder.ins().bor(same, both_n)
-    };
-    let cmp = if negate {
-        builder.ins().bxor_imm_u(eq, 1)
-    } else {
-        eq
-    };
-    builder.def_var(state.tmp_bool, cmp);
-    builder.ins().jump(done_blk, &[]);
+        let eq = builder.ins().bor(same, both_n);
+        let cmp = if negate {
+            builder.ins().bxor_imm_u(eq, 1)
+        } else {
+            eq
+        };
+        builder.def_var(state.tmp_bool, cmp);
+        builder.ins().jump(done_blk, &[]);
+    }
 
     builder.switch_to_block(deopt_here);
     state.jump_deopt(builder, pc);
@@ -2693,6 +2922,7 @@ mod tests {
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
+        let typeof_bits = vm.ensure_typeof_bits().unwrap_or([0; 8]);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let mut ctx = JitContext {
             vm: &mut vm,
@@ -2712,6 +2942,7 @@ mod tests {
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
+            typeof_bits,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -2894,10 +3125,18 @@ mod tests {
             JitOutcome::Value(JsValue::from_int(i32::MAX).to_bits())
         );
 
-        // Non-SMI operand triggers bailout at the bitwise PC.
+        // Float operand converts via ToInt32 instead of bailing out.
+        let (_, out_float) = run_proto(
+            make_bin(|dst, a, b| OpCode::BitOr { dst, a, b }),
+            &[JsValue::from_f64(1.5), JsValue::from_int(0)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_float, JitOutcome::Value(JsValue::from_int(1).to_bits()));
+
+        // Non-number operand triggers bailout at the bitwise PC.
         let (_, out_bail) = run_proto(
             make_bin(|dst, a, b| OpCode::BitAnd { dst, a, b }),
-            &[JsValue::from_f64(1.5), JsValue::from_int(1)],
+            &[JsValue::from_bool(true), JsValue::from_int(1)],
             JsValue::undefined(),
         );
         assert_eq!(out_bail, JitOutcome::Bailout { resume_pc: 0 });
@@ -3022,6 +3261,7 @@ mod tests {
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
+        let typeof_bits = vm.ensure_typeof_bits().unwrap_or([0; 8]);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let mut ctx = JitContext {
             vm,
@@ -3041,6 +3281,7 @@ mod tests {
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
+            typeof_bits,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);

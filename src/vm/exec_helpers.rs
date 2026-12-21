@@ -1663,6 +1663,9 @@ impl Vm {
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let Some(typeof_bits) = self.ensure_typeof_bits() else {
+            return OsrOutcome::Skip;
+        };
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
@@ -1683,6 +1686,7 @@ impl Vm {
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
+            typeof_bits,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -1825,6 +1829,7 @@ impl Vm {
             generator: None,
         };
 
+        let typeof_bits = self.ensure_typeof_bits()?;
         self.frames.push(frame);
         let frame_idx = self.frames.len() - 1;
         let regs_ptr = match self.frames.get_mut(frame_idx) {
@@ -1854,6 +1859,7 @@ impl Vm {
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
+            typeof_bits,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -1943,7 +1949,7 @@ mod jit_deopt_tests {
         let src = "function f(n, x) { let s = 0; for (let i = 0; i < n; i++) { s = s + (x | 0); } return s; } f(2000, 1);";
         let _ = run_script(&mut vm, src)?;
         for _ in 0..(MAX_JIT_DEOPTS + 2) {
-            let _ = run_script(&mut vm, "f(2000, 1.5);")?;
+            let _ = run_script(&mut vm, "f(2000, true);")?;
         }
         let disabled_entry = vm
             .osr_unboxed_cache
@@ -1958,7 +1964,7 @@ mod jit_deopt_tests {
             assert_eq!(entry.deopt_count, MAX_JIT_DEOPTS);
             assert!(entry.disabled);
             let execs_after_disable = vm.stats.native_jit_executions;
-            let _ = run_script(&mut vm, "f(2000, 1.5);")?;
+            let _ = run_script(&mut vm, "f(2000, true);")?;
             assert_eq!(vm.stats.native_jit_executions, execs_after_disable);
         }
         Ok(())
@@ -1983,7 +1989,7 @@ mod jit_deopt_tests {
             "expected function to compile before deopt test"
         );
         for _ in 0..(MAX_JIT_DEOPTS + 2) {
-            let _ = run_script(&mut vm, "bit(1.5);")?;
+            let _ = run_script(&mut vm, "bit(true);")?;
         }
         let disabled_entry = vm
             .jit_table
@@ -1998,9 +2004,120 @@ mod jit_deopt_tests {
             assert_eq!(entry.deopt_count, MAX_JIT_DEOPTS);
             assert!(entry.disabled);
             let execs_after_disable = vm.stats.native_jit_executions;
-            let _ = run_script(&mut vm, "bit(1.5);")?;
+            let _ = run_script(&mut vm, "bit(true);")?;
             assert_eq!(vm.stats.native_jit_executions, execs_after_disable);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn jit_bitwise_float_and_wraparound_no_deopt() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let src = r#"
+            function checkBitwise() {
+                let ok = 0;
+                for (let i = 0; i < 2000; i++) {
+                    if ((1.5 | 0) === 1 &&
+                        (-1.9 | 0) === -1 &&
+                        (4294967297.0 | 0) === 1 &&
+                        (NaN | 0) === 0 &&
+                        (Infinity | 0) === 0 &&
+                        (~1.5) === -2) {
+                        ok++;
+                    }
+                }
+                return ok;
+            }
+            checkBitwise();
+        "#;
+        let val = realm.eval(src)?;
+        assert_eq!(val.as_number(), Some(2000.0));
+        assert!(
+            realm.stats().native_jit_compilations > 0,
+            "expected JIT compilation for float/wraparound bitwise ops"
+        );
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts for float/wraparound bitwise ops"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn jit_strict_eq_truthy_typeof_no_deopt() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let src = r#"
+            function checkOps(zeroBigInt) {
+                const obj = { a: 1 };
+                const other = { a: 1 };
+                let ok = 0;
+                for (let i = 0; i < 2000; i++) {
+                    if (obj === obj &&
+                        !(obj === other) &&
+                        "ab" === ("a" + "b") &&
+                        !(NaN === NaN) &&
+                        (-0.0 === +0.0) &&
+                        (typeof 1 === "number") &&
+                        (typeof 1.5 === "number") &&
+                        (typeof true === "boolean") &&
+                        (typeof undefined === "undefined") &&
+                        (typeof null === "object") &&
+                        (typeof obj === "object")) {
+                        if (obj) {
+                            if ("") {
+                                ok -= 100;
+                            } else if ("x") {
+                                if (zeroBigInt) {
+                                    ok -= 100;
+                                } else {
+                                    ok++;
+                                }
+                            }
+                        }
+                    }
+                }
+                return ok;
+            }
+            checkOps(0n);
+        "#;
+        let val = realm.eval(src)?;
+        assert_eq!(val.as_number(), Some(2000.0));
+        assert!(
+            realm.stats().native_jit_compilations > 0,
+            "expected JIT compilation for strict eq / truthy / typeof"
+        );
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts for strict eq / truthy / typeof"
+        );
         Ok(())
     }
 }

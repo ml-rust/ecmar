@@ -118,6 +118,34 @@ impl Vm {
         Ok(v)
     }
 
+    /// Populates `self.typeof_strings` if any slot is `None` and returns raw NaN-boxed bits.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ensure_typeof_bits(&mut self) -> Option<[u64; 8]> {
+        const LABELS: [&str; 8] = [
+            "undefined",
+            "boolean",
+            "number",
+            "string",
+            "symbol",
+            "bigint",
+            "function",
+            "object",
+        ];
+        let mut bits = [JsValue::undefined().to_bits(); 8];
+        for (idx, label) in LABELS.iter().enumerate() {
+            let h = if let Some(h) = self.typeof_strings[idx] {
+                h
+            } else {
+                let v = self.heap.alloc_string(*label).ok()?;
+                let h = v.as_handle()?;
+                self.typeof_strings[idx] = Some(h);
+                h
+            };
+            bits[idx] = JsValue::from_handle(h).to_bits();
+        }
+        Some(bits)
+    }
+
     #[inline]
     fn match_proto_ic_receiver(&self, entry: &crate::ic::ProtoIcEntry, handle: Handle) -> bool {
         if entry.proto_epoch != self.proto_epoch || entry.receiver_kind != handle.kind() {
