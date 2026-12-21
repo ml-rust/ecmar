@@ -56,7 +56,36 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
     vm.globals.insert("Number".into(), ctor);
+    let global_fns: [(&str, crate::vm::BuiltinFn); 4] = [
+        ("parseInt", num_parse_int),
+        ("parseFloat", num_parse_float),
+        ("isNaN", global_is_nan),
+        ("isFinite", global_is_finite),
+    ];
+    for (name, f) in global_fns {
+        let val = vm.alloc_builtin(f)?;
+        vm.globals.insert(name.into(), val);
+    }
+    vm.globals
+        .entry("NaN".into())
+        .or_insert_with(|| JsValue::from_f64(f64::NAN));
+    vm.globals
+        .entry("Infinity".into())
+        .or_insert_with(|| JsValue::from_f64(f64::INFINITY));
+    vm.globals
+        .entry("undefined".into())
+        .or_insert_with(JsValue::undefined);
     Ok(())
+}
+
+fn global_is_nan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    Ok(JsValue::from_bool(vm.to_number(val).is_nan()))
+}
+
+fn global_is_finite(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    Ok(JsValue::from_bool(vm.to_number(val).is_finite()))
 }
 
 fn receiver_num(this: JsValue) -> EcmaResult<f64> {

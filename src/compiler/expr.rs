@@ -1148,6 +1148,78 @@ impl Compiler {
                 }
                 Ok(())
             }
+            Expr::Index {
+                object,
+                index,
+                optional: idx_opt,
+            } => {
+                let obj_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                let j_null = if *idx_opt {
+                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                        val: obj_reg,
+                        target: 0,
+                    }))
+                } else {
+                    None
+                };
+                let key_reg = self.alloc_temp()?;
+                self.compile_expr(index, key_reg)?;
+                let fn_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::GetIndex {
+                    dst: fn_reg,
+                    obj: obj_reg,
+                    key: key_reg,
+                });
+                let j_call_null = if optional {
+                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                        val: fn_reg,
+                        target: 0,
+                    }))
+                } else {
+                    None
+                };
+                if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                        dst,
+                        this_reg: obj_reg,
+                        callee: fn_reg,
+                        args_arr,
+                    });
+                } else {
+                    let base = self.cur()?.next_reg;
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    self.cur_mut()?.emit(OpCode::CallMethod {
+                        dst,
+                        this_reg: obj_reg,
+                        callee: fn_reg,
+                        base,
+                        argc: args.len() as u16,
+                    });
+                    self.cur_mut()?.next_reg = base;
+                }
+                if j_null.is_some() || j_call_null.is_some() {
+                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                    let null_target = self.cur()?.code.len() as u32;
+                    if let Some(j) = j_null {
+                        self.cur_mut()?.patch_jump(j, null_target);
+                    }
+                    if let Some(j) = j_call_null {
+                        self.cur_mut()?.patch_jump(j, null_target);
+                    }
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+                    let end = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_end, end);
+                }
+                Ok(())
+            }
             Expr::Member {
                 object,
                 property,
