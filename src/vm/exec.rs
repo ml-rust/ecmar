@@ -16,7 +16,16 @@ impl Vm {
             .get(entry_id as usize)
             .map(|p| (p.reg_count, p.is_async))
             .unwrap_or((1, false));
-        let mut frame = CallFrame::new(entry_id, reg_count, Vec::new(), JsValue::undefined());
+        let global_this = match self.globals.get("globalThis").copied() {
+            Some(v) => v,
+            None => {
+                let h = self.heap.alloc_object(self.object_proto)?;
+                let v = JsValue::from_handle(h);
+                self.globals.insert("globalThis".to_owned(), v);
+                v
+            }
+        };
+        let mut frame = CallFrame::new(entry_id, reg_count, Vec::new(), global_this);
         let async_promise = if is_async {
             let p = self.heap.alloc_promise()?;
             frame.async_promise = Some(p);
