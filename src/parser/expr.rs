@@ -637,47 +637,8 @@ impl Parser {
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Ellipsis) {
                 props.push(ObjectProp::Spread(self.parse_assign_expr()?));
-            } else if self.eat(&TokenKind::LBracket) {
-                let key = self.parse_assign_expr()?;
-                self.expect(&TokenKind::RBracket)?;
-                self.expect(&TokenKind::Colon)?;
-                let value = self.parse_assign_expr()?;
-                props.push(ObjectProp::KeyValue {
-                    key,
-                    value,
-                    computed: true,
-                });
             } else {
-                let name = self.expect_property_name()?;
-                if self.eat(&TokenKind::Colon) {
-                    let value = self.parse_assign_expr()?;
-                    props.push(ObjectProp::KeyValue {
-                        key: Expr::String(name),
-                        value,
-                        computed: false,
-                    });
-                } else if matches!(self.peek(), TokenKind::LParen) {
-                    let params = self.parse_params()?;
-                    let body = self.parse_block()?;
-                    props.push(ObjectProp::KeyValue {
-                        key: Expr::String(name.clone()),
-                        value: Expr::Function(FuncDecl {
-                            name: Some(name),
-                            params,
-                            body,
-                            is_async: false,
-                            is_generator: false,
-                            is_arrow: false,
-                        }),
-                        computed: false,
-                    });
-                } else {
-                    props.push(ObjectProp::KeyValue {
-                        key: Expr::String(name.clone()),
-                        value: Expr::Ident(name),
-                        computed: false,
-                    });
-                }
+                props.push(self.parse_object_prop()?);
             }
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -685,5 +646,176 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(Expr::Object(props))
+    }
+
+    fn parse_object_prop(&mut self) -> EcmaResult<ObjectProp> {
+        let is_non_modifier_next = |tok: &TokenKind| {
+            matches!(
+                tok,
+                TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
+            )
+        };
+        let is_async =
+            matches!(self.peek(), TokenKind::Async) && !is_non_modifier_next(self.peek_at(1));
+        if is_async {
+            self.advance();
+        }
+        let is_generator = self.eat(&TokenKind::Star);
+        let accessor_is_setter = if !is_async && !is_generator {
+            match self.peek() {
+                TokenKind::Ident(s) if s == "get" && !is_non_modifier_next(self.peek_at(1)) => {
+                    self.advance();
+                    Some(false)
+                }
+                TokenKind::Ident(s) if s == "set" && !is_non_modifier_next(self.peek_at(1)) => {
+                    self.advance();
+                    Some(true)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (key, computed, fn_name) = if self.eat(&TokenKind::LBracket) {
+            let expr = self.parse_assign_expr()?;
+            self.expect(&TokenKind::RBracket)?;
+            (expr, true, None)
+        } else {
+            let name = self.expect_property_name()?;
+            (Expr::String(name.clone()), false, Some(name))
+        };
+
+        if let Some(is_setter) = accessor_is_setter {
+            let params = self.parse_params()?;
+            let body = self.parse_block()?;
+            return Ok(ObjectProp::Accessor {
+                key,
+                computed,
+                func: FuncDecl {
+                    name: fn_name,
+                    params,
+                    body,
+                    is_async: false,
+                    is_generator: false,
+                    is_arrow: false,
+                },
+                is_setter,
+            });
+        }
+
+        if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
+            let params = self.parse_params()?;
+            let body = self.parse_block()?;
+            return Ok(ObjectProp::KeyValue {
+                key,
+                value: Expr::Function(FuncDecl {
+                    name: fn_name,
+                    params,
+                    body,
+                    is_async,
+                    is_generator,
+                    is_arrow: false,
+                }),
+                computed,
+            });
+        }
+
+        if computed {
+            self.expect(&TokenKind::Colon)?;
+            let value = self.parse_assign_expr()?;
+            return Ok(ObjectProp::KeyValue {
+                key,
+                value,
+                computed: true,
+            });
+        }
+
+        if self.eat(&TokenKind::Colon) {
+            let value = self.parse_assign_expr()?;
+            Ok(ObjectProp::KeyValue {
+                key,
+                value,
+                computed: false,
+            })
+        } else {
+            let name = fn_name.unwrap_or_default();
+            Ok(ObjectProp::KeyValue {
+                key,
+                value: Expr::Ident(name),
+                computed: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Realm;
+
+    #[test]
+    fn object_literal_methods_and_accessors() -> crate::EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const k = "dyn";
+            const obj = {
+                _x: 10,
+                async f() { return 1; },
+                *g() { yield 2; },
+                async *ag() { yield 5; },
+                get x() { return this._x; },
+                set x(v) { this._x = v; },
+                [k]() { return 3; },
+                async [k + "A"]() { return 6; },
+                *[k + "G"]() { yield 7; },
+            };
+            obj.x = 42;
+            const gVal = obj.g().next().value;
+            const cgVal = obj.dynG().next().value;
+            obj.x + gVal + obj.dyn() + cgVal;
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(54.0));
+        Ok(())
+    }
+
+    #[test]
+    fn object_literal_keyword_property_names() -> crate::EcmaResult<()> {
+        let _ = crate::parser::Parser::parse_source("({ async, get, set })")?;
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const o1 = { async: 1, get: 2, set: 3 };
+            const get = 5;
+            const set = 6;
+            const o2 = { get, set };
+            const o3 = { async() { return 7; }, get() { return 8; }, set() { return 9; } };
+            o1.async + o1.get + o1.set + o2.get + o2.set + o3.async() + o3.get() + o3.set();
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(41.0));
+        Ok(())
+    }
+
+    #[test]
+    fn class_async_generator_and_computed_methods() -> crate::EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"
+            const k = "cm";
+            class C {
+                async f() { return 10; }
+                *g() { yield 1; yield 2; }
+                async *ag() { yield 3; }
+                [k]() { return 4; }
+            }
+            const c = new C();
+            const gen = c.g();
+            gen.next().value + gen.next().value + c.cm();
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(7.0));
+        Ok(())
     }
 }

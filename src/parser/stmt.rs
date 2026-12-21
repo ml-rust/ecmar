@@ -334,53 +334,80 @@ impl Parser {
             if is_async {
                 self.advance();
             }
-            let kind = match self.peek() {
-                TokenKind::Ident(s)
-                    if s == "get"
-                        && !matches!(
-                            self.peek_at(1),
-                            TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
-                        ) =>
-                {
-                    self.advance();
-                    MethodKind::Getter
+            let is_generator = self.eat(&TokenKind::Star);
+            let kind = if !is_async && !is_generator {
+                match self.peek() {
+                    TokenKind::Ident(s)
+                        if s == "get"
+                            && !matches!(
+                                self.peek_at(1),
+                                TokenKind::LParen
+                                    | TokenKind::Eq
+                                    | TokenKind::Semi
+                                    | TokenKind::RBrace
+                            ) =>
+                    {
+                        self.advance();
+                        MethodKind::Getter
+                    }
+                    TokenKind::Ident(s)
+                        if s == "set"
+                            && !matches!(
+                                self.peek_at(1),
+                                TokenKind::LParen
+                                    | TokenKind::Eq
+                                    | TokenKind::Semi
+                                    | TokenKind::RBrace
+                            ) =>
+                    {
+                        self.advance();
+                        MethodKind::Setter
+                    }
+                    _ => MethodKind::Normal,
                 }
-                TokenKind::Ident(s)
-                    if s == "set"
-                        && !matches!(
-                            self.peek_at(1),
-                            TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
-                        ) =>
-                {
-                    self.advance();
-                    MethodKind::Setter
-                }
-                _ => MethodKind::Normal,
+            } else {
+                MethodKind::Normal
             };
-            let (member_name, is_private) = match self.peek().clone() {
-                TokenKind::PrivateIdent(s) => {
-                    self.advance();
-                    (s, true)
+            let (member_name, computed_key, is_private) = if self.eat(&TokenKind::LBracket) {
+                let expr = self.parse_assign_expr()?;
+                self.expect(&TokenKind::RBracket)?;
+                (String::new(), Some(expr), false)
+            } else {
+                match self.peek().clone() {
+                    TokenKind::PrivateIdent(s) => {
+                        self.advance();
+                        (s, None, true)
+                    }
+                    _ => (self.expect_property_name()?, None, false),
                 }
-                _ => (self.expect_property_name()?, false),
             };
-            if matches!(self.peek(), TokenKind::LParen) {
+            if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
                 let params = self.parse_params()?;
                 let body = self.parse_block()?;
+                let fn_name = if computed_key.is_some() {
+                    None
+                } else {
+                    Some(member_name.clone())
+                };
                 methods.push(ClassMethod {
-                    name: member_name.clone(),
+                    name: member_name,
+                    computed_key,
                     func: FuncDecl {
-                        name: Some(member_name),
+                        name: fn_name,
                         params,
                         body,
                         is_async,
-                        is_generator: false,
+                        is_generator,
                         is_arrow: false,
                     },
                     is_static,
                     is_private,
                     kind,
                 });
+            } else if computed_key.is_some() {
+                return Err(EcmaError::SyntaxError(
+                    "Expected '(' for computed class method".into(),
+                ));
             } else {
                 let init = if self.eat(&TokenKind::Eq) {
                     Some(self.parse_assign_expr()?)

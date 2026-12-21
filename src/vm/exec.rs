@@ -748,6 +748,15 @@ impl Vm {
                     frame_idx, proto_id, ctor, name_idx, func, is_static, is_setter,
                 )?;
             }
+            OpCode::AttachAccessorKey {
+                ctor,
+                key,
+                func,
+                is_static,
+                is_setter,
+            } => {
+                self.exec_attach_accessor_key(frame_idx, ctor, key, func, is_static, is_setter)?;
+            }
             OpCode::ObjectKeys { dst, obj } => {
                 let o = self.read_reg(frame_idx, obj);
                 let keys = if let Some(h) = o.as_handle()
@@ -770,6 +779,12 @@ impl Vm {
                 func,
                 is_static,
             } => self.exec_attach_method(frame_idx, proto_id, ctor, name_idx, func, is_static)?,
+            OpCode::AttachMethodKey {
+                ctor,
+                key,
+                func,
+                is_static,
+            } => self.exec_attach_method_key(frame_idx, ctor, key, func, is_static)?,
             OpCode::InheritClass {
                 sub_ctor,
                 super_ctor,
@@ -1259,6 +1274,14 @@ impl Vm {
             }
             OpCode::DefineObjectProto { obj, proto } => {
                 self.exec_define_object_proto(frame_idx, obj, proto);
+            }
+            OpCode::DefineObjectAccessor {
+                obj,
+                key,
+                func,
+                is_setter,
+            } => {
+                self.exec_define_object_accessor(frame_idx, obj, key, func, is_setter)?;
             }
             OpCode::DeleteProp { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);

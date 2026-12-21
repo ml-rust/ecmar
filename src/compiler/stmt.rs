@@ -363,7 +363,7 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[])
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None)
     }
 
     fn compile_func_value_with_inits(
@@ -373,6 +373,7 @@ impl Compiler {
         fields: &[ClassField],
         private_methods: &[&ClassMethod],
         extra_stmts: &[Vec<Stmt>],
+        bind_this_as: Option<&str>,
     ) -> EcmaResult<()> {
         let mut state = FuncState::new(
             func.name.clone(),
@@ -401,6 +402,11 @@ impl Compiler {
         }
         for (reg, pat) in destruct_params {
             self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+        }
+
+        if let Some(self_name) = bind_this_as {
+            let self_reg = self.declare_local(self_name, true)?;
+            self.cur_mut()?.emit(OpCode::LoadThis { dst: self_reg });
         }
 
         if !fields.is_empty() || !private_methods.is_empty() {
@@ -479,28 +485,51 @@ impl Compiler {
         if self.cur()?.is_script {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
-                c.compile_class_value(class, tmp)?;
-                let name_idx = c.cur_mut()?.add_string_const(&name)?;
-                c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
-                if let (Some(ns), Some(exp)) = (
-                    c.module_ns_global.clone(),
-                    c.exported_bindings.get(&name).cloned(),
-                ) {
-                    c.emit_set_module_export(&ns, &exp, tmp)?;
-                }
-                Ok(())
+                c.compile_class_value_with_binding(class, tmp, Some(&name))
             })
         } else {
             let reg = self.declare_local(&name, false)?;
-            self.compile_class_value(class, reg)
+            self.compile_class_value_with_binding(class, reg, None)
         }
     }
 
     pub(super) fn compile_class_value(&mut self, class: &ClassDecl, dst: u16) -> EcmaResult<()> {
+        self.compile_class_value_with_binding(class, dst, None)
+    }
+
+    fn compile_class_value_with_binding(
+        &mut self,
+        class: &ClassDecl,
+        dst: u16,
+        bind_global: Option<&str>,
+    ) -> EcmaResult<()> {
+        let inner_binding_reg = if bind_global.is_none() && !self.cur()?.is_script {
+            if let Some(inner_name) = class.name.as_deref().filter(|n| !n.is_empty()) {
+                if self
+                    .resolve_local_at(self.funcs.len() - 1, inner_name)
+                    .map(|(r, _)| r)
+                    != Some(dst)
+                {
+                    self.push_scope()?;
+                    let inner_reg = self.declare_local(inner_name, true)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: inner_reg });
+                    Some(inner_reg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let ctor_decl = class
             .methods
             .iter()
-            .find(|m| m.name == "constructor" && !m.is_static && !m.is_private)
+            .find(|m| {
+                m.computed_key.is_none() && m.name == "constructor" && !m.is_static && !m.is_private
+            })
             .map(|m| m.func.clone())
             .unwrap_or_else(|| FuncDecl {
                 name: class.name.clone(),
@@ -527,6 +556,7 @@ impl Compiler {
             &inst_fields,
             &inst_private_methods,
             &[],
+            None,
         )?;
 
         if let Some(super_expr) = &class.super_class {
@@ -542,43 +572,99 @@ impl Compiler {
         }
 
         for method in &class.methods {
-            if method.is_private || (method.name == "constructor" && !method.is_static) {
+            if method.is_private
+                || (method.computed_key.is_none()
+                    && method.name == "constructor"
+                    && !method.is_static)
+            {
                 continue;
             }
             self.with_saved_regs(|c| {
                 let mreg = c.alloc_temp()?;
                 c.compile_func_value(&method.func, mreg)?;
-                let name_idx = c.cur_mut()?.add_string_const(&method.name)?;
-                match method.kind {
-                    MethodKind::Normal => {
-                        c.cur_mut()?.emit(OpCode::AttachMethod {
-                            ctor: dst,
-                            name_idx,
-                            func: mreg,
-                            is_static: method.is_static,
-                        });
+                if let Some(key_expr) = &method.computed_key {
+                    let key_reg = c.alloc_temp()?;
+                    c.compile_expr(key_expr, key_reg)?;
+                    match method.kind {
+                        MethodKind::Normal => {
+                            c.cur_mut()?.emit(OpCode::AttachMethodKey {
+                                ctor: dst,
+                                key: key_reg,
+                                func: mreg,
+                                is_static: method.is_static,
+                            });
+                        }
+                        MethodKind::Getter => {
+                            c.cur_mut()?.emit(OpCode::AttachAccessorKey {
+                                ctor: dst,
+                                key: key_reg,
+                                func: mreg,
+                                is_static: method.is_static,
+                                is_setter: false,
+                            });
+                        }
+                        MethodKind::Setter => {
+                            c.cur_mut()?.emit(OpCode::AttachAccessorKey {
+                                ctor: dst,
+                                key: key_reg,
+                                func: mreg,
+                                is_static: method.is_static,
+                                is_setter: true,
+                            });
+                        }
                     }
-                    MethodKind::Getter => {
-                        c.cur_mut()?.emit(OpCode::AttachAccessor {
-                            ctor: dst,
-                            name_idx,
-                            func: mreg,
-                            is_static: method.is_static,
-                            is_setter: false,
-                        });
-                    }
-                    MethodKind::Setter => {
-                        c.cur_mut()?.emit(OpCode::AttachAccessor {
-                            ctor: dst,
-                            name_idx,
-                            func: mreg,
-                            is_static: method.is_static,
-                            is_setter: true,
-                        });
+                } else {
+                    let name_idx = c.cur_mut()?.add_string_const(&method.name)?;
+                    match method.kind {
+                        MethodKind::Normal => {
+                            c.cur_mut()?.emit(OpCode::AttachMethod {
+                                ctor: dst,
+                                name_idx,
+                                func: mreg,
+                                is_static: method.is_static,
+                            });
+                        }
+                        MethodKind::Getter => {
+                            c.cur_mut()?.emit(OpCode::AttachAccessor {
+                                ctor: dst,
+                                name_idx,
+                                func: mreg,
+                                is_static: method.is_static,
+                                is_setter: false,
+                            });
+                        }
+                        MethodKind::Setter => {
+                            c.cur_mut()?.emit(OpCode::AttachAccessor {
+                                ctor: dst,
+                                name_idx,
+                                func: mreg,
+                                is_static: method.is_static,
+                                is_setter: true,
+                            });
+                        }
                     }
                 }
                 Ok(())
             })?;
+        }
+
+        // Bind class name before static initialization so static fields and
+        // `static {}` blocks can reference the class constructor.
+        if let Some(global_name) = bind_global {
+            let name_idx = self.cur_mut()?.add_string_const(global_name)?;
+            self.cur_mut()?
+                .emit(OpCode::SetGlobal { name_idx, src: dst });
+            if let (Some(ns), Some(exp)) = (
+                self.module_ns_global.clone(),
+                self.exported_bindings.get(global_name).cloned(),
+            ) {
+                self.emit_set_module_export(&ns, &exp, dst)?;
+            }
+        } else if let Some(inner_reg) = inner_binding_reg {
+            self.cur_mut()?.emit(OpCode::Move {
+                dst: inner_reg,
+                src: dst,
+            });
         }
 
         let static_fields: Vec<ClassField> = class
@@ -596,6 +682,11 @@ impl Compiler {
             || !static_private_methods.is_empty()
             || !class.static_blocks.is_empty()
         {
+            let static_self_name = if bind_global.is_none() && self.cur()?.is_script {
+                class.name.as_deref().filter(|n| !n.is_empty())
+            } else {
+                None
+            };
             self.with_saved_regs(|c| {
                 let init_fn_decl = FuncDecl {
                     name: Some("<static_init>".into()),
@@ -612,6 +703,7 @@ impl Compiler {
                     &static_fields,
                     &static_private_methods,
                     &class.static_blocks,
+                    static_self_name,
                 )?;
                 let ignore_dst = c.alloc_temp()?;
                 c.cur_mut()?.emit(OpCode::CallMethod {
@@ -623,6 +715,9 @@ impl Compiler {
                 });
                 Ok(())
             })?;
+        }
+        if inner_binding_reg.is_some() {
+            self.pop_scope()?;
         }
         Ok(())
     }
@@ -1062,5 +1157,57 @@ impl Compiler {
             *ft = finally_target;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::Realm;
+
+    #[test]
+    fn class_self_reference_in_static_field_and_block() {
+        let mut realm = Realm::new().expect("create realm");
+        let x = realm
+            .eval(
+                r#"
+                class Point {
+                    constructor(x, y) {
+                        this.x = x;
+                        this.y = y;
+                    }
+                    static zero = new Point(0, 0);
+                    static {
+                        Point.origin = new Point(1, 2);
+                    }
+                }
+                Point.zero.x === 0 && Point.origin.x === 1 && Point.origin.y === 2;
+                "#,
+            )
+            .expect("eval class");
+        assert_eq!(x.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn named_class_expr_self_reference_in_static_init() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                const P = class Point {
+                    constructor(x, y) {
+                        this.x = x;
+                        this.y = y;
+                    }
+                    static zero = new Point(0, 0);
+                    static {
+                        Point.origin = new Point(3, 4);
+                    }
+                };
+                P.zero.x === 0 && P.origin.y === 4 && typeof Point === "undefined";
+                "#,
+            )
+            .expect("eval class expr");
+        assert_eq!(ok.as_bool(), Some(true));
     }
 }

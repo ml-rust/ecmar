@@ -431,6 +431,9 @@ fn expr_has_await(expr: &Expr) -> bool {
             crate::ast::ObjectProp::KeyValue { key, value, .. } => {
                 expr_has_await(key) || expr_has_await(value)
             }
+            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
+                *computed && expr_has_await(key)
+            }
             crate::ast::ObjectProp::Spread(x) => expr_has_await(x),
         }),
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),

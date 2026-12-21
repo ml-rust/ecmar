@@ -268,6 +268,19 @@ pub enum OpCode {
         /// `true` for setter, `false` for getter.
         is_setter: bool,
     },
+    /// Attaches a getter or setter accessor using a dynamic key register.
+    AttachAccessorKey {
+        /// Constructor closure register.
+        ctor: u16,
+        /// Property key register.
+        key: u16,
+        /// Accessor closure register.
+        func: u16,
+        /// `true` for `static` accessors.
+        is_static: bool,
+        /// `true` for setter, `false` for getter.
+        is_setter: bool,
+    },
     /// Produces an array of enumerable own property keys for `for..in`.
     ObjectKeys {
         /// Destination register receiving key array.
@@ -281,6 +294,17 @@ pub enum OpCode {
         ctor: u16,
         /// Method name constant index.
         name_idx: u16,
+        /// Method closure register.
+        func: u16,
+        /// `true` for `static` methods.
+        is_static: bool,
+    },
+    /// Attaches a method using a dynamic key register.
+    AttachMethodKey {
+        /// Constructor closure register.
+        ctor: u16,
+        /// Property key register.
+        key: u16,
         /// Method closure register.
         func: u16,
         /// `true` for `static` methods.
@@ -727,6 +751,17 @@ pub enum OpCode {
         obj: u16,
         /// Prototype value register.
         proto: u16,
+    },
+    /// Defines a getter or setter accessor directly on an object literal.
+    DefineObjectAccessor {
+        /// Target object register.
+        obj: u16,
+        /// Property key register.
+        key: u16,
+        /// Accessor closure register.
+        func: u16,
+        /// `true` for setter, `false` for getter.
+        is_setter: bool,
     },
     /// Deletes property `obj[key]`, storing the boolean outcome in `dst`.
     DeleteProp {

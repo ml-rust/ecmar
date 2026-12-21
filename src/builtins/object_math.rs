@@ -8,17 +8,30 @@ use crate::vm::{ConsoleEntry, ConsoleLevel, Vm};
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let obj = vm.heap.alloc_object(Some(proto))?;
-    let methods: [(&str, crate::vm::BuiltinFn); 12] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 22] = [
         ("keys", obj_keys),
         ("values", obj_values),
         ("entries", obj_entries),
+        ("fromEntries", obj_from_entries),
         ("assign", obj_assign),
         ("defineProperty", obj_define_property),
+        ("defineProperties", obj_define_properties),
         ("getOwnPropertyDescriptor", obj_get_own_property_descriptor),
+        (
+            "getOwnPropertyDescriptors",
+            obj_get_own_property_descriptors,
+        ),
+        ("getOwnPropertyNames", obj_get_own_property_names),
+        ("getOwnPropertySymbols", obj_get_own_property_symbols),
         ("create", obj_create),
         ("getPrototypeOf", obj_get_prototype_of),
         ("setPrototypeOf", obj_set_prototype_of),
         ("freeze", obj_freeze),
+        ("seal", obj_seal),
+        ("preventExtensions", obj_prevent_extensions),
+        ("isFrozen", obj_is_frozen),
+        ("isSealed", obj_is_sealed),
+        ("isExtensible", obj_is_extensible),
         ("hasOwn", obj_has_own),
         ("is", obj_is),
     ];
@@ -529,19 +542,11 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(target)
 }
 
-fn obj_get_own_property_descriptor(
+fn build_property_descriptor(
     vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
+    val: JsValue,
+    desc: PropertyDescriptor,
 ) -> EcmaResult<JsValue> {
-    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
-        return Ok(JsValue::undefined());
-    };
-    let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
-    let Some((val, desc)) = vm.heap.get_property_descriptor(target_h, &key, &vm.shapes) else {
-        return Ok(JsValue::undefined());
-    };
     let out = vm.heap.alloc_object(vm.object_proto)?;
     match desc.kind {
         PropertyKind::Data => {
@@ -581,6 +586,332 @@ fn obj_get_own_property_descriptor(
         &mut vm.shapes,
     )?;
     Ok(JsValue::from_handle(out))
+}
+
+fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
+    let Some(h) = target.as_handle() else {
+        return Vec::new();
+    };
+    match vm.heap.get(h) {
+        Some(HeapObject::Object(o)) => vm
+            .shapes
+            .get(o.shape)
+            .map(|s| s.keys().to_vec())
+            .unwrap_or_default(),
+        Some(HeapObject::Array(a)) => {
+            let mut keys: Vec<String> = (0..a.len()).map(|i| i.to_string()).collect();
+            keys.push("length".into());
+            keys
+        }
+        Some(HeapObject::String(s)) => {
+            let mut keys: Vec<String> = (0..s.chars().count()).map(|i| i.to_string()).collect();
+            keys.push("length".into());
+            keys
+        }
+        Some(HeapObject::TypedArray(ta)) => (0..ta.length).map(|i| i.to_string()).collect(),
+        Some(HeapObject::RegExp(_)) => vec!["lastIndex".into()],
+        Some(HeapObject::Function(f)) => {
+            let mut keys = f
+                .props
+                .and_then(|p| match vm.heap.get(p) {
+                    Some(HeapObject::Object(o)) => {
+                        vm.shapes.get(o.shape).map(|s| s.keys().to_vec())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if !keys.iter().any(|k| k == "prototype") {
+                keys.push("prototype".into());
+            }
+            keys
+        }
+        Some(HeapObject::NativeFn(id)) => {
+            if matches!(
+                vm.natives.get(id.0 as usize),
+                Some(crate::vm::NativeCallable::HostCtor { .. })
+            ) {
+                vec!["prototype".into()]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn obj_get_own_property_descriptor(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Ok(JsValue::undefined());
+    };
+    let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let Some((val, desc)) = vm.heap.get_property_descriptor(target_h, &key, &vm.shapes) else {
+        return Ok(JsValue::undefined());
+    };
+    build_property_descriptor(vm, val, desc)
+}
+
+fn obj_get_own_property_descriptors(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let Some(target_h) = target.as_handle() else {
+        return Ok(JsValue::from_handle(out));
+    };
+    match target_h.kind() {
+        HeapKind::Object => {
+            for key in all_own_string_keys(vm, target) {
+                if let Some((val, desc)) =
+                    vm.heap.get_property_descriptor(target_h, &key, &vm.shapes)
+                {
+                    let desc_obj = build_property_descriptor(vm, val, desc)?;
+                    let _ = vm.heap.set_property(out, &key, desc_obj, &mut vm.shapes)?;
+                }
+            }
+        }
+        HeapKind::Array => {
+            let items = match vm.heap.get(target_h) {
+                Some(HeapObject::Array(a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            let len = items.len();
+            for (i, val) in items.into_iter().enumerate() {
+                let desc_obj = build_property_descriptor(
+                    vm,
+                    val,
+                    PropertyDescriptor::data(PropertyAttributes::new(true, true, true)),
+                )?;
+                let _ = vm
+                    .heap
+                    .set_property(out, &i.to_string(), desc_obj, &mut vm.shapes)?;
+            }
+            let len_desc = build_property_descriptor(
+                vm,
+                Vm::number_to_value(len as f64),
+                PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+            )?;
+            let _ = vm
+                .heap
+                .set_property(out, "length", len_desc, &mut vm.shapes)?;
+        }
+        _ => {}
+    }
+    Ok(JsValue::from_handle(out))
+}
+
+fn obj_get_own_property_names(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let keys = if let Some(h) = target.as_handle()
+        && h.kind() == HeapKind::Proxy
+    {
+        crate::builtins::proxy_own_keys(vm, h)?
+    } else {
+        all_own_string_keys(vm, target)
+    };
+    let mut vals = Vec::with_capacity(keys.len());
+    for k in keys {
+        vals.push(vm.heap.alloc_string(k)?);
+    }
+    let out = vm.heap.alloc_array(vals)?;
+    Ok(JsValue::from_handle(out))
+}
+
+fn obj_get_own_property_symbols(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let out = vm.heap.alloc_array(Vec::new())?;
+    Ok(JsValue::from_handle(out))
+}
+
+fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Err(EcmaError::TypeError(
+            "Object.defineProperties called on non-object".into(),
+        ));
+    };
+    let props = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if props.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    if let Some(props_h) = props.as_handle().filter(|h| h.kind() == HeapKind::Object) {
+        let keys = vm.own_keys(props);
+        for key in keys {
+            if let Some(desc_val) = vm.heap.get_own_property(props_h, &key, &vm.shapes) {
+                apply_define_property(vm, target_h, &key, desc_val)?;
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let iterable = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if iterable.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let items = crate::builtins::iterator::collect_iterable(vm, iterable)?;
+    let out = vm.heap.alloc_object(vm.object_proto)?;
+    for entry in items {
+        let Some(eh) = entry.as_handle() else {
+            return Err(EcmaError::TypeError(
+                "Iterator value is not an entry object".into(),
+            ));
+        };
+        let (k, v) = match vm.heap.get(eh) {
+            Some(HeapObject::Array(a)) => (
+                a.first().copied().unwrap_or_else(JsValue::undefined),
+                a.get(1).copied().unwrap_or_else(JsValue::undefined),
+            ),
+            Some(HeapObject::Object(_)) => (
+                vm.heap
+                    .get_own_property(eh, "0", &vm.shapes)
+                    .unwrap_or_else(JsValue::undefined),
+                vm.heap
+                    .get_own_property(eh, "1", &vm.shapes)
+                    .unwrap_or_else(JsValue::undefined),
+            ),
+            _ => {
+                return Err(EcmaError::TypeError(
+                    "Iterator value is not an entry object".into(),
+                ));
+            }
+        };
+        let key_str = vm.format_value(k);
+        let _ = vm.heap.set_property(out, &key_str, v, &mut vm.shapes)?;
+    }
+    Ok(JsValue::from_handle(out))
+}
+
+fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(th) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) {
+        let slot_count = match vm.heap.get(th) {
+            Some(HeapObject::Object(o)) => vm.shapes.get(o.shape).map_or(0, |s| s.slot_count()),
+            _ => 0,
+        };
+        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(th) {
+            o.extensible = false;
+            if slot_count > 0 {
+                let descs = o
+                    .descriptors
+                    .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
+                for slot in 0..slot_count as u32 {
+                    let entry = descs
+                        .entry(slot)
+                        .or_insert_with(PropertyDescriptor::data_default);
+                    entry.attrs.configurable = false;
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(th) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) {
+        vm.heap.prevent_extensions(th);
+    }
+    Ok(target)
+}
+
+fn obj_is_extensible(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let extensible = target
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Object)
+        .is_some_and(|th| vm.heap.is_extensible(th));
+    Ok(JsValue::from_bool(extensible))
+}
+
+fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(th) = target.as_handle() else {
+        return Ok(JsValue::from_bool(true));
+    };
+    let sealed = match vm.heap.get(th) {
+        Some(HeapObject::Object(o)) => {
+            if o.frozen {
+                true
+            } else if o.extensible {
+                false
+            } else {
+                let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
+                (0..slot_count as u32).all(|slot| {
+                    o.descriptors
+                        .as_ref()
+                        .and_then(|d| d.get(&slot))
+                        .is_some_and(|desc| !desc.attrs.configurable)
+                })
+            }
+        }
+        _ => false,
+    };
+    Ok(JsValue::from_bool(sealed))
+}
+
+fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(th) = target.as_handle() else {
+        return Ok(JsValue::from_bool(true));
+    };
+    let frozen = match vm.heap.get(th) {
+        Some(HeapObject::Object(o)) => {
+            if o.frozen {
+                true
+            } else if o.extensible {
+                false
+            } else {
+                let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
+                (0..slot_count as u32).all(|slot| {
+                    o.descriptors
+                        .as_ref()
+                        .and_then(|d| d.get(&slot))
+                        .is_some_and(|desc| {
+                            !desc.attrs.configurable
+                                && (!matches!(desc.kind, PropertyKind::Data)
+                                    || !desc.attrs.writable)
+                        })
+                })
+            }
+        }
+        _ => false,
+    };
+    Ok(JsValue::from_bool(frozen))
 }
 
 fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1005,4 +1336,50 @@ fn math_random(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     z = z ^ (z >> 31);
     let frac = (z >> 11) as f64 / ((1u64 << 53) as f64);
     Ok(JsValue::from_f64(frac))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::Realm;
+
+    #[test]
+    fn object_get_own_property_names_includes_non_enumerable() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                const o = { a: 1 };
+                Object.defineProperty(o, "hidden", { value: 2, enumerable: false });
+                const names = Object.getOwnPropertyNames(o);
+                names.length === 2 && names.includes("a") && names.includes("hidden");
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn object_from_entries_and_define_properties_and_descriptors() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                const obj = Object.fromEntries([["x", 10], ["y", 20]]);
+                Object.defineProperties(obj, {
+                    z: { value: 30, writable: false, enumerable: false, configurable: true }
+                });
+                const descs = Object.getOwnPropertyDescriptors(obj);
+                obj.x === 10
+                    && obj.y === 20
+                    && obj.z === 30
+                    && descs.x.value === 10
+                    && descs.z.writable === false
+                    && descs.z.enumerable === false
+                    && descs.z.configurable === true;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
 }

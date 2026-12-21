@@ -103,6 +103,68 @@ impl Vm {
         Ok(())
     }
 
+    fn resolve_class_target(
+        &mut self,
+        ctor_v: JsValue,
+        is_static: bool,
+    ) -> EcmaResult<Option<Handle>> {
+        let Some(ch) = ctor_v.as_handle() else {
+            return Ok(None);
+        };
+        if is_static {
+            let existing = match self.heap.get(ch) {
+                Some(HeapObject::Function(f)) => f.props,
+                _ => return Ok(None),
+            };
+            match existing {
+                Some(p) => Ok(Some(p)),
+                None => {
+                    let p = self.heap.alloc_object(self.object_proto)?;
+                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(ch) {
+                        f.props = Some(p);
+                    }
+                    Ok(Some(p))
+                }
+            }
+        } else {
+            match self.heap.get(ch) {
+                Some(HeapObject::Function(f)) => Ok(f.prototype),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn attach_accessor_on(
+        &mut self,
+        target: Handle,
+        name: &str,
+        fn_v: JsValue,
+        is_setter: bool,
+    ) -> EcmaResult<()> {
+        let (mut getter, mut setter) = match self
+            .heap
+            .get_property_descriptor(target, name, &self.shapes)
+            .map(|(_, d)| d.kind)
+        {
+            Some(crate::property::PropertyKind::Accessor { getter, setter }) => (getter, setter),
+            _ => (None, None),
+        };
+        if is_setter {
+            setter = Some(fn_v);
+        } else {
+            getter = Some(fn_v);
+        }
+        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        let _ = self.heap.define_property(
+            target,
+            name,
+            JsValue::undefined(),
+            crate::property::PropertyDescriptor::accessor(getter, setter, attrs),
+            &mut self.shapes,
+        )?;
+        Ok(())
+    }
+
     /// Executes `OpCode::AttachMethod` for both instance (`prototype`) and `static` methods.
     pub(super) fn exec_attach_method(
         &mut self,
@@ -116,31 +178,26 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
         let name = self.read_const_string(proto_id, name_idx);
-        let Some(ch) = ctor_v.as_handle() else {
-            return Ok(());
-        };
-        let target = if is_static {
-            let existing = match self.heap.get(ch) {
-                Some(HeapObject::Function(f)) => f.props,
-                _ => return Ok(()),
-            };
-            match existing {
-                Some(p) => Some(p),
-                None => {
-                    let p = self.heap.alloc_object(self.object_proto)?;
-                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(ch) {
-                        f.props = Some(p);
-                    }
-                    Some(p)
-                }
-            }
-        } else {
-            match self.heap.get(ch) {
-                Some(HeapObject::Function(f)) => f.prototype,
-                _ => None,
-            }
-        };
-        if let Some(t) = target {
+        if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
+            let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
+        }
+        Ok(())
+    }
+
+    /// Executes `OpCode::AttachMethodKey` for computed class methods.
+    pub(super) fn exec_attach_method_key(
+        &mut self,
+        frame_idx: usize,
+        ctor: u16,
+        key: u16,
+        func: u16,
+        is_static: bool,
+    ) -> EcmaResult<()> {
+        let ctor_v = self.read_reg(frame_idx, ctor);
+        let key_v = self.read_reg(frame_idx, key);
+        let fn_v = self.read_reg(frame_idx, func);
+        let name = self.format_value(key_v);
+        if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
         }
         Ok(())
@@ -161,55 +218,49 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
         let name = self.read_const_string(proto_id, name_idx);
-        let Some(ch) = ctor_v.as_handle() else {
-            return Ok(());
-        };
-        let target = if is_static {
-            let existing = match self.heap.get(ch) {
-                Some(HeapObject::Function(f)) => f.props,
-                _ => return Ok(()),
-            };
-            match existing {
-                Some(p) => Some(p),
-                None => {
-                    let p = self.heap.alloc_object(self.object_proto)?;
-                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(ch) {
-                        f.props = Some(p);
-                    }
-                    Some(p)
-                }
-            }
-        } else {
-            match self.heap.get(ch) {
-                Some(HeapObject::Function(f)) => f.prototype,
-                _ => None,
-            }
-        };
-        let Some(t) = target else {
-            return Ok(());
-        };
-        let (mut getter, mut setter) = match self
-            .heap
-            .get_property_descriptor(t, &name, &self.shapes)
-            .map(|(_, d)| d.kind)
-        {
-            Some(crate::property::PropertyKind::Accessor { getter, setter }) => (getter, setter),
-            _ => (None, None),
-        };
-        if is_setter {
-            setter = Some(fn_v);
-        } else {
-            getter = Some(fn_v);
+        if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
+            self.attach_accessor_on(t, &name, fn_v, is_setter)?;
         }
-        let attrs = crate::property::PropertyAttributes::new(true, false, true);
-        let _ = self.heap.define_property(
-            t,
-            &name,
-            JsValue::undefined(),
-            crate::property::PropertyDescriptor::accessor(getter, setter, attrs),
-            &mut self.shapes,
-        )?;
         Ok(())
+    }
+
+    /// Executes `OpCode::AttachAccessorKey` for computed class getters/setters.
+    pub(super) fn exec_attach_accessor_key(
+        &mut self,
+        frame_idx: usize,
+        ctor: u16,
+        key: u16,
+        func: u16,
+        is_static: bool,
+        is_setter: bool,
+    ) -> EcmaResult<()> {
+        let ctor_v = self.read_reg(frame_idx, ctor);
+        let key_v = self.read_reg(frame_idx, key);
+        let fn_v = self.read_reg(frame_idx, func);
+        let name = self.format_value(key_v);
+        if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
+            self.attach_accessor_on(t, &name, fn_v, is_setter)?;
+        }
+        Ok(())
+    }
+
+    /// Executes `OpCode::DefineObjectAccessor` for object literal getters/setters.
+    pub(super) fn exec_define_object_accessor(
+        &mut self,
+        frame_idx: usize,
+        obj: u16,
+        key: u16,
+        func: u16,
+        is_setter: bool,
+    ) -> EcmaResult<()> {
+        let obj_v = self.read_reg(frame_idx, obj);
+        let key_v = self.read_reg(frame_idx, key);
+        let fn_v = self.read_reg(frame_idx, func);
+        let Some(target) = obj_v.as_handle() else {
+            return Ok(());
+        };
+        let name = self.format_value(key_v);
+        self.attach_accessor_on(target, &name, fn_v, is_setter)
     }
 
     fn private_bag_handle(

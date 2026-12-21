@@ -105,6 +105,8 @@ pub enum MethodKind {
 pub struct ClassMethod {
     /// Method name (`"constructor"` for constructor; includes `#` if private).
     pub name: String,
+    /// Optional computed key expression (`[Symbol.iterator]() {}`).
+    pub computed_key: Option<Expr>,
     /// Underlying function definition.
     pub func: FuncDecl,
     /// Whether the method is marked `static`.
@@ -467,6 +469,17 @@ pub enum ObjectProp {
         value: Expr,
         /// Whether the key was computed (`[k]`).
         computed: bool,
+    },
+    /// Getter or setter accessor entry (`get prop() {}`, `set prop(v) {}`, `get [k]() {}`).
+    Accessor {
+        /// Property key expression.
+        key: Expr,
+        /// Whether the key was computed (`[k]`).
+        computed: bool,
+        /// Underlying accessor function definition.
+        func: FuncDecl,
+        /// `true` for setter, `false` for getter.
+        is_setter: bool,
     },
     /// Spread entry `...expr`.
     Spread(Expr),

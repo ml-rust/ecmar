@@ -390,6 +390,23 @@ impl Compiler {
                         });
                     }
                 }
+                ObjectProp::Accessor {
+                    key,
+                    computed: _,
+                    func,
+                    is_setter,
+                } => {
+                    let key_reg = self.alloc_temp()?;
+                    self.compile_expr(key, key_reg)?;
+                    let fn_reg = self.alloc_temp()?;
+                    self.compile_func_value(func, fn_reg)?;
+                    self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
+                        obj: dst,
+                        key: key_reg,
+                        func: fn_reg,
+                        is_setter: *is_setter,
+                    });
+                }
             }
         }
         Ok(())
