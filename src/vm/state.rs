@@ -26,6 +26,9 @@ pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
 /// Default maximum JavaScript call-stack depth before raising `RangeError`.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
 
+/// Maximum number of slots permitted on the contiguous VM register stack (1 MiB of `JsValue`).
+pub(crate) const MAX_REG_STACK: usize = 131_072;
+
 /// Maximum number of entries retained in [`Vm::console`].
 pub const MAX_CONSOLE_ENTRIES: usize = 1024;
 
@@ -189,6 +192,7 @@ pub(crate) enum FrameExit {
 #[derive(Debug)]
 pub(crate) struct AsyncContinuation {
     pub(crate) frame: CallFrame,
+    pub(crate) regs: Vec<JsValue>,
     pub(crate) dst: u16,
     pub(crate) result_promise: Handle,
     /// Owning generator handle when suspended inside an `async function*`.
@@ -209,7 +213,8 @@ pub(crate) struct TryHandler {
 pub(crate) struct CallFrame {
     pub(crate) proto_id: u32,
     pub(crate) ip: usize,
-    pub(crate) regs: Vec<JsValue>,
+    pub(crate) reg_base: usize,
+    pub(crate) reg_count: usize,
     pub(crate) boxed: Vec<Option<UpvalueId>>,
     pub(crate) has_boxed: bool,
     pub(crate) upvalues: Option<std::rc::Rc<[UpvalueId]>>,
@@ -227,14 +232,16 @@ pub(crate) struct CallFrame {
 impl CallFrame {
     pub(crate) fn new(
         proto_id: u32,
-        reg_count: u16,
+        reg_base: usize,
+        reg_count: usize,
         upvalues: Option<std::rc::Rc<[UpvalueId]>>,
         this_val: JsValue,
     ) -> Self {
         Self {
             proto_id,
             ip: 0,
-            regs: vec![JsValue::undefined(); reg_count as usize],
+            reg_base,
+            reg_count,
             boxed: Vec::new(),
             has_boxed: false,
             upvalues,
@@ -311,8 +318,8 @@ pub struct Vm {
     pub(crate) proxy_depth: usize,
     /// Active call stack.
     pub(crate) frames: Vec<CallFrame>,
-    /// Reusable pool of cleared register vectors to avoid per-call heap allocation.
-    pub(crate) reg_pool: Vec<Vec<JsValue>>,
+    /// Contiguous register window backing all active [`CallFrame`]s.
+    pub(crate) reg_stack: Vec<JsValue>,
     /// Cached GC-rooted strings returned by `typeof`.
     pub(crate) typeof_strings: [Option<Handle>; 8],
     /// Lazily-populated GC-rooted 1-character ASCII string handle cache.
@@ -502,7 +509,7 @@ impl Vm {
             proxy_depth: 0,
             watchdog: config.watchdog,
             frames: Vec::new(),
-            reg_pool: Vec::new(),
+            reg_stack: Vec::with_capacity(4096),
             typeof_strings: [None; 8],
             ascii_chars: [None; 128],
             proto_str_cache: Vec::new(),
@@ -946,26 +953,72 @@ impl Vm {
         Ok(())
     }
 
-    /// Allocates or reuses a register buffer initialized to `undefined`.
+    /// Pushes `frame` onto the call stack and allocates `frame.reg_count` `undefined` slots
+    /// on [`Vm::reg_stack`].
     #[inline]
-    pub(crate) fn alloc_regs(&mut self, reg_count: u16) -> Vec<JsValue> {
-        let need = reg_count as usize;
-        if let Some(mut v) = self.reg_pool.pop() {
-            v.clear();
-            v.resize(need, JsValue::undefined());
-            v
-        } else {
-            vec![JsValue::undefined(); need]
+    pub(crate) fn push_frame(&mut self, mut frame: CallFrame) -> EcmaResult<usize> {
+        if self.reg_stack.len().saturating_add(frame.reg_count) > MAX_REG_STACK {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
         }
+        let base = self.reg_stack.len();
+        frame.reg_base = base;
+        self.reg_stack
+            .resize(base + frame.reg_count, JsValue::undefined());
+        let frame_idx = self.frames.len();
+        self.frames.push(frame);
+        Ok(frame_idx)
     }
 
-    /// Returns a popped frame's register buffer to the reusable pool.
+    /// Pushes `frame` onto the call stack and initializes its register window from `regs`.
     #[inline]
-    pub(crate) fn recycle_frame(&mut self, mut frame: CallFrame) {
-        if self.reg_pool.len() < 32 && frame.regs.capacity() <= 256 {
-            frame.regs.clear();
-            self.reg_pool.push(frame.regs);
+    pub(crate) fn push_frame_with_regs(
+        &mut self,
+        mut frame: CallFrame,
+        regs: &[JsValue],
+    ) -> EcmaResult<usize> {
+        if self.reg_stack.len().saturating_add(regs.len()) > MAX_REG_STACK {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
         }
+        let base = self.reg_stack.len();
+        frame.reg_base = base;
+        frame.reg_count = regs.len();
+        self.reg_stack.extend_from_slice(regs);
+        let frame_idx = self.frames.len();
+        self.frames.push(frame);
+        Ok(frame_idx)
+    }
+
+    /// Pops the top call frame and truncates [`Vm::reg_stack`] to its `reg_base`.
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) -> Option<CallFrame> {
+        let popped = self.frames.pop()?;
+        self.reg_stack.truncate(popped.reg_base);
+        Some(popped)
+    }
+
+    /// Returns the register slice belonging to `frame_idx`.
+    #[inline]
+    pub(crate) fn frame_regs(&self, frame_idx: usize) -> &[JsValue] {
+        let Some(frame) = self.frames.get(frame_idx) else {
+            return &[];
+        };
+        let end = frame.reg_base.saturating_add(frame.reg_count);
+        self.reg_stack.get(frame.reg_base..end).unwrap_or(&[])
+    }
+
+    /// Returns the mutable register slice belonging to `frame_idx`.
+    #[inline]
+    pub(crate) fn frame_regs_mut(&mut self, frame_idx: usize) -> &mut [JsValue] {
+        let Some(frame) = self.frames.get(frame_idx) else {
+            return &mut [];
+        };
+        let base = frame.reg_base;
+        let end = base.saturating_add(frame.reg_count);
+        self.reg_stack.get_mut(base..end).unwrap_or(&mut [])
     }
 
     /// Saves the current temporary GC root stack depth.
@@ -1015,8 +1068,8 @@ impl Vm {
         let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
         root_upvalues.clear();
         roots.extend(self.temp_roots.iter().copied());
+        roots.extend(self.reg_stack.iter().copied());
         for frame in &self.frames {
-            roots.extend(frame.regs.iter().copied());
             roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);
             roots.push(frame.new_target);
@@ -1072,7 +1125,7 @@ impl Vm {
             if let Some(gen_h) = cont.generator {
                 roots.push(JsValue::from_handle(gen_h));
             }
-            roots.extend(cont.frame.regs.iter().copied());
+            roots.extend(cont.regs.iter().copied());
             roots.extend(cont.frame.with_stack.iter().copied());
             roots.push(cont.frame.this_val);
             roots.push(cont.frame.new_target);
@@ -1286,8 +1339,7 @@ impl Vm {
         {
             return self.heap.get_upvalue(*uv);
         }
-        frame
-            .regs
+        self.frame_regs(frame_idx)
             .get(reg as usize)
             .copied()
             .unwrap_or_else(JsValue::undefined)
@@ -1304,9 +1356,7 @@ impl Vm {
         if let Some(uv) = boxed_uv {
             self.heap.set_upvalue(uv, val);
         }
-        if let Some(frame) = self.frames.get_mut(frame_idx)
-            && let Some(slot) = frame.regs.get_mut(reg as usize)
-        {
+        if let Some(slot) = self.frame_regs_mut(frame_idx).get_mut(reg as usize) {
             *slot = val;
         }
     }
@@ -1609,6 +1659,100 @@ mod tests {
         let second_b = realm.eval("'abc'.charAt(1)")?;
         assert_eq!(second_a.as_handle(), cached_a);
         assert_eq!(second_b.as_handle(), cached_b);
+        Ok(())
+    }
+
+    #[test]
+    fn reg_stack_reallocation_during_nested_jit_call() -> EcmaResult<()> {
+        let config = VmConfig {
+            hot_threshold: 2,
+            max_call_depth: 300,
+            ..VmConfig::default()
+        };
+        let mut realm = crate::Realm::with_config(config)?;
+        realm.vm_mut().reg_stack = Vec::with_capacity(8);
+
+        // Warm up a function whose nested calls cross multiple reg_stack reallocations from capacity 8.
+        let val = realm.eval(
+            r#"
+            function grow(n) {
+                let a0 = n, a1 = n + 1, a2 = n + 2, a3 = n + 3, a4 = n + 4;
+                let a5 = n + 5, a6 = n + 6, a7 = n + 7, a8 = n + 8, a9 = n + 9;
+                let a10 = n + 10, a11 = n + 11, a12 = n + 12, a13 = n + 13, a14 = n + 14;
+                let a15 = n + 15, a16 = n + 16, a17 = n + 17, a18 = n + 18, a19 = n + 19;
+                if (n <= 0) return a0 + a19;
+                let inner = grow(n - 1);
+                return inner + a0 + (a1 - a0) + (a2 - a1) + (a3 - a2) + (a4 - a3)
+                     + (a5 - a4) + (a6 - a5) + (a7 - a6) + (a8 - a7) + (a9 - a8)
+                     + (a10 - a9) + (a11 - a10) + (a12 - a11) + (a13 - a12) + (a14 - a13)
+                     + (a15 - a14) + (a16 - a15) + (a17 - a16) + (a18 - a17) + (a19 - a18);
+            }
+            let r = 0;
+            for (let i = 0; i < 12; i++) {
+                r = grow(30);
+            }
+            r;
+            "#,
+        )?;
+        // grow(0) = 19; each step adds (n + 19). sum(1..=30) = 465; 30 * 19 = 570; + 19 = 1054.
+        assert_eq!(val.as_number(), Some(1_054.0));
+        assert!(
+            realm.vm().reg_stack.is_empty(),
+            "reg_stack must be empty after unwind"
+        );
+        assert!(
+            realm.vm().reg_stack.capacity() > 8,
+            "expected reg_stack to reallocate past initial 8 capacity"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn async_and_generator_preserve_regs_on_reg_stack() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.eval(
+            r#"
+            function clobber(x) {
+                let b0 = x + 100, b1 = x + 200, b2 = x + 300, b3 = x + 400;
+                let b4 = x + 500, b5 = x + 600, b6 = x + 700, b7 = x + 800;
+                return b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+            }
+            function* gen(seed) {
+                let a = seed + 1;
+                let b = seed + 2;
+                let c = seed + 3;
+                let r1 = yield a + b + c;
+                let d = seed + 4 + r1;
+                let r2 = yield a + b + c + d;
+                return a * 1000 + b * 100 + c * 10 + d + r2;
+            }
+            var g = gen(10);
+            var s1 = g.next().value;
+            var junk1 = clobber(77);
+            var s2 = g.next(5).value;
+            var junk2 = clobber(88);
+            var s3 = g.next(9).value;
+            var genResult = s1 + ":" + s2 + ":" + s3 + ":" + (junk1 > 0) + ":" + (junk2 > 0);
+
+            var asyncResult = null;
+            async function runAsync(seed) {
+                let x = seed + 10;
+                let y = seed + 20;
+                let z = seed + 30;
+                let p1 = await Promise.resolve(5);
+                let w = x + y + z + p1;
+                let p2 = await Promise.resolve(7);
+                asyncResult = x * 1000 + y * 100 + z * 10 + w + p2;
+            }
+            runAsync(1);
+            clobber(99);
+            "#,
+        )?;
+        realm.drain_microtasks()?;
+        let gen_val = realm.eval("genResult")?;
+        assert_eq!(realm.vm().format_value(gen_val), "36:55:12358:true:true");
+        assert_eq!(realm.eval("asyncResult")?.as_number(), Some(13_485.0));
+        assert!(realm.vm().reg_stack.is_empty());
         Ok(())
     }
 }

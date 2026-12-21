@@ -3462,19 +3462,20 @@ mod tests {
         let proto_id = vm.protos.len() as u32;
         let reg_count = proto.reg_count as usize;
         vm.protos.push(proto.clone());
-        let frame_idx = vm.frames.len();
-        vm.frames
-            .push(CallFrame::new(proto_id, proto.reg_count, None, this_val));
+        let frame_idx = vm
+            .push_frame(CallFrame::new(proto_id, 0, reg_count, None, this_val))
+            .expect("push frame");
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
         assert!(is_eligible(&proto), "expected proto to be JIT-eligible");
         let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
 
         for (i, arg) in args.iter().enumerate() {
-            vm.frames[frame_idx].regs[i] = *arg;
+            vm.frame_regs_mut(frame_idx)[i] = *arg;
         }
         let typeof_bits = vm.ensure_typeof_bits().unwrap_or([0; 8]);
-        let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
+        let reg_base = vm.frames[frame_idx].reg_base;
+        let regs_ptr = vm.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
@@ -3486,6 +3487,7 @@ mod tests {
             frame_idx,
             proto_id,
             has_error: 0,
+            reg_base,
             regs_ptr,
             reg_count,
             fuel: 1000,
@@ -3806,18 +3808,21 @@ mod tests {
         reg_count: usize,
         args: &[JsValue],
     ) -> JitOutcome {
-        let frame_idx = vm.frames.len();
-        vm.frames.push(CallFrame::new(
-            proto_id,
-            reg_count as u16,
-            None,
-            JsValue::undefined(),
-        ));
+        let frame_idx = vm
+            .push_frame(CallFrame::new(
+                proto_id,
+                0,
+                reg_count,
+                None,
+                JsValue::undefined(),
+            ))
+            .expect("push frame");
         for (i, arg) in args.iter().enumerate() {
-            vm.frames[frame_idx].regs[i] = *arg;
+            vm.frame_regs_mut(frame_idx)[i] = *arg;
         }
         let typeof_bits = vm.ensure_typeof_bits().unwrap_or([0; 8]);
-        let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
+        let reg_base = vm.frames[frame_idx].reg_base;
+        let regs_ptr = vm.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
@@ -3829,6 +3834,7 @@ mod tests {
             frame_idx,
             proto_id,
             has_error: 0,
+            reg_base,
             regs_ptr,
             reg_count,
             fuel: 1000,
@@ -3848,7 +3854,7 @@ mod tests {
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
-        vm.frames.pop();
+        vm.pop_frame();
         outcome
     }
 

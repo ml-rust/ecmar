@@ -1010,6 +1010,7 @@ impl Vm {
                 let Some(saved_frame) = self.frames.get(frame_idx).cloned() else {
                     return Ok(None);
                 };
+                let saved_regs = self.frame_regs(frame_idx).to_vec();
                 let cont_id = self.next_async_id;
                 self.next_async_id = self.next_async_id.wrapping_add(1);
                 let generator = saved_frame.generator;
@@ -1017,6 +1018,7 @@ impl Vm {
                     cont_id,
                     AsyncContinuation {
                         frame: saved_frame,
+                        regs: saved_regs,
                         dst,
                         result_promise,
                         generator,
@@ -1042,10 +1044,16 @@ impl Vm {
         }
     }
 
-    fn save_generator_frame(&mut self, gen_h: Handle, frame: CallFrame, yield_dst: u16) {
+    fn save_generator_frame(
+        &mut self,
+        gen_h: Handle,
+        frame: CallFrame,
+        regs: Vec<JsValue>,
+        yield_dst: u16,
+    ) {
         if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
             g.ip = frame.ip;
-            g.regs = frame.regs;
+            g.regs = regs;
             g.boxed = frame.boxed;
             g.has_boxed = frame.has_boxed;
             g.try_stack = frame
@@ -1070,8 +1078,7 @@ impl Vm {
             return Ok(());
         };
         let gen_handle = cont.generator;
-        self.frames.push(cont.frame);
-        let frame_idx = self.frames.len() - 1;
+        let frame_idx = self.push_frame_with_regs(cont.frame, &cont.regs)?;
         if is_fulfill {
             self.write_reg(frame_idx, cont.dst, value);
         } else {
@@ -1080,9 +1087,15 @@ impl Vm {
                 crate::builtins::format_error_object(self, value)
                     .unwrap_or_else(|| self.format_value(value)),
             );
-            let handled = self.handle_exception(frame_idx, &err)?;
+            let handled = match self.handle_exception(frame_idx, &err) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.pop_frame();
+                    return Err(e);
+                }
+            };
             if !handled {
-                self.frames.pop();
+                self.pop_frame();
                 if let Some(gh) = gen_handle {
                     self.complete_generator(gh);
                 }
@@ -1092,7 +1105,13 @@ impl Vm {
         }
 
         let res = self.run_frame_loop(frame_idx);
-        let saved = self.frames.pop();
+        let saved_regs =
+            if matches!(res, Ok(FrameExit::SuspendedYield { .. })) && gen_handle.is_some() {
+                self.frame_regs(frame_idx).to_vec()
+            } else {
+                Vec::new()
+            };
+        let saved = self.pop_frame();
         match res {
             Ok(FrameExit::Return(val)) => {
                 if let Some(gh) = gen_handle {
@@ -1113,7 +1132,7 @@ impl Vm {
             Ok(FrameExit::SuspendedYield { value: yval, dst }) => {
                 if let Some(gh) = gen_handle {
                     if let Some(f) = saved {
-                        self.save_generator_frame(gh, f, dst);
+                        self.save_generator_frame(gh, f, saved_regs, dst);
                     }
                     let step = crate::builtins::make_iter_result(self, yval, false)?;
                     self.fulfill_promise(cont.result_promise, step);
@@ -1181,12 +1200,12 @@ impl Vm {
 
         let mut frame = CallFrame::new(
             snapshot.proto_id,
-            snapshot.regs.len() as u16,
+            0,
+            snapshot.regs.len(),
             snapshot.upvalues,
             snapshot.this_val,
         );
         frame.ip = snapshot.ip;
-        frame.regs = snapshot.regs;
         frame.boxed = snapshot.boxed;
         frame.has_boxed = snapshot.has_boxed;
         frame.try_stack = snapshot
@@ -1208,17 +1227,22 @@ impl Vm {
         };
         frame.generator = Some(gen_h);
 
-        self.frames.push(frame);
-        let frame_idx = self.frames.len() - 1;
+        let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
         if let Some(err_v) = throw_val {
             self.pending_exception = Some(err_v);
             let err = EcmaError::Thrown(
                 crate::builtins::format_error_object(self, err_v)
                     .unwrap_or_else(|| self.format_value(err_v)),
             );
-            let handled = self.handle_exception(frame_idx, &err)?;
+            let handled = match self.handle_exception(frame_idx, &err) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.pop_frame();
+                    return Err(e);
+                }
+            };
             if !handled {
-                self.frames.pop();
+                self.pop_frame();
                 self.complete_generator(gen_h);
                 if let Some(p) = async_promise {
                     self.reject_promise(p, err_v);
@@ -1231,11 +1255,16 @@ impl Vm {
         }
 
         let res = self.run_frame_loop(frame_idx);
-        let saved = self.frames.pop();
+        let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
+            self.frame_regs(frame_idx).to_vec()
+        } else {
+            Vec::new()
+        };
+        let saved = self.pop_frame();
         match res {
             Ok(FrameExit::SuspendedYield { value, dst }) => {
                 if let Some(f) = saved {
-                    self.save_generator_frame(gen_h, f, dst);
+                    self.save_generator_frame(gen_h, f, saved_regs, dst);
                 }
                 let step = crate::builtins::make_iter_result(self, value, false)?;
                 if let Some(p) = async_promise {
@@ -1719,14 +1748,11 @@ impl Vm {
         let Some(typeof_bits) = self.ensure_typeof_bits() else {
             return OsrOutcome::Skip;
         };
-        let (reg_count, this_bits, regs_ptr) = match self.frames.get_mut(frame_idx) {
-            Some(f) => (
-                f.regs.len(),
-                f.this_val.to_bits(),
-                f.regs.as_mut_ptr().cast::<u64>(),
-            ),
+        let (reg_base, reg_count, this_bits) = match self.frames.get(frame_idx) {
+            Some(f) => (f.reg_base, f.reg_count, f.this_val.to_bits()),
             None => return OsrOutcome::Skip,
         };
+        let regs_ptr = self.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
@@ -1739,6 +1765,7 @@ impl Vm {
             frame_idx,
             proto_id,
             has_error: 0,
+            reg_base,
             regs_ptr,
             reg_count,
             fuel: self.fuel,
@@ -1919,35 +1946,23 @@ impl Vm {
                 Some((p.reg_count, p.param_count as usize))
             }
         })?;
-        let mut frame_regs = self.alloc_regs(reg_count);
-        for i in 0..param_count {
-            if let Some(slot) = frame_regs.get_mut(i) {
-                *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
-            }
-        }
-        let frame = CallFrame {
-            proto_id,
-            ip: 0,
-            regs: frame_regs,
-            boxed: Vec::new(),
-            has_boxed: false,
-            upvalues: upvalues.cloned(),
-            this_val,
-            new_target: JsValue::undefined(),
-            try_stack: Vec::new(),
-            with_stack: Vec::new(),
-            pending_throws: Vec::new(),
-            async_promise: None,
-            generator: None,
-        };
+        let frame = CallFrame::new(proto_id, 0, reg_count as usize, upvalues.cloned(), this_val);
 
         let typeof_bits = self.ensure_typeof_bits()?;
-        self.frames.push(frame);
-        let frame_idx = self.frames.len() - 1;
-        let regs_ptr = match self.frames.get_mut(frame_idx) {
-            Some(f) => f.regs.as_mut_ptr().cast::<u64>(),
-            None => std::ptr::null_mut(),
+        let frame_idx = match self.push_frame(frame) {
+            Ok(idx) => idx,
+            Err(err) => return Some(Err(err)),
         };
+        {
+            let regs = self.frame_regs_mut(frame_idx);
+            for i in 0..param_count {
+                if let Some(slot) = regs.get_mut(i) {
+                    *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
+                }
+            }
+        }
+        let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
+        let regs_ptr = self.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
@@ -1960,6 +1975,7 @@ impl Vm {
             frame_idx,
             proto_id,
             has_error: 0,
+            reg_base,
             regs_ptr,
             reg_count: reg_count as usize,
             fuel: self.fuel,
@@ -2007,9 +2023,7 @@ impl Vm {
                 })
             }
         };
-        if let Some(frame) = self.frames.pop() {
-            self.recycle_frame(frame);
-        }
+        let _ = self.pop_frame();
         Some(result)
     }
 }

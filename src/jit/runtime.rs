@@ -20,6 +20,8 @@ pub struct JitContext {
     pub proto_id: u32,
     /// Set to `1` by a trampoline when `pending_error` has been populated.
     pub has_error: i32,
+    /// Base slot offset of this frame inside `Vm::reg_stack`.
+    pub reg_base: usize,
     /// Pointer to the contiguous register buffer holding raw NaN-boxed `JsValue` bits.
     pub regs_ptr: *mut u64,
     /// Number of entries in `regs_ptr`.
@@ -184,7 +186,7 @@ fn with_ctx_vm_rooted<R>(
         return default;
     }
     // SAFETY: `ctx` and its fields remain live and exclusively owned for the duration of
-    // this synchronous trampoline call. `regs_ptr` aliases `vm.frames[frame_idx].regs`,
+    // this synchronous trampoline call. `regs_ptr` aliases `vm.reg_stack[reg_base..reg_base+reg_count]`,
     // which is already traced by `Vm::collect_garbage`.
     let (vm_ptr, frame_idx, proto_id) = unsafe { ((*ctx).vm, (*ctx).frame_idx, (*ctx).proto_id) };
     if vm_ptr.is_null() {
@@ -197,11 +199,16 @@ fn with_ctx_vm_rooted<R>(
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
     let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
     // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
+    // Refresh `regs_ptr` in case a nested call reallocated `vm.reg_stack`.
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
         (*ctx).global_ics_ptr = gic_ptr;
         (*ctx).global_ics_len = gic_len;
+        let reg_base = (*ctx).reg_base;
+        if reg_base <= vm.reg_stack.len() {
+            (*ctx).regs_ptr = vm.reg_stack.as_mut_ptr().add(reg_base).cast::<u64>();
+        }
     }
     match res {
         Ok(v) => v,
@@ -518,7 +525,7 @@ pub extern "C" fn jit_get_boxed(ctx: *mut JitContext, reg: u32) -> u64 {
 }
 
 /// Writes a frame register, updating its heap upvalue cell when boxed.
-/// Writes a potentially-boxed local register (`frame.boxed` or `frame.regs`) and mirrors
+/// Writes a potentially-boxed local register (`frame.boxed` or `reg_stack`) and mirrors
 /// `val_bits` into `ctx.regs_ptr` so single-op fallbacks never overwrite pre-boxed locals.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_set_boxed(ctx: *mut JitContext, reg: u32, val_bits: u64) -> i32 {
@@ -793,7 +800,7 @@ pub extern "C" fn jit_to_int32(x: f64) -> i32 {
 
 /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
 ///
-/// `ctx.regs_ptr` aliases `vm.frames[frame_idx].regs`, so no register copying is needed.
+/// `ctx.regs_ptr` aliases `vm.reg_stack[reg_base..reg_base+reg_count]`, so no register copying is needed.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     if ctx.is_null() {
