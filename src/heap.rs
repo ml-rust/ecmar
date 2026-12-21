@@ -1281,6 +1281,12 @@ impl Heap {
         self.gc_runs
     }
 
+    /// Returns `true` when live bytes reach the 75% collection threshold of a capped heap.
+    #[inline]
+    pub const fn should_collect(&self) -> bool {
+        self.max_heap_bytes > 0 && self.live_bytes >= (self.max_heap_bytes / 4).saturating_mul(3)
+    }
+
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
     pub fn check_budget(&self, extra: usize) -> EcmaResult<()> {
         match self.live_bytes.checked_add(extra) {

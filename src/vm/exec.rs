@@ -542,9 +542,7 @@ impl Vm {
             self.stats.instructions_executed += 1;
             if (self.stats.instructions_executed & 255) == 0 {
                 let max = self.heap.max_heap_bytes();
-                let live = self.heap.live_bytes();
-                if max > 0
-                    && live >= (max / 4).saturating_mul(3)
+                if self.heap.should_collect()
                     && self
                         .stats
                         .instructions_executed

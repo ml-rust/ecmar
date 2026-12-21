@@ -935,6 +935,23 @@ impl Vm {
         }
     }
 
+    /// Temporarily roots `roots` for the duration of `f`, restoring the root stack on return.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn with_temp_roots<R>(
+        &mut self,
+        roots: &[JsValue],
+        f: impl FnOnce(&mut Vm) -> R,
+    ) -> R {
+        let saved = self.save_roots();
+        for &val in roots {
+            self.push_root(val);
+        }
+        let res = f(self);
+        self.restore_roots(saved);
+        res
+    }
+
     /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots: Vec<JsValue> = self.globals.values().copied().collect();

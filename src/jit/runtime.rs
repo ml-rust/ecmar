@@ -197,6 +197,29 @@ fn with_ctx_vm_rooted<R>(
     }
 }
 
+#[inline]
+fn with_ctx_vm_gc_retry<R>(
+    ctx: *mut JitContext,
+    default: R,
+    roots: &[JsValue],
+    mut f: impl FnMut(&mut Vm, usize, u32) -> Result<R, EcmaError>,
+) -> R {
+    with_ctx_vm_rooted(ctx, default, |vm, frame_idx, proto_id| {
+        vm.with_temp_roots(roots, |vm| {
+            if vm.heap.should_collect() {
+                vm.collect_garbage();
+            }
+            match f(vm, frame_idx, proto_id) {
+                Err(EcmaError::OutOfMemory) => {
+                    vm.collect_garbage();
+                    f(vm, frame_idx, proto_id)
+                }
+                other => other,
+            }
+        })
+    })
+}
+
 /// Computes IEEE-754 floating-point remainder `a % b`.
 pub extern "C" fn jit_float_mod(a: f64, b: f64) -> f64 {
     a % b
@@ -276,19 +299,24 @@ pub extern "C" fn jit_get_prop(
     name_idx: u32,
     ic_idx: u32,
 ) -> u64 {
+    let obj = JsValue::from_bits(obj_bits);
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, proto_id| {
-            let obj = JsValue::from_bits(obj_bits);
-            let name = vm.read_const_string(proto_id, name_idx as u16);
-            let val = vm.get_prop_ic(obj, &name, proto_id, ic_idx as u16)?;
-            if let Some(h) = obj.as_handle()
-                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-            {
-                vm.heap.refresh_fast_meta_if_slow(h);
-            }
-            Ok(val.to_bits())
+            vm.with_temp_roots(&[obj], |vm| {
+                if vm.heap.should_collect() {
+                    vm.collect_garbage();
+                }
+                let name = vm.read_const_string(proto_id, name_idx as u16);
+                let val = vm.get_prop_ic(obj, &name, proto_id, ic_idx as u16)?;
+                if let Some(h) = obj.as_handle()
+                    && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+                {
+                    vm.heap.refresh_fast_meta_if_slow(h);
+                }
+                Ok(val.to_bits())
+            })
         },
     )
 }
@@ -301,39 +329,45 @@ pub extern "C" fn jit_set_prop(
     val_bits: u64,
     ic_idx: u32,
 ) -> i32 {
+    let obj = JsValue::from_bits(obj_bits);
+    let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
-        let obj = JsValue::from_bits(obj_bits);
-        let name = vm.read_const_string(proto_id, name_idx as u16);
-        vm.set_prop_ic(
-            obj,
-            &name,
-            JsValue::from_bits(val_bits),
-            proto_id,
-            ic_idx as u16,
-        )?;
-        if let Some(h) = obj.as_handle()
-            && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-        {
-            vm.heap.refresh_fast_meta(h);
-        }
-        Ok(0)
+        vm.with_temp_roots(&[obj, val], |vm| {
+            if vm.heap.should_collect() {
+                vm.collect_garbage();
+            }
+            let name = vm.read_const_string(proto_id, name_idx as u16);
+            vm.set_prop_ic(obj, &name, val, proto_id, ic_idx as u16)?;
+            if let Some(h) = obj.as_handle()
+                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
+            Ok(0)
+        })
     })
 }
 
 /// Reads a computed property (`obj[key]`) including arrays and TypedArrays.
 pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u64) -> u64 {
+    let obj = JsValue::from_bits(obj_bits);
+    let key = JsValue::from_bits(key_bits);
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
-            let obj = JsValue::from_bits(obj_bits);
-            let val = vm.get_index(obj, JsValue::from_bits(key_bits))?;
-            if let Some(h) = obj.as_handle()
-                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-            {
-                vm.heap.refresh_fast_meta_if_slow(h);
-            }
-            Ok(val.to_bits())
+            vm.with_temp_roots(&[obj, key], |vm| {
+                if vm.heap.should_collect() {
+                    vm.collect_garbage();
+                }
+                let val = vm.get_index(obj, key)?;
+                if let Some(h) = obj.as_handle()
+                    && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+                {
+                    vm.heap.refresh_fast_meta_if_slow(h);
+                }
+                Ok(val.to_bits())
+            })
         },
     )
 }
@@ -345,19 +379,22 @@ pub extern "C" fn jit_set_index(
     key_bits: u64,
     val_bits: u64,
 ) -> i32 {
+    let obj = JsValue::from_bits(obj_bits);
+    let key = JsValue::from_bits(key_bits);
+    let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, _proto_id| {
-        let obj = JsValue::from_bits(obj_bits);
-        vm.set_index(
-            obj,
-            JsValue::from_bits(key_bits),
-            JsValue::from_bits(val_bits),
-        )?;
-        if let Some(h) = obj.as_handle()
-            && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-        {
-            vm.heap.refresh_fast_meta(h);
-        }
-        Ok(0)
+        vm.with_temp_roots(&[obj, key, val], |vm| {
+            if vm.heap.should_collect() {
+                vm.collect_garbage();
+            }
+            vm.set_index(obj, key, val)?;
+            if let Some(h) = obj.as_handle()
+                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
+            Ok(0)
+        })
     })
 }
 
@@ -390,6 +427,15 @@ pub(crate) extern "C" fn jit_call(
             vm.fuel = saved_fuel;
             let callee = JsValue::from_bits(callee_bits);
             let this_val = JsValue::from_bits(this_bits);
+            let saved_roots = vm.save_roots();
+            vm.push_root(callee);
+            vm.push_root(this_val);
+            for &arg in args {
+                vm.push_root(arg);
+            }
+            if vm.heap.should_collect() {
+                vm.collect_garbage();
+            }
             let res = if vm.frames.len() < vm.max_call_depth
                 && let Some(handle) = callee.as_handle()
                 && handle.kind() == HeapKind::Function
@@ -436,6 +482,7 @@ pub(crate) extern "C" fn jit_call(
             } else {
                 vm.call_value(callee, this_val, args)
             };
+            vm.restore_roots(saved_roots);
             // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
             unsafe {
                 (*ctx).fuel = vm.fuel;
@@ -508,7 +555,7 @@ pub extern "C" fn jit_set_upvalue(ctx: *mut JitContext, idx: u32, val_bits: u64)
 
 /// Boxes a local register into a heap upvalue cell if not already boxed.
 pub extern "C" fn jit_box_local(ctx: *mut JitContext, reg: u32) -> i32 {
-    with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
+    with_ctx_vm_gc_retry(ctx, 1, &[], |vm, frame_idx, _proto_id| {
         vm.exec_box_local(frame_idx, reg as u16)?;
         Ok(0)
     })
@@ -532,9 +579,10 @@ pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
 
 /// Returns a cached string constant from `proto.constants[idx]`.
 pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
-    with_ctx_vm_rooted(
+    with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
+        &[],
         |vm, _frame_idx, proto_id| {
             let h = vm.get_or_alloc_const_string(proto_id, idx)?;
             Ok(JsValue::from_handle(h).to_bits())
@@ -544,11 +592,13 @@ pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
 
 /// Evaluates ECMAScript `typeof` on `val_bits`.
 pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
-    with_ctx_vm_rooted(
+    let val = JsValue::from_bits(val_bits);
+    with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
+        &[val],
         |vm, _frame_idx, _proto_id| {
-            let ty = vm.typeof_value(JsValue::from_bits(val_bits))?;
+            let ty = vm.typeof_value(val)?;
             Ok(ty.to_bits())
         },
     )
@@ -556,9 +606,10 @@ pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
 
 /// Allocates an empty ordinary object inheriting from `Object.prototype`.
 pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
-    with_ctx_vm_rooted(
+    with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
+        &[],
         |vm, _frame_idx, _proto_id| {
             let h = vm.heap.alloc_object(vm.object_proto)?;
             Ok(JsValue::from_handle(h).to_bits())
@@ -570,52 +621,87 @@ pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, count: u32) -> u64 {
     let len = count as usize;
-    let mut elems = Vec::with_capacity(len);
-    if len > 0 && !elems_ptr.is_null() {
+    let raw_slice: &[u64] = if len > 0 && !elems_ptr.is_null() {
         // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values.
-        let raw_slice = unsafe { slice::from_raw_parts(elems_ptr, len) };
-        for &bits in raw_slice {
-            elems.push(JsValue::from_bits(bits));
-        }
-    }
+        unsafe { slice::from_raw_parts(elems_ptr, len) }
+    } else {
+        &[]
+    };
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
-            let h = vm.heap.alloc_array(elems)?;
-            Ok(JsValue::from_handle(h).to_bits())
+            let saved = vm.save_roots();
+            for &bits in raw_slice {
+                vm.push_root(JsValue::from_bits(bits));
+            }
+            if vm.heap.should_collect() {
+                vm.collect_garbage();
+            }
+            let elems: Vec<JsValue> = raw_slice.iter().copied().map(JsValue::from_bits).collect();
+            let res = match vm.heap.alloc_array(elems) {
+                Err(EcmaError::OutOfMemory) => {
+                    vm.collect_garbage();
+                    let retry_elems: Vec<JsValue> =
+                        raw_slice.iter().copied().map(JsValue::from_bits).collect();
+                    vm.heap.alloc_array(retry_elems)
+                }
+                other => other,
+            };
+            vm.restore_roots(saved);
+            Ok(JsValue::from_handle(res?).to_bits())
         },
     )
 }
 
 /// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
+    let va = JsValue::from_bits(a_bits);
+    let vb = JsValue::from_bits(b_bits);
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
-            let va = JsValue::from_bits(a_bits);
-            let vb = JsValue::from_bits(b_bits);
-            let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                if let Some(sum) = ia.checked_add(ib) {
-                    JsValue::from_int(sum)
-                } else {
-                    JsValue::from_f64(f64::from(ia) + f64::from(ib))
+            vm.with_temp_roots(&[va, vb], |vm| {
+                if vm.heap.should_collect() {
+                    vm.collect_garbage();
                 }
-            } else if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
-                vm.heap.alloc_bigint(ba.wrapping_add(bb))?
-            } else if va.is_string() || vb.is_string() {
-                let sa = vm.to_js_string(va)?;
-                let sb = vm.to_js_string(vb)?;
-                vm.heap.alloc_string(format!("{sa}{sb}"))?
-            } else if vm.heap.as_bigint(va).is_some() || vm.heap.as_bigint(vb).is_some() {
-                return Err(EcmaError::TypeError(
-                    "Cannot mix BigInt and other types".into(),
-                ));
-            } else {
-                Vm::number_to_value(vm.to_number(va) + vm.to_number(vb))
-            };
-            Ok(res.to_bits())
+                let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                    if let Some(sum) = ia.checked_add(ib) {
+                        JsValue::from_int(sum)
+                    } else {
+                        JsValue::from_f64(f64::from(ia) + f64::from(ib))
+                    }
+                } else if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb))
+                {
+                    let sum = ba.wrapping_add(bb);
+                    match vm.heap.alloc_bigint(sum) {
+                        Err(EcmaError::OutOfMemory) => {
+                            vm.collect_garbage();
+                            vm.heap.alloc_bigint(sum)?
+                        }
+                        other => other?,
+                    }
+                } else if va.is_string() || vb.is_string() {
+                    let sa = vm.to_js_string(va)?;
+                    let sb = vm.to_js_string(vb)?;
+                    let joined = format!("{sa}{sb}");
+                    match vm.heap.alloc_string(joined) {
+                        Err(EcmaError::OutOfMemory) => {
+                            vm.collect_garbage();
+                            vm.heap.alloc_string(format!("{sa}{sb}"))?
+                        }
+                        other => other?,
+                    }
+                } else if vm.heap.as_bigint(va).is_some() || vm.heap.as_bigint(vb).is_some() {
+                    return Err(EcmaError::TypeError(
+                        "Cannot mix BigInt and other types".into(),
+                    ));
+                } else {
+                    Vm::number_to_value(vm.to_number(va) + vm.to_number(vb))
+                };
+                Ok(res.to_bits())
+            })
         },
     )
 }
@@ -631,6 +717,9 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
     let saved_fuel = unsafe { (*ctx).fuel };
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
+        if vm.heap.should_collect() {
+            vm.collect_garbage();
+        }
         let Some(op) = vm
             .protos
             .get(proto_id as usize)
@@ -651,4 +740,72 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         exec_res?;
         Ok(0)
     })
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use crate::{EcmaResult, Realm, VmConfig};
+
+    #[test]
+    fn jit_alloc_loop_triggers_gc_under_tight_heap() -> EcmaResult<()> {
+        let cfg = VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        };
+        let mut rt = Realm::with_config(cfg)?;
+        let src = r#"
+            function churn() {
+                let sum = 0;
+                for (let i = 0; i < 50000; i++) {
+                    const o = { a: i, b: i + 1 };
+                    const arr = [o.a, o.b];
+                    sum += arr[0] + arr[1];
+                }
+                return sum;
+            }
+            churn();
+        "#;
+        let val = rt.eval(src)?;
+        let expected: f64 = (0..50_000_i64).map(|i| (2 * i + 1) as f64).sum();
+        assert_eq!(val.as_number(), Some(expected));
+        assert!(rt.stats().gc_runs > 0, "expected GC to run under 2 MiB cap");
+        Ok(())
+    }
+
+    #[test]
+    fn jit_call_roots_args_across_mid_call_gc() -> EcmaResult<()> {
+        let cfg = VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        };
+        let mut rt = Realm::with_config(cfg)?;
+        let src = r#"
+            function forceGcAndRead(a, b) {
+                for (let j = 0; j < 2000; j++) {
+                    const tmp = { x: j, y: [j, j + 1] };
+                    void tmp;
+                }
+                return this.tag + a.v + b.w;
+            }
+            function driver() {
+                let total = 0;
+                for (let i = 0; i < 500; i++) {
+                    const receiver = { tag: i };
+                    const arg1 = { v: i * 2 };
+                    const arg2 = { w: i * 3 };
+                    total += forceGcAndRead.call(receiver, arg1, arg2);
+                }
+                return total;
+            }
+            driver();
+        "#;
+        let val = rt.eval(src)?;
+        let expected: f64 = (0..500_i64).map(|i| (i + 2 * i + 3 * i) as f64).sum();
+        assert_eq!(val.as_number(), Some(expected));
+        assert!(
+            rt.stats().gc_runs > 0,
+            "expected GC to run during mid-call pressure"
+        );
+        Ok(())
+    }
 }
