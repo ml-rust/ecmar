@@ -389,7 +389,19 @@ pub extern "C" fn jit_get_boxed(ctx: *mut JitContext, reg: u32) -> u64 {
 }
 
 /// Writes a frame register, updating its heap upvalue cell when boxed.
+/// Writes a potentially-boxed local register (`frame.boxed` or `frame.regs`) and mirrors
+/// `val_bits` into `ctx.regs_ptr` so single-op fallbacks never overwrite pre-boxed locals.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_set_boxed(ctx: *mut JitContext, reg: u32, val_bits: u64) -> i32 {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` is valid and `reg < reg_count` is guaranteed by JIT register validation.
+        unsafe {
+            let r = reg as usize;
+            if !(*ctx).regs_ptr.is_null() && r < (*ctx).reg_count {
+                *(*ctx).regs_ptr.add(r) = val_bits;
+            }
+        }
+    }
     with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
         vm.write_reg(frame_idx, reg as u16, JsValue::from_bits(val_bits));
         Ok(0)
