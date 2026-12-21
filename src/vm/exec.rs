@@ -132,7 +132,22 @@ impl Vm {
                 v
             }
         };
-        let mut frame = CallFrame::new(entry_id, reg_count, Vec::new(), global_this);
+        let regs = self.alloc_regs(reg_count);
+        let mut frame = CallFrame {
+            proto_id: entry_id,
+            ip: 0,
+            regs,
+            boxed: Vec::new(),
+            has_boxed: false,
+            upvalues: Vec::new(),
+            this_val: global_this,
+            new_target: JsValue::undefined(),
+            try_stack: Vec::new(),
+            with_stack: Vec::new(),
+            pending_throws: Vec::new(),
+            async_promise: None,
+            generator: None,
+        };
         let async_promise = if is_async {
             let p = self.heap.alloc_promise()?;
             frame.async_promise = Some(p);
@@ -142,7 +157,9 @@ impl Vm {
         };
         self.frames.push(frame);
         let res = self.run_frame_loop(self.frames.len() - 1);
-        self.frames.pop();
+        if let Some(popped) = self.frames.pop() {
+            self.recycle_frame(popped);
+        }
         match (res, async_promise) {
             (Ok(FrameExit::Return(v)), Some(p)) => {
                 self.fulfill_promise(p, v);
@@ -364,8 +381,22 @@ impl Vm {
                 return res;
             }
         }
-        let mut frame = CallFrame::new(proto_id, reg_count, upvalues.clone(), effective_this);
-        frame.new_target = effective_new_target;
+        let regs = self.alloc_regs(reg_count);
+        let mut frame = CallFrame {
+            proto_id,
+            ip: 0,
+            regs,
+            boxed: Vec::new(),
+            has_boxed: false,
+            upvalues,
+            this_val: effective_this,
+            new_target: effective_new_target,
+            try_stack: Vec::new(),
+            with_stack: Vec::new(),
+            pending_throws: Vec::new(),
+            async_promise: None,
+            generator: None,
+        };
         for i in 0..param_count {
             if let Some(slot) = frame.regs.get_mut(i) {
                 *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
@@ -396,7 +427,7 @@ impl Vm {
                 regs: frame.regs,
                 boxed: Vec::new(),
                 has_boxed: false,
-                upvalues,
+                upvalues: frame.upvalues,
                 this_val: effective_this,
                 try_stack: Vec::new(),
                 yield_dst: 0,
@@ -418,7 +449,9 @@ impl Vm {
         self.frames.push(frame);
         let frame_idx = self.frames.len() - 1;
         let res = self.run_frame_loop(frame_idx);
-        self.frames.pop();
+        if let Some(popped) = self.frames.pop() {
+            self.recycle_frame(popped);
+        }
 
         if let Some(promise) = async_promise {
             match res {
@@ -520,6 +553,299 @@ impl Vm {
             }
 
             let step = match op {
+                OpCode::Nop => Ok(None),
+                OpCode::LoadSmi { dst, val } => {
+                    self.write_reg(frame_idx, dst, JsValue::from_int(val));
+                    Ok(None)
+                }
+                OpCode::LoadUndef { dst } => {
+                    self.write_reg(frame_idx, dst, JsValue::undefined());
+                    Ok(None)
+                }
+                OpCode::LoadNull { dst } => {
+                    self.write_reg(frame_idx, dst, JsValue::null());
+                    Ok(None)
+                }
+                OpCode::LoadBool { dst, val } => {
+                    self.write_reg(frame_idx, dst, JsValue::from_bool(val));
+                    Ok(None)
+                }
+                OpCode::LoadThis { dst } => {
+                    let t = self
+                        .frames
+                        .get(frame_idx)
+                        .map(|f| f.this_val)
+                        .unwrap_or_else(JsValue::undefined);
+                    self.write_reg(frame_idx, dst, t);
+                    Ok(None)
+                }
+                OpCode::Move { dst, src } => {
+                    let v = self.read_reg(frame_idx, src);
+                    self.write_reg(frame_idx, dst, v);
+                    Ok(None)
+                }
+                OpCode::LoadConst { dst, idx } => {
+                    match self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.constants.get(idx as usize))
+                    {
+                        Some(Constant::Number(n)) => {
+                            let n = *n;
+                            self.write_reg(frame_idx, dst, JsValue::from_f64(n));
+                            Ok(None)
+                        }
+                        None => {
+                            self.write_reg(frame_idx, dst, JsValue::undefined());
+                            Ok(None)
+                        }
+                        _ => self.exec_one(frame_idx, proto_id, op),
+                    }
+                }
+                OpCode::GetGlobal { dst, name_idx } => {
+                    let name = self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.constants.get(name_idx as usize))
+                        .and_then(|c| match c {
+                            Constant::String(s) => Some(s.as_str()),
+                            Constant::Number(_) | Constant::BigInt(_) => None,
+                        })
+                        .unwrap_or("");
+                    let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
+                        self.modules
+                            .get(mod_url)
+                            .copied()
+                            .map(JsValue::from_handle)
+                            .unwrap_or_else(JsValue::undefined)
+                    } else {
+                        self.globals
+                            .get(name)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined)
+                    };
+                    self.write_reg(frame_idx, dst, val);
+                    Ok(None)
+                }
+                OpCode::SetGlobal { name_idx, src } => {
+                    let val = self.read_reg(frame_idx, src);
+                    let name = self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.constants.get(name_idx as usize))
+                        .and_then(|c| match c {
+                            Constant::String(s) => Some(s.as_str()),
+                            Constant::Number(_) | Constant::BigInt(_) => None,
+                        })
+                        .unwrap_or("");
+                    if let Some(slot) = self.globals.get_mut(name) {
+                        *slot = val;
+                    } else {
+                        self.globals.insert(name.to_owned(), val);
+                    }
+                    Ok(None)
+                }
+                OpCode::GetPropIc {
+                    dst,
+                    obj,
+                    name_idx: _,
+                    ic_idx,
+                } => {
+                    let receiver = self.read_reg(frame_idx, obj);
+                    if let Some(val) = self.try_get_prop_ic_fast(receiver, proto_id, ic_idx) {
+                        self.write_reg(frame_idx, dst, val);
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::SetPropIc {
+                    obj,
+                    name_idx: _,
+                    val,
+                    ic_idx,
+                } => {
+                    let receiver = self.read_reg(frame_idx, obj);
+                    let v = self.read_reg(frame_idx, val);
+                    if self.try_set_prop_ic_fast(receiver, v, proto_id, ic_idx) {
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::GetIndex { dst, obj, key } => {
+                    let o = self.read_reg(frame_idx, obj);
+                    let k = self.read_reg(frame_idx, key);
+                    self.get_index(o, k).map(|v| {
+                        self.write_reg(frame_idx, dst, v);
+                        None
+                    })
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    let o = self.read_reg(frame_idx, obj);
+                    let k = self.read_reg(frame_idx, key);
+                    let v = self.read_reg(frame_idx, val);
+                    self.set_index(o, k, v).map(|()| None)
+                }
+                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                        let res = match ia.checked_add(ib) {
+                            Some(sum) => JsValue::from_int(sum),
+                            None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
+                        };
+                        self.write_reg(frame_idx, dst, res);
+                        Ok(None)
+                    } else {
+                        self.exec_add(frame_idx, dst, a, b).map(|()| None)
+                    }
+                }
+                OpCode::IncLocal { dst } => {
+                    let v = self.read_reg(frame_idx, dst);
+                    let res = if let Some(i) = v.as_int() {
+                        match i.checked_add(1) {
+                            Some(n) => JsValue::from_int(n),
+                            None => JsValue::from_f64(f64::from(i) + 1.0),
+                        }
+                    } else {
+                        Self::number_to_value(self.to_number(v) + 1.0)
+                    };
+                    self.write_reg(frame_idx, dst, res);
+                    Ok(None)
+                }
+                OpCode::Sub { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                        self.write_reg(frame_idx, dst, Self::number_to_value(x - y));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::Mul { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                        self.write_reg(frame_idx, dst, Self::number_to_value(x * y));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::Div { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                        self.write_reg(frame_idx, dst, Self::number_to_value(x / y));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia < ib));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::LtEq { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia <= ib));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::Gt { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia > ib));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::GtEq { dst, a, b } => {
+                    let va = self.read_reg(frame_idx, a);
+                    let vb = self.read_reg(frame_idx, b);
+                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia >= ib));
+                        Ok(None)
+                    } else {
+                        self.exec_one(frame_idx, proto_id, op)
+                    }
+                }
+                OpCode::StrictEq { dst, a, b } => {
+                    let eq =
+                        self.strict_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
+                    self.write_reg(frame_idx, dst, JsValue::from_bool(eq));
+                    Ok(None)
+                }
+                OpCode::StrictNe { dst, a, b } => {
+                    let eq =
+                        self.strict_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
+                    self.write_reg(frame_idx, dst, JsValue::from_bool(!eq));
+                    Ok(None)
+                }
+                OpCode::Jump { target } => {
+                    if let Some(f) = self.frames.get_mut(frame_idx) {
+                        f.ip = target as usize;
+                    }
+                    Ok(None)
+                }
+                OpCode::JumpIfFalse { cond, target } => {
+                    if !self.is_truthy(self.read_reg(frame_idx, cond))
+                        && let Some(f) = self.frames.get_mut(frame_idx)
+                    {
+                        f.ip = target as usize;
+                    }
+                    Ok(None)
+                }
+                OpCode::JumpIfTrue { cond, target } => {
+                    if self.is_truthy(self.read_reg(frame_idx, cond))
+                        && let Some(f) = self.frames.get_mut(frame_idx)
+                    {
+                        f.ip = target as usize;
+                    }
+                    Ok(None)
+                }
+                OpCode::LoopBack { target } => {
+                    self.consume_fuel()?;
+                    let is_hot = self.maybe_promote_tier1(proto_id);
+                    #[cfg(feature = "jit")]
+                    if is_hot {
+                        match self.try_exec_osr(frame_idx, proto_id, target) {
+                            crate::vm::exec_helpers::OsrOutcome::Return(val) => {
+                                return Ok(FrameExit::Return(val));
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Error(err) => {
+                                return Err(err);
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                                continue;
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Skip => {}
+                        }
+                    }
+                    #[cfg(not(feature = "jit"))]
+                    let _ = is_hot;
+                    if let Some(f) = self.frames.get_mut(frame_idx) {
+                        f.ip = target as usize;
+                    }
+                    Ok(None)
+                }
+                OpCode::Return { src } => {
+                    return Ok(FrameExit::Return(self.read_reg(frame_idx, src)));
+                }
                 OpCode::Call { .. }
                 | OpCode::CallMethod { .. }
                 | OpCode::SuperCall { .. }
@@ -682,6 +1008,7 @@ impl Vm {
     /// recursion does not keep `exec_one`'s large debug frame on the Rust stack.
     #[inline(never)]
     fn exec_call_op(&mut self, frame_idx: usize, op: OpCode) -> EcmaResult<()> {
+        const INLINE_ARGS_CAP: usize = 8;
         match op {
             OpCode::Call {
                 dst,
@@ -690,11 +1017,20 @@ impl Vm {
                 argc,
             } => {
                 let f = self.read_reg(frame_idx, callee);
-                let mut args = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.read_reg(frame_idx, base + i));
-                }
-                let out = self.call_value(f, JsValue::undefined(), &args)?;
+                let n = argc as usize;
+                let out = if n <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, base + i as u16);
+                    }
+                    self.call_value(f, JsValue::undefined(), &buf[..n])?
+                } else {
+                    let mut args = Vec::with_capacity(n);
+                    for i in 0..argc {
+                        args.push(self.read_reg(frame_idx, base + i));
+                    }
+                    self.call_value(f, JsValue::undefined(), &args)?
+                };
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::CallMethod {
@@ -706,11 +1042,20 @@ impl Vm {
             } => {
                 let this_val = self.read_reg(frame_idx, this_reg);
                 let f = self.read_reg(frame_idx, callee);
-                let mut args = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.read_reg(frame_idx, base + i));
-                }
-                let out = self.call_value(f, this_val, &args)?;
+                let n = argc as usize;
+                let out = if n <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, base + i as u16);
+                    }
+                    self.call_value(f, this_val, &buf[..n])?
+                } else {
+                    let mut args = Vec::with_capacity(n);
+                    for i in 0..argc {
+                        args.push(self.read_reg(frame_idx, base + i));
+                    }
+                    self.call_value(f, this_val, &args)?
+                };
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::SuperCall {
@@ -727,11 +1072,20 @@ impl Vm {
                     .get(frame_idx)
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
-                let mut args = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.read_reg(frame_idx, base + i));
-                }
-                let out = self.call_value_with_new_target(f, this_val, &args, nt)?;
+                let n = argc as usize;
+                let out = if n <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, base + i as u16);
+                    }
+                    self.call_value_with_new_target(f, this_val, &buf[..n], nt)?
+                } else {
+                    let mut args = Vec::with_capacity(n);
+                    for i in 0..argc {
+                        args.push(self.read_reg(frame_idx, base + i));
+                    }
+                    self.call_value_with_new_target(f, this_val, &args, nt)?
+                };
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::New {
@@ -741,11 +1095,20 @@ impl Vm {
                 argc,
             } => {
                 let ctor = self.read_reg(frame_idx, callee);
-                let mut args = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.read_reg(frame_idx, base + i));
-                }
-                let out = self.exec_new(ctor, &args)?;
+                let n = argc as usize;
+                let out = if n <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, base + i as u16);
+                    }
+                    self.exec_new(ctor, &buf[..n])?
+                } else {
+                    let mut args = Vec::with_capacity(n);
+                    for i in 0..argc {
+                        args.push(self.read_reg(frame_idx, base + i));
+                    }
+                    self.exec_new(ctor, &args)?
+                };
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::CallSpread {

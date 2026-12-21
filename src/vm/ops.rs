@@ -62,31 +62,31 @@ impl Vm {
         a.strict_eq_non_string(b)
     }
 
-    /// Implements ECMAScript `typeof`.
+    /// Implements ECMAScript `typeof` using cached GC-rooted strings.
     pub(crate) fn typeof_value(&mut self, val: JsValue) -> EcmaResult<JsValue> {
-        let label = if val.is_undefined() {
-            "undefined"
+        let (idx, label) = if val.is_undefined() {
+            (0usize, "undefined")
         } else if val.is_null() {
-            "object"
+            (7, "object")
         } else if val.as_bool().is_some() {
-            "boolean"
+            (1, "boolean")
         } else if val.is_number() {
-            "number"
+            (2, "number")
         } else if let Some(h) = val.as_handle() {
             match h.kind() {
-                HeapKind::String => "string",
-                HeapKind::Symbol => "symbol",
-                HeapKind::BigInt => "bigint",
-                HeapKind::Function | HeapKind::NativeFn => "function",
+                HeapKind::String => (3, "string"),
+                HeapKind::Symbol => (4, "symbol"),
+                HeapKind::BigInt => (5, "bigint"),
+                HeapKind::Function | HeapKind::NativeFn => (6, "function"),
                 HeapKind::Proxy => match self.heap.get(h) {
                     Some(HeapObject::Proxy(px))
                         if px.target.as_handle().is_some_and(|th| {
                             matches!(th.kind(), HeapKind::Function | HeapKind::NativeFn)
                         }) =>
                     {
-                        "function"
+                        (6, "function")
                     }
-                    _ => "object",
+                    _ => (7, "object"),
                 },
                 HeapKind::Object
                 | HeapKind::Array
@@ -103,12 +103,97 @@ impl Vm {
                 | HeapKind::WeakSet
                 | HeapKind::WeakRef
                 | HeapKind::FinalizationRegistry
-                | HeapKind::Iterator => "object",
+                | HeapKind::Iterator => (7, "object"),
             }
         } else {
-            "undefined"
+            (0, "undefined")
         };
-        self.heap.alloc_string(label)
+        if let Some(h) = self.typeof_strings[idx] {
+            return Ok(JsValue::from_handle(h));
+        }
+        let v = self.heap.alloc_string(label)?;
+        if let Some(h) = v.as_handle() {
+            self.typeof_strings[idx] = Some(h);
+        }
+        Ok(v)
+    }
+
+    /// Attempts a zero-allocation inline cache read for a plain data property on an ordinary object.
+    #[inline]
+    pub(crate) fn try_get_prop_ic_fast(
+        &mut self,
+        obj: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> Option<JsValue> {
+        let handle = obj.as_handle()?;
+        if handle.kind() != HeapKind::Object {
+            return None;
+        }
+        let shape = match self.heap.get(handle) {
+            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+            _ => return None,
+        };
+        let slot = self
+            .protos
+            .get_mut(proto_id as usize)?
+            .ics
+            .get_mut(ic_idx as usize)?
+            .lookup(shape)?;
+        let val = match self.heap.get(handle) {
+            Some(HeapObject::Object(o)) => {
+                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                    && matches!(desc.kind, PropertyKind::Accessor { .. })
+                {
+                    return None;
+                }
+                o.slots.get(slot as usize).copied()?
+            }
+            _ => return None,
+        };
+        self.stats.ic_hits += 1;
+        Some(val)
+    }
+
+    /// Attempts a zero-allocation inline cache write for an existing writable data slot on an ordinary object.
+    #[inline]
+    pub(crate) fn try_set_prop_ic_fast(
+        &mut self,
+        obj: JsValue,
+        val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> bool {
+        let Some(handle) = obj.as_handle() else {
+            return false;
+        };
+        if handle.kind() != HeapKind::Object {
+            return false;
+        }
+        let shape = match self.heap.get(handle) {
+            Some(HeapObject::Object(o))
+                if o.dict.is_none() && o.descriptors.is_none() && !o.frozen =>
+            {
+                o.shape
+            }
+            _ => return false,
+        };
+        let Some(slot) = self
+            .protos
+            .get_mut(proto_id as usize)
+            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .and_then(|ic| ic.lookup(shape))
+        else {
+            return false;
+        };
+        if let Some(HeapObject::Object(o)) = self.heap.get_mut(handle)
+            && let Some(cell) = o.slots.get_mut(slot as usize)
+        {
+            *cell = val;
+            self.stats.ic_hits += 1;
+            return true;
+        }
+        false
     }
 
     /// Reads a named property using the inline cache at `(proto_id, ic_idx)`.

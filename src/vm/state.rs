@@ -287,6 +287,10 @@ pub struct Vm {
     pub(crate) proxy_depth: usize,
     /// Active call stack.
     pub(crate) frames: Vec<CallFrame>,
+    /// Reusable pool of cleared register vectors to avoid per-call heap allocation.
+    pub(crate) reg_pool: Vec<Vec<JsValue>>,
+    /// Cached GC-rooted strings returned by `typeof`.
+    pub(crate) typeof_strings: [Option<Handle>; 8],
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
     /// Type-indexed opaque host state attached to this VM by embedders.
@@ -412,6 +416,8 @@ impl Vm {
             proxy_depth: 0,
             watchdog: config.watchdog,
             frames: Vec::new(),
+            reg_pool: Vec::new(),
+            typeof_strings: [None; 8],
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
             object_proto: None,
@@ -807,6 +813,28 @@ impl Vm {
         Ok(())
     }
 
+    /// Allocates or reuses a register buffer initialized to `undefined`.
+    #[inline]
+    pub(crate) fn alloc_regs(&mut self, reg_count: u16) -> Vec<JsValue> {
+        let need = reg_count as usize;
+        if let Some(mut v) = self.reg_pool.pop() {
+            v.clear();
+            v.resize(need, JsValue::undefined());
+            v
+        } else {
+            vec![JsValue::undefined(); need]
+        }
+    }
+
+    /// Returns a popped frame's register buffer to the reusable pool.
+    #[inline]
+    pub(crate) fn recycle_frame(&mut self, mut frame: CallFrame) {
+        if self.reg_pool.len() < 32 && frame.regs.capacity() <= 256 {
+            frame.regs.clear();
+            self.reg_pool.push(frame.regs);
+        }
+    }
+
     /// Saves the current temporary GC root stack depth.
     #[inline]
     pub(crate) fn save_roots(&self) -> usize {
@@ -982,6 +1010,9 @@ impl Vm {
         }
         for tpl in self.template_cache.values() {
             roots.push(JsValue::from_handle(*tpl));
+        }
+        for s in self.typeof_strings.iter().copied().flatten() {
+            roots.push(JsValue::from_handle(s));
         }
         if let Some(exc) = self.pending_exception {
             roots.push(exc);

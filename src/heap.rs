@@ -308,18 +308,357 @@ pub struct JsPromise {
     pub reactions: Vec<PromiseReaction>,
 }
 
-/// ECMAScript `Map` backed by insertion-ordered key/value entries.
-#[derive(Debug, Clone, Default)]
-pub struct JsMap {
-    /// Ordered list of `(key, value)` pairs.
-    pub entries: Vec<(JsValue, JsValue)>,
+/// Canonicalizes an IEEE-754 `f64` for `SameValueZero` hashing and equality:
+/// all `NaN` bit patterns collapse to canonical quiet `NaN`, and `-0.0` collapses to `+0.0`.
+#[inline]
+fn canonical_number_bits(n: f64) -> u64 {
+    if n.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else if n == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        n.to_bits()
+    }
 }
 
-/// ECMAScript `Set` backed by insertion-ordered unique values.
+/// Borrowed canonical `SameValueZero` lookup key (zero heap allocation).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CollectionKeyRef<'a> {
+    /// Canonical IEEE-754 number bits (`-0.0` -> `+0.0`, all `NaN` -> canonical `NaN`).
+    Number(u64),
+    /// Borrowed UTF-8 string slice compared by content, never handle identity.
+    String(&'a str),
+    /// `BigInt` value compared by numeric value.
+    BigInt(i128),
+    /// Raw [`JsValue::to_bits`] for booleans, `null`, `undefined`, and heap handle identities.
+    Bits(u64),
+}
+
+impl<'a> CollectionKeyRef<'a> {
+    /// Extracts a borrowed canonical `SameValueZero` key from `val` using `heap`.
+    #[inline]
+    pub(crate) fn from_value(heap: &'a Heap, val: JsValue) -> Self {
+        if let Some(n) = val.as_number() {
+            Self::Number(canonical_number_bits(n))
+        } else if let Some(s) = heap.as_str(val) {
+            Self::String(s)
+        } else if let Some(b) = heap.as_bigint(val) {
+            Self::BigInt(b)
+        } else {
+            Self::Bits(val.to_bits())
+        }
+    }
+
+    /// Converts this borrowed key into an owned key for insertion or removal.
+    #[inline]
+    pub(crate) fn to_owned_key(self) -> OwnedCollectionKey {
+        match self {
+            Self::Number(bits) => OwnedCollectionKey::Number(bits),
+            Self::String(s) => OwnedCollectionKey::String(s.to_owned()),
+            Self::BigInt(b) => OwnedCollectionKey::BigInt(b),
+            Self::Bits(bits) => OwnedCollectionKey::Bits(bits),
+        }
+    }
+}
+
+/// Owned canonical `SameValueZero` key stored inside [`CollectionIndex`].
+#[derive(Debug, Clone)]
+pub(crate) enum OwnedCollectionKey {
+    /// Canonical IEEE-754 number bits.
+    Number(u64),
+    /// Owned UTF-8 string content.
+    String(String),
+    /// `BigInt` numeric value.
+    BigInt(i128),
+    /// Raw [`JsValue::to_bits`] for booleans, `null`, `undefined`, and heap handle identities.
+    Bits(u64),
+}
+
+/// Partitioned hash index backing O(1) `SameValueZero` lookups on [`JsMap`] and [`JsSet`].
+///
+/// Partitioning by primitive category lets string lookups borrow `&str` with zero allocation.
+#[derive(Debug, Clone, Default)]
+struct CollectionIndex {
+    strings: HashMap<String, usize>,
+    numbers: HashMap<u64, usize>,
+    bigints: HashMap<i128, usize>,
+    bits: HashMap<u64, usize>,
+}
+
+impl CollectionIndex {
+    #[inline]
+    fn get(&self, key: CollectionKeyRef<'_>) -> Option<usize> {
+        match key {
+            CollectionKeyRef::String(s) => self.strings.get(s).copied(),
+            CollectionKeyRef::Number(bits) => self.numbers.get(&bits).copied(),
+            CollectionKeyRef::BigInt(b) => self.bigints.get(&b).copied(),
+            CollectionKeyRef::Bits(bits) => self.bits.get(&bits).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: OwnedCollectionKey, slot: usize) {
+        match key {
+            OwnedCollectionKey::String(s) => {
+                self.strings.insert(s, slot);
+            }
+            OwnedCollectionKey::Number(bits) => {
+                self.numbers.insert(bits, slot);
+            }
+            OwnedCollectionKey::BigInt(b) => {
+                self.bigints.insert(b, slot);
+            }
+            OwnedCollectionKey::Bits(bits) => {
+                self.bits.insert(bits, slot);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &OwnedCollectionKey) -> Option<usize> {
+        match key {
+            OwnedCollectionKey::String(s) => self.strings.remove(s.as_str()),
+            OwnedCollectionKey::Number(bits) => self.numbers.remove(bits),
+            OwnedCollectionKey::BigInt(b) => self.bigints.remove(b),
+            OwnedCollectionKey::Bits(bits) => self.bits.remove(bits),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.strings.clear();
+        self.numbers.clear();
+        self.bigints.clear();
+        self.bits.clear();
+    }
+
+    fn remap(&mut self, remap: &[usize]) {
+        for idx in self.strings.values_mut() {
+            if let Some(&new_idx) = remap.get(*idx) {
+                *idx = new_idx;
+            }
+        }
+        for idx in self.numbers.values_mut() {
+            if let Some(&new_idx) = remap.get(*idx) {
+                *idx = new_idx;
+            }
+        }
+        for idx in self.bigints.values_mut() {
+            if let Some(&new_idx) = remap.get(*idx) {
+                *idx = new_idx;
+            }
+        }
+        for idx in self.bits.values_mut() {
+            if let Some(&new_idx) = remap.get(*idx) {
+                *idx = new_idx;
+            }
+        }
+    }
+}
+
+/// Insertion-ordered collection entry storage with tombstone support.
+///
+/// Tombstones keep slot indices stable in O(1) on deletion. When tombstones exceed
+/// half of the backing vector and `slots.len() > 64`, the owning collection compacts
+/// the vector and remaps its hash index.
+#[derive(Debug, Clone)]
+pub struct CollectionEntries<T> {
+    slots: Vec<Option<T>>,
+    live_len: usize,
+}
+
+impl<T> Default for CollectionEntries<T> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            live_len: 0,
+        }
+    }
+}
+
+impl<T> CollectionEntries<T> {
+    /// Returns the number of live (non-deleted) entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_len
+    }
+
+    /// Returns `true` when there are no live entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_len == 0
+    }
+
+    /// Returns the `index`-th live entry in insertion order, skipping tombstones.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.live_len {
+            return None;
+        }
+        if self.live_len == self.slots.len() {
+            return self.slots.get(index).and_then(Option::as_ref);
+        }
+        self.slots.iter().flatten().nth(index)
+    }
+
+    /// Iterates over all live entries in insertion order, skipping tombstones.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().flatten()
+    }
+
+    /// Clears all entries and resets the live count to zero.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.live_len = 0;
+    }
+
+    #[inline]
+    fn needs_compact(&self) -> bool {
+        let len = self.slots.len();
+        let tombstones = len.saturating_sub(self.live_len);
+        len > 64 && tombstones > len / 2
+    }
+
+    fn compact(&mut self, index: &mut CollectionIndex) {
+        let mut new_slots = Vec::with_capacity(self.live_len);
+        let mut remap = vec![usize::MAX; self.slots.len()];
+        for (old_idx, slot) in self.slots.drain(..).enumerate() {
+            if let Some(entry) = slot {
+                let new_idx = new_slots.len();
+                new_slots.push(Some(entry));
+                if let Some(mapped) = remap.get_mut(old_idx) {
+                    *mapped = new_idx;
+                }
+            }
+        }
+        self.slots = new_slots;
+        index.remap(&remap);
+    }
+}
+
+/// ECMAScript `Map` backed by insertion-ordered entries and an O(1) `SameValueZero` index.
+#[derive(Debug, Clone, Default)]
+pub struct JsMap {
+    /// Ordered storage of `(key, value)` pairs with tombstones for deleted slots.
+    pub entries: CollectionEntries<(JsValue, JsValue)>,
+    index: CollectionIndex,
+}
+
+impl JsMap {
+    /// Returns the backing slot index for `key` if present.
+    #[inline]
+    pub(crate) fn get_slot(&self, key: CollectionKeyRef<'_>) -> Option<usize> {
+        self.index.get(key)
+    }
+
+    /// Looks up the value associated with `key` in O(1).
+    #[inline]
+    pub(crate) fn get_by_key(&self, key: CollectionKeyRef<'_>) -> Option<JsValue> {
+        let slot = self.index.get(key)?;
+        self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
+    }
+
+    /// Returns `true` if `key` is present in the map.
+    #[inline]
+    pub(crate) fn has_key(&self, key: CollectionKeyRef<'_>) -> bool {
+        self.index.get(key).is_some()
+    }
+
+    /// Overwrites the value stored in an existing live `slot` without changing order.
+    #[inline]
+    pub(crate) fn set_value_at(&mut self, slot: usize, value: JsValue) {
+        if let Some(Some((_, v))) = self.entries.slots.get_mut(slot) {
+            *v = value;
+        }
+    }
+
+    /// Appends a new `(key, value)` entry and registers `owned_key` in the hash index.
+    #[inline]
+    pub(crate) fn insert_new_with_key(
+        &mut self,
+        owned_key: OwnedCollectionKey,
+        key: JsValue,
+        value: JsValue,
+    ) {
+        let slot = self.entries.slots.len();
+        self.entries.slots.push(Some((key, value)));
+        self.entries.live_len += 1;
+        self.index.insert(owned_key, slot);
+    }
+
+    /// Removes the entry identified by `owned_key`, leaving a tombstone and compacting if sparse.
+    #[inline]
+    pub(crate) fn remove_by_owned_key(&mut self, owned_key: &OwnedCollectionKey) -> bool {
+        let Some(slot) = self.index.remove(owned_key) else {
+            return false;
+        };
+        if let Some(entry) = self.entries.slots.get_mut(slot)
+            && entry.take().is_some()
+        {
+            self.entries.live_len = self.entries.live_len.saturating_sub(1);
+        }
+        if self.entries.needs_compact() {
+            self.entries.compact(&mut self.index);
+        }
+        true
+    }
+
+    /// Removes all entries and clears the hash index.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+    }
+}
+
+/// ECMAScript `Set` backed by insertion-ordered unique values and an O(1) `SameValueZero` index.
 #[derive(Debug, Clone, Default)]
 pub struct JsSet {
-    /// Ordered list of unique entries.
-    pub entries: Vec<JsValue>,
+    /// Ordered storage of unique values with tombstones for deleted slots.
+    pub entries: CollectionEntries<JsValue>,
+    index: CollectionIndex,
+}
+
+impl JsSet {
+    /// Returns `true` if `key` is present in the set.
+    #[inline]
+    pub(crate) fn has_key(&self, key: CollectionKeyRef<'_>) -> bool {
+        self.index.get(key).is_some()
+    }
+
+    /// Appends a new unique `value` and registers `owned_key` in the hash index.
+    #[inline]
+    pub(crate) fn insert_new_with_key(&mut self, owned_key: OwnedCollectionKey, value: JsValue) {
+        let slot = self.entries.slots.len();
+        self.entries.slots.push(Some(value));
+        self.entries.live_len += 1;
+        self.index.insert(owned_key, slot);
+    }
+
+    /// Removes the entry identified by `owned_key`, leaving a tombstone and compacting if sparse.
+    #[inline]
+    pub(crate) fn remove_by_owned_key(&mut self, owned_key: &OwnedCollectionKey) -> bool {
+        let Some(slot) = self.index.remove(owned_key) else {
+            return false;
+        };
+        if let Some(entry) = self.entries.slots.get_mut(slot)
+            && entry.take().is_some()
+        {
+            self.entries.live_len = self.entries.live_len.saturating_sub(1);
+        }
+        if self.entries.needs_compact() {
+            self.entries.compact(&mut self.index);
+        }
+        true
+    }
+
+    /// Removes all entries and clears the hash index.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+    }
 }
 
 /// Unique ECMAScript `Symbol` value.
@@ -2058,7 +2397,7 @@ impl Heap {
                 }
             }
             HeapObject::Map(m) => {
-                for (k, v) in &m.entries {
+                for (k, v) in m.entries.iter() {
                     if let Some(h) = k.as_handle() {
                         worklist.push_back(h);
                     }
@@ -2068,7 +2407,7 @@ impl Heap {
                 }
             }
             HeapObject::Set(s) => {
-                for v in &s.entries {
+                for v in s.entries.iter() {
                     if let Some(h) = v.as_handle() {
                         worklist.push_back(h);
                     }
