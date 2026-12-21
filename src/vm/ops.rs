@@ -189,7 +189,7 @@ impl Vm {
                         .unwrap_or_else(JsValue::undefined));
                 }
                 if let Some(bag) = self.array_props.get(&handle).copied()
-                    && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
                 {
                     return Ok(val);
                 }
@@ -386,7 +386,7 @@ impl Vm {
                     _ => return Ok(JsValue::undefined()),
                 };
                 if let Some(props) = props
-                    && let Some(val) = self.heap.get_own_property(props, name, &self.shapes)
+                    && let Some(val) = self.read_bag_property(props, name, obj)?
                 {
                     return Ok(val);
                 }
@@ -422,14 +422,14 @@ impl Vm {
                             return Ok(JsValue::from_handle(*prototype));
                         }
                         if let Some(bag) = self.native_props.get(&nid).copied()
-                            && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                            && let Some(val) = self.read_bag_property(bag, name, obj)?
                         {
                             return Ok(val);
                         }
                         return Ok(JsValue::undefined());
                     }
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                        && let Some(val) = self.read_bag_property(bag, name, obj)?
                     {
                         return Ok(val);
                     }
@@ -445,6 +445,23 @@ impl Vm {
                 }
                 self.get_function_proto_property(next_proto, obj, name)
             }
+        }
+    }
+
+    /// Reads a property from an auxiliary property-bag object, invoking any accessor getter.
+    fn read_bag_property(
+        &mut self,
+        bag: Handle,
+        name: &str,
+        receiver: JsValue,
+    ) -> EcmaResult<Option<JsValue>> {
+        let slot = match self.heap.get(bag) {
+            Some(HeapObject::Object(o)) => self.shapes.lookup(o.shape, name),
+            _ => None,
+        };
+        match slot {
+            Some(s) => Ok(Some(self.read_object_slot(bag, s, receiver)?)),
+            None => Ok(None),
         }
     }
 
@@ -500,7 +517,7 @@ impl Vm {
                 Some(HeapObject::Function(f)) => {
                     let (props, fn_proto, proto_id) = (f.props, f.proto, f.proto_id);
                     if let Some(props) = props
-                        && let Some(val) = self.heap.get_own_property(props, name, &self.shapes)
+                        && let Some(val) = self.read_bag_property(props, name, receiver)?
                     {
                         return Ok(val);
                     }
@@ -524,7 +541,7 @@ impl Vm {
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
                     {
                         return Ok(val);
                     }

@@ -53,6 +53,7 @@ pub(super) struct FuncState {
     pub(super) scope_depth: u32,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
+    pub(super) boxed_reg_watermark: u16,
     pub(super) loops: Vec<LoopCtx>,
     pub(super) pending_labels: Vec<String>,
     /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
@@ -84,6 +85,7 @@ impl FuncState {
             scope_depth: 0,
             next_reg: 0,
             max_reg: 0,
+            boxed_reg_watermark: 0,
             loops: Vec::new(),
             pending_labels: Vec::new(),
             super_ctx: None,
@@ -100,6 +102,14 @@ impl FuncState {
             self.max_reg = self.next_reg;
         }
         Ok(reg)
+    }
+
+    pub(super) fn mark_boxed_reg(&mut self, reg: u16) {
+        self.boxed_reg_watermark = self.boxed_reg_watermark.max(reg.saturating_add(1));
+    }
+
+    pub(super) fn restore_regs(&mut self, saved: u16) {
+        self.next_reg = saved.max(self.boxed_reg_watermark);
     }
 
     pub(super) fn add_const(&mut self, c: Constant) -> EcmaResult<u16> {
@@ -366,13 +376,20 @@ impl Compiler {
         self.cur_mut()?.alloc_reg()
     }
 
+    pub(super) fn emit_box_local(&mut self, reg: u16) -> EcmaResult<()> {
+        let state = self.cur_mut()?;
+        state.mark_boxed_reg(reg);
+        state.emit(OpCode::BoxLocal { reg });
+        Ok(())
+    }
+
     pub(super) fn with_saved_regs<F, T>(&mut self, f: F) -> EcmaResult<T>
     where
         F: FnOnce(&mut Self) -> EcmaResult<T>,
     {
         let saved = self.cur()?.next_reg;
         let out = f(self)?;
-        self.cur_mut()?.next_reg = saved;
+        self.cur_mut()?.restore_regs(saved);
         Ok(out)
     }
 }
@@ -602,7 +619,10 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
     match expr {
         Expr::Ident(n) => n == name,
         Expr::Function(f) => f.is_arrow && stmts_mention_ident(&f.body, name),
-        Expr::Class(_) => false,
+        Expr::Class(c) => c
+            .super_class
+            .as_deref()
+            .is_some_and(|e| expr_mentions_ident(e, name)),
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)

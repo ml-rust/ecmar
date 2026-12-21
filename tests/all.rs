@@ -2583,3 +2583,45 @@ fn regexp_legacy_statics_literal_braces_and_surrogate_class() -> EcmaResult<()> 
     );
     Ok(())
 }
+
+#[test]
+fn fn_getters_array_instanceof_to_string_and_boxed_super_reg() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Class static getter (Angular Zone.current) & Object.defineProperty getter on fn (Webpack i.n)
+            class Zone {
+                static get current() { return "root-zone"; }
+            }
+            function wrap() { return 99; }
+            Object.defineProperty(wrap, "a", { get: wrap, enumerable: true });
+            const gettersOk = `${Zone.current}|${wrap.a}`;
+
+            // 2. instanceof Array / Map / Set / RegExp (JetStream WSL)
+            const instOk = `${[] instanceof Array}|${new Map() instanceof Map}|${/a/ instanceof RegExp}`;
+
+            // 3. Array.join and string + call .toString() on objects (Handlebars SourceNode)
+            const sn = { toString() { return "return 7;"; } };
+            const strOk = `${[sn, "ok"].join("|")}|${"prefix:" + sn}`;
+
+            // 4. Anonymous `new class extends Base` with object arg must not clobber boxed super register (Svelte)
+            class Base {
+                constructor() { this.fromBase = true; }
+            }
+            const inst = new class extends Base {
+                constructor(opts) {
+                    super();
+                    this.target = opts.target;
+                }
+            }({ target: "todoapp" });
+            const superOk = `${inst.fromBase}|${inst.target}`;
+
+            `${gettersOk}||${instOk}||${strOk}||${superOk}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "root-zone|99||true|true|true||return 7;|ok|prefix:return 7;||true|todoapp"
+    );
+    Ok(())
+}

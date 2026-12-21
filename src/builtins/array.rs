@@ -471,23 +471,19 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, elems) = clone_elements(vm, this)?;
-    let sep = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(*v))
-        .unwrap_or_else(|| ",".into());
-    let joined = elems
-        .iter()
-        .map(|e| {
-            if e.is_nullish() {
-                String::new()
-            } else {
-                vm.format_value(*e)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(&sep);
-    vm.heap.alloc_string(joined)
+    let sep = match args.first().filter(|v| !v.is_undefined()) {
+        Some(v) => vm.to_js_string(*v)?,
+        None => ",".into(),
+    };
+    let mut parts = Vec::with_capacity(elems.len());
+    for e in &elems {
+        if e.is_nullish() || e.is_empty() {
+            parts.push(String::new());
+        } else {
+            parts.push(vm.to_js_string(*e)?);
+        }
+    }
+    vm.heap.alloc_string(parts.join(&sep))
 }
 
 fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

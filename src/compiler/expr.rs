@@ -10,7 +10,7 @@ impl Compiler {
         let saved_regs = self.cur()?.next_reg;
         let res = self.compile_expr_inner(expr, dst);
         if let Ok(cur) = self.cur_mut() {
-            cur.next_reg = saved_regs;
+            cur.restore_regs(saved_regs);
         }
         res
     }
@@ -341,7 +341,7 @@ impl Compiler {
                 start,
                 count: elems.len() as u16,
             });
-            self.cur_mut()?.next_reg = start;
+            self.cur_mut()?.restore_regs(start);
             return Ok(());
         }
 
@@ -639,7 +639,7 @@ impl Compiler {
             BinOp::And | BinOp::Or | BinOp::Nullish => OpCode::Nop,
         };
         self.cur_mut()?.emit(inst);
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -674,7 +674,7 @@ impl Compiler {
                         ic_idx,
                     });
                 }
-                self.cur_mut()?.next_reg = saved_regs;
+                self.cur_mut()?.restore_regs(saved_regs);
                 Ok(())
             }
             Expr::Index { object, index, .. } => {
@@ -689,7 +689,7 @@ impl Compiler {
                     key: key_reg,
                     val: dst,
                 });
-                self.cur_mut()?.next_reg = saved_regs;
+                self.cur_mut()?.restore_regs(saved_regs);
                 Ok(())
             }
             Expr::Array(elems) => {
@@ -742,11 +742,11 @@ impl Compiler {
                     } else {
                         self.emit_write_target(expr, elem_reg)?;
                     }
-                    self.cur_mut()?.next_reg = saved_regs;
+                    self.cur_mut()?.restore_regs(saved_regs);
                 }
             }
         }
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -814,7 +814,7 @@ impl Compiler {
                     } else {
                         self.emit_write_target(value, val_reg)?;
                     }
-                    self.cur_mut()?.next_reg = prop_base;
+                    self.cur_mut()?.restore_regs(prop_base);
                 }
                 ObjectProp::Spread(target) => {
                     let rest_reg = self.alloc_temp()?;
@@ -825,14 +825,14 @@ impl Compiler {
                         exclude_arr: excl,
                     });
                     self.emit_write_target(target, rest_reg)?;
-                    self.cur_mut()?.next_reg = prop_base;
+                    self.cur_mut()?.restore_regs(prop_base);
                 }
                 ObjectProp::Accessor { .. } => {
                     return Err(EcmaError::SyntaxError("Invalid assignment target".into()));
                 }
             }
         }
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -1079,7 +1079,7 @@ impl Compiler {
             let end = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_end, end);
         }
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -1122,7 +1122,7 @@ impl Compiler {
             let end = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_end, end);
         }
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -1136,7 +1136,7 @@ impl Compiler {
         let saved_regs = self.cur()?.next_reg;
         let res = self.compile_call_inner(callee, args, optional, dst);
         if let Ok(cur) = self.cur_mut() {
-            cur.next_reg = saved_regs;
+            cur.restore_regs(saved_regs);
         }
         res
     }
@@ -1204,7 +1204,7 @@ impl Compiler {
                             base,
                             argc: args.len() as u16,
                         });
-                        self.cur_mut()?.next_reg = base;
+                        self.cur_mut()?.restore_regs(base);
                     }
                     return Ok(());
                 }
@@ -1232,7 +1232,7 @@ impl Compiler {
                         base,
                         argc: args.len() as u16,
                     });
-                    self.cur_mut()?.next_reg = base;
+                    self.cur_mut()?.restore_regs(base);
                 }
                 Ok(())
             }
@@ -1274,7 +1274,7 @@ impl Compiler {
                             base,
                             argc: args.len() as u16,
                         });
-                        self.cur_mut()?.next_reg = base;
+                        self.cur_mut()?.restore_regs(base);
                     }
                     if let Some(j) = j_null {
                         let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -1330,7 +1330,7 @@ impl Compiler {
                         base,
                         argc: args.len() as u16,
                     });
-                    self.cur_mut()?.next_reg = base;
+                    self.cur_mut()?.restore_regs(base);
                 }
                 if let Some(j) = j_null {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -1397,7 +1397,7 @@ impl Compiler {
                         base,
                         argc: args.len() as u16,
                     });
-                    self.cur_mut()?.next_reg = base;
+                    self.cur_mut()?.restore_regs(base);
                 }
                 if j_null.is_some() || j_call_null.is_some() {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -1488,7 +1488,7 @@ impl Compiler {
                         base,
                         argc: args.len() as u16,
                     });
-                    self.cur_mut()?.next_reg = base;
+                    self.cur_mut()?.restore_regs(base);
                 }
                 if j_null.is_some() || j_call_null.is_some() {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -1538,7 +1538,7 @@ impl Compiler {
                         base,
                         argc: args.len() as u16,
                     });
-                    self.cur_mut()?.next_reg = base;
+                    self.cur_mut()?.restore_regs(base);
                 }
                 if let Some(j) = j_null {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -1581,7 +1581,7 @@ impl Compiler {
                 argc: args.len() as u16,
             });
         }
-        self.cur_mut()?.next_reg = saved_regs;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 }

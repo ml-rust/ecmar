@@ -699,7 +699,7 @@ impl Compiler {
 
         for desc in upvalue_descs {
             if let UpvalueDesc::Local(reg) = desc {
-                self.cur_mut()?.emit(OpCode::BoxLocal { reg });
+                self.emit_box_local(reg)?;
             }
         }
         self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });

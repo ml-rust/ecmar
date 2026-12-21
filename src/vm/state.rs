@@ -10,7 +10,7 @@ use crate::modules::ModuleLoader;
 use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::ShapeTable;
-use crate::value::{Handle, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 
 /// Default cooperative fuel budget (50 million loop/call ticks).
 pub const DEFAULT_FUEL: u64 = 50_000_000;
@@ -972,6 +972,29 @@ impl Vm {
         {
             *slot = val;
         }
+    }
+
+    /// Coerces `val` to a string, invoking a callable `toString()` method on non-string objects.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_js_string(&mut self, val: JsValue) -> EcmaResult<String> {
+        if let Some(h) = val.as_handle()
+            && !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        {
+            let to_str = self.get_property(val, "toString")?;
+            if let Some(fn_h) = to_str.as_handle()
+                && matches!(
+                    self.heap.get(fn_h),
+                    Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
+                )
+            {
+                let res = self.call_value(to_str, val, &[])?;
+                return Ok(self.format_value(res));
+            }
+        }
+        Ok(self.format_value(val))
     }
 
     /// Formats a [`JsValue`] into its human-readable ECMAScript string representation.

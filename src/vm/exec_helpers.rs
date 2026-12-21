@@ -68,8 +68,9 @@ impl Vm {
         } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
             self.heap.alloc_bigint(ba.wrapping_add(bb))?
         } else if va.is_string() || vb.is_string() {
-            let s = format!("{}{}", self.format_value(va), self.format_value(vb));
-            self.heap.alloc_string(s)?
+            let sa = self.to_js_string(va)?;
+            let sb = self.to_js_string(vb)?;
+            self.heap.alloc_string(format!("{sa}{sb}"))?
         } else if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
             return Err(EcmaError::TypeError(
                 "Cannot mix BigInt and other types".into(),
@@ -619,6 +620,17 @@ impl Vm {
         };
         let mut cur = match self.heap.get(ih) {
             Some(HeapObject::Object(o)) => o.proto,
+            Some(HeapObject::Array(_)) => self.array_proto,
+            Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
+            Some(HeapObject::NativeFn(id)) => self
+                .native_protos
+                .get(&id.0)
+                .copied()
+                .or(self.function_proto),
+            Some(HeapObject::Map(_)) => self.map_proto,
+            Some(HeapObject::Set(_)) => self.set_proto,
+            Some(HeapObject::RegExp(_)) => self.regexp_proto,
+            Some(HeapObject::Promise(_)) => self.promise_proto,
             Some(HeapObject::ArrayBuffer(_)) => self.array_buffer_proto,
             Some(HeapObject::SharedArrayBuffer(_)) => self.shared_array_buffer_proto,
             Some(HeapObject::DataView(_)) => self.data_view_proto,

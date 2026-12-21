@@ -3,7 +3,7 @@
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
-use crate::value::{HeapKind, JsValue};
+use crate::value::JsValue;
 use crate::vm::Vm;
 
 /// Installs global `eval` and `Function` onto `vm`.
@@ -47,24 +47,7 @@ fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 /// Coerces `val` to a string, calling a callable `toString()` method on non-string objects.
 fn to_js_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
-    if let Some(h) = val.as_handle()
-        && !matches!(
-            h.kind(),
-            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-        )
-    {
-        let to_str = vm.get_property(val, "toString")?;
-        if let Some(fn_h) = to_str.as_handle()
-            && matches!(
-                vm.heap.get(fn_h),
-                Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
-            )
-        {
-            let res = vm.call_value(to_str, val, &[])?;
-            return Ok(vm.format_value(res));
-        }
-    }
-    Ok(vm.format_value(val))
+    vm.to_js_string(val)
 }
 
 /// Implements `Function(...params, body)` and `new Function(...params, body)`.
