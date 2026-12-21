@@ -126,7 +126,7 @@ impl Vm {
         }
     }
 
-    fn format_not_a_function(&self, callee: JsValue) -> String {
+    pub(super) fn format_not_a_function(&self, callee: JsValue) -> String {
         let mut hint = String::new();
         if let Some(frame) = self.frames.last()
             && let Some(proto) = self.protos.get(frame.proto_id as usize)

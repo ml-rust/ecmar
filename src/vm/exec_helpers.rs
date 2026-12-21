@@ -652,7 +652,10 @@ impl Vm {
     /// Executes `OpCode::New`.
     pub(crate) fn exec_new(&mut self, ctor: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         let Some(ch) = ctor.as_handle() else {
-            return Err(EcmaError::TypeError("Constructor is not callable".into()));
+            return Err(EcmaError::TypeError(format!(
+                "Constructor is not callable: {}",
+                self.format_not_a_function(ctor)
+            )));
         };
         if ch.kind() == HeapKind::Proxy {
             return crate::builtins::proxy_construct(self, ch, args, ctor);
@@ -683,7 +686,12 @@ impl Vm {
         }
         let proto = match self.heap.get(ch) {
             Some(HeapObject::Function(f)) => f.prototype,
-            _ => return Err(EcmaError::TypeError("Constructor is not callable".into())),
+            _ => {
+                return Err(EcmaError::TypeError(format!(
+                    "Constructor is not callable: {}",
+                    self.format_not_a_function(ctor)
+                )));
+            }
         };
         let instance = self.heap.alloc_object(proto.or(self.object_proto))?;
         let inst_val = JsValue::from_handle(instance);

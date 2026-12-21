@@ -290,6 +290,23 @@ impl Compiler {
         Ok(reg)
     }
 
+    pub(super) fn lookup_local_in_scope(&self, name: &str) -> Option<(u16, bool)> {
+        let state = self.funcs.last()?;
+        if state.is_script {
+            return None;
+        }
+        let depth = state.scope_depth;
+        for local in state.locals.iter().rev() {
+            if local.depth != depth {
+                break;
+            }
+            if local.name == name {
+                return Some((local.reg, local.is_const));
+            }
+        }
+        None
+    }
+
     pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
         let state = self.funcs.get(frame_idx)?;
         if state.is_script {

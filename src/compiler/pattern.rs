@@ -40,7 +40,10 @@ impl Compiler {
             });
             Ok(())
         } else {
-            let local_reg = self.declare_local(name, kind == VarKind::Const)?;
+            let local_reg = match self.lookup_local_in_scope(name) {
+                Some((r, _)) => r,
+                None => self.declare_local(name, kind == VarKind::Const)?,
+            };
             if local_reg != val_reg {
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: local_reg,

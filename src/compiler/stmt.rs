@@ -18,6 +18,7 @@ impl Compiler {
             }),
             Stmt::Block(stmts) => {
                 self.push_scope()?;
+                self.predeclare_bindings(stmts)?;
                 for s in stmts {
                     self.compile_stmt(s)?;
                 }
@@ -279,6 +280,86 @@ impl Compiler {
         self.pop_scope()
     }
 
+    fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+        if self.cur()?.is_script {
+            return Ok(());
+        }
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDecl { kind, pattern, .. } => {
+                    self.predeclare_pattern(pattern, *kind == VarKind::Const)?;
+                }
+                Stmt::Class(class) => {
+                    if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty())
+                        && self.lookup_local_in_scope(name).is_none()
+                    {
+                        let reg = self.declare_local(name, false)?;
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                    }
+                }
+                Stmt::Function(func) => {
+                    if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
+                        if !self.is_module && self.cur()?.scope_depth > 0 {
+                            if self.resolve_local_at(self.funcs.len() - 1, name).is_none() {
+                                let state = self.cur_mut()?;
+                                let r = state.alloc_reg()?;
+                                state.locals.push(crate::compiler::scope::Local {
+                                    name: name.to_owned(),
+                                    depth: 0,
+                                    reg: r,
+                                    is_const: false,
+                                    is_captured: false,
+                                });
+                                state.emit(OpCode::LoadUndef { dst: r });
+                            }
+                        } else if self.lookup_local_in_scope(name).is_none() {
+                            let reg = self.declare_local(name, false)?;
+                            self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn predeclare_pattern(&mut self, pattern: &Pattern, is_const: bool) -> EcmaResult<()> {
+        match pattern {
+            Pattern::Ident(name) => {
+                if self.lookup_local_in_scope(name).is_none() {
+                    let reg = self.declare_local(name, is_const)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                }
+                Ok(())
+            }
+            Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.predeclare_pattern(pat, is_const)?;
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                            self.predeclare_pattern(pattern, is_const)?;
+                        }
+                        crate::ast::ObjectPatProp::Rest(name) => {
+                            if self.lookup_local_in_scope(name).is_none() {
+                                let reg = self.declare_local(name, is_const)?;
+                                self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn compile_var_decl(
         &mut self,
         kind: VarKind,
@@ -305,10 +386,13 @@ impl Compiler {
                     Ok(())
                 });
             }
-            let reg = self.declare_local(name, kind == VarKind::Const)?;
+            let (reg, existed) = match self.lookup_local_in_scope(name) {
+                Some((r, _)) => (r, true),
+                None => (self.declare_local(name, kind == VarKind::Const)?, false),
+            };
             if let Some(e) = init {
                 self.compile_expr(e, reg)?;
-            } else {
+            } else if !existed {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
             }
             return Ok(());
@@ -356,7 +440,10 @@ impl Compiler {
                     r
                 }
             } else {
-                self.declare_local(&name, false)?
+                match self.lookup_local_in_scope(&name) {
+                    Some((existing, _)) => existing,
+                    None => self.declare_local(&name, false)?,
+                }
             };
             self.compile_func_value(func, reg)
         }
@@ -475,6 +562,7 @@ impl Compiler {
             self.pop_scope()?;
         }
 
+        self.predeclare_bindings(&func.body)?;
         for stmt in &func.body {
             self.compile_stmt(stmt)?;
         }
@@ -507,7 +595,10 @@ impl Compiler {
                 c.compile_class_value_with_binding(class, tmp, Some(&name))
             })
         } else {
-            let reg = self.declare_local(&name, false)?;
+            let reg = match self.lookup_local_in_scope(&name) {
+                Some((existing, _)) => existing,
+                None => self.declare_local(&name, false)?,
+            };
             self.compile_class_value_with_binding(class, reg, None)
         }
     }
@@ -1352,5 +1443,62 @@ mod tests {
             )
             .expect("eval default derived ctor");
         assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn hoisted_function_captures_sibling_lexical_bindings() {
+        let mut realm = Realm::new().expect("create realm");
+        let v = realm
+            .eval(
+                r#"
+                (() => {
+                    const h = class { constructor(x) { this.x = x; } };
+                    let v;
+                    function f(e) { this.s = new h(e); }
+                    return () => { v = new f(42); return v.s.x; };
+                })()();
+                "#,
+            )
+            .expect("eval webpack iife");
+        assert_eq!(v.as_int(), Some(42));
+
+        let v2 = realm
+            .eval(
+                r#"
+                (() => {
+                    function f(e) { this.s = new h(e); }
+                    const h = class { constructor(x) { this.x = x; } };
+                    let v;
+                    return () => { v = new f(42); return v.s.x; };
+                })()();
+                "#,
+            )
+            .expect("eval hoisted func before const class");
+        assert_eq!(v2.as_int(), Some(42));
+    }
+
+    #[test]
+    fn await_super_method_in_async_subclass() {
+        let mut realm = Realm::new().expect("create realm");
+        realm
+            .eval(
+                r#"
+                class Base {
+                    async init(x) { return x + 1; }
+                }
+                class Sub extends Base {
+                    async init(x) {
+                        const a = await super.init(x);
+                        return a * 2;
+                    }
+                }
+                let out = 0;
+                new Sub().init(5).then(v => { out = v; });
+                "#,
+            )
+            .expect("eval async super");
+        realm.drain_microtasks().expect("drain microtasks");
+        let out = realm.eval("out").expect("read out");
+        assert_eq!(out.as_int(), Some(12));
     }
 }
