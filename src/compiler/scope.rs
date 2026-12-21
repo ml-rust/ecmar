@@ -23,6 +23,7 @@ pub(super) struct Local {
     pub(super) reg: u16,
     pub(super) is_const: bool,
     pub(super) is_captured: bool,
+    pub(super) is_boxed: bool,
 }
 
 /// Active loop or switch patch lists for `break` and `continue`.
@@ -32,6 +33,7 @@ pub(super) struct LoopCtx {
     pub(super) is_switch: bool,
     pub(super) break_jumps: Vec<usize>,
     pub(super) continue_jumps: Vec<usize>,
+    pub(super) scope_depth: u32,
 }
 
 /// Active `try` block or `with` scope context for abrupt exits (`return`, `break`, `continue`).
@@ -312,9 +314,30 @@ impl Compiler {
         let state = self.cur_mut()?;
         let depth = state.scope_depth;
         while state.locals.last().is_some_and(|l| l.depth == depth) {
-            state.locals.pop();
+            if let Some(local) = state.locals.pop()
+                && (local.is_boxed || local.is_captured)
+            {
+                state.emit(OpCode::CloseLocal { reg: local.reg });
+            }
         }
         state.scope_depth = depth.saturating_sub(1);
+        Ok(())
+    }
+
+    pub(super) fn emit_close_locals_above(&mut self, target_depth: u32) -> EcmaResult<()> {
+        let regs: Vec<u16> = self
+            .cur()?
+            .locals
+            .iter()
+            .rev()
+            .take_while(|l| l.depth > target_depth)
+            .filter(|l| l.is_boxed || l.is_captured)
+            .map(|l| l.reg)
+            .collect();
+        let state = self.cur_mut()?;
+        for reg in regs {
+            state.emit(OpCode::CloseLocal { reg });
+        }
         Ok(())
     }
 
@@ -328,6 +351,7 @@ impl Compiler {
             reg,
             is_const,
             is_captured: false,
+            is_boxed: false,
         });
         Ok(reg)
     }
@@ -399,6 +423,12 @@ impl Compiler {
 
     pub(super) fn emit_box_local(&mut self, reg: u16) -> EcmaResult<()> {
         let state = self.cur_mut()?;
+        for local in state.locals.iter_mut().rev() {
+            if local.reg == reg {
+                local.is_boxed = true;
+                break;
+            }
+        }
         state.mark_boxed_reg(reg);
         state.emit(OpCode::BoxLocal { reg });
         Ok(())

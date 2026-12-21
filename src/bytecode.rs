@@ -115,6 +115,14 @@ pub enum OpCode {
         /// Register index to ensure is backed by a shared cell.
         reg: u16,
     },
+    /// Detaches any boxed upvalue cell from local register `reg` on scope exit.
+    ///
+    /// Existing closures retain their heap upvalue cell; subsequent writes to
+    /// `reg` only update the frame register.
+    CloseLocal {
+        /// Register index to detach from its boxed upvalue slot.
+        reg: u16,
+    },
     /// Creates a closure from `proto_id` capturing current scope upvalues.
     MakeClosure {
         /// Destination register.

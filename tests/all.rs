@@ -3397,3 +3397,40 @@ fn loop_body_let_const_closures_capture_per_iteration() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn nested_closure_loop_does_not_clobber_inner_for_of_upvalue() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function resolve(facets) {
+            const dynamicSlots = [];
+            for (let id in facets) {
+                let providers = facets[id];
+                if (providers.every(p => p.type === 0)) {
+                    continue;
+                } else {
+                    for (let p of providers) {
+                        if (p.type !== 0) {
+                            dynamicSlots.push(a => p.dynamicSlot(a));
+                        }
+                    }
+                    dynamicSlots.push(a => providers.length + a);
+                }
+            }
+            return dynamicSlots.map(f => f(10));
+        }
+
+        const facets = {
+            a: [{ type: 1, dynamicSlot: x => x + 1 }, { type: 0 }],
+            b: [{ type: 0 }, { type: 0 }],
+            c: [{ type: 2, dynamicSlot: x => x * 2 }, { type: 3, dynamicSlot: x => x + 5 }],
+            d: [{ type: 0 }],
+            e: [{ type: 4, dynamicSlot: x => x - 3 }],
+        };
+        resolve(facets).join(',');
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "11,12,20,15,12,7,11");
+    Ok(())
+}

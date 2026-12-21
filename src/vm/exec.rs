@@ -77,6 +77,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::SetGlobal { .. }
         | OpCode::SetUpvalue { .. }
         | OpCode::BoxLocal { .. }
+        | OpCode::CloseLocal { .. }
         | OpCode::SetPropIc { .. }
         | OpCode::SetIndex { .. }
         | OpCode::ArrayPush { .. }
@@ -793,6 +794,13 @@ impl Vm {
                 self.globals.insert(name, val);
             }
             OpCode::BoxLocal { reg } => self.exec_box_local(frame_idx, reg)?,
+            OpCode::CloseLocal { reg } => {
+                if let Some(f) = self.frames.get_mut(frame_idx)
+                    && let Some(slot) = f.boxed.get_mut(reg as usize)
+                {
+                    *slot = None;
+                }
+            }
             OpCode::GetUpvalue { dst, idx } => {
                 let uv = self
                     .frames

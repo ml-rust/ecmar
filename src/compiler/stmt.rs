@@ -71,7 +71,9 @@ impl Compiler {
                 let Some(target_idx) = target_idx else {
                     return Err(EcmaError::SyntaxError("Illegal break statement".into()));
                 };
+                let target_depth = self.cur()?.loops[target_idx].scope_depth;
                 self.emit_finally_unwind(target_idx + 1)?;
+                self.emit_close_locals_above(target_depth)?;
                 let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
                     loop_ctx.break_jumps.push(j);
@@ -92,7 +94,9 @@ impl Compiler {
                 let Some(target_idx) = target_idx else {
                     return Err(EcmaError::SyntaxError("Illegal continue statement".into()));
                 };
+                let target_depth = self.cur()?.loops[target_idx].scope_depth;
                 self.emit_finally_unwind(target_idx + 1)?;
+                self.emit_close_locals_above(target_depth)?;
                 let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
                     loop_ctx.continue_jumps.push(j);
@@ -214,11 +218,13 @@ impl Compiler {
         }
         let mut labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         labels.push(label.to_owned());
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: true,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
         let res = self.compile_stmt(body);
         let end = self.cur()?.code.len() as u32;
@@ -264,11 +270,13 @@ impl Compiler {
         }
 
         let j_default_or_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: true,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         let mut case_starts = vec![0u32; cases.len()];
@@ -415,6 +423,7 @@ impl Compiler {
                                     reg: r,
                                     is_const: false,
                                     is_captured: false,
+                                    is_boxed: false,
                                 });
                                 state.emit(OpCode::LoadUndef { dst: r });
                             }
@@ -562,6 +571,7 @@ impl Compiler {
                         reg: r,
                         is_const: false,
                         is_captured: false,
+                        is_boxed: false,
                     });
                     r
                 }
@@ -1094,11 +1104,13 @@ impl Compiler {
     fn compile_while(&mut self, cond: &crate::ast::Expr, body: &Stmt) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         let loop_start = self.cur()?.code.len() as u32;
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: false,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         let cond_reg = self.alloc_temp()?;
@@ -1139,11 +1151,13 @@ impl Compiler {
     fn compile_do_while(&mut self, body: &Stmt, cond: &crate::ast::Expr) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         let loop_start = self.cur()?.code.len() as u32;
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: false,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         let has_cl = stmt_has_closure(body);
@@ -1222,11 +1236,13 @@ impl Compiler {
             };
 
         let loop_start = self.cur()?.code.len() as u32;
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: false,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         let j_exit = if let Some(c) = cond {
@@ -1337,11 +1353,13 @@ impl Compiler {
         };
 
         let loop_start = self.cur()?.code.len() as u32;
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: false,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         self.cur_mut()?.emit(OpCode::IteratorNext {
@@ -1478,11 +1496,13 @@ impl Compiler {
         };
 
         let loop_start = self.cur()?.code.len() as u32;
+        let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
             is_switch: false,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            scope_depth,
         });
 
         let cond_reg = self.alloc_temp()?;
