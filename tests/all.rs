@@ -3120,3 +3120,125 @@ fn array_prototype_methods_work_on_array_like_objects() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn gc_preserves_upvalues_in_suspended_async_for_of() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+        let resolvers = [];
+        let seen = [];
+        function tick() {
+            return new Promise((resolve) => resolvers.push(resolve));
+        }
+        async function run() {
+            const items = ['alpha', 'beta', 'gamma'];
+            for (const step of items) {
+                const capture = () => step;
+                await tick();
+                seen.push(step + ':' + capture());
+            }
+        }
+        run();
+        "#,
+    )?;
+    for _ in 0..3 {
+        let _ = realm.collect_garbage();
+        realm.eval("resolvers.shift()();")?;
+        realm.drain_microtasks()?;
+    }
+    let out = realm.eval("seen.join(',')")?;
+    assert_eq!(realm.format_value(out), "alpha:alpha,beta:beta,gamma:gamma");
+    Ok(())
+}
+
+#[test]
+fn await_and_promise_resolve_custom_thenable() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+        const log = [];
+        let asyncResolve;
+
+        const syncThenable = {
+            then(resolve) {
+                log.push('sync-then');
+                resolve(42);
+            }
+        };
+        const asyncThenable = {
+            then(resolve) {
+                log.push('async-then');
+                asyncResolve = resolve;
+            }
+        };
+        const rejectedThenable = {
+            then(_resolve, reject) {
+                reject('boom');
+            }
+        };
+        const throwingGetter = {};
+        Object.defineProperty(throwingGetter, 'then', {
+            get() { throw 'getter-err'; }
+        });
+        const nestedThenable = {
+            then(resolve) {
+                resolve({ then(r) { r('nested-ok'); } });
+            }
+        };
+        const throwAfterResolve = {
+            then(resolve) {
+                resolve('kept');
+                throw 'ignored';
+            }
+        };
+
+        Promise.resolve(syncThenable).then(v => log.push('pr:' + v));
+        log.push('after-pr');
+
+        Promise.resolve(throwingGetter).catch(e => log.push('pr-getter:' + e));
+        Promise.resolve(nestedThenable).then(v => log.push('pr-nested:' + v));
+        Promise.resolve(throwAfterResolve).then(v => log.push('pr-after:' + v));
+
+        async function run() {
+            const a = await syncThenable;
+            log.push('await-sync:' + a);
+            const b = await asyncThenable;
+            log.push('await-async:' + b);
+            try {
+                await rejectedThenable;
+            } catch (e) {
+                log.push('await-rej:' + e);
+            }
+            try {
+                await throwingGetter;
+            } catch (e) {
+                log.push('await-getter:' + e);
+            }
+            const c = await nestedThenable;
+            log.push('await-nested:' + c);
+        }
+        run();
+        "#,
+    )?;
+    realm.drain_microtasks()?;
+    realm.eval("asyncResolve(99);")?;
+    realm.drain_microtasks()?;
+    let out = realm.eval("log.join('|')")?;
+    let text = realm.format_value(out);
+    assert!(text.starts_with("after-pr|"), "unexpected order: {text}");
+    for expected in [
+        "pr:42",
+        "pr-getter:getter-err",
+        "pr-nested:nested-ok",
+        "pr-after:kept",
+        "await-sync:42",
+        "await-async:99",
+        "await-rej:boom",
+        "await-getter:getter-err",
+        "await-nested:nested-ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+    Ok(())
+}

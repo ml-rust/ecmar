@@ -6,43 +6,94 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{Microtask, Vm};
 
 impl Vm {
+    /// Returns `true` if `val` is a callable ECMAScript function, native function, or proxy.
+    #[inline]
+    pub(crate) fn is_callable_value(val: JsValue) -> bool {
+        val.as_handle().is_some_and(|h| {
+            matches!(
+                h.kind(),
+                HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+            )
+        })
+    }
+
     /// Fulfills a promise and enqueues any attached reactions in FIFO order.
     ///
-    /// Implements ECMA-262 Promise resolution adoption when `value` is itself a `Promise`.
+    /// Implements ECMA-262 Promise resolution adoption when `value` is a `Promise`
+    /// or a custom thenable with a callable `.then` method.
     pub(crate) fn fulfill_promise(&mut self, handle: Handle, value: JsValue) {
-        if let Some(inner) = value.as_handle()
-            && inner.kind() == HeapKind::Promise
-        {
-            if inner == handle {
-                if let Ok(err_val) = self.error_to_js_value(&crate::error::EcmaError::TypeError(
-                    "Chaining cycle detected for promise".into(),
-                )) {
-                    self.reject_promise(handle, err_val);
-                }
-                return;
-            }
-            let inner_state = match self.heap.get(inner) {
-                Some(HeapObject::Promise(p)) => p.state.clone(),
-                _ => PromiseState::Fulfilled(JsValue::undefined()),
-            };
-            match inner_state {
-                PromiseState::Fulfilled(v) => {
-                    self.fulfill_promise(handle, v);
-                    return;
-                }
-                PromiseState::Rejected(r) => {
-                    self.reject_promise(handle, r);
-                    return;
-                }
-                PromiseState::Pending => {
-                    if let Some(HeapObject::Promise(p)) = self.heap.get_mut(inner) {
-                        p.reactions.push(PromiseReaction::Then {
-                            result_promise: handle,
-                            on_fulfilled: None,
-                            on_rejected: None,
-                        });
+        let is_pending = matches!(
+            self.heap.get(handle),
+            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending)
+        );
+        if !is_pending {
+            return;
+        }
+        if let Some(inner) = value.as_handle() {
+            if inner.kind() == HeapKind::Promise {
+                if inner == handle {
+                    if let Ok(err_val) =
+                        self.error_to_js_value(&crate::error::EcmaError::TypeError(
+                            "Chaining cycle detected for promise".into(),
+                        ))
+                    {
+                        self.reject_promise(handle, err_val);
                     }
                     return;
+                }
+                let inner_state = match self.heap.get(inner) {
+                    Some(HeapObject::Promise(p)) => p.state.clone(),
+                    _ => PromiseState::Fulfilled(JsValue::undefined()),
+                };
+                match inner_state {
+                    PromiseState::Fulfilled(v) => {
+                        self.fulfill_promise(handle, v);
+                        return;
+                    }
+                    PromiseState::Rejected(r) => {
+                        self.reject_promise(handle, r);
+                        return;
+                    }
+                    PromiseState::Pending => {
+                        if let Some(HeapObject::Promise(p)) = self.heap.get_mut(inner) {
+                            p.reactions.push(PromiseReaction::Then {
+                                result_promise: handle,
+                                on_fulfilled: None,
+                                on_rejected: None,
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+            if matches!(
+                inner.kind(),
+                HeapKind::Object | HeapKind::Function | HeapKind::Proxy
+            ) {
+                let root_mark = self.save_roots();
+                self.push_root(JsValue::from_handle(handle));
+                self.push_root(value);
+                let then_res = self.get_property(value, "then");
+                self.restore_roots(root_mark);
+                match then_res {
+                    Ok(then_val) if Self::is_callable_value(then_val) => {
+                        self.microtasks.push_back(Microtask::ResolveThenable {
+                            promise: handle,
+                            thenable: value,
+                            then_fn: then_val,
+                        });
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let reason = self
+                            .pending_exception
+                            .take()
+                            .or_else(|| self.error_to_js_value(&err).ok())
+                            .unwrap_or_else(JsValue::undefined);
+                        self.reject_promise(handle, reason);
+                        return;
+                    }
                 }
             }
         }
@@ -244,6 +295,64 @@ impl Vm {
                     self.restore_roots(root_mark);
                     let _ = step_res?;
                 }
+                Microtask::ResolveThenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(promise));
+                    self.push_root(thenable);
+                    self.push_root(then_fn);
+                    let step_res = self.run_thenable_job(promise, thenable, then_fn);
+                    self.restore_roots(root_mark);
+                    step_res?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_thenable_job(
+        &mut self,
+        promise: Handle,
+        thenable: JsValue,
+        then_fn: JsValue,
+    ) -> EcmaResult<()> {
+        let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let res_flag = std::rc::Rc::clone(&already_resolved);
+        let resolve_fn = self.alloc_host_method(Box::new(move |vm, _this, args| {
+            if res_flag.replace(true) {
+                return Ok(JsValue::undefined());
+            }
+            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.fulfill_promise(promise, val);
+            Ok(JsValue::undefined())
+        }))?;
+        let rej_flag = std::rc::Rc::clone(&already_resolved);
+        let reject_fn = self.alloc_host_method(Box::new(move |vm, _this, args| {
+            if rej_flag.replace(true) {
+                return Ok(JsValue::undefined());
+            }
+            let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(promise, reason);
+            Ok(JsValue::undefined())
+        }))?;
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(promise));
+        self.push_root(thenable);
+        self.push_root(then_fn);
+        self.push_root(resolve_fn);
+        self.push_root(reject_fn);
+        let call_res = self.call_value(then_fn, thenable, &[resolve_fn, reject_fn]);
+        self.restore_roots(root_mark);
+        if let Err(err) = call_res {
+            let pending = self.pending_exception.take();
+            if !already_resolved.replace(true) {
+                let reason = pending
+                    .or_else(|| self.error_to_js_value(&err).ok())
+                    .unwrap_or_else(JsValue::undefined);
+                self.reject_promise(promise, reason);
             }
         }
         Ok(())

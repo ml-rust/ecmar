@@ -1262,7 +1262,7 @@ impl Heap {
     ///
     /// Returns the number of heap bytes reclaimed.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
-        self.collect_garbage_with_finalizers(roots).0
+        self.collect_garbage_with_finalizers(roots, &[]).0
     }
 
     /// Runs tracing mark-sweep collection, clears dead weak references, and returns
@@ -1270,9 +1270,15 @@ impl Heap {
     pub(crate) fn collect_garbage_with_finalizers(
         &mut self,
         roots: &[JsValue],
+        root_upvalues: &[UpvalueId],
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
+        for uv in root_upvalues {
+            if let Some(m) = self.upvalue_marks.get_mut(uv.0 as usize) {
+                *m = true;
+            }
+        }
         let mut worklist = VecDeque::new();
         let mut weak_maps = Vec::new();
         let mut weak_sets = Vec::new();

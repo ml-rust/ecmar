@@ -161,6 +161,15 @@ pub enum Microtask {
         /// Held value associated with the reclaimed target.
         held_value: JsValue,
     },
+    /// Runs an ECMA-262 `PromiseResolveThenableJob` on a custom thenable.
+    ResolveThenable {
+        /// Pending promise to settle.
+        promise: Handle,
+        /// Thenable receiver passed as `this`.
+        thenable: JsValue,
+        /// Callable `then` method retrieved from `thenable`.
+        then_fn: JsValue,
+    },
 }
 
 /// Outcome returned when a call frame exits the dispatch loop.
@@ -816,15 +825,18 @@ impl Vm {
     /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots: Vec<JsValue> = self.globals.values().copied().collect();
+        let mut root_upvalues: Vec<UpvalueId> = Vec::new();
         roots.extend(self.temp_roots.iter().copied());
         for frame in &self.frames {
             roots.extend(frame.regs.iter().copied());
             roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);
             for uv in frame.boxed.iter().flatten() {
+                root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
             }
             for uv in &frame.upvalues {
+                root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
             }
         }
@@ -855,6 +867,15 @@ impl Vm {
                     roots.push(*callback);
                     roots.push(*held_value);
                 }
+                Microtask::ResolveThenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    roots.push(JsValue::from_handle(*promise));
+                    roots.push(*thenable);
+                    roots.push(*then_fn);
+                }
             }
         }
         for cont in self.async_continuations.values() {
@@ -872,6 +893,7 @@ impl Vm {
                 .flatten()
                 .chain(cont.frame.upvalues.iter())
             {
+                root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
             }
             for (_, _, exc) in &cont.frame.pending_throws {
@@ -962,7 +984,9 @@ impl Vm {
             }
         }
 
-        let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_finalizers(&roots);
+        let (reclaimed, pending_finalizers) = self
+            .heap
+            .collect_garbage_with_finalizers(&roots, &root_upvalues);
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         for (callback, held_value) in pending_finalizers {

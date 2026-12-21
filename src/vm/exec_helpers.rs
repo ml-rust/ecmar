@@ -4,7 +4,9 @@ use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject, JsClosure, PromiseReaction, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::state::{AsyncContinuation, CallFrame, FrameExit, NativeCallable, TryHandler, Vm};
+use crate::vm::state::{
+    AsyncContinuation, CallFrame, FrameExit, Microtask, NativeCallable, TryHandler, Vm,
+};
 
 /// Returns `true` if a constructor return value should override the newly allocated instance.
 #[inline]
@@ -895,11 +897,48 @@ impl Vm {
             self.write_reg(frame_idx, dst, val);
             return Ok(None);
         };
-        if h.kind() != HeapKind::Promise {
+        let promise_handle = if h.kind() == HeapKind::Promise {
+            h
+        } else if matches!(
+            h.kind(),
+            HeapKind::Object | HeapKind::Function | HeapKind::Proxy
+        ) {
+            let root_mark = self.save_roots();
+            self.push_root(val);
+            let then_res = self.get_property(val, "then");
+            self.restore_roots(root_mark);
+            match then_res {
+                Ok(then_val) if Self::is_callable_value(then_val) => {
+                    let wrapped = self.heap.alloc_promise()?;
+                    self.microtasks.push_back(Microtask::ResolveThenable {
+                        promise: wrapped,
+                        thenable: val,
+                        then_fn: then_val,
+                    });
+                    wrapped
+                }
+                Ok(_) => {
+                    self.write_reg(frame_idx, dst, val);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    let reason = self
+                        .pending_exception
+                        .take()
+                        .or_else(|| self.error_to_js_value(&err).ok())
+                        .unwrap_or_else(JsValue::undefined);
+                    self.pending_exception = Some(reason);
+                    return Err(EcmaError::Thrown(
+                        crate::builtins::format_error_object(self, reason)
+                            .unwrap_or_else(|| self.format_value(reason)),
+                    ));
+                }
+            }
+        } else {
             self.write_reg(frame_idx, dst, val);
             return Ok(None);
-        }
-        let state = match self.heap.get(h) {
+        };
+        let state = match self.heap.get(promise_handle) {
             Some(HeapObject::Promise(p)) => p.state.clone(),
             _ => {
                 self.write_reg(frame_idx, dst, val);
@@ -939,7 +978,7 @@ impl Vm {
                         generator,
                     },
                 );
-                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
+                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(promise_handle) {
                     p.reactions.push(PromiseReaction::Await {
                         continuation_id: cont_id,
                     });
