@@ -40,9 +40,17 @@ impl Compiler {
             });
             Ok(())
         } else {
-            let local_reg = match self.lookup_local_in_scope(name) {
-                Some((r, _)) => r,
-                None => self.declare_local(name, kind == VarKind::Const)?,
+            let local_reg = if kind == VarKind::Var {
+                let frame_idx = self.funcs.len().saturating_sub(1);
+                match self.resolve_local_at(frame_idx, name) {
+                    Some((r, _)) => r,
+                    None => self.declare_local(name, false)?,
+                }
+            } else {
+                match self.lookup_local_in_scope(name) {
+                    Some((r, _)) => r,
+                    None => self.declare_local(name, kind == VarKind::Const)?,
+                }
             };
             if local_reg != val_reg {
                 self.cur_mut()?.emit(OpCode::Move {

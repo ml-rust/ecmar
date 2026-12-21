@@ -721,7 +721,11 @@ fn apply_define_property(
     Ok(())
 }
 
-fn resolve_define_target(vm: &mut Vm, target: JsValue, fn_name: &str) -> EcmaResult<Option<Handle>> {
+fn resolve_define_target(
+    vm: &mut Vm,
+    target: JsValue,
+    fn_name: &str,
+) -> EcmaResult<Option<Handle>> {
     let Some(h) = target.as_handle() else {
         return Err(EcmaError::TypeError(format!(
             "{fn_name} called on non-object"

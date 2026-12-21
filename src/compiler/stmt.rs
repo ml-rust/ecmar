@@ -288,6 +288,83 @@ impl Compiler {
         self.pop_scope()
     }
 
+    fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+        if self.cur()?.is_script {
+            return Ok(());
+        }
+        for stmt in stmts {
+            self.predeclare_hoisted_vars_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn predeclare_hoisted_vars_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
+        match stmt {
+            Stmt::VarDecl {
+                kind: VarKind::Var,
+                pattern,
+                ..
+            } => self.predeclare_pattern(pattern, false),
+            Stmt::VarDeclList(decls) | Stmt::Block(decls) => self.predeclare_hoisted_vars(decls),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.predeclare_hoisted_vars_stmt(then_branch)?;
+                if let Some(els) = else_branch {
+                    self.predeclare_hoisted_vars_stmt(els)?;
+                }
+                Ok(())
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+                self.predeclare_hoisted_vars_stmt(body)
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+                    for (pattern, _) in decls {
+                        self.predeclare_pattern(pattern, false)?;
+                    }
+                }
+                self.predeclare_hoisted_vars_stmt(body)
+            }
+            Stmt::ForIn {
+                kind,
+                pattern,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                kind,
+                pattern,
+                body,
+                ..
+            } => {
+                if *kind == Some(VarKind::Var) {
+                    self.predeclare_pattern(pattern, false)?;
+                }
+                self.predeclare_hoisted_vars_stmt(body)
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    self.predeclare_hoisted_vars(&case.body)?;
+                }
+                Ok(())
+            }
+            Stmt::Try(try_stmt) => {
+                self.predeclare_hoisted_vars(&try_stmt.block)?;
+                if let Some(catch_body) = &try_stmt.catch_body {
+                    self.predeclare_hoisted_vars(catch_body)?;
+                }
+                if let Some(finally_body) = &try_stmt.finally_body {
+                    self.predeclare_hoisted_vars(finally_body)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
         if self.cur()?.is_script {
             return Ok(());
@@ -295,6 +372,9 @@ impl Compiler {
         for stmt in stmts {
             match stmt {
                 Stmt::VarDecl { kind, pattern, .. } => {
+                    if *kind == VarKind::Var && self.cur()?.scope_depth > 0 {
+                        continue;
+                    }
                     self.predeclare_pattern(pattern, *kind == VarKind::Const)?;
                 }
                 Stmt::VarDeclList(decls) => {
@@ -397,9 +477,17 @@ impl Compiler {
                     Ok(())
                 });
             }
-            let (reg, existed) = match self.lookup_local_in_scope(name) {
-                Some((r, _)) => (r, true),
-                None => (self.declare_local(name, kind == VarKind::Const)?, false),
+            let (reg, existed) = if kind == VarKind::Var {
+                let frame_idx = self.funcs.len().saturating_sub(1);
+                match self.resolve_local_at(frame_idx, name) {
+                    Some((r, _)) => (r, true),
+                    None => (self.declare_local(name, false)?, false),
+                }
+            } else {
+                match self.lookup_local_in_scope(name) {
+                    Some((r, _)) => (r, true),
+                    None => (self.declare_local(name, kind == VarKind::Const)?, false),
+                }
             };
             if let Some(e) = init {
                 self.compile_expr(e, reg)?;
@@ -585,6 +673,7 @@ impl Compiler {
             self.pop_scope()?;
         }
 
+        self.predeclare_hoisted_vars(&func.body)?;
         self.predeclare_bindings(&func.body)?;
         for stmt in &func.body {
             self.compile_stmt(stmt)?;
@@ -1113,7 +1202,16 @@ impl Compiler {
 
         let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
             if !self.cur()?.is_script {
-                Some(self.declare_local(name, k == VarKind::Const)?)
+                if k == VarKind::Var {
+                    let frame_idx = self.funcs.len().saturating_sub(1);
+                    if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
+                        Some(r)
+                    } else {
+                        Some(self.declare_local(name, false)?)
+                    }
+                } else {
+                    Some(self.declare_local(name, k == VarKind::Const)?)
+                }
             } else {
                 None
             }
@@ -1228,7 +1326,16 @@ impl Compiler {
 
         let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
             if !self.cur()?.is_script {
-                Some(self.declare_local(name, k == VarKind::Const)?)
+                if k == VarKind::Var {
+                    let frame_idx = self.funcs.len().saturating_sub(1);
+                    if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
+                        Some(r)
+                    } else {
+                        Some(self.declare_local(name, false)?)
+                    }
+                } else {
+                    Some(self.declare_local(name, k == VarKind::Const)?)
+                }
             } else {
                 None
             }
@@ -1546,6 +1653,27 @@ mod tests {
                 "function outer() { const arrow = () => arguments.length; return arrow(); } outer(1, 2, 3) === 3",
             )
             .expect("eval arrow arguments");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn hoisted_var_does_not_clobber_outer_lexical() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                let l = 99;
+                function f() {
+                    if (true) { var l = 1; }
+                    l = null;
+                    for (var k = 0; k < 1; k++) {}
+                    k = 7;
+                    return k;
+                }
+                f() === 7 && l === 99
+                "#,
+            )
+            .expect("eval hoisted var");
         assert_eq!(ok.as_bool(), Some(true));
     }
 }

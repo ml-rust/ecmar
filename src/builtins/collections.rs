@@ -565,12 +565,14 @@ fn map_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
         _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
     };
     let arr = vm.heap.alloc_array(vals)?;
-    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
-        source: crate::heap::IteratorSource::Array {
-            array: arr,
-            index: 0,
-        },
-    }))?;
+    let it = vm
+        .heap
+        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Array {
+                array: arr,
+                index: 0,
+            },
+        }))?;
     Ok(JsValue::from_handle(it))
 }
 
@@ -580,12 +582,14 @@ fn map_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
     };
     let arr = vm.heap.alloc_array(vals)?;
-    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
-        source: crate::heap::IteratorSource::Array {
-            array: arr,
-            index: 0,
-        },
-    }))?;
+    let it = vm
+        .heap
+        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Array {
+                array: arr,
+                index: 0,
+            },
+        }))?;
     Ok(JsValue::from_handle(it))
 }
 
@@ -593,9 +597,11 @@ fn map_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
     let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Map) else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
-        source: crate::heap::IteratorSource::Map { map: h, index: 0 },
-    }))?;
+    let it = vm
+        .heap
+        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Map { map: h, index: 0 },
+        }))?;
     Ok(JsValue::from_handle(it))
 }
 
@@ -845,9 +851,11 @@ fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Set) else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
-        source: crate::heap::IteratorSource::Set { set: h, index: 0 },
-    }))?;
+    let it = vm
+        .heap
+        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Set { set: h, index: 0 },
+        }))?;
     Ok(JsValue::from_handle(it))
 }
 
@@ -862,11 +870,13 @@ fn set_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
         pairs.push(JsValue::from_handle(pair));
     }
     let arr = vm.heap.alloc_array(pairs)?;
-    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
-        source: crate::heap::IteratorSource::Array {
-            array: arr,
-            index: 0,
-        },
-    }))?;
+    let it = vm
+        .heap
+        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Array {
+                array: arr,
+                index: 0,
+            },
+        }))?;
     Ok(JsValue::from_handle(it))
 }
