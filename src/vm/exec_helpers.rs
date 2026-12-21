@@ -1604,6 +1604,8 @@ impl Vm {
         let Some(proto_ic_epoch) = self.protos.get(proto_id as usize).map(|p| p.ic_epoch) else {
             return OsrOutcome::Skip;
         };
+        let proto_epoch = self.proto_epoch;
+        let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
             let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
@@ -1627,7 +1629,14 @@ impl Vm {
                     return OsrOutcome::Skip;
                 };
                 let compiled = compiler
-                    .compile_osr(proto, target, &osr_boxed, &self.protos)
+                    .compile_osr(
+                        proto,
+                        target,
+                        &osr_boxed,
+                        &self.protos,
+                        proto_epoch,
+                        virtual_alloc_clean,
+                    )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
@@ -1650,7 +1659,14 @@ impl Vm {
                     self.protos.get(proto_id as usize),
                 ) {
                     (Some(compiler), Some(proto)) => compiler
-                        .compile_osr(proto, target, &osr_boxed, &self.protos)
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                        )
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
@@ -1697,7 +1713,14 @@ impl Vm {
                     return OsrOutcome::Skip;
                 };
                 let compiled = compiler
-                    .compile_osr(proto, target, &osr_boxed, &self.protos)
+                    .compile_osr(
+                        proto,
+                        target,
+                        &osr_boxed,
+                        &self.protos,
+                        proto_epoch,
+                        virtual_alloc_clean,
+                    )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
@@ -1719,7 +1742,14 @@ impl Vm {
                     self.protos.get(proto_id as usize),
                 ) {
                     (Some(compiler), Some(proto)) => compiler
-                        .compile_osr(proto, target, &osr_boxed, &self.protos)
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                        )
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
@@ -1873,11 +1903,51 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn is_virtual_alloc_proto_clean(&self) -> bool {
+        let obj_clean = match self.object_proto.and_then(|h| self.heap.get(h)) {
+            Some(HeapObject::Object(o)) => {
+                if o.dict.is_some() {
+                    return false;
+                }
+                let proto_slot = self
+                    .shapes
+                    .get(o.shape)
+                    .and_then(|s| s.slot_of("__proto__"));
+                o.descriptors.as_ref().is_none_or(|d| {
+                    d.iter().all(|(&slot, desc)| {
+                        Some(slot) == proto_slot
+                            || (matches!(desc.kind, crate::property::PropertyKind::Data)
+                                && desc.attrs.writable)
+                    })
+                })
+            }
+            _ => true,
+        };
+        let arr_clean = match self.array_proto.and_then(|h| self.heap.get(h)) {
+            Some(HeapObject::Object(o)) => {
+                if o.dict.is_some() {
+                    return false;
+                }
+                o.descriptors.as_ref().is_none_or(|d| {
+                    d.values().all(|desc| {
+                        matches!(desc.kind, crate::property::PropertyKind::Data)
+                            && desc.attrs.writable
+                    })
+                })
+            }
+            _ => true,
+        };
+        obj_clean && arr_clean
+    }
+
+    #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
         let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
             return;
         };
+        let proto_epoch = self.proto_epoch;
+        let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
             let needs_recompile = !entry.disabled
                 && entry.compiled.is_some()
@@ -1889,7 +1959,13 @@ impl Vm {
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
-                    .compile_with_boxed(proto, &extra_boxed, &self.protos)
+                    .compile_with_boxed(
+                        proto,
+                        &extra_boxed,
+                        &self.protos,
+                        proto_epoch,
+                        virtual_alloc_clean,
+                    )
                     .map(std::sync::Arc::new),
                 _ => None,
             };
@@ -1918,7 +1994,13 @@ impl Vm {
             return;
         };
         let compiled = compiler
-            .compile_with_boxed(proto, &extra_boxed, &self.protos)
+            .compile_with_boxed(
+                proto,
+                &extra_boxed,
+                &self.protos,
+                proto_epoch,
+                virtual_alloc_clean,
+            )
             .map(std::sync::Arc::new);
         if compiled.is_some() {
             self.heap.enable_fast_meta();
@@ -2883,6 +2965,86 @@ mod jit_deopt_tests {
             realm.stats().native_jit_compilations > 0,
             "expected JIT compilation for typed loops"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn jit_escape_analysis_eliminates_local_object_and_array() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            fuel: 100_000_000,
+            ..VmConfig::default()
+        })?;
+
+        // 1. Non-escaping local object + array inside hot loop: zero GC runs under 2 MiB heap.
+        let sum_val = realm.eval(
+            r#"
+                function b07(n) {
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        let o = { a: i, b: i + 1 };
+                        let arr = [o.a, o.b];
+                        acc = (acc + arr[0] + arr[1]) | 0;
+                    }
+                    return acc;
+                }
+                b07(100000);
+            "#,
+        )?;
+        let expected_sum = {
+            let mut acc: i32 = 0;
+            for i in 0..100_000_i32 {
+                acc = acc.wrapping_add(i).wrapping_add(i.wrapping_add(1));
+            }
+            f64::from(acc)
+        };
+        assert_eq!(sum_val.as_number(), Some(expected_sum));
+        assert_eq!(
+            realm.stats().gc_runs,
+            0,
+            "expected zero GC collections when local object & array are scalar-replaced"
+        );
+
+        // 2. Escaping object (`return o`) is NOT eliminated.
+        let esc_val = realm.eval(
+            r#"
+                function makeObj(x) {
+                    let o = { a: x, b: x + 1 };
+                    return o;
+                }
+                let last = null;
+                for (let i = 0; i < 1500; i++) {
+                    last = makeObj(i);
+                }
+                last.a + last.b;
+            "#,
+        )?;
+        assert_eq!(esc_val.as_number(), Some(2999.0));
+
+        // 3. Defining a setter on Object.prototype invalidates the proto_epoch guard and fires.
+        let setter_val = realm.eval(
+            r#"
+                let setterCalls = 0;
+                function writeLocal(n) {
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        let o = { a: i };
+                        acc = (acc + o.a) | 0;
+                    }
+                    return acc;
+                }
+                writeLocal(2000);
+                Object.defineProperty(Object.prototype, "a", {
+                    configurable: true,
+                    set(v) { setterCalls++; },
+                    get() { return 1; }
+                });
+                const after = writeLocal(10);
+                delete Object.prototype.a;
+                setterCalls * 1000 + after;
+            "#,
+        )?;
+        assert_eq!(setter_val.as_number(), Some(10_010.0));
         Ok(())
     }
 }

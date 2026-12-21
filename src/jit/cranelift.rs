@@ -23,7 +23,9 @@ use target_lexicon::Triple;
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{FAST_META_ARRAY, FastSlotMeta};
 use crate::jit::exec_mem::ExecMem;
-use crate::jit::ir::{self, WrappingFusion, WrappingOp};
+use crate::jit::ir::{
+    self, VirtualAccess, VirtualAllocKind, VirtualAllocPlan, WrappingFusion, WrappingOp,
+};
 use crate::jit::runtime::{JitContext, JitHelpers};
 use crate::value::JsValue;
 use crate::vm::GlobalIcEntry;
@@ -215,7 +217,7 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[])
+        self.compile_with_boxed(proto, &[], &[], 0, true)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -225,12 +227,21 @@ impl JitCompiler {
         proto: &FunctionProto,
         extra_boxed: &[u16],
         protos: &[FunctionProto],
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
         }
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
-        let code_bytes = self.emit_machine_code(proto, None, &boxed_regs, protos)?;
+        let code_bytes = self.emit_machine_code(
+            proto,
+            None,
+            &boxed_regs,
+            protos,
+            cur_proto_epoch,
+            object_proto_clean,
+        )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
         Some(CompiledNativeFn {
@@ -249,13 +260,21 @@ impl JitCompiler {
         entry_pc: u32,
         initial_boxed: &[u16],
         protos: &[FunctionProto],
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
             return None;
         }
         let boxed_regs = collect_boxed_regs(proto, initial_boxed);
-        let code_bytes =
-            self.emit_machine_code(proto, Some(entry_pc as usize), &boxed_regs, protos)?;
+        let code_bytes = self.emit_machine_code(
+            proto,
+            Some(entry_pc as usize),
+            &boxed_regs,
+            protos,
+            cur_proto_epoch,
+            object_proto_clean,
+        )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
         Some(CompiledNativeFn {
@@ -271,6 +290,8 @@ impl JitCompiler {
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
         protos: &[FunctionProto],
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
     ) -> Option<Vec<u8>> {
         self.ctx.clear();
         let ptr_ty = self.isa.pointer_type();
@@ -291,6 +312,8 @@ impl JitCompiler {
                 ptr_ty,
                 call_conv,
                 self.has_native_floor,
+                cur_proto_epoch,
+                object_proto_clean,
             )
             .is_some();
             if built {
@@ -702,6 +725,10 @@ struct IrState<'a> {
     active_loop_range: Cell<Option<(usize, usize)>>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
+    virtual_allocs: VirtualAllocPlan,
+    virtual_slot_vars: Vec<Variable>,
+    cur_proto_epoch: u64,
+    current_deopt_rewind_pc: Cell<Option<u32>>,
     boxed_mask: Vec<bool>,
     live_at: Vec<u64>,
     sigs: HelperSigs,
@@ -800,8 +827,9 @@ impl<'a> IrState<'a> {
     }
 
     fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
-        self.emit_flush_regs(builder, self.live_mask(pc));
-        self.set_resume_pc(builder, pc);
+        let target_pc = self.current_deopt_rewind_pc.get().unwrap_or(pc);
+        self.emit_flush_regs(builder, self.live_mask(target_pc));
+        self.set_resume_pc(builder, target_pc);
         builder.ins().jump(self.bailout_block, &[]);
     }
 
@@ -1648,6 +1676,8 @@ fn build_ir<'a>(
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_native_floor: bool,
+    cur_proto_epoch: u64,
+    object_proto_clean: bool,
 ) -> Option<()> {
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -1677,7 +1707,11 @@ fn build_ir<'a>(
         val_vars.push(builder.declare_var(types::I64));
     }
     let live_at = compute_liveness(&proto.code, reg_count);
-    let ir_analysis = ir::analyze(proto, &live_at, &boxed_mask, osr_entry);
+    let ir_analysis = ir::analyze(proto, &live_at, &boxed_mask, osr_entry, object_proto_clean);
+    let mut virtual_slot_vars = Vec::with_capacity(ir_analysis.virtual_allocs.total_slots);
+    for _ in 0..ir_analysis.virtual_allocs.total_slots {
+        virtual_slot_vars.push(builder.declare_var(types::I64));
+    }
     let mut i32_vars: Vec<Option<Variable>> = vec![None; reg_count];
     let mut f64_vars: Vec<Option<Variable>> = vec![None; reg_count];
     for r in 0..reg_count.min(64) {
@@ -1920,6 +1954,10 @@ fn build_ir<'a>(
         active_loop_range: Cell::new(None),
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
+        virtual_allocs: ir_analysis.virtual_allocs,
+        virtual_slot_vars,
+        cur_proto_epoch,
+        current_deopt_rewind_pc: Cell::new(None),
         boxed_mask,
         live_at,
         sigs,
@@ -2066,9 +2104,38 @@ fn build_ir<'a>(
                 state.active_loop_range.set(None);
             }
         }
+        state.current_deopt_rewind_pc.set(
+            state
+                .virtual_allocs
+                .deopt_rewind_pc
+                .get(idx)
+                .copied()
+                .flatten(),
+        );
         if let Some(fusion) = state.wrapping_i32_ops.get(idx).copied().flatten() {
             block_terminated = emit_wrapping_fusion(builder, &state, idx as u32, fusion)?;
             idx = fusion.end_pc;
+            continue;
+        }
+        if let Some(alloc_id) = state.virtual_allocs.alloc_at.get(idx).copied().flatten() {
+            block_terminated = emit_virtual_alloc(builder, &state, idx as u32, alloc_id)?;
+            idx += 1;
+            continue;
+        }
+        if let Some(access) = state.virtual_allocs.access_at.get(idx).copied().flatten() {
+            block_terminated = emit_virtual_access(builder, &state, idx as u32, access)?;
+            idx += 1;
+            continue;
+        }
+        if state
+            .virtual_allocs
+            .skip_at
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            block_terminated = false;
+            idx += 1;
             continue;
         }
         let op = proto.code[idx];
@@ -2077,6 +2144,7 @@ fn build_ir<'a>(
         idx += 1;
     }
 
+    state.current_deopt_rewind_pc.set(None);
     if !block_terminated {
         state.jump_deopt(builder, proto.code.len() as u32);
     }
@@ -2423,6 +2491,75 @@ fn emit_load_this(
         offset_of!(JitContext, this_bits) as i32,
     );
     state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+fn emit_virtual_alloc(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    alloc_id: u16,
+) -> Option<bool> {
+    let alloc = *state.virtual_allocs.allocs.get(alloc_id as usize)?;
+    // Guard global prototype epoch so Object.prototype / Array.prototype mutations
+    // invalidate scalar replacement and deopt to the interpreter to invoke setters.
+    let epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, proto_epoch_ptr) as i32,
+    );
+    let cur_epoch = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+    let want_epoch = builder
+        .ins()
+        .iconst(types::I64, state.cur_proto_epoch as i64);
+    let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+    let ok_blk = builder.create_block();
+    let deopt_blk = builder.create_block();
+    builder.ins().brif(epoch_ok, ok_blk, &[], deopt_blk, &[]);
+    builder.switch_to_block(deopt_blk);
+    state.jump_deopt(builder, pc);
+    builder.switch_to_block(ok_blk);
+
+    let base = alloc.slot_base as usize;
+    match alloc.kind {
+        VirtualAllocKind::Object { key_count, .. } => {
+            let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+            for k in 0..usize::from(key_count) {
+                let slot_var = *state.virtual_slot_vars.get(base + k)?;
+                builder.def_var(slot_var, undef);
+            }
+        }
+        VirtualAllocKind::Array { start, count, .. } => {
+            for k in 0..usize::from(count) {
+                let elem = state.read_reg(builder, start + k as u16, pc)?;
+                let slot_var = *state.virtual_slot_vars.get(base + k)?;
+                builder.def_var(slot_var, elem);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn emit_virtual_access(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    access: VirtualAccess,
+) -> Option<bool> {
+    let alloc = *state.virtual_allocs.allocs.get(access.alloc_id as usize)?;
+    let slot_var = *state
+        .virtual_slot_vars
+        .get(alloc.slot_base as usize + usize::from(access.slot_idx))?;
+    if access.is_store {
+        let val = state.read_reg(builder, access.reg, pc)?;
+        builder.def_var(slot_var, val);
+    } else {
+        let val = builder.use_var(slot_var);
+        state.write_reg(builder, access.reg, val, pc + 1)?;
+    }
     Some(false)
 }
 

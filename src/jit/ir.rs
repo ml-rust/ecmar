@@ -53,6 +53,76 @@ pub struct TypedLoop {
     pub guard_f64_mask: u64,
 }
 
+/// Maximum number of scalarized property/element slots per virtual allocation.
+const MAX_VIRTUAL_SLOTS: usize = 8;
+
+/// Kind of scalar-replaced virtual heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualAllocKind {
+    /// Virtual plain object (`NewObject`) with `key_count` scalarized named slots.
+    Object {
+        /// Destination register holding the virtual object (never materialized).
+        reg: u16,
+        /// Number of distinct string property keys accessed on this virtual object (`<= 8`).
+        key_count: u8,
+    },
+    /// Virtual dense array (`NewArray`) with `count` scalarized element slots.
+    Array {
+        /// Destination register holding the virtual array (never materialized).
+        reg: u16,
+        /// First source register copied into slot 0 at allocation time.
+        start: u16,
+        /// Number of elements (`<= 8`).
+        count: u8,
+    },
+}
+
+/// Scalar-replaced allocation descriptor for a single `NewObject` or `NewArray` PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualAlloc {
+    /// Dense virtual allocation index (`0..allocs.len()`).
+    pub id: u16,
+    /// Bytecode PC of the `NewObject` or `NewArray`.
+    pub alloc_pc: usize,
+    /// Inclusive last bytecode PC referencing this virtual allocation.
+    pub last_use_pc: usize,
+    /// Allocation kind and slot count.
+    pub kind: VirtualAllocKind,
+    /// Offset into the flat virtual slot `Variable` array in `IrState`.
+    pub slot_base: u16,
+}
+
+/// Scalar-replaced property or index access targeting a [`VirtualAlloc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualAccess {
+    /// Index into `VirtualAllocPlan::allocs`.
+    pub alloc_id: u16,
+    /// Slot index within that virtual allocation (`0..key_count` or `0..count`).
+    pub slot_idx: u8,
+    /// `true` for `SetPropIc`/`SetIndex`, `false` for `GetPropIc`/`GetIndex`.
+    pub is_store: bool,
+    /// Value register for stores, or destination register for loads.
+    pub reg: u16,
+}
+
+/// Per-PC virtual allocation plan consumed by the Cranelift IR builder.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualAllocPlan {
+    /// All accepted non-escaping virtual allocations.
+    pub allocs: Vec<VirtualAlloc>,
+    /// Total number of scalar slot `Variable`s (`I64`) to declare.
+    pub total_slots: usize,
+    /// Indexed by `pc`: `Some(alloc_id)` if `pc` is a scalar-replaced `NewObject`/`NewArray`.
+    pub alloc_at: Vec<Option<u16>>,
+    /// Indexed by `pc`: `Some(access)` if `pc` is a scalar-replaced get/set on a virtual alloc.
+    pub access_at: Vec<Option<VirtualAccess>>,
+    /// Indexed by `pc`: `true` if `pc` is a `Move` aliasing a virtual alloc that should be skipped.
+    pub skip_at: Vec<bool>,
+    /// Indexed by `pc`: earliest live virtual allocation PC whose lifetime covers `pc`.
+    /// When a deopt occurs at `pc` while a virtual allocation is live, it rewinds to this PC.
+    pub deopt_rewind_pc: Vec<Option<u32>>,
+}
+
 /// Combined analysis result consumed by the Cranelift IR builder.
 #[derive(Debug, Clone)]
 pub struct JitIrAnalysis {
@@ -64,6 +134,8 @@ pub struct JitIrAnalysis {
     pub any_i32_mask: u64,
     /// Union of `f64_mask` across all [`TypedLoop`]s.
     pub any_f64_mask: u64,
+    /// Intra-block escape analysis & scalar replacement plan.
+    pub virtual_allocs: VirtualAllocPlan,
 }
 
 #[inline]
@@ -380,16 +452,544 @@ fn has_external_jump_into_body(
     false
 }
 
-/// Analyzes `proto` to detect wrapping `(a ± b) | 0` fusions and innermost call-free typed loops.
+#[derive(Clone)]
+struct VirtualCandidate {
+    alloc_pc: usize,
+    last_use_pc: usize,
+    kind: VirtualAllocKind,
+    accesses: Vec<(usize, u8, bool, u16)>,
+    skip_pcs: Vec<usize>,
+}
+
+/// Returns `Some((can_deopt, use_mask, def_mask))` for a straight-line op inside
+/// a virtual allocation window. Non-listed ops terminate the window scan.
+fn classify_virtual_window_op(op: OpCode, constants: &[Constant]) -> Option<(bool, u64, u64)> {
+    let (can_deopt, use_mask, def_mask) = match op {
+        OpCode::Nop => (false, 0, 0),
+        OpCode::LoadUndef { dst }
+        | OpCode::LoadNull { dst }
+        | OpCode::LoadBool { dst, .. }
+        | OpCode::LoadSmi { dst, .. } => (false, 0, reg_bit(dst)),
+        OpCode::LoadConst { dst, idx } => {
+            if !matches!(constants.get(idx as usize), Some(Constant::Number(_))) {
+                return None;
+            }
+            (false, 0, reg_bit(dst))
+        }
+        OpCode::Move { dst, src } => (false, reg_bit(src), reg_bit(dst)),
+        OpCode::IncLocal { dst } => (true, reg_bit(dst), reg_bit(dst)),
+        OpCode::Add { dst, a, b }
+        | OpCode::AddInt { dst, a, b }
+        | OpCode::Sub { dst, a, b }
+        | OpCode::Mul { dst, a, b }
+        | OpCode::Div { dst, a, b }
+        | OpCode::Mod { dst, a, b }
+        | OpCode::BitAnd { dst, a, b }
+        | OpCode::BitOr { dst, a, b }
+        | OpCode::BitXor { dst, a, b }
+        | OpCode::Shl { dst, a, b }
+        | OpCode::Shr { dst, a, b }
+        | OpCode::UShr { dst, a, b }
+        | OpCode::Lt { dst, a, b }
+        | OpCode::LessInt { dst, a, b }
+        | OpCode::LtEq { dst, a, b }
+        | OpCode::Gt { dst, a, b }
+        | OpCode::GtEq { dst, a, b }
+        | OpCode::StrictEq { dst, a, b }
+        | OpCode::StrictNe { dst, a, b }
+        | OpCode::EqEq { dst, a, b }
+        | OpCode::BangEq { dst, a, b } => (true, reg_bit(a) | reg_bit(b), reg_bit(dst)),
+        OpCode::Neg { dst, src }
+        | OpCode::Pos { dst, src }
+        | OpCode::BitNot { dst, src }
+        | OpCode::Not { dst, src } => (true, reg_bit(src), reg_bit(dst)),
+        OpCode::NewObject { dst } => (true, 0, reg_bit(dst)),
+        OpCode::NewArray { dst, start, count } => {
+            let mut um = 0u64;
+            for k in 0..count {
+                um |= reg_bit(start.saturating_add(k));
+            }
+            (true, um, reg_bit(dst))
+        }
+        OpCode::SetPropIc { obj, val, .. } => (false, reg_bit(obj) | reg_bit(val), 0),
+        OpCode::GetPropIc { dst, obj, .. } => (false, reg_bit(obj), reg_bit(dst)),
+        OpCode::SetIndex { obj, key, val } => {
+            (false, reg_bit(obj) | reg_bit(key) | reg_bit(val), 0)
+        }
+        OpCode::GetIndex { dst, obj, key } => (false, reg_bit(obj) | reg_bit(key), reg_bit(dst)),
+        _ => return None,
+    };
+    Some((can_deopt, use_mask, def_mask))
+}
+
+/// Scans `proto.code` for intra-block non-escaping `NewObject` and `NewArray` allocations
+/// eligible for scalar replacement.
+fn find_virtual_allocs(
+    proto: &FunctionProto,
+    live_at: &[u64],
+    boxed_mask: &[bool],
+    jump_targets: &HashSet<usize>,
+    wrapping_i32_ops: &[Option<WrappingFusion>],
+) -> VirtualAllocPlan {
+    let code = &proto.code;
+    let n = code.len();
+    let reg_count = proto.reg_count as usize;
+    let mut plan = VirtualAllocPlan {
+        allocs: Vec::new(),
+        total_slots: 0,
+        alloc_at: vec![None; n],
+        access_at: vec![None; n],
+        skip_at: vec![false; n],
+        deopt_rewind_pc: vec![None; n],
+    };
+
+    // Track known constant Smi values within each straight-line basic block for array indices.
+    let mut smi_at_pc: Vec<[Option<i32>; 64]> = Vec::with_capacity(n);
+    let mut cur_smi: [Option<i32>; 64] = [None; 64];
+    for (pc, &op) in code.iter().enumerate() {
+        if jump_targets.contains(&pc) {
+            cur_smi = [None; 64];
+        }
+        smi_at_pc.push(cur_smi);
+        match op {
+            OpCode::LoadSmi { dst, val } if (dst as usize) < 64 => {
+                cur_smi[dst as usize] = Some(val);
+            }
+            OpCode::Jump { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::Return { .. }
+            | OpCode::Throw { .. }
+            | OpCode::EndFinally { .. } => {
+                cur_smi = [None; 64];
+            }
+            _ => {
+                if let Some(dst) = op_simple_def(op) {
+                    if (dst as usize) < 64 {
+                        cur_smi[dst as usize] = None;
+                    }
+                } else if !matches!(
+                    op,
+                    OpCode::Nop
+                        | OpCode::SetPropIc { .. }
+                        | OpCode::SetIndex { .. }
+                        | OpCode::SetGlobal { .. }
+                        | OpCode::SetUpvalue { .. }
+                        | OpCode::JumpIfFalse { .. }
+                        | OpCode::JumpIfTrue { .. }
+                        | OpCode::JumpIfNullish { .. }
+                        | OpCode::JumpIfUndef { .. }
+                ) {
+                    cur_smi = [None; 64];
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<VirtualCandidate> = Vec::new();
+    for alloc_pc in 0..n {
+        let (is_object, r, arr_start, arr_count) = match code[alloc_pc] {
+            OpCode::NewObject { dst } => (true, dst, 0u16, 0u16),
+            OpCode::NewArray { dst, start, count } => {
+                if (count as usize) > MAX_VIRTUAL_SLOTS
+                    || (start as usize).saturating_add(count as usize) > reg_count
+                {
+                    continue;
+                }
+                (false, dst, start, count)
+            }
+            _ => continue,
+        };
+        if r >= 64 || is_boxed(boxed_mask, r) {
+            continue;
+        }
+        let mut alias_mask: u64 = reg_bit(r);
+        let mut keys: Vec<&str> = Vec::new();
+        let mut written_mask: u8 = 0;
+        let mut accesses: Vec<(usize, u8, bool, u16)> = Vec::new();
+        let mut skip_pcs: Vec<usize> = Vec::new();
+        let mut last_use_pc = alloc_pc;
+        let mut valid = true;
+
+        // If dead immediately after allocation with no uses, skip (trivial dead alloc).
+        let live_after_alloc = live_at.get(alloc_pc + 1).copied().unwrap_or(0);
+        if (live_after_alloc & alias_mask) == 0 {
+            continue;
+        }
+
+        let mut scan_pc = alloc_pc + 1;
+        while scan_pc < n {
+            if jump_targets.contains(&scan_pc) {
+                // Still live at a jump target => escapes basic block.
+                valid = false;
+                break;
+            }
+            if let Some(fusion) = wrapping_i32_ops.get(scan_pc).copied().flatten() {
+                if ((reg_bit(fusion.a) | reg_bit(fusion.b)) & alias_mask) != 0 {
+                    valid = false;
+                    break;
+                }
+                alias_mask &= !reg_bit(fusion.dst);
+                let live_after = live_at.get(fusion.end_pc).copied().unwrap_or(0);
+                alias_mask &= live_after;
+                if alias_mask == 0 {
+                    break;
+                }
+                scan_pc = fusion.end_pc;
+                continue;
+            }
+            let op = code[scan_pc];
+            let Some((_can_deopt, use_mask, def_mask)) =
+                classify_virtual_window_op(op, &proto.constants)
+            else {
+                valid = false;
+                break;
+            };
+
+            let mut handled_virtual = false;
+            if let OpCode::Move { dst: new_r, src } = op {
+                if (alias_mask & reg_bit(src)) != 0 {
+                    if (new_r as usize) >= 64 || is_boxed(boxed_mask, new_r) {
+                        valid = false;
+                        break;
+                    }
+                    skip_pcs.push(scan_pc);
+                    alias_mask |= reg_bit(new_r);
+                    handled_virtual = true;
+                } else if (alias_mask & reg_bit(new_r)) != 0 {
+                    alias_mask &= !reg_bit(new_r);
+                }
+            } else if is_object {
+                match op {
+                    OpCode::SetPropIc {
+                        obj, name_idx, val, ..
+                    } if (alias_mask & reg_bit(obj)) != 0 => {
+                        if (alias_mask & reg_bit(val)) != 0 {
+                            valid = false;
+                            break;
+                        }
+                        let Some(Constant::String(key)) = proto.constants.get(name_idx as usize)
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        if key.as_ref() == "__proto__" {
+                            valid = false;
+                            break;
+                        }
+                        let slot_idx =
+                            if let Some(pos) = keys.iter().position(|k| *k == key.as_ref()) {
+                                pos as u8
+                            } else if keys.len() < MAX_VIRTUAL_SLOTS {
+                                let pos = keys.len() as u8;
+                                keys.push(key.as_ref());
+                                pos
+                            } else {
+                                valid = false;
+                                break;
+                            };
+                        written_mask |= 1u8 << slot_idx;
+                        accesses.push((scan_pc, slot_idx, true, val));
+                        last_use_pc = scan_pc;
+                        handled_virtual = true;
+                    }
+                    OpCode::GetPropIc {
+                        dst, obj, name_idx, ..
+                    } if (alias_mask & reg_bit(obj)) != 0 => {
+                        let Some(Constant::String(key)) = proto.constants.get(name_idx as usize)
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        let Some(pos) = keys.iter().position(|k| *k == key.as_ref()) else {
+                            valid = false;
+                            break;
+                        };
+                        let slot_idx = pos as u8;
+                        if (written_mask & (1u8 << slot_idx)) == 0 {
+                            valid = false;
+                            break;
+                        }
+                        accesses.push((scan_pc, slot_idx, false, dst));
+                        alias_mask &= !reg_bit(dst);
+                        last_use_pc = scan_pc;
+                        handled_virtual = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                match op {
+                    OpCode::SetIndex { obj, key, val } if (alias_mask & reg_bit(obj)) != 0 => {
+                        if ((reg_bit(val) | reg_bit(key)) & alias_mask) != 0 || (key as usize) >= 64
+                        {
+                            valid = false;
+                            break;
+                        }
+                        let Some(k) = smi_at_pc[scan_pc][key as usize] else {
+                            valid = false;
+                            break;
+                        };
+                        if k < 0 || k >= i32::from(arr_count) {
+                            valid = false;
+                            break;
+                        }
+                        accesses.push((scan_pc, k as u8, true, val));
+                        last_use_pc = scan_pc;
+                        handled_virtual = true;
+                    }
+                    OpCode::GetIndex { dst, obj, key } if (alias_mask & reg_bit(obj)) != 0 => {
+                        if (reg_bit(key) & alias_mask) != 0 || (key as usize) >= 64 {
+                            valid = false;
+                            break;
+                        }
+                        let Some(k) = smi_at_pc[scan_pc][key as usize] else {
+                            valid = false;
+                            break;
+                        };
+                        if k < 0 || k >= i32::from(arr_count) {
+                            valid = false;
+                            break;
+                        }
+                        accesses.push((scan_pc, k as u8, false, dst));
+                        alias_mask &= !reg_bit(dst);
+                        last_use_pc = scan_pc;
+                        handled_virtual = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !handled_virtual {
+                if (use_mask & alias_mask) != 0 {
+                    valid = false;
+                    break;
+                }
+                alias_mask &= !def_mask;
+            }
+
+            let live_after = live_at.get(scan_pc + 1).copied().unwrap_or(0);
+            alias_mask &= live_after;
+            if alias_mask == 0 {
+                break;
+            }
+            scan_pc += 1;
+        }
+
+        if !valid || scan_pc >= n || accesses.is_empty() || alias_mask != 0 {
+            continue;
+        }
+        skip_pcs.retain(|&spc| spc <= last_use_pc);
+        let kind = if is_object {
+            if keys.is_empty() {
+                continue;
+            }
+            VirtualAllocKind::Object {
+                reg: r,
+                key_count: keys.len() as u8,
+            }
+        } else {
+            VirtualAllocKind::Array {
+                reg: r,
+                start: arr_start,
+                count: arr_count as u8,
+            }
+        };
+        candidates.push(VirtualCandidate {
+            alloc_pc,
+            last_use_pc,
+            kind,
+            accesses,
+            skip_pcs,
+        });
+    }
+
+    // Fixed-point prune: inside every surviving candidate's `(alloc_pc + 1)..=last_use_pc`,
+    // any `NewObject`/`NewArray` must itself be a surviving virtual alloc, and any
+    // `GetPropIc`/`SetPropIc`/`GetIndex`/`SetIndex` must target a surviving virtual alloc.
+    let mut alive = vec![true; candidates.len()];
+    loop {
+        let mut alloc_pcs = HashSet::new();
+        let mut access_pcs = HashSet::new();
+        for (i, cand) in candidates.iter().enumerate() {
+            if alive[i] {
+                alloc_pcs.insert(cand.alloc_pc);
+                for &(apc, _, _, _) in &cand.accesses {
+                    access_pcs.insert(apc);
+                }
+            }
+        }
+        let mut changed = false;
+        for (i, cand) in candidates.iter().enumerate() {
+            if !alive[i] {
+                continue;
+            }
+            let mut pc = cand.alloc_pc + 1;
+            while pc <= cand.last_use_pc {
+                if let Some(fusion) = wrapping_i32_ops.get(pc).copied().flatten() {
+                    pc = fusion.end_pc;
+                    continue;
+                }
+                match code[pc] {
+                    OpCode::NewObject { .. } | OpCode::NewArray { .. } => {
+                        if !alloc_pcs.contains(&pc) {
+                            alive[i] = false;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    OpCode::GetPropIc { .. }
+                    | OpCode::SetPropIc { .. }
+                    | OpCode::GetIndex { .. }
+                    | OpCode::SetIndex { .. }
+                        if !access_pcs.contains(&pc) =>
+                    {
+                        alive[i] = false;
+                        changed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                pc += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Deopt-rewind safety check on merged overlapping intervals `[group_start..=group_end]`.
+    let mut intervals: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for (i, cand) in candidates.iter().enumerate() {
+        if !alive[i] {
+            continue;
+        }
+        if let Some(last) = intervals.last_mut()
+            && cand.alloc_pc <= last.1
+        {
+            if cand.last_use_pc > last.1 {
+                last.1 = cand.last_use_pc;
+            }
+            last.2.push(i);
+        } else {
+            intervals.push((cand.alloc_pc, cand.last_use_pc, vec![i]));
+        }
+    }
+
+    let mut boxed_64: u64 = 0;
+    for r in 0..boxed_mask.len().min(64) {
+        if is_boxed(boxed_mask, r as u16) {
+            boxed_64 |= reg_bit(r as u16);
+        }
+    }
+
+    for (group_start, group_end, members) in intervals {
+        let live_at_start = live_at.get(group_start).copied().unwrap_or(0);
+        let mut clobbered: u64 = 0;
+        let mut group_ok = true;
+        let mut pc = group_start;
+        while pc <= group_end {
+            if let Some(fusion) = wrapping_i32_ops.get(pc).copied().flatten() {
+                if clobbered != 0 || (reg_bit(fusion.dst) & boxed_64) != 0 {
+                    group_ok = false;
+                    break;
+                }
+                clobbered |= reg_bit(fusion.dst) & live_at_start;
+                pc = fusion.end_pc;
+                continue;
+            }
+            let Some((can_deopt, _use_mask, def_mask)) =
+                classify_virtual_window_op(code[pc], &proto.constants)
+            else {
+                group_ok = false;
+                break;
+            };
+            if clobbered != 0 && can_deopt {
+                group_ok = false;
+                break;
+            }
+            let is_virtual_skip_or_alloc = members.iter().any(|&idx| {
+                candidates[idx].alloc_pc == pc || candidates[idx].skip_pcs.contains(&pc)
+            });
+            if !is_virtual_skip_or_alloc
+                && !matches!(code[pc], OpCode::SetPropIc { .. } | OpCode::SetIndex { .. })
+            {
+                if (def_mask & boxed_64) != 0 {
+                    group_ok = false;
+                    break;
+                }
+                clobbered |= def_mask & live_at_start;
+            }
+            pc += 1;
+        }
+        if !group_ok {
+            for idx in members {
+                alive[idx] = false;
+            }
+        } else {
+            for slot in &mut plan.deopt_rewind_pc[group_start..=group_end] {
+                *slot = Some(group_start as u32);
+            }
+        }
+    }
+
+    for (i, cand) in candidates.into_iter().enumerate() {
+        if !alive[i] {
+            continue;
+        }
+        let id = plan.allocs.len() as u16;
+        let slot_count = match cand.kind {
+            VirtualAllocKind::Object { key_count, .. } => key_count as usize,
+            VirtualAllocKind::Array { count, .. } => count as usize,
+        };
+        let slot_base = plan.total_slots as u16;
+        plan.total_slots += slot_count;
+        plan.alloc_at[cand.alloc_pc] = Some(id);
+        for (apc, slot_idx, is_store, reg) in cand.accesses {
+            plan.access_at[apc] = Some(VirtualAccess {
+                alloc_id: id,
+                slot_idx,
+                is_store,
+                reg,
+            });
+        }
+        for spc in cand.skip_pcs {
+            plan.skip_at[spc] = true;
+        }
+        plan.allocs.push(VirtualAlloc {
+            id,
+            alloc_pc: cand.alloc_pc,
+            last_use_pc: cand.last_use_pc,
+            kind: cand.kind,
+            slot_base,
+        });
+    }
+
+    plan
+}
+
+/// Analyzes `proto` to detect wrapping `(a ± b) | 0` fusions, innermost call-free typed loops,
+/// and intra-block scalar-replaceable virtual allocations.
 pub fn analyze(
     proto: &FunctionProto,
     live_at: &[u64],
     boxed_mask: &[bool],
     osr_entry: Option<usize>,
+    enable_virtual_allocs: bool,
 ) -> JitIrAnalysis {
     let code = &proto.code;
     let jump_targets = collect_jump_targets(code, osr_entry);
     let wrapping_i32_ops = find_wrapping_fusions(code, live_at, boxed_mask, &jump_targets);
+    let virtual_allocs = if enable_virtual_allocs {
+        find_virtual_allocs(proto, live_at, boxed_mask, &jump_targets, &wrapping_i32_ops)
+    } else {
+        VirtualAllocPlan {
+            allocs: Vec::new(),
+            total_slots: 0,
+            alloc_at: vec![None; code.len()],
+            access_at: vec![None; code.len()],
+            deopt_rewind_pc: vec![None; code.len()],
+            skip_at: Vec::new(),
+        }
+    };
 
     let mut non_boxed_64: u64 = 0;
     for r in 0..proto.reg_count.min(64) {
@@ -596,5 +1196,6 @@ pub fn analyze(
         typed_loops,
         any_i32_mask,
         any_f64_mask,
+        virtual_allocs,
     }
 }

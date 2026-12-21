@@ -1291,10 +1291,12 @@ mod tests {
         };
         let mut rt = Realm::with_config(cfg)?;
         let src = r#"
+            let sink = null;
             function churn() {
                 let sum = 0;
                 for (let i = 0; i < 50000; i++) {
                     const o = { a: i, b: i + 1 };
+                    sink = o;
                     const arr = [o.a, o.b];
                     sum += arr[0] + arr[1];
                 }
