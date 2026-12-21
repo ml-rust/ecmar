@@ -148,6 +148,16 @@ pub(crate) fn get_proxy_trap(
     Ok(Some(trap))
 }
 
+fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = key.as_handle()
+        && matches!(h.kind(), HeapKind::String | HeapKind::Symbol)
+    {
+        return Ok(key);
+    }
+    let s = vm.to_js_string(key)?;
+    vm.heap.alloc_string(s)
+}
+
 /// Dispatches `Proxy` `get` trap or forwards to `target`.
 pub(crate) fn proxy_get(
     vm: &mut Vm,
@@ -156,6 +166,7 @@ pub(crate) fn proxy_get(
     receiver: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
+        let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             return vm.call_value(trap, handler, &[target, key, receiver]);
@@ -173,6 +184,7 @@ pub(crate) fn proxy_set(
     receiver: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
@@ -186,6 +198,7 @@ pub(crate) fn proxy_set(
 /// Dispatches `Proxy` `has` trap or forwards to `target`.
 pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "has")? {
             let out = vm.call_value(trap, handler, &[target, key])?;
@@ -202,6 +215,7 @@ pub(crate) fn proxy_delete_property(
     key: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "deleteProperty")? {
             let out = vm.call_value(trap, handler, &[target, key])?;
