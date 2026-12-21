@@ -52,6 +52,9 @@ impl Compiler {
                     None => self.declare_local(name, kind == VarKind::Const)?,
                 }
             };
+            if self.cur()?.closure_loop_depth > 0 && matches!(kind, VarKind::Let | VarKind::Const) {
+                self.emit_box_local(local_reg)?;
+            }
             if local_reg != val_reg {
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: local_reg,

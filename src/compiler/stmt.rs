@@ -6,7 +6,8 @@ use crate::ast::{
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
-    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, pattern_binds_name, stmts_mention_ident,
+    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, pattern_binds_name, stmt_has_closure,
+    stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -396,6 +397,9 @@ impl Compiler {
                         && self.lookup_local_in_scope(name).is_none()
                     {
                         let reg = self.declare_local(name, false)?;
+                        if self.cur()?.closure_loop_depth > 0 {
+                            self.emit_box_local(reg)?;
+                        }
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
@@ -416,6 +420,9 @@ impl Compiler {
                             }
                         } else if self.lookup_local_in_scope(name).is_none() {
                             let reg = self.declare_local(name, false)?;
+                            if self.cur()?.closure_loop_depth > 0 {
+                                self.emit_box_local(reg)?;
+                            }
                             self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                         }
                     }
@@ -431,6 +438,9 @@ impl Compiler {
             Pattern::Ident(name) => {
                 if self.lookup_local_in_scope(name).is_none() {
                     let reg = self.declare_local(name, is_const)?;
+                    if self.cur()?.closure_loop_depth > 0 {
+                        self.emit_box_local(reg)?;
+                    }
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
                 Ok(())
@@ -452,6 +462,9 @@ impl Compiler {
                         crate::ast::ObjectPatProp::Rest(name) => {
                             if self.lookup_local_in_scope(name).is_none() {
                                 let reg = self.declare_local(name, is_const)?;
+                                if self.cur()?.closure_loop_depth > 0 {
+                                    self.emit_box_local(reg)?;
+                                }
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
                         }
@@ -500,6 +513,9 @@ impl Compiler {
                     None => (self.declare_local(name, kind == VarKind::Const)?, false),
                 }
             };
+            if self.cur()?.closure_loop_depth > 0 && matches!(kind, VarKind::Let | VarKind::Const) {
+                self.emit_box_local(reg)?;
+            }
             if let Some(e) = init {
                 self.compile_expr(e, reg)?;
             } else if !existed {
@@ -1091,7 +1107,18 @@ impl Compiler {
             cond: cond_reg,
             target: 0,
         });
-        self.compile_stmt(body)?;
+        let has_cl = stmt_has_closure(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.next_reg = state.max_reg;
+            state.closure_loop_depth += 1;
+        }
+        let body_res = self.compile_stmt(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
+        }
+        body_res?;
         self.cur_mut()?
             .emit(OpCode::LoopBack { target: loop_start });
         let loop_end = self.cur()?.code.len() as u32;
@@ -1118,7 +1145,18 @@ impl Compiler {
             continue_jumps: Vec::new(),
         });
 
-        self.compile_stmt(body)?;
+        let has_cl = stmt_has_closure(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.next_reg = state.max_reg;
+            state.closure_loop_depth += 1;
+        }
+        let body_res = self.compile_stmt(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
+        }
+        body_res?;
         let cond_start = self.cur()?.code.len() as u32;
         let cond_reg = self.alloc_temp()?;
         self.compile_expr(cond, cond_reg)?;
@@ -1200,7 +1238,18 @@ impl Compiler {
             None
         };
 
-        self.compile_stmt(body)?;
+        let has_cl = stmt_has_closure(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.next_reg = state.max_reg;
+            state.closure_loop_depth += 1;
+        }
+        let body_res = self.compile_stmt(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
+        }
+        body_res?;
         let update_start = self.cur()?.code.len() as u32;
         if !loop_let_regs.is_empty() {
             let captured: Vec<u16> = self
@@ -1333,7 +1382,18 @@ impl Compiler {
             self.emit_bind_pattern(pattern, val_reg, kind)?;
         }
 
-        self.compile_stmt(body)?;
+        let has_cl = stmt_has_closure(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.next_reg = state.max_reg;
+            state.closure_loop_depth += 1;
+        }
+        let body_res = self.compile_stmt(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
+        }
+        body_res?;
         let update_start = self.cur()?.code.len() as u32;
         self.cur_mut()?
             .emit(OpCode::LoopBack { target: loop_start });
@@ -1450,7 +1510,18 @@ impl Compiler {
             self.emit_bind_pattern(pattern, val_reg, kind)?;
         }
 
-        self.compile_stmt(body)?;
+        let has_cl = stmt_has_closure(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.next_reg = state.max_reg;
+            state.closure_loop_depth += 1;
+        }
+        let body_res = self.compile_stmt(body);
+        if has_cl {
+            let state = self.cur_mut()?;
+            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
+        }
+        body_res?;
         let update_start = self.cur()?.code.len() as u32;
         let one = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::LoadSmi { dst: one, val: 1 });

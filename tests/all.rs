@@ -3339,3 +3339,53 @@ fn not_a_function_error_stops_at_overwritten_register() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn loop_body_let_const_closures_capture_per_iteration() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function run() {
+            const obj = { alpha: [10, 1], beta: [20, 2], gamma: [30, 3] };
+            const forInFns = [];
+            for (let id in obj) {
+                let a = obj[id], b = a[0];
+                forInFns.push(() => [id, a[1], b]);
+            }
+            const forInRes = forInFns.map(f => f().join(':')).join('|');
+
+            const items = [{ v: 'w' }, { v: 'x' }, { v: 'y' }, { v: 'z' }];
+            const forFns = [];
+            for (let i = 0; i < 4; i++) {
+                const { v } = items[i];
+                forFns.push(() => v);
+            }
+            const forRes = forFns.map(f => f()).join(',');
+
+            let n = 0;
+            const whileFns = [];
+            while (n < 3) {
+                let cur = n++;
+                whileFns.push(() => cur);
+            }
+            const whileRes = whileFns.map(f => f()).join(',');
+
+            const arr = [1, 2, 3, 4];
+            const forOfFns = [];
+            for (const x of arr) {
+                let doubled = x * 2;
+                forOfFns.push(() => doubled);
+            }
+            const forOfRes = forOfFns.map(f => f()).join(',');
+
+            return [forInRes, forRes, whileRes, forOfRes].join('||');
+        }
+        run();
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "alpha:1:10|beta:2:20|gamma:3:30||w,x,y,z||0,1,2||2,4,6,8"
+    );
+    Ok(())
+}

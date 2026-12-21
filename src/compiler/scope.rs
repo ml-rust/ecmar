@@ -63,6 +63,7 @@ pub(super) struct FuncState {
     pub(super) upvalues: Vec<UpvalueDesc>,
     pub(super) scope_depth: u32,
     pub(super) with_depth: u32,
+    pub(super) closure_loop_depth: u32,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
     pub(super) boxed_reg_watermark: u16,
@@ -100,6 +101,7 @@ impl FuncState {
             upvalues: Vec::new(),
             scope_depth: 0,
             with_depth: 0,
+            closure_loop_depth: 0,
             next_reg: 0,
             max_reg: 0,
             boxed_reg_watermark: 0,
@@ -128,6 +130,9 @@ impl FuncState {
     }
 
     pub(super) fn restore_regs(&mut self, saved: u16) {
+        if self.closure_loop_depth > 0 {
+            return;
+        }
         self.next_reg = saved.max(self.boxed_reg_watermark);
     }
 
@@ -704,5 +709,157 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mentions_ident(e, name)),
         Expr::Await(e) | Expr::DynamicImport(e) => expr_mentions_ident(e, name),
+    }
+}
+
+pub(super) fn stmt_has_closure(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Function(_) | Stmt::Class(_) => true,
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_closure(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_closure),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_closure),
+        Stmt::VarDecl { pattern, init, .. } => {
+            pattern_has_closure(pattern) || init.as_ref().is_some_and(expr_has_closure)
+        }
+        Stmt::Labeled { body, .. } => stmt_has_closure(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_closure(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_closure)
+                        || c.body.iter().any(stmt_has_closure)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_closure(cond)
+                || stmt_has_closure(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_closure)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_closure(cond) || stmt_has_closure(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(pat, e)| {
+                    pattern_has_closure(pat) || e.as_ref().is_some_and(expr_has_closure)
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => expr_has_closure(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_closure)
+                || update.as_ref().is_some_and(expr_has_closure)
+                || stmt_has_closure(body)
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => pattern_has_closure(pattern) || expr_has_closure(iterable) || stmt_has_closure(body),
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => pattern_has_closure(pattern) || expr_has_closure(object) || stmt_has_closure(body),
+        Stmt::Try(t) => {
+            t.block.iter().any(stmt_has_closure)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|ss| ss.iter().any(stmt_has_closure))
+                || t.finally_body
+                    .as_deref()
+                    .is_some_and(|ss| ss.iter().any(stmt_has_closure))
+        }
+        Stmt::With { object, body } => expr_has_closure(object) || stmt_has_closure(body),
+        Stmt::Export(ex) => match ex {
+            crate::ast::ExportDecl::Default(e) => expr_has_closure(e),
+            crate::ast::ExportDecl::Decl(s) => stmt_has_closure(s),
+            crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
+        },
+    }
+}
+
+pub(super) fn expr_has_closure(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(_) | Expr::Class(_) => true,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super
+        | Expr::Ident(_)
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+                expr_has_closure(x)
+            }
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::Accessor { .. } => true,
+            crate::ast::ObjectProp::KeyValue { key, value, .. } => {
+                expr_has_closure(key) || expr_has_closure(value)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_closure(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_closure),
+        Expr::Unary { arg, .. } => expr_has_closure(arg),
+        Expr::Update { target, .. } => expr_has_closure(target),
+        Expr::Binary { left, right, .. } => expr_has_closure(left) || expr_has_closure(right),
+        Expr::HasPrivate { object, .. } => expr_has_closure(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_has_closure(cond) || expr_has_closure(then_expr) || expr_has_closure(else_expr),
+        Expr::Assign { target, value, .. } => expr_has_closure(target) || expr_has_closure(value),
+        Expr::Member { object, .. } => expr_has_closure(object),
+        Expr::Index { object, index, .. } => expr_has_closure(object) || expr_has_closure(index),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_has_closure(callee)
+                || args.iter().any(|a| match a {
+                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                        expr_has_closure(x)
+                    }
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_closure),
+        Expr::Await(e) | Expr::DynamicImport(e) => expr_has_closure(e),
+    }
+}
+
+fn pattern_has_closure(pattern: &crate::ast::Pattern) -> bool {
+    match pattern {
+        crate::ast::Pattern::Ident(_) => false,
+        crate::ast::Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern.as_ref().is_some_and(pattern_has_closure)
+                || e.default.as_ref().is_some_and(expr_has_closure)
+        }),
+        crate::ast::Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_has_closure(key))
+                    || pattern_has_closure(pattern)
+                    || default.as_ref().is_some_and(expr_has_closure)
+            }
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
     }
 }
