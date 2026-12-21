@@ -7,7 +7,7 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{ConsoleEntry, ConsoleLevel, Vm};
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let obj = vm.heap.alloc_object(Some(proto))?;
+    let ctor = vm.alloc_builtin(obj_ctor)?;
     let methods: [(&str, crate::vm::BuiltinFn); 22] = [
         ("keys", obj_keys),
         ("values", obj_values),
@@ -35,12 +35,36 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("hasOwn", obj_has_own),
         ("is", obj_is),
     ];
-    for (name, f) in methods {
-        let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(obj, name, val, &mut vm.shapes)?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        for (name, f) in methods {
+            let val = vm.alloc_builtin(f)?;
+            vm.set_native_prop(nid, name, val)?;
+        }
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
-    vm.globals
-        .insert("Object".into(), JsValue::from_handle(obj));
+    vm.globals.insert("Object".into(), ctor);
+
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
+
+    let proto_methods: [(&str, crate::vm::BuiltinFn); 5] = [
+        ("hasOwnProperty", obj_proto_has_own_property),
+        ("toString", obj_proto_to_string),
+        ("valueOf", obj_proto_value_of),
+        ("isPrototypeOf", obj_proto_is_prototype_of),
+        ("propertyIsEnumerable", obj_proto_property_is_enumerable),
+    ];
+    for (name, f) in proto_methods {
+        let val = vm.alloc_builtin(f)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
+    }
 
     let proto_getter = vm.alloc_builtin(obj_proto_get)?;
     let proto_setter = vm.alloc_builtin(obj_proto_set)?;
@@ -52,6 +76,174 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         PropertyAttributes::new(false, false, true),
     )?;
     Ok(())
+}
+
+fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(val) = args.first().copied() else {
+        let obj = vm.heap.alloc_object(vm.object_proto)?;
+        return Ok(JsValue::from_handle(obj));
+    };
+    if val.is_nullish() {
+        let obj = vm.heap.alloc_object(vm.object_proto)?;
+        return Ok(JsValue::from_handle(obj));
+    }
+    Ok(val)
+}
+
+fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> Option<String> {
+    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let sym = vm.get_property(sym_ctor, "toStringTag").ok()?;
+    if sym.is_undefined() {
+        return None;
+    }
+    let key = vm.format_value(sym);
+    let tag_val = vm.get_property(target, &key).ok()?;
+    vm.heap.as_str(tag_val).map(str::to_owned)
+}
+
+fn obj_proto_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    has_own_impl(vm, this, key)
+}
+
+fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_undefined() {
+        return vm.heap.alloc_string("[object Undefined]");
+    }
+    if this.is_null() {
+        return vm.heap.alloc_string("[object Null]");
+    }
+    if this.as_bool().is_some() {
+        return vm.heap.alloc_string("[object Boolean]");
+    }
+    if this.is_number() {
+        return vm.heap.alloc_string("[object Number]");
+    }
+    let Some(h) = this.as_handle() else {
+        return vm.heap.alloc_string("[object Object]");
+    };
+    if let Some(custom) = lookup_to_string_tag(vm, this) {
+        return vm.heap.alloc_string(format!("[object {custom}]"));
+    }
+    let tag = match h.kind() {
+        HeapKind::Array => "Array",
+        HeapKind::Function | HeapKind::NativeFn => "Function",
+        HeapKind::String => "String",
+        HeapKind::Symbol => "Symbol",
+        HeapKind::BigInt => "BigInt",
+        HeapKind::RegExp => "RegExp",
+        HeapKind::Map => "Map",
+        HeapKind::Set => "Set",
+        HeapKind::Promise => "Promise",
+        HeapKind::ArrayBuffer => "ArrayBuffer",
+        HeapKind::SharedArrayBuffer => "SharedArrayBuffer",
+        HeapKind::DataView => "DataView",
+        HeapKind::TypedArray => match vm.heap.get(h) {
+            Some(HeapObject::TypedArray(ta)) => ta.kind.ctor_name(),
+            _ => "TypedArray",
+        },
+        HeapKind::WeakMap => "WeakMap",
+        HeapKind::WeakSet => "WeakSet",
+        HeapKind::WeakRef => "WeakRef",
+        HeapKind::FinalizationRegistry => "FinalizationRegistry",
+        HeapKind::Generator => match vm.heap.get(h) {
+            Some(HeapObject::Generator(g)) if g.is_async => "AsyncGenerator",
+            _ => "Generator",
+        },
+        HeapKind::Object => {
+            if crate::builtins::error_builtins::is_error_object(vm, this) {
+                "Error"
+            } else if vm
+                .heap
+                .host_data::<crate::builtins::date::DateData>(h)
+                .is_some()
+            {
+                "Date"
+            } else {
+                "Object"
+            }
+        }
+        HeapKind::Proxy | HeapKind::Iterator => "Object",
+    };
+    vm.heap.alloc_string(format!("[object {tag}]"))
+}
+
+fn obj_proto_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
+}
+
+fn obj_proto_is_prototype_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(this_h) = this.as_handle() else {
+        return Ok(JsValue::from_bool(false));
+    };
+    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(JsValue::from_bool(false));
+    };
+    let mut cur = get_proto_handle(vm, target_h);
+    let mut guard = 0usize;
+    while let Some(p) = cur {
+        if p == this_h {
+            return Ok(JsValue::from_bool(true));
+        }
+        if guard > 64 {
+            break;
+        }
+        guard += 1;
+        cur = match vm.heap.get(p) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => None,
+        };
+    }
+    Ok(JsValue::from_bool(false))
+}
+
+fn obj_proto_property_is_enumerable(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let key = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let Some(h) = this.as_handle() else {
+        return Ok(JsValue::from_bool(false));
+    };
+    let enumerable = match h.kind() {
+        HeapKind::Object => vm
+            .heap
+            .get_property_descriptor(h, &key, &vm.shapes)
+            .is_some_and(|(_, d)| d.attrs.enumerable),
+        HeapKind::Array => key
+            .parse::<usize>()
+            .ok()
+            .zip(match vm.heap.get(h) {
+                Some(HeapObject::Array(a)) => Some(a.len()),
+                _ => None,
+            })
+            .is_some_and(|(idx, len)| idx < len),
+        HeapKind::String => key
+            .parse::<usize>()
+            .ok()
+            .zip(match vm.heap.get(h) {
+                Some(HeapObject::String(s)) => Some(s.chars().count()),
+                _ => None,
+            })
+            .is_some_and(|(idx, len)| idx < len),
+        HeapKind::TypedArray => key
+            .parse::<usize>()
+            .ok()
+            .zip(match vm.heap.get(h) {
+                Some(HeapObject::TypedArray(ta)) => Some(ta.length),
+                _ => None,
+            })
+            .is_some_and(|(idx, len)| idx < len),
+        _ => false,
+    };
+    Ok(JsValue::from_bool(enumerable))
 }
 
 pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
@@ -1026,12 +1218,17 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn obj_has_own(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    has_own_impl(vm, target, key_val)
+}
+
+fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<JsValue> {
     if target.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let key = vm.format_value(key_val);
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
@@ -1076,17 +1273,19 @@ fn obj_has_own(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     _ => false,
                 }
         }
-        HeapKind::NativeFn => {
-            key == "prototype"
-                && matches!(
-                    vm.heap.get(h),
-                    Some(HeapObject::NativeFn(id))
-                        if matches!(
-                            vm.natives.get(id.0 as usize),
-                            Some(crate::vm::NativeCallable::HostCtor { .. })
-                        )
-                )
-        }
+        HeapKind::NativeFn => match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => {
+                (key == "prototype"
+                    && matches!(
+                        vm.natives.get(id.0 as usize),
+                        Some(crate::vm::NativeCallable::HostCtor { .. })
+                    ))
+                    || vm.native_props.get(&id.0).is_some_and(|bag| {
+                        vm.heap.get_own_property(*bag, &key, &vm.shapes).is_some()
+                    })
+            }
+            _ => false,
+        },
         HeapKind::Map | HeapKind::Set => key == "size",
         HeapKind::Promise
         | HeapKind::Proxy
@@ -1377,6 +1576,24 @@ mod tests {
                     && descs.z.writable === false
                     && descs.z.enumerable === false
                     && descs.z.configurable === true;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn object_prototype_methods_and_constructor_prototypes() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                Object.prototype.hasOwnProperty.call({ a: 1 }, "a") === true
+                    && Object.prototype.toString.call([]) === "[object Array]"
+                    && Object.prototype.toString.call(null) === "[object Null]"
+                    && typeof Function.prototype.call === "function"
+                    && typeof Promise.prototype.then === "function"
+                    && typeof RegExp.prototype.test === "function";
                 "#,
             )
             .expect("eval");

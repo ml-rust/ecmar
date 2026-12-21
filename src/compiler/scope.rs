@@ -409,9 +409,9 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
             body,
         } => {
             let init_has = match init {
-                Some(crate::ast::ForInit::Vars(_, decls)) => {
-                    decls.iter().any(|(_, e)| e.as_ref().is_some_and(expr_has_await))
-                }
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls
+                    .iter()
+                    .any(|(_, e)| e.as_ref().is_some_and(expr_has_await)),
                 Some(crate::ast::ForInit::Expr(e)) => expr_has_await(e),
                 None => false,
             };

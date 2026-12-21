@@ -62,7 +62,14 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let key_for_fn = vm.alloc_builtin(symbol_key_for)?;
         vm.set_native_prop(nid, "for", for_fn)?;
         vm.set_native_prop(nid, "keyFor", key_for_fn)?;
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Symbol".into(), ctor);
     Ok(())
 }
@@ -146,7 +153,14 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     if let Some(nid) = ctor_nid {
         let esc_fn = vm.alloc_builtin(regexp_escape)?;
         vm.set_native_prop(nid, "escape", esc_fn)?;
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("RegExp".into(), ctor);
     Ok(())
 }

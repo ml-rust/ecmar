@@ -53,6 +53,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
         Ok(JsValue::from_handle(h))
     })?;
+    attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakMap".into(), ctor);
     Ok(())
 }
@@ -144,6 +145,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
         Ok(JsValue::from_handle(h))
     })?;
+    attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakSet".into(), ctor);
     Ok(())
 }
@@ -220,6 +222,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         }))?;
         Ok(JsValue::from_handle(h))
     })?;
+    attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakRef".into(), ctor);
     Ok(())
 }
@@ -263,7 +266,24 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             }))?;
         Ok(JsValue::from_handle(h))
     })?;
+    attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("FinalizationRegistry".into(), ctor);
+    Ok(())
+}
+
+fn attach_proto_and_ctor(vm: &mut Vm, ctor: JsValue, proto: Handle) -> EcmaResult<()> {
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     Ok(())
 }
 

@@ -25,7 +25,14 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let as_uint_n = vm.alloc_builtin(bigint_as_uint_n)?;
         vm.set_native_prop(nid, "asIntN", as_int_n)?;
         vm.set_native_prop(nid, "asUintN", as_uint_n)?;
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("BigInt".into(), ctor);
     Ok(())
 }

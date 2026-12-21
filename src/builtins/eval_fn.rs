@@ -1,6 +1,8 @@
 //! Global `eval` and `Function` dynamic compilation builtins.
 
 use crate::error::EcmaResult;
+use crate::heap::HeapObject;
+use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::JsValue;
 use crate::vm::Vm;
 
@@ -10,6 +12,22 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     vm.globals.insert("eval".into(), eval_fn);
 
     let func_ctor = vm.alloc_builtin(function_ctor)?;
+    if let Some(fn_proto) = vm.function_proto {
+        if let Some(nid) = func_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        }) {
+            vm.set_native_prop(nid, "prototype", JsValue::from_handle(fn_proto))?;
+        }
+        let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+        let _ = vm.heap.define_property(
+            fn_proto,
+            "constructor",
+            func_ctor,
+            non_enum,
+            &mut vm.shapes,
+        )?;
+    }
     vm.globals.insert("Function".into(), func_ctor);
     Ok(())
 }

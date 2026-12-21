@@ -281,6 +281,17 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     vm.set_native_prop(id.0, "now", now_fn)?;
     vm.set_native_prop(id.0, "parse", parse_fn)?;
     vm.set_native_prop(id.0, "UTC", utc_fn)?;
+    vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm.heap.define_property(
+        proto,
+        "constructor",
+        JsValue::from_handle(ctor_handle),
+        non_enum,
+        &mut vm.shapes,
+    )?;
     vm.globals
         .insert("Date".into(), JsValue::from_handle(ctor_handle));
     Ok(())

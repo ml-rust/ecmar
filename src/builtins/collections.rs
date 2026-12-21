@@ -40,6 +40,17 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.set_native_prop(id.0, "allSettled", all_settled_fn)?;
     vm.set_native_prop(id.0, "any", any_fn)?;
     vm.set_native_prop(id.0, "withResolvers", with_resolvers_fn)?;
+    vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm.heap.define_property(
+        proto,
+        "constructor",
+        JsValue::from_handle(ctor_handle),
+        non_enum,
+        &mut vm.shapes,
+    )?;
     vm.globals
         .insert("Promise".into(), JsValue::from_handle(ctor_handle));
     Ok(())
@@ -412,6 +423,18 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let h = vm.heap.alloc(HeapObject::Map(JsMap::default()))?;
         Ok(JsValue::from_handle(h))
     })?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Map".into(), ctor);
     Ok(())
 }
@@ -539,6 +562,18 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let h = vm.heap.alloc(HeapObject::Set(JsSet { entries }))?;
         Ok(JsValue::from_handle(h))
     })?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    }
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Set".into(), ctor);
     Ok(())
 }

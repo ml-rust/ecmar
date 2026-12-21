@@ -241,11 +241,23 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         .heap
         .set_property(error_proto, "toString", to_str, &mut vm.shapes)?;
 
-    if let Some(crate::heap::HeapObject::NativeFn(id)) = vm.heap.get(err_ctor) {
-        let nid = id.0;
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let err_nid = match vm.heap.get(err_ctor) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    };
+    if let Some(nid) = err_nid {
         let is_err_fn = vm.alloc_builtin(error_is_error)?;
         vm.set_native_prop(nid, "isError", is_err_fn)?;
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(error_proto))?;
     }
+    let _ = vm.heap.define_property(
+        error_proto,
+        "constructor",
+        JsValue::from_handle(err_ctor),
+        non_enum,
+        &mut vm.shapes,
+    )?;
     vm.globals
         .insert("Error".into(), JsValue::from_handle(err_ctor));
 
@@ -272,6 +284,20 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let _ = vm
             .heap
             .set_property(sub_proto, "message", m_val, &mut vm.shapes)?;
+        let sub_nid = match vm.heap.get(sub_ctor) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        };
+        if let Some(nid) = sub_nid {
+            vm.set_native_prop(nid, "prototype", JsValue::from_handle(sub_proto))?;
+        }
+        let _ = vm.heap.define_property(
+            sub_proto,
+            "constructor",
+            JsValue::from_handle(sub_ctor),
+            non_enum,
+            &mut vm.shapes,
+        )?;
         vm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
@@ -296,6 +322,20 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let _ = vm
             .heap
             .set_property(sub_proto, "message", m_val, &mut vm.shapes)?;
+        let sub_nid = match vm.heap.get(sub_ctor) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        };
+        if let Some(nid) = sub_nid {
+            vm.set_native_prop(nid, "prototype", JsValue::from_handle(sub_proto))?;
+        }
+        let _ = vm.heap.define_property(
+            sub_proto,
+            "constructor",
+            JsValue::from_handle(sub_ctor),
+            non_enum,
+            &mut vm.shapes,
+        )?;
         vm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
