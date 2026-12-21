@@ -182,20 +182,57 @@ impl Compiler {
         export_name: &str,
         val_reg: u16,
     ) -> EcmaResult<()> {
-        let ns_reg = self.alloc_temp()?;
-        let ns_idx = self.cur_mut()?.add_string_const(ns_global)?;
-        self.cur_mut()?.emit(OpCode::GetGlobal {
-            dst: ns_reg,
-            name_idx: ns_idx,
-        });
-        let name_idx = self.cur_mut()?.add_string_const(export_name)?;
-        let ic_idx = self.cur_mut()?.add_ic()?;
-        self.cur_mut()?.emit(OpCode::SetPropIc {
-            obj: ns_reg,
-            name_idx,
-            val: val_reg,
-            ic_idx,
-        });
+        self.with_saved_regs(|c| {
+            let ns_reg = c.alloc_temp()?;
+            let ns_idx = c.cur_mut()?.add_string_const(ns_global)?;
+            c.cur_mut()?.emit(OpCode::GetGlobal {
+                dst: ns_reg,
+                name_idx: ns_idx,
+            });
+            let name_idx = c.cur_mut()?.add_string_const(export_name)?;
+            let ic_idx = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: ns_reg,
+                name_idx,
+                val: val_reg,
+                ic_idx,
+            });
+            Ok(())
+        })
+    }
+
+    pub(super) fn is_module_top_level_binding(&self, frame_idx: usize, name: &str) -> bool {
+        if !self.is_module {
+            return false;
+        }
+        for idx in (1..=frame_idx).rev() {
+            if self.resolve_local_at(idx, name).is_some() {
+                return false;
+            }
+        }
+        self.funcs.first().and_then(|f| {
+            f.locals
+                .iter()
+                .rev()
+                .find(|l| l.name == name)
+                .map(|l| l.depth)
+        }) == Some(0)
+    }
+
+    pub(super) fn sync_module_export_if_needed(
+        &mut self,
+        name: &str,
+        val_reg: u16,
+    ) -> EcmaResult<()> {
+        let frame_idx = self.funcs.len().saturating_sub(1);
+        if self.is_module_top_level_binding(frame_idx, name)
+            && let (Some(ns), Some(exp)) = (
+                self.module_ns_global.clone(),
+                self.exported_bindings.get(name).cloned(),
+            )
+        {
+            self.emit_set_module_export(&ns, &exp, val_reg)?;
+        }
         Ok(())
     }
 
@@ -307,7 +344,7 @@ impl Compiler {
         self.pop_scope()
     }
 
-    fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+    pub(super) fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
         if self.cur()?.is_script {
             return Ok(());
         }
@@ -381,11 +418,14 @@ impl Compiler {
                 }
                 Ok(())
             }
+            Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
+                self.predeclare_hoisted_vars_stmt(inner)
+            }
             _ => Ok(()),
         }
     }
 
-    fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+    pub(super) fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
         if self.cur()?.is_script {
             return Ok(());
         }
@@ -435,6 +475,9 @@ impl Compiler {
                             self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                         }
                     }
+                }
+                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
+                    self.predeclare_bindings(std::slice::from_ref(inner.as_ref()))?;
                 }
                 _ => {}
             }
@@ -530,6 +573,9 @@ impl Compiler {
             } else if !existed {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
             }
+            if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
+                self.sync_module_export_if_needed(name, reg)?;
+            }
             return Ok(());
         }
         let val_reg = self.alloc_temp()?;
@@ -581,7 +627,11 @@ impl Compiler {
                     None => self.declare_local(&name, false)?,
                 }
             };
-            self.compile_func_value(func, reg)
+            self.compile_func_value(func, reg)?;
+            if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
+                self.sync_module_export_if_needed(&name, reg)?;
+            }
+            Ok(())
         }
     }
 
@@ -780,7 +830,11 @@ impl Compiler {
                 Some((existing, _)) => existing,
                 None => self.declare_local(&name, false)?,
             };
-            self.compile_class_value_with_binding(class, reg, None)
+            self.compile_class_value_with_binding(class, reg, None)?;
+            if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
+                self.sync_module_export_if_needed(&name, reg)?;
+            }
+            Ok(())
         }
     }
 

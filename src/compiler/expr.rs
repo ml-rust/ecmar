@@ -385,11 +385,15 @@ impl Compiler {
             if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
             }
+            if frame_idx == 0 {
+                self.sync_module_export_if_needed(name, src)?;
+            }
             return Ok(());
         }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
             self.cur_mut()?
                 .emit(OpCode::SetUpvalue { idx: uv_idx, src });
+            self.sync_module_export_if_needed(name, src)?;
             return Ok(());
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;

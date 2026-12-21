@@ -61,6 +61,9 @@ impl Compiler {
                     src: val_reg,
                 });
             }
+            if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
+                self.sync_module_export_if_needed(name, local_reg)?;
+            }
             Ok(())
         }
     }

@@ -1545,9 +1545,12 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             } else if let Ok(idx) = key.parse::<usize>()
                 && let Some(HeapObject::Array(a)) = vm.heap.get(h)
             {
-                idx < a.len()
+                idx < a.len() && !a[idx].is_empty()
             } else {
-                false
+                vm.array_props
+                    .get(&h)
+                    .copied()
+                    .is_some_and(|bag| vm.heap.get_own_property(bag, &key, &vm.shapes).is_some())
             }
         }
         HeapKind::String => key == "length",

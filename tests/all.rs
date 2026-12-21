@@ -3434,3 +3434,95 @@ fn nested_closure_loop_does_not_clobber_inner_for_of_upvalue() -> EcmaResult<()>
     assert_eq!(realm.format_value(out), "11,12,20,15,12,7,11");
     Ok(())
 }
+
+#[test]
+fn array_has_own_property_and_tagged_template_raw() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function tag(strings) {
+            return [
+                strings.hasOwnProperty("raw"),
+                Object.hasOwn(strings, "raw"),
+                strings.hasOwnProperty("length"),
+                strings.hasOwnProperty("0"),
+                strings.hasOwnProperty("9"),
+            ];
+        }
+        const tpl = tag`hello\nworld`;
+
+        const arr = new Array(3);
+        arr[0] = 10;
+        arr[2] = 30;
+        arr.custom = 99;
+        const arrChecks = [
+            arr.hasOwnProperty("custom"),
+            Object.hasOwn(arr, "custom"),
+            arr.hasOwnProperty("missing"),
+            arr.hasOwnProperty("length"),
+            arr.hasOwnProperty("0"),
+            arr.hasOwnProperty("1"),
+            arr.hasOwnProperty("2"),
+        ];
+
+        tpl.concat(arrChecks).join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true,true,true,true,false,true,true,false,true,true,false,true"
+    );
+    Ok(())
+}
+
+#[test]
+fn es_module_lexical_top_level_class_does_not_clobber_global() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(r#"globalThis.Text = { marker: "dom" };"#)?;
+    let ns = realm.eval_module(
+        "text_mod.js",
+        r#"
+            class Text {
+                static of(x) {
+                    return x;
+                }
+            }
+            export let count = 1;
+            export function inc() {
+                count += 1;
+                return count;
+            }
+            export function callOf(x) {
+                return Text.of(x);
+            }
+        "#,
+    )?;
+    let global_marker = realm.eval(r#"globalThis.Text.marker"#)?;
+    assert_eq!(realm.format_value(global_marker), "dom");
+
+    realm.eval(r#"globalThis.Text = { marker: "mutated" };"#)?;
+    let ns_handle = ns
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("Expected module ns".into()))?;
+    let call_of = realm
+        .vm()
+        .heap
+        .get_own_property(ns_handle, "callOf", realm.shapes())
+        .unwrap_or_else(JsValue::undefined);
+    let inc = realm
+        .vm()
+        .heap
+        .get_own_property(ns_handle, "inc", realm.shapes())
+        .unwrap_or_else(JsValue::undefined);
+    realm.vm_mut().set_global("__modCallOf", call_of);
+    realm.vm_mut().set_global("__modInc", inc);
+    assert_eq!(realm.eval("__modCallOf(42)")?.as_int(), Some(42));
+    assert_eq!(realm.eval("__modInc()")?.as_int(), Some(2));
+    let count_val = realm
+        .vm()
+        .heap
+        .get_own_property(ns_handle, "count", realm.shapes())
+        .unwrap_or_else(JsValue::undefined);
+    assert_eq!(count_val.as_int(), Some(2));
+    Ok(())
+}

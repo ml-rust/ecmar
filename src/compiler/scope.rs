@@ -248,7 +248,7 @@ impl Compiler {
                 } else {
                     "<script>".into()
                 }),
-                true,
+                !program.is_module,
                 is_async,
                 false,
                 false,
@@ -265,15 +265,32 @@ impl Compiler {
             .cur_mut()?
             .emit(OpCode::LoadUndef { dst: result_reg });
 
+        if program.is_module {
+            compiler.predeclare_hoisted_vars(&program.body)?;
+            compiler.predeclare_bindings(&program.body)?;
+        }
+
         let len = program.body.len();
         for stmt in &program.body {
-            if let Stmt::Function(f) = stmt {
-                compiler.compile_func_stmt(f)?;
+            match stmt {
+                Stmt::Function(f) => compiler.compile_func_stmt(f)?,
+                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
+                    if let Stmt::Function(f) = inner.as_ref() {
+                        compiler.compile_func_stmt(f)?;
+                    }
+                }
+                _ => {}
             }
         }
         for (i, stmt) in program.body.iter().enumerate() {
-            if matches!(stmt, Stmt::Function(_)) {
-                continue;
+            match stmt {
+                Stmt::Function(_) => continue,
+                Stmt::Export(crate::ast::ExportDecl::Decl(inner))
+                    if matches!(inner.as_ref(), Stmt::Function(_)) =>
+                {
+                    continue;
+                }
+                _ => {}
             }
             let is_last = i + 1 == len;
             if is_last && let Stmt::Expr(expr) = stmt {
