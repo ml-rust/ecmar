@@ -326,10 +326,11 @@ pub struct Vm {
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
     /// Cache mapping `proto_id` to compiled native code (`None` means ineligible/failed).
     #[cfg(feature = "jit")]
-    pub(crate) jit_cache: HashMap<u32, Option<crate::jit::CompiledNativeFn>>,
-    /// Cache mapping `(proto_id, loop_header_pc)` to compiled OSR native entry points.
+    pub(crate) jit_cache: HashMap<u32, Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
+    /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to compiled OSR native entry points.
     #[cfg(feature = "jit")]
-    pub(crate) osr_cache: HashMap<(u32, u32), Option<crate::jit::CompiledNativeFn>>,
+    pub(crate) osr_cache:
+        HashMap<(u32, u32, Vec<u16>), Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
 }
 
 impl std::fmt::Debug for Vm {

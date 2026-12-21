@@ -121,7 +121,14 @@ impl Vm {
         if !is_generator {
             self.maybe_promote_tier1(proto_id);
             #[cfg(feature = "jit")]
-            if !is_async && let Some(res) = self.try_exec_native_jit(proto_id, args) {
+            if !is_async
+                && let Some(res) = self.try_exec_native_jit(
+                    proto_id,
+                    args,
+                    bound_this.unwrap_or(this_val),
+                    &upvalues,
+                )
+            {
                 return res;
             }
         }
@@ -221,7 +228,7 @@ impl Vm {
         is_hot
     }
 
-    pub(super) fn read_const_string(&self, proto_id: u32, idx: u16) -> String {
+    pub(crate) fn read_const_string(&self, proto_id: u32, idx: u16) -> String {
         self.protos
             .get(proto_id as usize)
             .and_then(|p| p.constants.get(idx as usize))
@@ -1084,8 +1091,19 @@ impl Vm {
                 self.consume_fuel()?;
                 let is_hot = self.maybe_promote_tier1(proto_id);
                 #[cfg(feature = "jit")]
-                if is_hot && let Some(res) = self.try_exec_osr(frame_idx, proto_id, target) {
-                    return Ok(Some(FrameExit::Return(res?)));
+                if is_hot {
+                    match self.try_exec_osr(frame_idx, proto_id, target) {
+                        crate::vm::exec_helpers::OsrOutcome::Return(val) => {
+                            return Ok(Some(FrameExit::Return(val)));
+                        }
+                        crate::vm::exec_helpers::OsrOutcome::Error(err) => {
+                            return Err(err);
+                        }
+                        crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                            return Ok(None);
+                        }
+                        crate::vm::exec_helpers::OsrOutcome::Skip => {}
+                    }
                 }
                 #[cfg(not(feature = "jit"))]
                 let _ = is_hot;

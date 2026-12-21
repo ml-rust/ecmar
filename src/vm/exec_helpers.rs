@@ -82,7 +82,7 @@ impl Vm {
     }
 
     /// Executes `OpCode::BoxLocal`.
-    pub(super) fn exec_box_local(&mut self, frame_idx: usize, reg: u16) -> EcmaResult<()> {
+    pub(crate) fn exec_box_local(&mut self, frame_idx: usize, reg: u16) -> EcmaResult<()> {
         let existing = self
             .frames
             .get(frame_idx)
@@ -1136,89 +1136,111 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(super) fn finish_jit_outcome(
-        &mut self,
-        outcome: crate::jit::JitOutcome,
-        saved_fuel: u64,
-    ) -> Option<EcmaResult<JsValue>> {
-        match outcome {
-            crate::jit::JitOutcome::Int(n) => {
-                self.stats.native_jit_executions += 1;
-                let val = match i32::try_from(n) {
-                    Ok(i) => JsValue::from_int(i),
-                    Err(_) => JsValue::from_f64(n as f64),
-                };
-                Some(Ok(val))
-            }
-            crate::jit::JitOutcome::Bool(b) => {
-                self.stats.native_jit_executions += 1;
-                Some(Ok(JsValue::from_bool(b)))
-            }
-            crate::jit::JitOutcome::Undefined => {
-                self.stats.native_jit_executions += 1;
-                Some(Ok(JsValue::undefined()))
-            }
-            crate::jit::JitOutcome::FuelExhausted => {
-                self.stats.native_jit_executions += 1;
-                Some(Err(EcmaError::FuelExhausted))
-            }
-            crate::jit::JitOutcome::Bailout => {
-                self.fuel = saved_fuel;
-                None
-            }
-        }
-    }
-
-    #[cfg(feature = "jit")]
     pub(super) fn try_exec_osr(
         &mut self,
         frame_idx: usize,
         proto_id: u32,
         target: u32,
-    ) -> Option<EcmaResult<JsValue>> {
-        let (has_boxed, has_try) = self
-            .frames
-            .get(frame_idx)
-            .map(|f| (f.has_boxed, !f.try_stack.is_empty()))?;
-        if has_boxed || has_try {
-            return None;
-        }
-        let key = (proto_id, target);
-        if !self.osr_cache.contains_key(&key) {
-            let compiler = self.jit_compiler.as_ref()?;
-            let proto = self.protos.get(proto_id as usize)?;
-            let compiled = compiler.compile_osr(proto, target);
-            self.osr_cache.insert(key, compiled);
-        }
-        let compiled = self.osr_cache.get(&key)?.as_ref()?;
-        let reg_count = self.protos.get(proto_id as usize)?.reg_count as usize;
-        if compiled.param_count() != reg_count.checked_mul(2)? {
-            return None;
-        }
-        let mut params = vec![0i64; reg_count * 2];
-        let frame = self.frames.get(frame_idx)?;
-        for r in 0..reg_count {
-            let val = frame
-                .regs
-                .get(r)
-                .copied()
-                .unwrap_or_else(JsValue::undefined);
-            if let Some(i) = val.as_int() {
-                params[r] = i64::from(i);
-                params[reg_count + r] = 0;
-            } else if let Some(b) = val.as_bool() {
-                params[r] = i64::from(b);
-                params[reg_count + r] = 1;
-            } else if val.is_undefined() {
-                params[r] = 0;
-                params[reg_count + r] = 2;
+    ) -> OsrOutcome {
+        let Some((has_try, initial_boxed)) = self.frames.get(frame_idx).map(|f| {
+            let boxed: Vec<u16> = if f.has_boxed {
+                f.boxed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.as_ref().map(|_| i as u16))
+                    .collect()
             } else {
-                return None;
+                Vec::new()
+            };
+            (!f.try_stack.is_empty(), boxed)
+        }) else {
+            return OsrOutcome::Skip;
+        };
+        if has_try {
+            return OsrOutcome::Skip;
+        }
+        let key = (proto_id, target, initial_boxed.clone());
+        if !self.osr_cache.contains_key(&key) {
+            let Some(compiler) = self.jit_compiler.as_ref() else {
+                return OsrOutcome::Skip;
+            };
+            let Some(proto) = self.protos.get(proto_id as usize) else {
+                return OsrOutcome::Skip;
+            };
+            let compiled = compiler
+                .compile_osr(proto, target, &initial_boxed)
+                .map(std::sync::Arc::new);
+            if compiled.is_some() {
+                self.stats.native_jit_compilations += 1;
+            }
+            self.osr_cache.insert(key.clone(), compiled);
+        }
+        let Some(reg_count) = self
+            .protos
+            .get(proto_id as usize)
+            .map(|p| p.reg_count as usize)
+        else {
+            return OsrOutcome::Skip;
+        };
+        let mut regs_buf = vec![JsValue::undefined().to_bits(); reg_count];
+        for (r, slot) in regs_buf.iter_mut().enumerate() {
+            *slot = self.read_reg(frame_idx, r as u16).to_bits();
+        }
+        let Some(compiled) = self.osr_cache.get(&key).and_then(|c| c.clone()) else {
+            return OsrOutcome::Skip;
+        };
+        let boxed_regs = compiled.boxed_regs().to_vec();
+        let vm_ptr = std::ptr::from_mut(self);
+        let mut ctx = crate::jit::JitContext {
+            vm: vm_ptr,
+            frame_idx,
+            proto_id,
+            has_error: 0,
+            regs_ptr: regs_buf.as_mut_ptr(),
+            reg_count,
+            fuel: self.fuel,
+            out_bits: JsValue::undefined().to_bits(),
+            resume_pc: target,
+            helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
+            pending_error: None,
+        };
+        let outcome = compiled.execute(&mut ctx);
+        self.fuel = ctx.fuel;
+        self.stats.native_jit_executions += 1;
+
+        let restore_frame = |vm: &mut Vm, resume_pc: u32| {
+            for (r, &bits) in regs_buf.iter().enumerate() {
+                if !boxed_regs.contains(&(r as u16))
+                    && let Some(frame) = vm.frames.get_mut(frame_idx)
+                    && let Some(slot) = frame.regs.get_mut(r)
+                {
+                    *slot = JsValue::from_bits(bits);
+                }
+            }
+            if let Some(frame) = vm.frames.get_mut(frame_idx) {
+                frame.ip = resume_pc as usize;
+            }
+        };
+
+        match outcome {
+            crate::jit::JitOutcome::Value(bits) => OsrOutcome::Return(JsValue::from_bits(bits)),
+            crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
+                restore_frame(self, resume_pc);
+                OsrOutcome::Error(EcmaError::FuelExhausted)
+            }
+            crate::jit::JitOutcome::Error { resume_pc } => {
+                restore_frame(self, resume_pc);
+                let err = ctx
+                    .pending_error
+                    .take()
+                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+                OsrOutcome::Error(err)
+            }
+            crate::jit::JitOutcome::Bailout { resume_pc } => {
+                restore_frame(self, resume_pc);
+                OsrOutcome::Deopt
             }
         }
-        let saved_fuel = self.fuel;
-        let outcome = compiled.execute(&params, &mut self.fuel);
-        self.finish_jit_outcome(outcome, saved_fuel)
     }
 
     #[cfg(feature = "jit")]
@@ -1232,7 +1254,7 @@ impl Vm {
         let Some(proto) = self.protos.get(proto_id as usize) else {
             return;
         };
-        let compiled = compiler.compile(proto);
+        let compiled = compiler.compile(proto).map(std::sync::Arc::new);
         if compiled.is_some() {
             self.stats.native_jit_compilations += 1;
         }
@@ -1244,28 +1266,91 @@ impl Vm {
         &mut self,
         proto_id: u32,
         args: &[JsValue],
+        this_val: JsValue,
+        upvalues: &[crate::heap::UpvalueId],
     ) -> Option<EcmaResult<JsValue>> {
-        let compiled = self.jit_cache.get(&proto_id)?.as_ref()?;
-        let param_count = compiled.param_count();
-        if args.len() < param_count {
+        if !matches!(self.jit_cache.get(&proto_id), Some(Some(_))) {
             return None;
         }
-        let mut inline_params = [0i64; 8];
-        let mut heap_params = Vec::new();
-        let params: &[i64] = if param_count <= inline_params.len() {
-            for (slot, arg) in inline_params.iter_mut().zip(args.iter()).take(param_count) {
-                *slot = i64::from(arg.as_int()?);
+        let (reg_count, param_count) = self
+            .protos
+            .get(proto_id as usize)
+            .map(|p| (p.reg_count, p.param_count as usize))?;
+        let mut frame = CallFrame::new(proto_id, reg_count, upvalues.to_vec(), this_val);
+        let mut regs_buf = vec![JsValue::undefined().to_bits(); reg_count as usize];
+        for i in 0..param_count {
+            let v = args.get(i).copied().unwrap_or_else(JsValue::undefined);
+            if let Some(slot) = frame.regs.get_mut(i) {
+                *slot = v;
             }
-            &inline_params[..param_count]
-        } else {
-            heap_params.reserve(param_count);
-            for arg in args.iter().take(param_count) {
-                heap_params.push(i64::from(arg.as_int()?));
+            if let Some(slot) = regs_buf.get_mut(i) {
+                *slot = v.to_bits();
             }
-            &heap_params
+        }
+
+        let compiled = self.jit_cache.get(&proto_id).and_then(|c| c.clone())?;
+        let boxed_regs = compiled.boxed_regs().to_vec();
+
+        self.frames.push(frame);
+        let frame_idx = self.frames.len() - 1;
+        let vm_ptr = std::ptr::from_mut(self);
+        let mut ctx = crate::jit::JitContext {
+            vm: vm_ptr,
+            frame_idx,
+            proto_id,
+            has_error: 0,
+            regs_ptr: regs_buf.as_mut_ptr(),
+            reg_count: reg_count as usize,
+            fuel: self.fuel,
+            out_bits: JsValue::undefined().to_bits(),
+            resume_pc: 0,
+            helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
+            pending_error: None,
         };
-        let saved_fuel = self.fuel;
-        let outcome = compiled.execute(params, &mut self.fuel);
-        self.finish_jit_outcome(outcome, saved_fuel)
+        let outcome = compiled.execute(&mut ctx);
+        self.fuel = ctx.fuel;
+        self.stats.native_jit_executions += 1;
+
+        let result = match outcome {
+            crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
+            crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
+            crate::jit::JitOutcome::Error { .. } => Err(ctx
+                .pending_error
+                .take()
+                .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
+            crate::jit::JitOutcome::Bailout { resume_pc } => {
+                for (r, &bits) in regs_buf.iter().enumerate() {
+                    if !boxed_regs.contains(&(r as u16))
+                        && let Some(frame) = self.frames.get_mut(frame_idx)
+                        && let Some(slot) = frame.regs.get_mut(r)
+                    {
+                        *slot = JsValue::from_bits(bits);
+                    }
+                }
+                if let Some(frame) = self.frames.get_mut(frame_idx) {
+                    frame.ip = resume_pc as usize;
+                }
+                self.run_frame_loop(frame_idx).map(|exit| match exit {
+                    FrameExit::Return(v) => v,
+                    FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+                    FrameExit::SuspendedYield { value, .. } => value,
+                })
+            }
+        };
+        self.frames.pop();
+        Some(result)
     }
+}
+
+/// Outcome returned by `Vm::try_exec_osr`.
+#[cfg(feature = "jit")]
+pub(super) enum OsrOutcome {
+    /// OSR was skipped; interpreter should jump to the loop header normally.
+    Skip,
+    /// JIT executed and deoptimized; frame registers and `ip` are already restored.
+    Deopt,
+    /// JIT executed the frame through its `Return` instruction.
+    Return(JsValue),
+    /// JIT hit fuel exhaustion or a runtime error.
+    Error(EcmaError),
 }

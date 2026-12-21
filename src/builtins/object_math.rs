@@ -8,7 +8,7 @@ use crate::vm::{ConsoleEntry, ConsoleLevel, Vm};
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let obj = vm.heap.alloc_object(Some(proto))?;
-    let methods: [(&str, crate::vm::BuiltinFn); 11] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 12] = [
         ("keys", obj_keys),
         ("values", obj_values),
         ("entries", obj_entries),
@@ -20,6 +20,7 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("setPrototypeOf", obj_set_prototype_of),
         ("freeze", obj_freeze),
         ("hasOwn", obj_has_own),
+        ("is", obj_is),
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
@@ -69,6 +70,21 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::Iterator => vm.iterator_proto,
         HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
     }
+}
+
+fn obj_is(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let a = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let b = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let same = if let (Some(na), Some(nb)) = (a.as_number(), b.as_number()) {
+        if na.is_nan() && nb.is_nan() {
+            true
+        } else {
+            na.to_bits() == nb.to_bits()
+        }
+    } else {
+        vm.strict_eq(a, b)
+    };
+    Ok(JsValue::from_bool(same))
 }
 
 fn obj_proto_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

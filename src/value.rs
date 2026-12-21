@@ -217,6 +217,12 @@ impl JsValue {
         self.0
     }
 
+    /// Reconstructs a [`JsValue`] from its raw 64-bit NaN-boxed bit pattern.
+    #[inline]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
     /// Returns `true` if this value is tagged (not an `f64`).
     #[inline]
     const fn is_tagged(self) -> bool {

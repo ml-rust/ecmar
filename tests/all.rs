@@ -2128,3 +2128,208 @@ fn intl_ecma402_suite() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn jit_and_osr_float64_globals_ic_index_calls_and_boxed_locals() -> EcmaResult<()> {
+    let script = r#"
+        let g = 10.5;
+        function floatLoop(n) {
+            let acc = 0.25;
+            for (let i = 1; i <= n; i = i + 1) {
+                acc = acc + (i * 0.5) - (i / 4.0) + (i % 3);
+                if (acc === 0 || acc !== acc) {
+                    acc = -acc;
+                }
+            }
+            return acc;
+        }
+
+        function globalLoop(n) {
+            for (let i = 0; i < n; i = i + 1) {
+                g = g + 1.5;
+            }
+            return g;
+        }
+
+        function propIcLoop(obj, n) {
+            let s = 0;
+            for (let i = 0; i < n; i = i + 1) {
+                obj.x = obj.x + 2;
+                s = s + obj.x;
+            }
+            return s;
+        }
+
+        function arrayIndexLoop(arr, n) {
+            let s = 0;
+            for (let i = 0; i < n; i = i + 1) {
+                arr[i] = arr[i] + i * 0.5;
+                s = s + arr[i];
+            }
+            return s;
+        }
+
+        function typedArrayLoop(ta, n) {
+            let s = 0;
+            for (let i = 0; i < n; i = i + 1) {
+                ta[i] = i * 1.5;
+                s = s + ta[i];
+            }
+            return s;
+        }
+
+        function helper(a, b) {
+            return a + b * 0.5;
+        }
+
+        function callLoop(n) {
+            let s = 0;
+            for (let i = 0; i < n; i = i + 1) {
+                s = helper(s, i);
+            }
+            return s;
+        }
+
+        const boxObj = {
+            base: 3,
+            add(x) {
+                return this.base + x;
+            }
+        };
+
+        function callMethodLoop(n) {
+            let s = 0;
+            for (let i = 0; i < n; i = i + 1) {
+                s = s + boxObj.add(i);
+            }
+            return s;
+        }
+
+        function osrBoxedLocal(n) {
+            let count = 0;
+            const read = () => count;
+            for (let i = 0; i < n; i = i + 1) {
+                count = count + i;
+            }
+            return read();
+        }
+
+        const arr = [];
+        for (let i = 0; i < 64; i = i + 1) {
+            arr[i] = 1;
+        }
+        const ta = new Float64Array(64);
+        const obj = { x: 1 };
+
+        [
+            floatLoop(64),
+            globalLoop(32),
+            propIcLoop(obj, 32),
+            arrayIndexLoop(arr, 64),
+            typedArrayLoop(ta, 64),
+            callLoop(40),
+            callMethodLoop(40),
+            osrBoxedLocal(50)
+        ].join("|");
+    "#;
+
+    let mut interp_realm = Realm::new()?;
+    interp_realm.vm_mut().set_jit_enabled(false);
+    let interp_out = interp_realm.eval(script)?;
+    let interp_str = interp_realm.format_value(interp_out);
+
+    let mut jit_realm = Realm::new()?;
+    jit_realm.vm_mut().set_jit_enabled(true);
+    let jit_out = jit_realm.eval(script)?;
+    let jit_str = jit_realm.format_value(jit_out);
+
+    assert_eq!(jit_str, interp_str);
+
+    #[cfg(feature = "jit")]
+    {
+        if ecmar::jit::probe_wx_support() {
+            let stats = jit_realm.vm().stats;
+            assert!(
+                stats.native_jit_compilations > 0,
+                "expected native_jit_compilations > 0, got {}",
+                stats.native_jit_compilations
+            );
+            assert!(
+                stats.native_jit_executions > 0,
+                "expected native_jit_executions > 0, got {}",
+                stats.native_jit_executions
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn jit_deopt_and_trampoline_error_propagation() -> EcmaResult<()> {
+    let script = r#"
+        function addAny(a, b) {
+            return a + b;
+        }
+        let num = 0;
+        for (let i = 0; i < 32; i = i + 1) {
+            num = addAny(i, 2);
+        }
+        const str = addAny("hi-", "jit");
+
+        let propErr = false;
+        function readProp(o) {
+            return o.x;
+        }
+        for (let i = 0; i < 32; i = i + 1) {
+            readProp({ x: i });
+        }
+        try {
+            readProp(null);
+        } catch (e) {
+            propErr = e instanceof TypeError;
+        }
+
+        [num, str, propErr].join("|");
+    "#;
+
+    let mut interp_realm = Realm::new()?;
+    interp_realm.vm_mut().set_jit_enabled(false);
+    let interp_out = interp_realm.eval(script)?;
+
+    let mut jit_realm = Realm::new()?;
+    jit_realm.vm_mut().set_jit_enabled(true);
+    let jit_out = jit_realm.eval(script)?;
+
+    assert_eq!(
+        jit_realm.format_value(jit_out),
+        interp_realm.format_value(interp_out)
+    );
+    assert_eq!(jit_realm.format_value(jit_out), "33|hi-jit|true");
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_mul_preserves_negative_zero() -> EcmaResult<()> {
+    let script = r#"
+        function mul(a, b) {
+            return a * b;
+        }
+        for (let i = 0; i < 32; i = i + 1) {
+            mul(i, 2);
+        }
+        Object.is(mul(0, -1), -0);
+    "#;
+
+    let mut interp_realm = Realm::new()?;
+    interp_realm.vm_mut().set_jit_enabled(false);
+    let interp_out = interp_realm.eval(script)?;
+    assert_eq!(interp_out.as_bool(), Some(true));
+
+    let mut jit_realm = Realm::new()?;
+    jit_realm.vm_mut().set_jit_enabled(true);
+    let jit_out = jit_realm.eval(script)?;
+    assert_eq!(jit_out.as_bool(), Some(true));
+    Ok(())
+}

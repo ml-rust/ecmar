@@ -97,13 +97,11 @@ fn release_total_jit_bytes(bytes: usize) {
 
 /// Raw native JIT entry-point signature produced by Cranelift.
 ///
-/// Arguments:
-/// - `regs`: pointer to `i64` parameter buffer of length `param_count`.
-/// - `fuel`: pointer to remaining cooperative fuel counter.
-/// - `out`: pointer receiving the return value payload (`i64`) on success.
+/// Argument:
+/// - `ctx`: pointer to a valid, exclusively borrowed [`JitContext`](crate::jit::JitContext).
 ///
 /// Returns a `JIT_STATUS_*` status code.
-pub type JitEntryFn = unsafe extern "C" fn(regs: *const i64, fuel: *mut u64, out: *mut i64) -> i32;
+pub type JitEntryFn = unsafe extern "C" fn(ctx: *mut crate::jit::JitContext) -> i32;
 
 /// Page-aligned executable memory mapping owning compiled machine code.
 #[derive(Debug)]
@@ -236,19 +234,14 @@ impl ExecMem {
         self.len == 0
     }
 
-    /// Invokes the compiled entry point after checking `params.len() >= param_count`.
-    ///
-    /// Returns `None` if fewer parameters than expected were provided.
-    pub fn call(&self, params: &[i64], fuel: &mut u64, out: &mut i64) -> Option<i32> {
-        if params.len() < self.param_count {
-            return None;
-        }
+    /// Invokes the compiled entry point with the supplied [`JitContext`](crate::jit::JitContext).
+    pub fn call(&self, ctx: &mut crate::jit::JitContext) -> i32 {
         // SAFETY: `self` can only be constructed by the trusted Cranelift compiler with a
         // valid native `JitEntryFn` at offset 0.
         let entry: JitEntryFn = unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.ptr) };
-        // SAFETY: `params` has at least `self.param_count` initialized `i64` values, and
-        // `fuel`/`out` are valid, aligned, and non-aliasing pointers.
-        Some(unsafe { entry(params.as_ptr(), ptr::from_mut(fuel), ptr::from_mut(out)) })
+        // SAFETY: `ctx` is valid, aligned, and exclusively borrowed for the call duration;
+        // `ctx.vm`, `ctx.regs_ptr`, and `ctx.helpers` remain valid throughout execution.
+        unsafe { entry(ptr::from_mut(ctx)) }
     }
 }
 
