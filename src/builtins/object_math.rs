@@ -721,16 +721,68 @@ fn apply_define_property(
     Ok(())
 }
 
+fn resolve_define_target(vm: &mut Vm, target: JsValue, fn_name: &str) -> EcmaResult<Option<Handle>> {
+    let Some(h) = target.as_handle() else {
+        return Err(EcmaError::TypeError(format!(
+            "{fn_name} called on non-object"
+        )));
+    };
+    match h.kind() {
+        HeapKind::Object => Ok(Some(h)),
+        HeapKind::Function => {
+            let existing = match vm.heap.get(h) {
+                Some(HeapObject::Function(f)) => f.props,
+                _ => None,
+            };
+            if let Some(bag) = existing {
+                return Ok(Some(bag));
+            }
+            let bag = vm.heap.alloc_object(vm.object_proto)?;
+            if let Some(HeapObject::Function(f)) = vm.heap.get_mut(h) {
+                f.props = Some(bag);
+            }
+            Ok(Some(bag))
+        }
+        HeapKind::NativeFn => {
+            let id = match vm.heap.get(h) {
+                Some(HeapObject::NativeFn(id)) => id.0,
+                _ => return Ok(None),
+            };
+            if let Some(&bag) = vm.native_props.get(&id) {
+                return Ok(Some(bag));
+            }
+            let bag = vm.heap.alloc_object(vm.object_proto)?;
+            vm.native_props.insert(id, bag);
+            Ok(Some(bag))
+        }
+        HeapKind::Proxy => {
+            let inner = match vm.heap.get(h) {
+                Some(HeapObject::Proxy(p)) => p.target,
+                _ => JsValue::undefined(),
+            };
+            resolve_define_target(vm, inner, fn_name)
+        }
+        HeapKind::Array
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::RegExp
+        | HeapKind::Promise
+        | HeapKind::TypedArray
+        | HeapKind::ArrayBuffer
+        | HeapKind::DataView => Ok(None),
+        _ => Err(EcmaError::TypeError(format!(
+            "{fn_name} called on non-object"
+        ))),
+    }
+}
+
 fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
-        return Err(EcmaError::TypeError(
-            "Object.defineProperty called on non-object".into(),
-        ));
-    };
     let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-    apply_define_property(vm, target_h, &key, desc)?;
+    if let Some(target_h) = resolve_define_target(vm, target, "Object.defineProperty")? {
+        apply_define_property(vm, target_h, &key, desc)?;
+    }
     Ok(target)
 }
 
@@ -946,18 +998,17 @@ fn obj_get_own_property_symbols(
 
 fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
-        return Err(EcmaError::TypeError(
-            "Object.defineProperties called on non-object".into(),
-        ));
-    };
+    let target_h = resolve_define_target(vm, target, "Object.defineProperties")?;
     let props = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if props.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    if let Some(props_h) = props.as_handle().filter(|h| h.kind() == HeapKind::Object) {
+    if let (Some(target_h), Some(props_h)) = (
+        target_h,
+        props.as_handle().filter(|h| h.kind() == HeapKind::Object),
+    ) {
         let keys = vm.own_keys(props);
         for key in keys {
             if let Some(desc_val) = vm.heap.get_own_property(props_h, &key, &vm.shapes) {
