@@ -1178,7 +1178,14 @@ impl Default for FastSlotMeta {
     }
 }
 
-/// Bounded mark-sweep heap for ECMAScript objects and mutable upvalue cells.
+/// Generation tag for slots allocated since the last GC cycle.
+pub(crate) const GEN_YOUNG: u8 = 0;
+/// Generation tag for slots that survived at least one GC cycle.
+pub(crate) const GEN_OLD: u8 = 1;
+/// Generation tag for old slots recorded in `Heap::remembered_set`.
+pub(crate) const GEN_REMEMBERED: u8 = 3;
+
+/// Bounded generational mark-sweep heap for ECMAScript objects and mutable upvalue cells.
 #[derive(Debug)]
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
@@ -1187,6 +1194,13 @@ pub struct Heap {
     fast_meta_enabled: bool,
     marks: Vec<bool>,
     string_is_ascii: Vec<bool>,
+    slot_gen: Vec<u8>,
+    young_slots: Vec<u32>,
+    remembered_set: Vec<u32>,
+    young_bytes: usize,
+    minor_gc_threshold: usize,
+    minor_gc_runs: u64,
+    has_weak_or_finalizer: bool,
     free_list: Vec<u32>,
     upvalues: Vec<Option<JsValue>>,
     upvalue_marks: Vec<bool>,
@@ -1205,6 +1219,7 @@ impl Default for Heap {
 impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
+        let minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
         Self {
             slots: Vec::new(),
             inline_slots: Vec::new(),
@@ -1212,6 +1227,13 @@ impl Heap {
             fast_meta_enabled: false,
             marks: Vec::new(),
             string_is_ascii: Vec::new(),
+            slot_gen: Vec::new(),
+            young_slots: Vec::new(),
+            remembered_set: Vec::new(),
+            young_bytes: 0,
+            minor_gc_threshold,
+            minor_gc_runs: 0,
+            has_weak_or_finalizer: false,
             free_list: Vec::new(),
             upvalues: Vec::new(),
             upvalue_marks: Vec::new(),
@@ -1362,7 +1384,19 @@ impl Heap {
             tobj.overflow = overflow;
             *dst_row = src_row;
         }
+        self.write_barrier(dst_idx);
         self.refresh_fast_meta(dst);
+    }
+
+    /// Records `idx` in `remembered_set` if it belongs to the old generation.
+    #[inline]
+    pub(crate) fn write_barrier(&mut self, idx: usize) {
+        if let Some(g) = self.slot_gen.get_mut(idx)
+            && *g == GEN_OLD
+        {
+            *g = GEN_REMEMBERED;
+            self.remembered_set.push(idx as u32);
+        }
     }
 
     /// Overwrites an existing plain object slot in place without invalidating `fast_meta`.
@@ -1381,12 +1415,13 @@ impl Heap {
             return false;
         }
         let slot_usize = slot as usize;
-        if slot_usize < INLINE_PROP_SLOTS {
+        let wrote = if slot_usize < INLINE_PROP_SLOTS {
             if let Some(row) = self.inline_slots.get_mut(idx) {
                 row[slot_usize] = val;
-                return true;
+                true
+            } else {
+                false
             }
-            false
         } else if let Some(ov) = o.overflow.as_mut()
             && let Some(cell) = ov.get_mut(slot_usize - INLINE_PROP_SLOTS)
         {
@@ -1394,7 +1429,11 @@ impl Heap {
             true
         } else {
             false
+        };
+        if wrote {
+            self.write_barrier(idx);
         }
+        wrote
     }
 
     /// Returns a raw pointer to the parallel `inline_slots` slab.
@@ -1409,6 +1448,13 @@ impl Heap {
     #[inline]
     pub(crate) fn fast_meta_raw(&self) -> (*const FastSlotMeta, usize) {
         (self.fast_meta.as_ptr(), self.fast_meta.len())
+    }
+
+    /// Returns a raw pointer to the parallel `slot_gen` table for inline JIT write barriers.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn slot_gen_raw(&mut self) -> *mut u8 {
+        self.slot_gen.as_mut_ptr()
     }
 
     /// Returns the number of bytes currently considered live on the heap.
@@ -1427,18 +1473,41 @@ impl Heap {
     #[inline]
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
+        self.minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
     }
 
-    /// Returns the number of completed mark-sweep GC cycles.
+    /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
     #[inline]
     pub const fn gc_runs(&self) -> u64 {
         self.gc_runs
     }
 
-    /// Returns `true` when live bytes reach the 75% collection threshold of a capped heap.
+    /// Returns the number of completed minor (young-generation) GC cycles.
+    #[inline]
+    pub const fn minor_gc_runs(&self) -> u64 {
+        self.minor_gc_runs
+    }
+
+    #[inline]
+    const fn gc_threshold(&self) -> usize {
+        (self.max_heap_bytes / 4).saturating_mul(3)
+    }
+
+    /// Returns `true` when minor GC preconditions are satisfied.
+    #[inline]
+    pub(crate) fn can_minor_collect(&self) -> bool {
+        !self.has_weak_or_finalizer
+            && self.max_heap_bytes > 0
+            && self.live_bytes < self.gc_threshold()
+            && !self.young_slots.is_empty()
+    }
+
+    /// Returns `true` when young allocations or live bytes reach their collection threshold.
     #[inline]
     pub const fn should_collect(&self) -> bool {
-        self.max_heap_bytes > 0 && self.live_bytes >= (self.max_heap_bytes / 4).saturating_mul(3)
+        self.max_heap_bytes > 0
+            && (self.young_bytes >= self.minor_gc_threshold
+                || self.live_bytes >= self.gc_threshold())
     }
 
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
@@ -1458,6 +1527,13 @@ impl Heap {
             HeapObject::String(s) => s.is_ascii(),
             _ => false,
         };
+        let is_weak_or_fin = matches!(
+            obj,
+            HeapObject::WeakMap(_)
+                | HeapObject::WeakSet(_)
+                | HeapObject::WeakRef(_)
+                | HeapObject::FinalizationRegistry(_)
+        );
         let index = if let Some(idx) = self.free_list.pop() {
             if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
                 *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
@@ -1480,6 +1556,9 @@ impl Heap {
             if let Some(flag) = self.string_is_ascii.get_mut(idx as usize) {
                 *flag = is_ascii;
             }
+            if let Some(g) = self.slot_gen.get_mut(idx as usize) {
+                *g = GEN_YOUNG;
+            }
             idx
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
@@ -1497,8 +1576,14 @@ impl Heap {
             }
             self.marks.push(false);
             self.string_is_ascii.push(is_ascii);
+            self.slot_gen.push(GEN_YOUNG);
             idx
         };
+        if is_weak_or_fin {
+            self.has_weak_or_finalizer = true;
+        }
+        self.young_slots.push(index);
+        self.young_bytes = self.young_bytes.saturating_add(size);
         self.live_bytes = self.live_bytes.saturating_add(size);
         Ok(Handle::new(kind, index))
     }
@@ -1609,6 +1694,7 @@ impl Heap {
         {
             *fm = FastSlotMeta::default();
         }
+        self.write_barrier(idx);
         self.slots.get_mut(idx)?.as_mut()
     }
 
@@ -1819,6 +1905,7 @@ impl Heap {
                     write_object_slot_parts(o, row, slot, value);
                 }
             }
+            self.write_barrier(idx);
             self.refresh_fast_meta(handle);
             return Ok(slot);
         }
@@ -1843,6 +1930,7 @@ impl Heap {
             {
                 *fm = FastSlotMeta::default();
             }
+            self.write_barrier(idx);
             if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
                 && let Some(row) = self.inline_slots.get_mut(idx)
             {
@@ -1864,6 +1952,7 @@ impl Heap {
                 {
                     *fm = FastSlotMeta::default();
                 }
+                self.write_barrier(idx);
                 if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
                     && let Some(row) = self.inline_slots.get_mut(idx)
                 {
@@ -1892,6 +1981,7 @@ impl Heap {
             o.shape = new_shape;
             write_object_slot_parts(o, row, slot, value);
         }
+        self.write_barrier(idx);
         self.refresh_fast_meta(handle);
         Ok(slot)
     }
@@ -2004,6 +2094,7 @@ impl Heap {
             {
                 *fm = FastSlotMeta::default();
             }
+            self.write_barrier(idx);
             if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
                 && let Some(row) = self.inline_slots.get_mut(idx)
             {
@@ -2027,6 +2118,7 @@ impl Heap {
                 {
                     *fm = FastSlotMeta::default();
                 }
+                self.write_barrier(idx);
                 if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
                     && let Some(row) = self.inline_slots.get_mut(idx)
                 {
@@ -2062,6 +2154,7 @@ impl Heap {
                 map.remove(&slot);
             }
         }
+        self.write_barrier(idx);
         self.refresh_fast_meta(handle);
         Ok(slot)
     }
@@ -2230,6 +2323,7 @@ impl Heap {
                 Some(Box::new(new_descs))
             };
         }
+        self.write_barrier(obj_idx);
         self.refresh_fast_meta(handle);
         self.shrink_accounting(VALUE_BYTES);
         Ok(true)
@@ -2566,9 +2660,28 @@ impl Heap {
         let before = self.live_bytes;
         let mut reclaimed = 0usize;
 
+        let mut has_weak_or_fin = false;
         for idx in 0..self.slots.len() {
             let is_marked = self.marks.get(idx).copied().unwrap_or(false);
-            if !is_marked && let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
+            if is_marked {
+                if let Some(m) = self.marks.get_mut(idx) {
+                    *m = false;
+                }
+                if let Some(g) = self.slot_gen.get_mut(idx) {
+                    *g = GEN_OLD;
+                }
+                if matches!(
+                    self.slots.get(idx).and_then(Option::as_ref),
+                    Some(
+                        HeapObject::WeakMap(_)
+                            | HeapObject::WeakSet(_)
+                            | HeapObject::WeakRef(_)
+                            | HeapObject::FinalizationRegistry(_)
+                    )
+                ) {
+                    has_weak_or_fin = true;
+                }
+            } else if let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
                 if let Some(islot) = self.inline_slots.get_mut(idx) {
                     *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
                 }
@@ -2576,6 +2689,9 @@ impl Heap {
                     && let Some(fm) = self.fast_meta.get_mut(idx)
                 {
                     *fm = FastSlotMeta::default();
+                }
+                if let Some(g) = self.slot_gen.get_mut(idx) {
+                    *g = GEN_YOUNG;
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
                 if let Ok(i) = u32::try_from(idx) {
@@ -2597,9 +2713,138 @@ impl Heap {
             }
         }
 
+        self.has_weak_or_finalizer = has_weak_or_fin;
+        self.young_slots.clear();
+        self.young_bytes = 0;
+        self.remembered_set.clear();
         self.live_bytes = before.saturating_sub(reclaimed);
         self.gc_runs = self.gc_runs.saturating_add(1);
         (reclaimed, pending_finalizations)
+    }
+
+    /// Runs a young-generation minor collection starting from `roots`, all live upvalues,
+    /// and `remembered_set`. Survivors are promoted to `GEN_OLD` and dead young slots reclaimed.
+    ///
+    /// Returns the number of heap bytes reclaimed.
+    pub(crate) fn collect_minor_garbage(&mut self, roots: &[JsValue]) -> usize {
+        if !self.can_minor_collect() {
+            return 0;
+        }
+        let mut worklist: Vec<usize> = Vec::new();
+        let mut trace_buf: Vec<Handle> = Vec::new();
+
+        // Seed from explicit VM roots (young only).
+        for root in roots {
+            if let Some(h) = root.as_handle() {
+                let i = h.index() as usize;
+                if self.slot_gen.get(i) == Some(&GEN_YOUNG)
+                    && let Some(m) = self.marks.get_mut(i)
+                    && !*m
+                {
+                    *m = true;
+                    worklist.push(i);
+                }
+            }
+        }
+
+        // Seed from all upvalues so old closures referencing young values never dangle.
+        for uv in self.upvalues.iter().flatten() {
+            if let Some(h) = uv.as_handle() {
+                let i = h.index() as usize;
+                if self.slot_gen.get(i) == Some(&GEN_YOUNG)
+                    && let Some(m) = self.marks.get_mut(i)
+                    && !*m
+                {
+                    *m = true;
+                    worklist.push(i);
+                }
+            }
+        }
+
+        // Seed from every old slot in the remembered set.
+        for &old_idx_u32 in &self.remembered_set {
+            let old_idx = old_idx_u32 as usize;
+            if let Some(obj) = self.slots.get(old_idx).and_then(Option::as_ref) {
+                let inline_row = self.inline_slots.get(old_idx);
+                trace_buf.clear();
+                Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                for h in trace_buf.drain(..) {
+                    let i = h.index() as usize;
+                    if self.slot_gen.get(i) == Some(&GEN_YOUNG)
+                        && let Some(m) = self.marks.get_mut(i)
+                        && !*m
+                    {
+                        *m = true;
+                        worklist.push(i);
+                    }
+                }
+            }
+        }
+
+        // Drain young-only mark worklist.
+        while let Some(idx) = worklist.pop() {
+            if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
+                let inline_row = self.inline_slots.get(idx);
+                trace_buf.clear();
+                Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                for h in trace_buf.drain(..) {
+                    let i = h.index() as usize;
+                    if self.slot_gen.get(i) == Some(&GEN_YOUNG)
+                        && let Some(m) = self.marks.get_mut(i)
+                        && !*m
+                    {
+                        *m = true;
+                        worklist.push(i);
+                    }
+                }
+            }
+        }
+
+        // Sweep only young slots; reuse the `young_slots` allocation.
+        let mut young_slots = std::mem::take(&mut self.young_slots);
+        let mut reclaimed = 0usize;
+        for idx_u32 in young_slots.drain(..) {
+            let idx = idx_u32 as usize;
+            if self.slot_gen.get(idx) != Some(&GEN_YOUNG) {
+                continue;
+            }
+            let is_marked = self.marks.get(idx).copied().unwrap_or(false);
+            if is_marked {
+                if let Some(m) = self.marks.get_mut(idx) {
+                    *m = false;
+                }
+                if let Some(g) = self.slot_gen.get_mut(idx) {
+                    *g = GEN_OLD;
+                }
+            } else if let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
+                if let Some(islot) = self.inline_slots.get_mut(idx) {
+                    *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
+                }
+                if self.fast_meta_enabled
+                    && let Some(fm) = self.fast_meta.get_mut(idx)
+                {
+                    *fm = FastSlotMeta::default();
+                }
+                reclaimed = reclaimed.saturating_add(obj.byte_size());
+                self.free_list.push(idx_u32);
+            }
+        }
+        self.young_slots = young_slots;
+        self.young_bytes = 0;
+
+        // Clear remembered-set entries back to GEN_OLD.
+        for r in self.remembered_set.drain(..) {
+            if let Some(g) = self.slot_gen.get_mut(r as usize)
+                && *g == GEN_REMEMBERED
+            {
+                *g = GEN_OLD;
+            }
+        }
+
+        self.live_bytes = self.live_bytes.saturating_sub(reclaimed);
+        self.minor_gc_runs = self.minor_gc_runs.saturating_add(1);
+        self.gc_runs = self.gc_runs.saturating_add(1);
+        reclaimed
     }
 
     fn drain_mark_worklist(
@@ -3120,5 +3365,42 @@ mod tests {
         assert!(heap.set_object_slot_in_place(obj, 5, JsValue::from_int(66)));
         assert_eq!(heap.get_object_slot(obj, 1), Some(JsValue::from_int(22)));
         assert_eq!(heap.get_object_slot(obj, 5), Some(JsValue::from_int(66)));
+    }
+
+    #[test]
+    fn minor_gc_promotes_survivors_and_preserves_old_to_young_refs() {
+        let mut heap = Heap::new(1024 * 1024);
+        let mut shapes = ShapeTable::default();
+
+        // Allocate an object and promote it to GEN_OLD via a Major GC.
+        let old_obj = heap.alloc_object(None).expect("alloc old_obj");
+        let _ = heap.collect_garbage(&[JsValue::from_handle(old_obj)]);
+        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_OLD);
+        assert_eq!(heap.minor_gc_runs(), 0);
+
+        // Allocate a young object referenced only by `old_obj`, plus dead young garbage.
+        let kept_young = heap.alloc_string("survivor").expect("alloc survivor");
+        let dead_young = heap.alloc_string("garbage").expect("alloc garbage");
+        let dead_h = dead_young.as_handle().expect("dead handle");
+        let _ = heap
+            .set_property(old_obj, "child", kept_young, &mut shapes)
+            .expect("link old -> young");
+        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_REMEMBERED);
+
+        let before = heap.live_bytes();
+        // Run Minor GC with only `old_obj` in roots.
+        let reclaimed = heap.collect_minor_garbage(&[JsValue::from_handle(old_obj)]);
+        assert!(reclaimed > 0);
+        assert!(heap.minor_gc_runs() > 0);
+        assert!(heap.live_bytes() < before);
+        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_OLD);
+        let kept_h = kept_young.as_handle().expect("kept handle");
+        assert_eq!(heap.slot_gen[kept_h.index() as usize], GEN_OLD);
+        assert_eq!(heap.get_string(kept_h), Some("survivor"));
+        assert!(heap.get(dead_h).is_none());
+        assert_eq!(
+            heap.get_own_property(old_obj, "child", &shapes),
+            Some(kept_young)
+        );
     }
 }

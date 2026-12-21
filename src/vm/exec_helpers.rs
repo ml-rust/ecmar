@@ -1785,6 +1785,7 @@ impl Vm {
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
+        let slot_gen_ptr = self.heap.slot_gen_raw();
         self.ensure_jit_reg_headroom();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
@@ -1820,6 +1821,7 @@ impl Vm {
             fast_meta_ptr,
             fast_meta_len,
             inline_slots_ptr,
+            slot_gen_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
@@ -2112,6 +2114,7 @@ impl Vm {
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
+        let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
@@ -2146,6 +2149,7 @@ impl Vm {
             fast_meta_ptr,
             fast_meta_len,
             inline_slots_ptr,
+            slot_gen_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
@@ -3046,6 +3050,45 @@ mod jit_deopt_tests {
             "#,
         )?;
         assert_eq!(setter_val.as_number(), Some(10_010.0));
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_write_barrier_keeps_young_object_alive_across_minor_gc() -> crate::EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let val = realm.eval(
+            r#"
+                const holder = { ref: null };
+                const arr = [null];
+                function store(h, a, v) {
+                    h.ref = v;
+                    a[0] = v;
+                }
+                // Warm up so `store` compiles with JIT and promotes `holder`/`arr`.
+                for (let i = 0; i < 600; i++) {
+                    store(holder, arr, { x: i });
+                }
+                // Allocate fresh young objects stored via JIT write-barrier paths,
+                // then churn young allocations to trigger Minor GC cycles.
+                const propTarget = { tag: 111 };
+                const elemTarget = { tag: 222 };
+                function storeProp(h, v) { h.ref = v; }
+                function storeElem(a, v) { a[0] = v; }
+                for (let i = 0; i < 300; i++) {
+                    storeProp(holder, i === 299 ? propTarget : { tag: i });
+                    storeElem(arr, i === 299 ? elemTarget : { tag: i });
+                }
+                // Churn young allocations without touching holder/arr.
+                let sink = 0;
+                for (let i = 0; i < 4000; i++) {
+                    const tmp = { a: i, b: i + 1, c: i + 2 };
+                    sink = (sink + tmp.a) | 0;
+                }
+                holder.ref.tag * 1000 + arr[0].tag + (sink === 0 ? 1 : 0);
+            "#,
+        )?;
+        assert_eq!(val.as_number(), Some(111_222.0));
         Ok(())
     }
 }

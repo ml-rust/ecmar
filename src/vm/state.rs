@@ -1257,16 +1257,19 @@ impl Vm {
         res
     }
 
-    /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
-    pub fn collect_garbage(&mut self) -> usize {
-        let mut roots = std::mem::take(&mut self.gc_roots_scratch);
+    fn gather_gc_roots(
+        &self,
+        roots: &mut Vec<JsValue>,
+        mut root_upvalues: Option<&mut Vec<UpvalueId>>,
+    ) {
         roots.clear();
         roots.extend(self.globals.values().copied());
         if self.global_this.as_handle().is_some() {
             roots.push(self.global_this);
         }
-        let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
-        root_upvalues.clear();
+        if let Some(uvs) = root_upvalues.as_deref_mut() {
+            uvs.clear();
+        }
         roots.extend(self.temp_roots.iter().copied());
         let active_top = self.reg_top.min(self.reg_stack.len());
         roots.extend(self.reg_stack[..active_top].iter().copied());
@@ -1280,11 +1283,15 @@ impl Vm {
             roots.push(frame.this_val);
             roots.push(frame.new_target);
             for uv in frame.boxed.iter().flatten() {
-                root_upvalues.push(*uv);
+                if let Some(uvs) = root_upvalues.as_deref_mut() {
+                    uvs.push(*uv);
+                }
                 roots.push(self.heap.get_upvalue(*uv));
             }
             for uv in frame.upvalues.as_deref().unwrap_or(&[]) {
-                root_upvalues.push(*uv);
+                if let Some(uvs) = root_upvalues.as_deref_mut() {
+                    uvs.push(*uv);
+                }
                 roots.push(self.heap.get_upvalue(*uv));
             }
         }
@@ -1342,7 +1349,9 @@ impl Vm {
                 .flatten()
                 .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
             {
-                root_upvalues.push(*uv);
+                if let Some(uvs) = root_upvalues.as_deref_mut() {
+                    uvs.push(*uv);
+                }
                 roots.push(self.heap.get_upvalue(*uv));
             }
             for (_, _, exc) in &cont.frame.pending_throws {
@@ -1449,14 +1458,9 @@ impl Vm {
                 }
             }
         }
+    }
 
-        let (reclaimed, pending_finalizers) = self
-            .heap
-            .collect_garbage_with_finalizers(&roots, &root_upvalues);
-        roots.clear();
-        root_upvalues.clear();
-        self.gc_roots_scratch = roots;
-        self.gc_upvalues_scratch = root_upvalues;
+    fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
@@ -1490,7 +1494,37 @@ impl Vm {
         }
         self.stats.gc_runs = self.heap.gc_runs();
         self.bump_global_epoch();
+    }
+
+    /// Collects all GC roots and runs a full major mark-sweep collection.
+    pub fn collect_garbage(&mut self) -> usize {
+        let mut roots = std::mem::take(&mut self.gc_roots_scratch);
+        let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
+        self.gather_gc_roots(&mut roots, Some(&mut root_upvalues));
+        let (reclaimed, pending_finalizers) = self
+            .heap
+            .collect_garbage_with_finalizers(&roots, &root_upvalues);
+        roots.clear();
+        root_upvalues.clear();
+        self.gc_roots_scratch = roots;
+        self.gc_upvalues_scratch = root_upvalues;
+        self.finish_gc_sweep(pending_finalizers);
         reclaimed
+    }
+
+    /// Runs a young-generation minor GC when eligible, otherwise falls back to major GC.
+    pub(crate) fn collect_garbage_auto(&mut self) -> usize {
+        if self.heap.can_minor_collect() {
+            let mut roots = std::mem::take(&mut self.gc_roots_scratch);
+            self.gather_gc_roots(&mut roots, None);
+            let reclaimed = self.heap.collect_minor_garbage(&roots);
+            roots.clear();
+            self.gc_roots_scratch = roots;
+            self.finish_gc_sweep(Vec::new());
+            reclaimed
+        } else {
+            self.collect_garbage()
+        }
     }
 
     /// Returns the GC-rooted string handle for `(proto_id, idx)`, allocating and caching it once.

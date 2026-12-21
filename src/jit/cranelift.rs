@@ -634,6 +634,7 @@ struct HelperSigs {
     array_pop: SigRef,
     string_char_at: SigRef,
     string_slice: SigRef,
+    write_barrier: SigRef,
 }
 
 impl HelperSigs {
@@ -648,6 +649,13 @@ impl HelperSigs {
                 s.params.push(AbiParam::new(ty));
             }
             s.returns.push(AbiParam::new(ret));
+            s
+        };
+        let mk_void = |params: &[types::Type]| {
+            let mut s = Signature::new(call_conv);
+            for &ty in params {
+                s.params.push(AbiParam::new(ty));
+            }
             s
         };
         Self {
@@ -705,6 +713,7 @@ impl HelperSigs {
                 &[ptr_ty, types::I64, types::I32, types::I32],
                 types::I64,
             )),
+            write_barrier: builder.import_signature(mk_void(&[ptr_ty, types::I32])),
         }
     }
 }
@@ -741,6 +750,7 @@ struct IrState<'a> {
     fast_meta_ptr_var: Variable,
     fast_meta_len_var: Variable,
     inline_slots_ptr_var: Variable,
+    slot_gen_ptr_var: Variable,
     tmp_f64_a: Variable,
     tmp_f64_b: Variable,
     tmp_bool: Variable,
@@ -808,9 +818,16 @@ impl<'a> IrState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, inline_slots_ptr) as i32,
         );
+        let slot_gen_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, slot_gen_ptr) as i32,
+        );
         builder.def_var(self.fast_meta_ptr_var, ptr);
         builder.def_var(self.fast_meta_len_var, len);
         builder.def_var(self.inline_slots_ptr_var, inline_ptr);
+        builder.def_var(self.slot_gen_ptr_var, slot_gen_ptr);
     }
 
     fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
@@ -1742,6 +1759,7 @@ fn build_ir<'a>(
     let fast_meta_ptr_var = builder.declare_var(ptr_ty);
     let fast_meta_len_var = builder.declare_var(ptr_ty);
     let inline_slots_ptr_var = builder.declare_var(ptr_ty);
+    let slot_gen_ptr_var = builder.declare_var(ptr_ty);
     let tmp_f64_a = builder.declare_var(types::F64);
     let tmp_f64_b = builder.declare_var(types::F64);
     let tmp_bool = builder.declare_var(types::I8);
@@ -1825,6 +1843,13 @@ fn build_ir<'a>(
         offset_of!(JitContext, inline_slots_ptr) as i32,
     );
     builder.def_var(inline_slots_ptr_var, is_ptr_init);
+    let sg_ptr_init = builder.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, slot_gen_ptr) as i32,
+    );
+    builder.def_var(slot_gen_ptr_var, sg_ptr_init);
 
     for (r, &var) in val_vars.iter().enumerate() {
         if osr_entry.is_some() || r < proto.param_count as usize {
@@ -1986,6 +2011,7 @@ fn build_ir<'a>(
         fast_meta_ptr_var,
         fast_meta_len_var,
         inline_slots_ptr_var,
+        slot_gen_ptr_var,
         tmp_f64_a,
         tmp_f64_b,
         tmp_bool,
@@ -2962,6 +2988,53 @@ fn emit_obj_idx_from_val(
     } else {
         builder.ins().uextend(state.ptr_ty, slot_i32)
     }
+}
+
+/// Emits an inline generational write barrier for a direct heap store of `val_v`
+/// into object slot `obj_idx_ptr` (already bounds-checked `< fast_meta_len`).
+fn emit_write_barrier(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    obj_idx_ptr: Value,
+    val_v: Value,
+) {
+    let hi = builder.ins().ushr_imm_u(val_v, 48);
+    let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, hi, 0xfffd);
+    let check_gen_blk = builder.create_block();
+    let slow_wb_blk = builder.create_block();
+    let done_wb_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_handle, check_gen_blk, &[], done_wb_blk, &[]);
+
+    builder.switch_to_block(check_gen_blk);
+    let sg_ptr = builder.use_var(state.slot_gen_ptr_var);
+    let g_addr = builder.ins().iadd(sg_ptr, obj_idx_ptr);
+    let g = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), g_addr, 0);
+    let is_old = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, g, i64::from(crate::heap::GEN_OLD));
+    builder
+        .ins()
+        .brif(is_old, slow_wb_blk, &[], done_wb_blk, &[]);
+
+    builder.switch_to_block(slow_wb_blk);
+    let obj_idx_i32 = if state.ptr_ty == types::I32 {
+        obj_idx_ptr
+    } else {
+        builder.ins().ireduce(types::I32, obj_idx_ptr)
+    };
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, write_barrier));
+    let _ = builder.ins().call_indirect(
+        state.sigs.write_barrier,
+        fn_ptr,
+        &[state.ctx_ptr, obj_idx_i32],
+    );
+    builder.ins().jump(done_wb_blk, &[]);
+
+    builder.switch_to_block(done_wb_blk);
 }
 
 /// Returns `true` if `proto` is a small, forward-only, side-effect-free leaf function
@@ -4530,6 +4603,7 @@ fn emit_set_prop(
         builder
             .ins()
             .store(MemFlagsData::trusted(), val_v, slot_ptr, slot_off);
+        emit_write_barrier(builder, state, obj_idx, val_v);
         let hits = builder.use_var(state.ic_hits_var);
         let hits_next = builder.ins().iadd_imm_s(hits, 1);
         builder.def_var(state.ic_hits_var, hits_next);
@@ -4708,6 +4782,8 @@ fn emit_set_index(
     builder
         .ins()
         .store(MemFlagsData::trusted(), val_v, elem_ptr, 0);
+    let obj_idx = emit_obj_idx_from_val(builder, state, obj_v);
+    emit_write_barrier(builder, state, obj_idx, val_v);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -5421,6 +5497,7 @@ fn emit_call(
         let fm_ptr_cur = builder.use_var(state.fast_meta_ptr_var);
         let fm_len_cur = builder.use_var(state.fast_meta_len_var);
         let is_ptr_cur = builder.use_var(state.inline_slots_ptr_var);
+        let sg_ptr_cur = builder.use_var(state.slot_gen_ptr_var);
         let target_gics_ptr = builder.ins().load(
             state.ptr_ty,
             MemFlagsData::trusted(),
@@ -5531,6 +5608,12 @@ fn emit_call(
         );
         builder.ins().store(
             MemFlagsData::trusted(),
+            sg_ptr_cur,
+            child_ctx_ptr,
+            offset_of!(JitContext, slot_gen_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
             target_gics_ptr,
             child_ctx_ptr,
             offset_of!(JitContext, global_ics_ptr) as i32,
@@ -5590,9 +5673,16 @@ fn emit_call(
             child_ctx_ptr,
             offset_of!(JitContext, inline_slots_ptr) as i32,
         );
+        let new_sg_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            child_ctx_ptr,
+            offset_of!(JitContext, slot_gen_ptr) as i32,
+        );
         builder.def_var(state.fast_meta_ptr_var, new_fm_ptr);
         builder.def_var(state.fast_meta_len_var, new_fm_len);
         builder.def_var(state.inline_slots_ptr_var, new_is_ptr);
+        builder.def_var(state.slot_gen_ptr_var, new_sg_ptr);
         builder.ins().store(
             MemFlagsData::trusted(),
             new_fm_ptr,
@@ -5610,6 +5700,12 @@ fn emit_call(
             new_is_ptr,
             state.ctx_ptr,
             offset_of!(JitContext, inline_slots_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            new_sg_ptr,
+            state.ctx_ptr,
+            offset_of!(JitContext, slot_gen_ptr) as i32,
         );
         let new_rs_base = builder.ins().load(
             state.ptr_ty,
@@ -6708,6 +6804,7 @@ mod tests {
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(vm.proto_epoch);
@@ -6738,6 +6835,7 @@ mod tests {
             fast_meta_ptr,
             fast_meta_len,
             inline_slots_ptr,
+            slot_gen_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
@@ -7077,6 +7175,7 @@ mod tests {
         vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(vm.proto_epoch);
@@ -7107,6 +7206,7 @@ mod tests {
             fast_meta_ptr,
             fast_meta_len,
             inline_slots_ptr,
+            slot_gen_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,

@@ -92,6 +92,8 @@ pub struct JitContext {
     pub fast_meta_len: usize,
     /// Base pointer to the heap's parallel `inline_slots` slab (`[u64; 4]` per object).
     pub inline_slots_ptr: *mut u64,
+    /// Base pointer to the heap's parallel `slot_gen` table for inline write barriers.
+    pub slot_gen_ptr: *mut u8,
     /// Pointer to `Vm::global_epoch`.
     pub global_epoch_ptr: *const u64,
     /// Pointer to `Vm::proto_epoch`.
@@ -194,6 +196,8 @@ pub struct JitHelpers {
     pub string_char_at: extern "C" fn(*mut JitContext, u64, i32) -> u64,
     /// Allocates and returns `s.slice(start, end)` for an ASCII string.
     pub string_slice: extern "C" fn(*mut JitContext, u64, i32, i32) -> u64,
+    /// Records an old-generation slot in `Heap::remembered_set` without allocating or throwing.
+    pub write_barrier: extern "C" fn(*mut JitContext, u32),
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -227,7 +231,25 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     array_pop: jit_array_pop,
     string_char_at: jit_string_char_at,
     string_slice: jit_string_slice,
+    write_barrier: jit_write_barrier,
 };
+
+/// Records `obj_idx` in `Heap::remembered_set` when it belongs to the old generation.
+///
+/// Never allocates, triggers GC, or throws; safe to call without flushing JIT registers.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_write_barrier(ctx: *mut JitContext, obj_idx: u32) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if !vm_ptr.is_null() {
+            (*vm_ptr).heap.write_barrier(obj_idx as usize);
+        }
+    }
+}
 
 #[inline]
 fn record_error(ctx: *mut JitContext, err: EcmaError) {
@@ -290,6 +312,7 @@ fn with_ctx_vm_rooted<R>(
     let res = f(vm, frame_idx, proto_id);
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
     let inline_slots_ptr = vm.heap.inline_slots_raw();
+    let slot_gen_ptr = vm.heap.slot_gen_raw();
     let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
     let dt_ptr = vm.jit_direct_targets.as_ptr();
     let dt_len = vm.jit_direct_targets.len();
@@ -302,6 +325,7 @@ fn with_ctx_vm_rooted<R>(
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
         (*ctx).inline_slots_ptr = inline_slots_ptr;
+        (*ctx).slot_gen_ptr = slot_gen_ptr;
         (*ctx).global_ics_ptr = gic_ptr;
         (*ctx).global_ics_len = gic_len;
         (*ctx).direct_targets_ptr = dt_ptr;
@@ -333,7 +357,7 @@ fn with_ctx_vm_gc_retry<R>(
     with_ctx_vm_rooted(ctx, default, |vm, frame_idx, proto_id| {
         vm.with_temp_roots(roots, |vm| {
             if vm.heap.should_collect() {
-                vm.collect_garbage();
+                vm.collect_garbage_auto();
             }
             match f(vm, frame_idx, proto_id) {
                 Err(EcmaError::OutOfMemory) => {
@@ -439,7 +463,7 @@ pub extern "C" fn jit_get_prop(
         |vm, _frame_idx, proto_id| {
             vm.with_temp_roots(&[obj], |vm| {
                 if vm.heap.should_collect() {
-                    vm.collect_garbage();
+                    vm.collect_garbage_auto();
                 }
                 let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
                 let name = name_arc.as_deref().unwrap_or("");
@@ -468,7 +492,7 @@ pub extern "C" fn jit_set_prop(
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
         vm.with_temp_roots(&[obj, val], |vm| {
             if vm.heap.should_collect() {
-                vm.collect_garbage();
+                vm.collect_garbage_auto();
             }
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
@@ -493,7 +517,7 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
         |vm, _frame_idx, _proto_id| {
             vm.with_temp_roots(&[obj, key], |vm| {
                 if vm.heap.should_collect() {
-                    vm.collect_garbage();
+                    vm.collect_garbage_auto();
                 }
                 let val = vm.get_index(obj, key)?;
                 if let Some(h) = obj.as_handle()
@@ -520,7 +544,7 @@ pub extern "C" fn jit_set_index(
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, _proto_id| {
         vm.with_temp_roots(&[obj, key, val], |vm| {
             if vm.heap.should_collect() {
-                vm.collect_garbage();
+                vm.collect_garbage_auto();
             }
             vm.set_index(obj, key, val)?;
             if let Some(h) = obj.as_handle()
@@ -573,7 +597,7 @@ pub(crate) extern "C" fn jit_call(
                 vm.push_root(arg);
             }
             if vm.heap.should_collect() {
-                vm.collect_garbage();
+                vm.collect_garbage_auto();
             }
             let res = if vm.frames.len() + vm.active_jit_frames_len() < vm.max_call_depth
                 && let Some(handle) = callee.as_handle()
@@ -776,7 +800,7 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
                 vm.push_root(JsValue::from_bits(bits));
             }
             if vm.heap.should_collect() {
-                vm.collect_garbage();
+                vm.collect_garbage_auto();
             }
             let elems: Vec<JsValue> = raw_slice.iter().copied().map(JsValue::from_bits).collect();
             let res = match vm.heap.alloc_array(elems) {
@@ -804,7 +828,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         |vm, _frame_idx, _proto_id| {
             vm.with_temp_roots(&[va, vb], |vm| {
                 if vm.heap.should_collect() {
-                    vm.collect_garbage();
+                    vm.collect_garbage_auto();
                 }
                 let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
                     if let Some(sum) = ia.checked_add(ib) {
@@ -982,6 +1006,7 @@ pub extern "C" fn jit_resume_child(
             );
             let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
             let inline_slots_ptr = vm.heap.inline_slots_raw();
+            let slot_gen_ptr = vm.heap.slot_gen_raw();
             // SAFETY: `parent_ctx` is valid and exclusively accessed.
             let parent_proto_id = unsafe { (*parent_ctx).proto_id };
             let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
@@ -995,6 +1020,7 @@ pub extern "C" fn jit_resume_child(
                 (*parent_ctx).fast_meta_ptr = fm_ptr;
                 (*parent_ctx).fast_meta_len = fm_len;
                 (*parent_ctx).inline_slots_ptr = inline_slots_ptr;
+                (*parent_ctx).slot_gen_ptr = slot_gen_ptr;
                 (*parent_ctx).global_ics_ptr = gic_ptr;
                 (*parent_ctx).global_ics_len = gic_len;
                 (*parent_ctx).direct_targets_ptr = dt_ptr;
@@ -1190,7 +1216,7 @@ pub extern "C" fn jit_string_slice(
     };
     let res = if vm.heap.should_collect() {
         let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {
-            vm.collect_garbage();
+            vm.collect_garbage_auto();
             Ok(do_slice(vm))
         });
         out.ok().flatten()
@@ -1199,12 +1225,14 @@ pub extern "C" fn jit_string_slice(
     };
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
     let inline_slots_ptr = vm.heap.inline_slots_raw();
+    let slot_gen_ptr = vm.heap.slot_gen_raw();
     let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
     let rs_cap = vm.reg_stack.len();
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
         (*ctx).inline_slots_ptr = inline_slots_ptr;
+        (*ctx).slot_gen_ptr = slot_gen_ptr;
         (*ctx).reg_stack_base_ptr = rs_base;
         (*ctx).reg_stack_cap = rs_cap;
         let base = (*ctx).reg_base;
@@ -1239,7 +1267,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     };
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
         if vm.heap.should_collect() {
-            vm.collect_garbage();
+            vm.collect_garbage_auto();
         }
         let Some(op) = vm
             .protos

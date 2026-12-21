@@ -579,7 +579,7 @@ impl Vm {
                         .saturating_sub(last_gc_inst)
                         >= gc_interval
                 {
-                    let reclaimed = self.collect_garbage();
+                    let reclaimed = self.collect_garbage_auto();
                     last_gc_inst = self.stats.instructions_executed;
                     if reclaimed < max / 16 {
                         gc_interval = gc_interval.saturating_mul(2).min(65_536);
