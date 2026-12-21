@@ -293,6 +293,12 @@ pub struct Vm {
     pub(crate) global_epoch: u64,
     /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
     pub(crate) proto_epoch: u64,
+    /// Cached property key string for `Symbol.replace`.
+    pub(crate) symbol_replace_key: Option<String>,
+    /// Last `proto_epoch` at which `RegExp.prototype[Symbol.replace]` was checked.
+    pub(crate) regexp_proto_replace_epoch: u64,
+    /// Whether `RegExp.prototype` defines a callable `[Symbol.replace]`.
+    pub(crate) regexp_proto_has_custom_replace: bool,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -512,6 +518,9 @@ impl Vm {
             global_this: JsValue::undefined(),
             global_epoch: 1,
             proto_epoch: 0,
+            symbol_replace_key: None,
+            regexp_proto_replace_epoch: u64::MAX,
+            regexp_proto_has_custom_replace: false,
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             microtasks: VecDeque::new(),

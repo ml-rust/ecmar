@@ -17,7 +17,7 @@ jit = [
 ]
 
 [dependencies]
-regexr = "0.6"
+regexr = { version = "0.6", features = ["jit"] }
 cranelift-codegen = { version = "0.137.4", optional = true }
 cranelift-frontend = { version = "0.137.4", optional = true }
 target-lexicon = { version = "0.13.5", optional = true }

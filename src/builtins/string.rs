@@ -175,7 +175,7 @@ fn utf16_offset_to_byte(s: &str, target_u16: usize) -> usize {
     s.len()
 }
 
-fn utf16_offset_to_byte_ceil(s: &str, target_u16: usize) -> usize {
+pub(crate) fn utf16_offset_to_byte_ceil(s: &str, target_u16: usize) -> usize {
     let mut u16_pos = 0usize;
     for (byte_idx, ch) in s.char_indices() {
         if u16_pos >= target_u16 {
@@ -188,7 +188,7 @@ fn utf16_offset_to_byte_ceil(s: &str, target_u16: usize) -> usize {
 
 /// Maps a byte offset in `s` to its UTF-16 code unit offset.
 #[inline]
-fn byte_to_utf16_offset(s: &str, is_ascii: bool, byte_idx: usize) -> usize {
+pub(crate) fn byte_to_utf16_offset(s: &str, is_ascii: bool, byte_idx: usize) -> usize {
     if is_ascii {
         byte_idx
     } else {
@@ -259,11 +259,24 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let parts: Vec<String> = {
+    let is_str_this = this
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String);
+    let spans: Vec<Option<(usize, usize)>> = {
         let (s, _is_ascii) = receiver_str_info(vm, this)?;
         match args.first() {
-            None => vec![s.to_owned()],
-            Some(sep_val) if sep_val.is_undefined() => vec![s.to_owned()],
+            None => {
+                return {
+                    let h = vm.heap.alloc_array(vec![this])?;
+                    Ok(JsValue::from_handle(h))
+                };
+            }
+            Some(sep_val) if sep_val.is_undefined() => {
+                return {
+                    let h = vm.heap.alloc_array(vec![this])?;
+                    Ok(JsValue::from_handle(h))
+                };
+            }
             Some(sep_val) => {
                 if let Some((regex, _, _, _)) = extract_regexp(vm, *sep_val) {
                     let mut out = Vec::new();
@@ -277,39 +290,97 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                         if abs_start == abs_end && (abs_end == last_end || abs_end == s.len()) {
                             continue;
                         }
-                        out.push(s[last_end..abs_start].to_owned());
+                        out.push(Some((last_end, abs_start)));
                         for i in 1..caps.len() {
-                            out.push(
-                                caps.get(i)
-                                    .map(|m| m.as_str().to_owned())
-                                    .unwrap_or_default(),
-                            );
+                            if let Some(m) = caps.get(i) {
+                                out.push(Some((m.start(), m.end())));
+                            } else {
+                                out.push(None);
+                            }
                         }
                         last_end = abs_end;
                     }
-                    out.push(s[last_end..].to_owned());
+                    out.push(Some((last_end, s.len())));
                     out
                 } else {
                     let sep = value_as_cow(vm, *sep_val);
                     if sep.is_empty() {
-                        s.chars().map(|c| c.to_string()).collect()
+                        s.char_indices()
+                            .map(|(i, c)| Some((i, i + c.len_utf8())))
+                            .collect()
                     } else {
-                        s.split(sep.as_ref()).map(str::to_owned).collect()
+                        let base = s.as_ptr() as usize;
+                        s.split(sep.as_ref())
+                            .map(|part| {
+                                let start = part.as_ptr() as usize - base;
+                                Some((start, start + part.len()))
+                            })
+                            .collect()
                     }
                 }
             }
         }
     };
-    let mut vals = Vec::with_capacity(parts.len());
-    for p in parts {
-        vals.push(vm.heap.alloc_string(p)?);
+    let mut vals = Vec::with_capacity(spans.len());
+    for span in spans {
+        let Some((start, end)) = span else {
+            vals.push(JsValue::undefined());
+            continue;
+        };
+        if start == end {
+            vals.push(vm.heap.alloc_string(String::new())?);
+        } else if is_str_this {
+            let owned = vm.heap.as_str(this).unwrap_or("")[start..end].to_owned();
+            vals.push(vm.heap.alloc_string(owned)?);
+        } else {
+            let owned = receiver_str_info(vm, this)?.0[start..end].to_owned();
+            vals.push(vm.heap.alloc_string(owned)?);
+        }
     }
     let h = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(h))
 }
 
+#[inline]
+fn trim_range(s: &str, is_ascii: bool, start: bool, end: bool) -> (usize, usize) {
+    if is_ascii {
+        let bytes = s.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = bytes.len();
+        if start {
+            while lo < hi && matches!(bytes[lo], 0x09..=0x0D | 0x20) {
+                lo += 1;
+            }
+        }
+        if end {
+            while hi > lo && matches!(bytes[hi - 1], 0x09..=0x0D | 0x20) {
+                hi -= 1;
+            }
+        }
+        (lo, hi)
+    } else {
+        let is_es_ws = |ch: char| ch.is_whitespace() || ch == '\u{FEFF}';
+        let t = match (start, end) {
+            (true, true) => s.trim_start_matches(is_es_ws).trim_end_matches(is_es_ws),
+            (true, false) => s.trim_start_matches(is_es_ws),
+            (false, true) => s.trim_end_matches(is_es_ws),
+            (false, false) => s,
+        };
+        let lo = t.as_ptr() as usize - s.as_ptr() as usize;
+        (lo, lo + t.len())
+    }
+}
+
 fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let out = receiver_str_info(vm, this)?.0.trim().to_owned();
+    let (lo, hi, unchanged) = {
+        let (s, is_ascii) = receiver_str_info(vm, this)?;
+        let (lo, hi) = trim_range(s, is_ascii, true, true);
+        (lo, hi, lo == 0 && hi == s.len())
+    };
+    if unchanged {
+        return Ok(this);
+    }
+    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
     vm.heap.alloc_string(out)
 }
 
@@ -337,43 +408,86 @@ fn is_callable(val: JsValue) -> bool {
         .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
 }
 
-fn expand_replacement(template: &str, full_match: &str, captures: &[Option<String>]) -> String {
-    if !template.contains('$') {
-        return template.to_owned();
+fn expand_replacement_into(
+    out: &mut String,
+    template: &str,
+    full_match: &str,
+    input: &str,
+    match_start: usize,
+    match_end: usize,
+    caps: Option<&regexr::Captures<'_>>,
+) {
+    let bytes = template.as_bytes();
+    if !bytes.contains(&b'$') {
+        out.push_str(template);
+        return;
     }
-    let mut out = String::with_capacity(template.len());
-    let chars: Vec<char> = template.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                '$' => {
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if i > chunk_start {
+                out.push_str(&template[chunk_start..i]);
+            }
+            match bytes[i + 1] {
+                b'$' => {
                     out.push('$');
                     i += 2;
                 }
-                '&' => {
+                b'&' => {
                     out.push_str(full_match);
                     i += 2;
                 }
-                d @ '1'..='9' => {
-                    let idx = (d as usize) - ('1' as usize);
-                    if let Some(Some(cap)) = captures.get(idx) {
-                        out.push_str(cap);
-                    }
+                b'`' => {
+                    out.push_str(&input[..match_start]);
                     i += 2;
                 }
-                other => {
-                    out.push('$');
-                    out.push(other);
+                b'\'' => {
+                    out.push_str(&input[match_end..]);
                     i += 2;
+                }
+                d @ b'0'..=b'9' => {
+                    let first = (d - b'0') as usize;
+                    if let Some(c) = caps {
+                        let (idx, step) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                            let two = first * 10 + (bytes[i + 2] - b'0') as usize;
+                            if two > 0 && two < c.len() {
+                                (two, 3usize)
+                            } else {
+                                (first, 2usize)
+                            }
+                        } else {
+                            (first, 2usize)
+                        };
+                        if idx == 0 || idx >= c.len() {
+                            out.push('$');
+                            out.push(d as char);
+                            i += 2;
+                        } else {
+                            if let Some(m) = c.get(idx) {
+                                out.push_str(m.as_str());
+                            }
+                            i += step;
+                        }
+                    } else {
+                        out.push('$');
+                        out.push(d as char);
+                        i += 2;
+                    }
+                }
+                _ => {
+                    out.push('$');
+                    i += 1;
                 }
             }
+            chunk_start = i;
         } else {
-            out.push(chars[i]);
             i += 1;
         }
     }
-    out
+    if chunk_start < bytes.len() {
+        out.push_str(&template[chunk_start..]);
+    }
 }
 
 fn replace_with_regex_plain(
@@ -381,8 +495,8 @@ fn replace_with_regex_plain(
     regex: &regexr::Regex,
     global: bool,
     rep_str: &str,
-) -> EcmaResult<String> {
-    let mut out = String::with_capacity(s.len());
+) -> EcmaResult<Option<String>> {
+    let mut out: Option<String> = None;
     let mut pos = 0usize;
     let mut replaced_any = false;
     loop {
@@ -404,16 +518,17 @@ fn replace_with_regex_plain(
         };
         let abs_start = pos + m0.start();
         let abs_end = pos + m0.end();
-        out.push_str(&s[pos..abs_start]);
-        if !rep_str.contains('$') {
-            out.push_str(rep_str);
-        } else {
-            let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-            for i in 1..caps.len() {
-                groups.push(caps.get(i).map(|m| m.as_str().to_owned()));
-            }
-            out.push_str(&expand_replacement(rep_str, m0.as_str(), &groups));
-        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        buf.push_str(&s[pos..abs_start]);
+        expand_replacement_into(
+            buf,
+            rep_str,
+            m0.as_str(),
+            s,
+            abs_start,
+            abs_end,
+            Some(&caps),
+        );
         replaced_any = true;
         if abs_start == abs_end {
             if abs_end >= s.len() {
@@ -421,13 +536,15 @@ fn replace_with_regex_plain(
                 break;
             }
             let next = ceil_char_boundary(s, abs_end.saturating_add(1));
-            out.push_str(&s[abs_end..next]);
+            buf.push_str(&s[abs_end..next]);
             pos = next;
         } else {
             pos = abs_end;
         }
     }
-    out.push_str(&s[pos..]);
+    if let Some(buf) = &mut out {
+        buf.push_str(&s[pos..]);
+    }
     Ok(out)
 }
 
@@ -499,10 +616,44 @@ fn replace_with_regex_fn(
     vm.heap.alloc_string(out)
 }
 
+fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
+    let sh = search.as_handle()?;
+    let kind = sh.kind();
+    if !matches!(
+        kind,
+        HeapKind::Object | HeapKind::RegExp | HeapKind::Function
+    ) {
+        return None;
+    }
+    if kind == HeapKind::RegExp
+        && vm.regexp_proto_replace_epoch == vm.proto_epoch
+        && !vm.regexp_proto_has_custom_replace
+    {
+        return None;
+    }
+    let key = vm.symbol_replace_key.clone()?;
+    if kind == HeapKind::RegExp {
+        let has_custom = vm
+            .regexp_proto
+            .and_then(|proto| vm.get_property(JsValue::from_handle(proto), &key).ok())
+            .is_some_and(is_callable);
+        vm.regexp_proto_has_custom_replace = has_custom;
+        vm.regexp_proto_replace_epoch = vm.proto_epoch;
+        if !has_custom {
+            return None;
+        }
+    }
+    let val = vm.get_property(search, &key).ok()?;
+    if is_callable(val) { Some(val) } else { None }
+}
+
 fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     ensure_string_receiver(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if let Some(replacer_fn) = lookup_symbol_replace(vm, search) {
+        return vm.call_value(replacer_fn, search, &[this, rep_arg]);
+    }
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
         if global {
             set_regexp_last_index(vm, handle, 0);
@@ -514,21 +665,26 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             };
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
-        let rep_str = vm.format_value(rep_arg);
+        let rep_cow = value_as_cow(vm, rep_arg);
         let out = {
             let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(s, &regex, global, &rep_str)?
+            replace_with_regex_plain(s, &regex, global, rep_cow.as_ref())?
         };
-        return vm.heap.alloc_string(out);
+        return match out {
+            Some(s) => vm.heap.alloc_string(s),
+            None => Ok(this),
+        };
     }
-    let needle = vm.format_value(search);
+    let needle = value_as_cow(vm, search);
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
             (s.to_owned(), a)
         };
-        if let Some(pos) = s.find(&needle) {
-            let m_val = vm.heap.alloc_string(&needle)?;
+        if let Some(pos) = s.find(needle.as_ref()) {
+            let needle_len = needle.len();
+            let needle_owned = needle.into_owned();
+            let m_val = vm.heap.alloc_string(needle_owned)?;
             let char_idx = if is_ascii {
                 pos
             } else {
@@ -543,17 +699,37 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             let mut out = String::with_capacity(s.len());
             out.push_str(&s[..pos]);
             out.push_str(&vm.format_value(res));
-            out.push_str(&s[pos + needle.len()..]);
+            out.push_str(&s[pos + needle_len..]);
             return vm.heap.alloc_string(out);
         }
-        return vm.heap.alloc_string(s);
+        return Ok(this);
     }
-    let replacement = vm.format_value(rep_arg);
+    let replacement = value_as_cow(vm, rep_arg);
     let out = {
         let (s, _) = receiver_str_info(vm, this)?;
-        s.replacen(&needle, &replacement, 1)
+        match s.find(needle.as_ref()) {
+            None => None,
+            Some(pos) => {
+                let mut buf = String::with_capacity(s.len() - needle.len() + replacement.len());
+                buf.push_str(&s[..pos]);
+                expand_replacement_into(
+                    &mut buf,
+                    replacement.as_ref(),
+                    needle.as_ref(),
+                    s,
+                    pos,
+                    pos + needle.len(),
+                    None,
+                );
+                buf.push_str(&s[pos + needle.len()..]);
+                Some(buf)
+            }
+        }
     };
-    vm.heap.alloc_string(out)
+    match out {
+        Some(s) => vm.heap.alloc_string(s),
+        None => Ok(this),
+    }
 }
 
 fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -579,7 +755,10 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             let (s, _) = receiver_str_info(vm, this)?;
             replace_with_regex_plain(s, &regex, true, &rep_str)?
         };
-        return vm.heap.alloc_string(out);
+        return match out {
+            Some(s) => vm.heap.alloc_string(s),
+            None => Ok(this),
+        };
     }
     let needle = vm.format_value(search);
     if is_callable(rep_arg) {
@@ -918,12 +1097,28 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let out = receiver_str_info(vm, this)?.0.trim_start().to_owned();
+    let (lo, hi, unchanged) = {
+        let (s, is_ascii) = receiver_str_info(vm, this)?;
+        let (lo, hi) = trim_range(s, is_ascii, true, false);
+        (lo, hi, lo == 0 && hi == s.len())
+    };
+    if unchanged {
+        return Ok(this);
+    }
+    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
     vm.heap.alloc_string(out)
 }
 
 fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let out = receiver_str_info(vm, this)?.0.trim_end().to_owned();
+    let (lo, hi, unchanged) = {
+        let (s, is_ascii) = receiver_str_info(vm, this)?;
+        let (lo, hi) = trim_range(s, is_ascii, false, true);
+        (lo, hi, lo == 0 && hi == s.len())
+    };
+    if unchanged {
+        return Ok(this);
+    }
+    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
     vm.heap.alloc_string(out)
 }
 
@@ -1401,6 +1596,22 @@ mod tests {
             const d = "foo123".replace(/(\d+)/, "[$1/$2]");
             [a, b, c, d].join("|")
         "#;
-        assert_eq!(eval_str(src), "fooXbarX|1:a 2:b|$[hi]|foo[123/]");
+        assert_eq!(eval_str(src), "fooXbarX|1:a 2:b|$[hi]|foo[123/$2]");
+    }
+
+    #[test]
+    fn string_replace_regex_captures_and_symbol_replace() {
+        let src = r#"
+            const a = "item-42".replace(/([a-z]+)-(\d+)/, "$1:$2");
+            const b = "unchanged".replace(/zzz/, "X");
+            const custom = {
+                [Symbol.replace](s, r) {
+                    return s + "::" + r;
+                }
+            };
+            const c = "hello".replace(custom, "world");
+            [a, b, c].join("|")
+        "#;
+        assert_eq!(eval_str(src), "item:42|unchanged|hello::world");
     }
 }
