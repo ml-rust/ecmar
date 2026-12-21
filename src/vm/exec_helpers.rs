@@ -1501,6 +1501,9 @@ impl Vm {
         proto_id: u32,
         target: u32,
     ) -> OsrOutcome {
+        if matches!(self.jit_cache.get(&proto_id), Some(None)) {
+            return OsrOutcome::Skip;
+        }
         let Some((has_try, initial_boxed)) = self.frames.get(frame_idx).map(|f| {
             let boxed: Vec<u16> = if f.has_boxed {
                 f.boxed

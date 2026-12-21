@@ -478,20 +478,27 @@ impl Vm {
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
-        let is_hot = {
+        let (crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
             proto.hotness = proto.hotness.saturating_add(1);
-            if proto.hotness >= self.hot_threshold && optimize_proto(proto) {
+            let crossed = proto.hotness == self.hot_threshold;
+            if crossed && optimize_proto(proto) {
                 self.stats.tier1_compilations += 1;
             }
-            proto.hotness >= self.hot_threshold
+            (crossed, proto.hotness >= self.hot_threshold)
         };
         #[cfg(feature = "jit")]
-        if is_hot {
+        if crossed {
             self.maybe_compile_native_jit(proto_id);
         }
+        #[cfg(feature = "jit")]
+        if is_hot && matches!(self.jit_cache.get(&proto_id), Some(None)) {
+            return false;
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = crossed;
         is_hot
     }
 
