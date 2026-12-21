@@ -1164,6 +1164,8 @@ impl Vm {
                     (self.heap.as_bigint(va), self.heap.as_bigint(vb))
                 {
                     ba < bb
+                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
+                    sa.encode_utf16().cmp(sb.encode_utf16()).is_lt()
                 } else {
                     self.to_number(va) < self.to_number(vb)
                 };
@@ -1176,6 +1178,8 @@ impl Vm {
                     (self.heap.as_bigint(va), self.heap.as_bigint(vb))
                 {
                     ba <= bb
+                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
+                    sa.encode_utf16().cmp(sb.encode_utf16()).is_le()
                 } else {
                     self.to_number(va) <= self.to_number(vb)
                 };
@@ -1188,6 +1192,8 @@ impl Vm {
                     (self.heap.as_bigint(va), self.heap.as_bigint(vb))
                 {
                     ba > bb
+                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
+                    sa.encode_utf16().cmp(sb.encode_utf16()).is_gt()
                 } else {
                     self.to_number(va) > self.to_number(vb)
                 };
@@ -1200,6 +1206,8 @@ impl Vm {
                     (self.heap.as_bigint(va), self.heap.as_bigint(vb))
                 {
                     ba >= bb
+                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
+                    sa.encode_utf16().cmp(sb.encode_utf16()).is_ge()
                 } else {
                     self.to_number(va) >= self.to_number(vb)
                 };

@@ -469,7 +469,7 @@ pub struct JsIterator {
 pub struct JsRegExp {
     /// Original pattern source string.
     pub source: String,
-    /// Normalized flags string (`g`, `i`, `m`, `s`).
+    /// Normalized flags string (`g`, `i`, `m`, `s`, `y`).
     pub flags: String,
     /// Whether case-insensitive matching (`i`) is enabled.
     pub ignore_case: bool,
@@ -479,7 +479,9 @@ pub struct JsRegExp {
     pub dot_all: bool,
     /// Whether global sticky progression (`g`) is enabled.
     pub global: bool,
-    /// Current `lastIndex` offset (byte index in UTF-8 input) for `g` mode.
+    /// Whether sticky matching (`y`) is enabled.
+    pub sticky: bool,
+    /// Current `lastIndex` offset (byte index in UTF-8 input) for `g`/`y` mode.
     pub last_index: usize,
     /// Compiled `regexr` matcher.
     pub regex: std::sync::Arc<regexr::Regex>,

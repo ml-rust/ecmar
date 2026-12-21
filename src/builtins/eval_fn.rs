@@ -3,7 +3,7 @@
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
-use crate::value::JsValue;
+use crate::value::{HeapKind, JsValue};
 use crate::vm::Vm;
 
 /// Installs global `eval` and `Function` onto `vm`.
@@ -45,19 +45,40 @@ fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.eval_source(&source)
 }
 
+/// Coerces `val` to a string, calling a callable `toString()` method on non-string objects.
+fn to_js_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if let Some(h) = val.as_handle()
+        && !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    {
+        let to_str = vm.get_property(val, "toString")?;
+        if let Some(fn_h) = to_str.as_handle()
+            && matches!(
+                vm.heap.get(fn_h),
+                Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
+            )
+        {
+            let res = vm.call_value(to_str, val, &[])?;
+            return Ok(vm.format_value(res));
+        }
+    }
+    Ok(vm.format_value(val))
+}
+
 /// Implements `Function(...params, body)` and `new Function(...params, body)`.
 fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
         let last = args.len() - 1;
-        let param_str = args[..last]
-            .iter()
-            .map(|v| vm.format_value(*v))
-            .collect::<Vec<_>>()
-            .join(",");
-        let body_str = vm.format_value(args[last]);
-        (param_str, body_str)
+        let mut param_parts = Vec::with_capacity(last);
+        for &arg in &args[..last] {
+            param_parts.push(to_js_string(vm, arg)?);
+        }
+        let body_str = to_js_string(vm, args[last])?;
+        (param_parts.join(","), body_str)
     };
     let source = format!("(function({params}) {{\n{body}\n}})");
     vm.eval_source(&source)

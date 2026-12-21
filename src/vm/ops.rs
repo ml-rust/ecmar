@@ -353,6 +353,7 @@ impl Vm {
                         "multiline" => return Ok(JsValue::from_bool(re.multiline)),
                         "dotAll" => return Ok(JsValue::from_bool(re.dot_all)),
                         "global" => return Ok(JsValue::from_bool(re.global)),
+                        "sticky" => return Ok(JsValue::from_bool(re.sticky)),
                         "lastIndex" => return Ok(Self::number_to_value(re.last_index as f64)),
                         _ => {}
                     }
@@ -397,6 +398,13 @@ impl Vm {
                         .unwrap_or_default();
                     return self.heap.alloc_string(fn_name);
                 }
+                if name == "length" {
+                    let param_count = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.param_count as i32);
+                    return Ok(JsValue::from_int(param_count));
+                }
                 self.get_function_proto_property(
                     fn_proto.or(self.function_proto).or(self.object_proto),
                     obj,
@@ -424,6 +432,9 @@ impl Vm {
                         && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
                     {
                         return Ok(val);
+                    }
+                    if name == "length" {
+                        return Ok(JsValue::from_int(0));
                     }
                     if let Some(cp) = self.native_protos.get(&nid).copied() {
                         next_proto = Some(cp);
@@ -501,6 +512,13 @@ impl Vm {
                             .unwrap_or_default();
                         return self.heap.alloc_string(fn_name);
                     }
+                    if name == "length" {
+                        let param_count = self
+                            .protos
+                            .get(proto_id as usize)
+                            .map_or(0, |p| p.param_count as i32);
+                        return Ok(JsValue::from_int(param_count));
+                    }
                     proto = fn_proto.or(self.function_proto).or(self.object_proto);
                 }
                 Some(HeapObject::NativeFn(id)) => {
@@ -509,6 +527,9 @@ impl Vm {
                         && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
                     {
                         return Ok(val);
+                    }
+                    if name == "length" {
+                        return Ok(JsValue::from_int(0));
                     }
                     proto = self
                         .native_protos

@@ -2520,3 +2520,40 @@ fn boolean_sparse_arrays_descriptors_optional_call_and_sloppy_this() -> EcmaResu
     );
     Ok(())
 }
+
+#[test]
+fn string_rel_cmp_fn_length_fn_ctor_to_string_and_regexp_exec_sticky() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. String relational comparison (Angular / Nuxt `typeof globalThis < "u"`)
+            const cmpOk = `${typeof globalThis < "u"}|${"a" < "b"}|${"b" > "a"}|${"a" <= "a"}|${"z" < "a"}`;
+
+            // 2. Function.length (Underscore / Backbone)
+            function f3(a, b, c) { return a + b + c; }
+            const lenOk = `${f3.length}|${(() => 1).length}`;
+
+            // 3. Function constructor calls .toString() on object body (Handlebars / jQuery)
+            const bodyObj = { toString() { return "return x * 3;"; } };
+            const compiled = Function("x", bodyObj);
+            const fnCtorOk = compiled(7);
+
+            // 4. RegExp.exec .index/.input + sticky (`y`) flag (CodeMirror)
+            const gRe = /\n/g;
+            const m1 = gRe.exec("ab\ncd\nef");
+            const m2 = gRe.exec("ab\ncd\nef");
+            const sRe = /foo/y;
+            sRe.lastIndex = 3;
+            const sm1 = sRe.exec("barfoo");
+            const sm2 = sRe.exec("barfoo");
+            const reOk = `${m1.index}|${m2.index}|${m1.input === "ab\ncd\nef"}|${sRe.sticky}|${sm1[0]}@${sm1.index}|${sm2}`;
+
+            `${cmpOk}||${lenOk}||${fnCtorOk}||${reOk}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|true|true|true|false||3|0||21||2|5|true|true|foo@3|null"
+    );
+    Ok(())
+}

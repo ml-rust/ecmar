@@ -172,8 +172,8 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
             "RegExp pattern exceeds maximum allowed length".into(),
         ));
     }
-    let (ignore_case, multiline, dot_all, global) = parse_flags(raw_flags)?;
-    let flags = format_flags(global, ignore_case, multiline, dot_all);
+    let (ignore_case, multiline, dot_all, global, sticky) = parse_flags(raw_flags)?;
+    let flags = format_flags(global, ignore_case, multiline, dot_all, sticky);
     let effective = build_effective_pattern(source, ignore_case, multiline, dot_all);
 
     let compiled = RegexBuilder::new(&effective)
@@ -190,6 +190,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         multiline,
         dot_all,
         global,
+        sticky,
         last_index: 0,
         regex: Arc::new(compiled),
     }))?;
@@ -267,7 +268,7 @@ fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     alloc_regexp(vm, &source, &raw_flags)
 }
 
-fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool)> {
+fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool, bool)> {
     let mut ignore_case = false;
     let mut multiline = false;
     let mut dot_all = false;
@@ -293,11 +294,17 @@ fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool)> {
             }
         }
     }
-    Ok((ignore_case, multiline, dot_all, global))
+    Ok((ignore_case, multiline, dot_all, global, sticky))
 }
 
-fn format_flags(global: bool, ignore_case: bool, multiline: bool, dot_all: bool) -> String {
-    let mut out = String::with_capacity(4);
+fn format_flags(
+    global: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    sticky: bool,
+) -> String {
+    let mut out = String::with_capacity(5);
     if global {
         out.push('g');
     }
@@ -309,6 +316,9 @@ fn format_flags(global: bool, ignore_case: bool, multiline: bool, dot_all: bool)
     }
     if dot_all {
         out.push('s');
+    }
+    if sticky {
+        out.push('y');
     }
     out
 }
@@ -449,8 +459,10 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, last_index) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => (Arc::clone(&re.regex), re.global, re.last_index),
+    let (regex, global, sticky, last_index) = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => {
+            (Arc::clone(&re.regex), re.global, re.sticky, re.last_index)
+        }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let input = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
@@ -460,7 +472,8 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         ));
     }
 
-    if !global {
+    let stateful = global || sticky;
+    if !stateful {
         let matched = regex
             .try_is_match(&input)
             .map_err(|_| EcmaError::RangeError("RegExp backtracking limit exceeded".into()))?;
@@ -475,9 +488,13 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let slice = &input[start..];
     match regex.try_find(slice) {
         Ok(Some(m)) => {
+            if sticky && m.start() != 0 {
+                set_last_index(vm, h, 0);
+                return Ok(JsValue::from_bool(false));
+            }
             let abs_start = start + m.start();
             let abs_end = start + m.end();
-            let next = if abs_start == abs_end {
+            let next = if abs_start == abs_end && global {
                 if abs_end == input.len() {
                     input.len().saturating_add(1)
                 } else {
@@ -506,8 +523,10 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, last_index) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => (Arc::clone(&re.regex), re.global, re.last_index),
+    let (regex, global, sticky, last_index) = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => {
+            (Arc::clone(&re.regex), re.global, re.sticky, re.last_index)
+        }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let input = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
@@ -517,7 +536,8 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         ));
     }
 
-    let start = if global {
+    let stateful = global || sticky;
+    let start = if stateful {
         if last_index > input.len() {
             set_last_index(vm, h, 0);
             return Ok(JsValue::null());
@@ -530,13 +550,13 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let caps = match regex.try_captures(slice) {
         Ok(Some(c)) => c,
         Ok(None) => {
-            if global {
+            if stateful {
                 set_last_index(vm, h, 0);
             }
             return Ok(JsValue::null());
         }
         Err(_) => {
-            if global {
+            if stateful {
                 set_last_index(vm, h, 0);
             }
             return Err(EcmaError::RangeError(
@@ -545,10 +565,20 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
     };
 
-    if global && let Some(m0) = caps.get(0) {
-        let abs_start = start + m0.start();
+    let abs_start = match caps.get(0) {
+        Some(m0) => {
+            if sticky && m0.start() != 0 {
+                set_last_index(vm, h, 0);
+                return Ok(JsValue::null());
+            }
+            start + m0.start()
+        }
+        None => start,
+    };
+
+    if stateful && let Some(m0) = caps.get(0) {
         let abs_end = start + m0.end();
-        let next = if abs_start == abs_end {
+        let next = if abs_start == abs_end && global {
             if abs_end == input.len() {
                 input.len().saturating_add(1)
             } else {
@@ -569,7 +599,15 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         items.push(val);
     }
     let arr = vm.heap.alloc_array(items)?;
-    Ok(JsValue::from_handle(arr))
+    let arr_val = JsValue::from_handle(arr);
+    let index_val = i32::try_from(abs_start)
+        .map(JsValue::from_int)
+        .unwrap_or_else(|_| JsValue::from_f64(abs_start as f64));
+    let input_val = vm.heap.alloc_string(&input)?;
+    vm.set_property(arr_val, "index", index_val)?;
+    vm.set_property(arr_val, "input", input_val)?;
+    vm.set_property(arr_val, "groups", JsValue::undefined())?;
+    Ok(arr_val)
 }
 
 fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {
