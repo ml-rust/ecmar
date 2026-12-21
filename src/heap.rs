@@ -36,9 +36,10 @@
 //!   slot count bounds pause duration without requiring a concurrent write
 //!   barrier.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use crate::error::{EcmaError, EcmaResult};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -75,7 +76,7 @@ pub struct DictProperties {
     /// Insertion-ordered `(key, value, optional_descriptor)` entries.
     pub entries: Vec<(String, JsValue, Option<PropertyDescriptor>)>,
     /// Index into `entries` keyed by property name for O(1) lookup.
-    pub index: HashMap<String, usize>,
+    pub index: FxHashMap<String, usize>,
 }
 
 impl DictProperties {
@@ -385,10 +386,10 @@ pub(crate) enum OwnedCollectionKey {
 /// Partitioning by primitive category lets string lookups borrow `&str` with zero allocation.
 #[derive(Debug, Clone, Default)]
 struct CollectionIndex {
-    strings: HashMap<String, usize>,
-    numbers: HashMap<u64, usize>,
-    bigints: HashMap<i128, usize>,
-    bits: HashMap<u64, usize>,
+    strings: FxHashMap<String, usize>,
+    numbers: FxHashMap<u64, usize>,
+    bigints: FxHashMap<i128, usize>,
+    bits: FxHashMap<u64, usize>,
 }
 
 impl CollectionIndex {
@@ -809,14 +810,14 @@ pub struct JsProxy {
 #[derive(Debug, Clone, Default)]
 pub struct JsWeakMap {
     /// Weak key handle and associated value pairs.
-    pub entries: HashMap<Handle, JsValue>,
+    pub entries: FxHashMap<Handle, JsValue>,
 }
 
 /// ECMAScript `WeakSet` holding weak object values.
 #[derive(Debug, Clone, Default)]
 pub struct JsWeakSet {
     /// Weak object handles.
-    pub entries: HashSet<Handle>,
+    pub entries: FxHashSet<Handle>,
 }
 
 /// ECMAScript `WeakRef` holding a weak reference to an object.

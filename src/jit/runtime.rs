@@ -219,6 +219,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
     with_ctx_vm(ctx, 1, |vm, _frame_idx, proto_id| {
         let name = vm.read_const_string(proto_id, name_idx as u16);
         vm.globals.insert(name, JsValue::from_bits(val_bits));
+        vm.bump_global_epoch();
         Ok(0)
     })
 }

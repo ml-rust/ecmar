@@ -162,6 +162,7 @@ impl Vm {
                     if let Some(ns_name) = &imp.namespace_binding {
                         self.globals
                             .insert(ns_name.clone(), JsValue::from_handle(dep_ns));
+                        self.bump_global_epoch();
                     }
                     for spec in &imp.named {
                         imported_bindings.insert(

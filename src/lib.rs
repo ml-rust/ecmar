@@ -14,6 +14,7 @@ pub mod builtins;
 pub mod bytecode;
 pub mod compiler;
 pub mod error;
+pub mod fxhash;
 pub mod heap;
 pub mod ic;
 #[cfg(feature = "jit")]

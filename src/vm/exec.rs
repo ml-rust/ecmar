@@ -129,6 +129,7 @@ impl Vm {
                 let h = self.heap.alloc_object(self.object_proto)?;
                 let v = JsValue::from_handle(h);
                 self.globals.insert("globalThis".to_owned(), v);
+                self.bump_global_epoch();
                 v
             }
         };
@@ -687,28 +688,56 @@ impl Vm {
                     }
                 }
                 OpCode::GetGlobal { dst, name_idx } => {
-                    let name = self
-                        .protos
-                        .get(proto_id as usize)
-                        .and_then(|p| p.constants.get(name_idx as usize))
-                        .and_then(|c| match c {
-                            Constant::String(s) => Some(s.as_str()),
-                            Constant::Number(_) | Constant::BigInt(_) => None,
-                        })
-                        .unwrap_or("");
-                    let val = if name.as_bytes().first() == Some(&b'_')
-                        && let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_")
-                    {
-                        self.modules
-                            .get(mod_url)
-                            .copied()
-                            .map(JsValue::from_handle)
-                            .unwrap_or_else(JsValue::undefined)
+                    let p_idx = proto_id as usize;
+                    let n_idx = name_idx as usize;
+                    let epoch = self.global_epoch;
+                    let cached = self
+                        .proto_global_ic
+                        .get(p_idx)
+                        .and_then(|row| row.get(n_idx))
+                        .copied()
+                        .filter(|&(e, _)| e == epoch)
+                        .map(|(_, v)| v);
+                    let val = if let Some(v) = cached {
+                        v
                     } else {
-                        self.globals
-                            .get(name)
-                            .copied()
-                            .unwrap_or_else(JsValue::undefined)
+                        let name = self
+                            .protos
+                            .get(p_idx)
+                            .and_then(|p| p.constants.get(n_idx))
+                            .and_then(|c| match c {
+                                Constant::String(s) => Some(s.as_str()),
+                                Constant::Number(_) | Constant::BigInt(_) => None,
+                            })
+                            .unwrap_or("");
+                        if name.as_bytes().first() == Some(&b'_')
+                            && let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_")
+                        {
+                            self.modules
+                                .get(mod_url)
+                                .copied()
+                                .map(JsValue::from_handle)
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            let v = self
+                                .globals
+                                .get(name)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined);
+                            if self.proto_global_ic.len() <= p_idx {
+                                self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+                            }
+                            let const_len = self
+                                .protos
+                                .get(p_idx)
+                                .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                            let row = &mut self.proto_global_ic[p_idx];
+                            if row.len() < const_len {
+                                row.resize(const_len, (0, JsValue::undefined()));
+                            }
+                            row[n_idx] = (epoch, v);
+                            v
+                        }
                     };
                     let frame = &mut self.frames[frame_idx];
                     if !frame.has_boxed {
@@ -747,6 +776,7 @@ impl Vm {
                     } else {
                         self.globals.insert(name.to_owned(), val);
                     }
+                    self.bump_global_epoch();
                     Ok(None)
                 }
                 OpCode::GetPropIc {
@@ -1860,6 +1890,7 @@ impl Vm {
                 let name = self.read_const_string(proto_id, name_idx);
                 let val = self.read_reg(frame_idx, src);
                 self.globals.insert(name, val);
+                self.bump_global_epoch();
             }
             OpCode::BoxLocal { reg } => self.exec_box_local(frame_idx, reg)?,
             OpCode::CloseLocal { reg } => {

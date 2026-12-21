@@ -1,8 +1,7 @@
 //! Hidden classes (shapes) and transition trees for fast object property access.
 
-use std::collections::HashMap;
-
 use crate::error::{EcmaError, EcmaResult};
+use crate::fxhash::FxHashMap;
 
 /// Maximum number of hidden classes permitted in a single [`ShapeTable`].
 pub const MAX_SHAPES: usize = 65_536;
@@ -23,11 +22,11 @@ pub struct Shape {
     parent: Option<ShapeId>,
     added_key: Option<String>,
     /// Map from property name to fixed slot index.
-    slots: HashMap<String, u32>,
+    slots: FxHashMap<String, u32>,
     /// Ordered list of property names matching insertion order.
     keys: Vec<String>,
     /// Cached outgoing transitions keyed by added property name.
-    transitions: HashMap<String, ShapeId>,
+    transitions: FxHashMap<String, ShapeId>,
 }
 
 impl Shape {
@@ -87,9 +86,9 @@ impl ShapeTable {
             id: ShapeId::ROOT,
             parent: None,
             added_key: None,
-            slots: HashMap::new(),
+            slots: FxHashMap::default(),
             keys: Vec::new(),
-            transitions: HashMap::new(),
+            transitions: FxHashMap::default(),
         };
         Self { shapes: vec![root] }
     }
@@ -149,7 +148,7 @@ impl ShapeTable {
             added_key: Some(key.to_owned()),
             slots,
             keys,
-            transitions: HashMap::new(),
+            transitions: FxHashMap::default(),
         };
         self.shapes.push(child);
 

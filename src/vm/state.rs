@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult};
+use crate::fxhash::FxHashMap;
 use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
@@ -266,7 +267,11 @@ pub struct Vm {
     /// Compiled function prototypes.
     pub(crate) protos: Vec<FunctionProto>,
     /// Global environment bindings.
-    pub(crate) globals: HashMap<String, JsValue>,
+    pub(crate) globals: FxHashMap<String, JsValue>,
+    /// Monotonic epoch incremented on every global mutation and GC run.
+    pub(crate) global_epoch: u64,
+    /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
+    pub(crate) proto_global_ic: Vec<Vec<(u64, JsValue)>>,
     /// Native and host-registered callables.
     pub(crate) natives: Vec<NativeCallable>,
     /// FIFO Promise microtask queue.
@@ -364,7 +369,7 @@ pub struct Vm {
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
-    pub(crate) regex_cache: HashMap<(String, String), std::sync::Arc<regexr::Regex>>,
+    pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -384,11 +389,11 @@ pub struct Vm {
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
     /// Cache mapping `proto_id` to compiled native code (`None` means ineligible/failed).
     #[cfg(feature = "jit")]
-    pub(crate) jit_cache: HashMap<u32, Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
+    pub(crate) jit_cache: FxHashMap<u32, Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
     /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to compiled OSR native entry points.
     #[cfg(feature = "jit")]
     pub(crate) osr_cache:
-        HashMap<(u32, u32, Vec<u16>), Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
+        FxHashMap<(u32, u32, Vec<u16>), Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -409,7 +414,9 @@ impl Vm {
             heap: Heap::new(config.max_heap_bytes),
             shapes: ShapeTable::new(),
             protos: Vec::new(),
-            globals: HashMap::new(),
+            globals: FxHashMap::default(),
+            global_epoch: 1,
+            proto_global_ic: Vec::new(),
             natives: Vec::new(),
             microtasks: VecDeque::new(),
             console: Vec::new(),
@@ -458,7 +465,7 @@ impl Vm {
             array_props: HashMap::new(),
             template_cache: HashMap::new(),
             last_regexp_match: None,
-            regex_cache: HashMap::new(),
+            regex_cache: FxHashMap::default(),
             pending_exception: None,
             async_continuations: HashMap::new(),
             next_async_id: 1,
@@ -473,9 +480,9 @@ impl Vm {
                 None
             },
             #[cfg(feature = "jit")]
-            jit_cache: HashMap::new(),
+            jit_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
-            osr_cache: HashMap::new(),
+            osr_cache: FxHashMap::default(),
         }
     }
 
@@ -579,6 +586,7 @@ impl Vm {
     pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
         let val = self.alloc_host_fn(f)?;
         self.globals.insert(name.to_owned(), val);
+        self.bump_global_epoch();
         Ok(())
     }
 
@@ -590,6 +598,16 @@ impl Vm {
     /// Sets or overwrites a global binding by name.
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
         self.globals.insert(name.into(), value);
+        self.bump_global_epoch();
+    }
+
+    /// Advances `global_epoch`, skipping `0` so zeroed IC slots always miss.
+    #[inline]
+    pub(crate) fn bump_global_epoch(&mut self) {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        if self.global_epoch == 0 {
+            self.global_epoch = 1;
+        }
     }
 
     /// Records `val` as the active thrown exception and returns an [`EcmaError::Thrown`]
@@ -731,6 +749,7 @@ impl Vm {
         let (ctor_handle, prototype) = self.create_constructor(ctor)?;
         self.globals
             .insert(name.to_owned(), JsValue::from_handle(ctor_handle));
+        self.bump_global_epoch();
         Ok(prototype)
     }
 
@@ -1048,6 +1067,7 @@ impl Vm {
             });
         }
         self.stats.gc_runs = self.heap.gc_runs();
+        self.bump_global_epoch();
         reclaimed
     }
 
@@ -1310,5 +1330,65 @@ impl Vm {
         } else {
             JsValue::from_f64(n)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_global_ic_hits_and_invalidates() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        vm.set_global("g_val", JsValue::from_int(10));
+
+        // Define a reader function so we can invoke the same proto_id repeatedly.
+        vm.eval_source("function readG() { return g_val; }")?;
+        let epoch_before_first_call = vm.global_epoch;
+        let first = vm.eval_source("readG()")?;
+        assert_eq!(first.as_int(), Some(10));
+
+        // Confirm proto_global_ic recorded at least one entry matching the current epoch.
+        let has_current_entry = vm
+            .proto_global_ic
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|&(e, v)| e == vm.global_epoch && v.as_int() == Some(10));
+        assert!(has_current_entry);
+        assert!(vm.global_epoch >= epoch_before_first_call);
+
+        // Second read keeps the same epoch and hits the cached value.
+        let epoch_before_hit = vm.global_epoch;
+        let second = vm.eval_source("readG()")?;
+        assert_eq!(second.as_int(), Some(10));
+        assert_eq!(vm.global_epoch, epoch_before_hit);
+
+        // Host overwrite via set_global invalidates the epoch.
+        vm.set_global("g_val", JsValue::from_int(42));
+        assert_ne!(vm.global_epoch, epoch_before_hit);
+        let third = vm.eval_source("readG()")?;
+        assert_eq!(third.as_int(), Some(42));
+
+        // JS assignment via SetGlobal invalidates the epoch.
+        let epoch_before_js_write = vm.global_epoch;
+        vm.eval_source("g_val = 99;")?;
+        assert_ne!(vm.global_epoch, epoch_before_js_write);
+        let fourth = vm.eval_source("readG()")?;
+        assert_eq!(fourth.as_int(), Some(99));
+
+        // GC invalidates the epoch so stale handles cannot be reused.
+        let epoch_before_gc = vm.global_epoch;
+        let _ = vm.collect_garbage();
+        assert_ne!(vm.global_epoch, epoch_before_gc);
+        let stale_match = vm
+            .proto_global_ic
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|&(e, _)| e == vm.global_epoch);
+        assert!(!stale_match);
+        let fifth = vm.eval_source("readG()")?;
+        assert_eq!(fifth.as_int(), Some(99));
+
+        Ok(())
     }
 }
