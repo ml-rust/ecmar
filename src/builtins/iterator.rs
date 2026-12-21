@@ -648,4 +648,41 @@ mod tests {
         "#;
         assert_eq!(eval_str(script), "1,2|1,2");
     }
+
+    #[test]
+    fn builtin_prototypes_install_symbol_iterator() {
+        assert_eq!(
+            eval_str("Array.prototype[Symbol.iterator] === Array.prototype.values"),
+            "true"
+        );
+        assert_eq!(
+            eval_str(
+                "const it = [10, 20][Symbol.iterator](); \
+                 it.next().value === 10 && it.next().value === 20 && it.next().done === true"
+            ),
+            "true"
+        );
+        assert_eq!(
+            eval_str("const sit = \"ab\"[Symbol.iterator](); sit.next().value === \"a\""),
+            "true"
+        );
+        assert_eq!(
+            eval_str(
+                "Map.prototype[Symbol.iterator] === Map.prototype.entries && \
+                 new Map([[\"k\", 1]])[Symbol.iterator]().next().value[0] === \"k\""
+            ),
+            "true"
+        );
+        assert_eq!(
+            eval_str(
+                "Set.prototype[Symbol.iterator] === Set.prototype.values && \
+                 new Set([42])[Symbol.iterator]().next().value === 42"
+            ),
+            "true"
+        );
+        assert_eq!(
+            eval_str("new Uint8Array([7, 8])[Symbol.iterator]().next().value === 7"),
+            "true"
+        );
+    }
 }

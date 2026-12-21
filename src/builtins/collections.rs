@@ -423,10 +423,7 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let val = vm.alloc_builtin(f)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
-    let ctor = vm.alloc_builtin(|vm, _, _args| {
-        let h = vm.heap.alloc(HeapObject::Map(JsMap::default()))?;
-        Ok(JsValue::from_handle(h))
-    })?;
+    let ctor = vm.alloc_builtin(map_ctor)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
@@ -440,6 +437,37 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Map".into(), ctor);
+    Ok(())
+}
+
+fn map_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = vm.heap.alloc(HeapObject::Map(JsMap::default()))?;
+    let map_val = JsValue::from_handle(h);
+    if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
+        let root_mark = vm.save_roots();
+        vm.push_root(map_val);
+        let res = populate_map_from_iterable(vm, map_val, iter);
+        vm.restore_roots(root_mark);
+        res?;
+    }
+    Ok(map_val)
+}
+
+fn populate_map_from_iterable(vm: &mut Vm, map_val: JsValue, iter: JsValue) -> EcmaResult<()> {
+    let items = collect_iterable(vm, iter)?;
+    for item in items {
+        vm.push_root(item);
+        if item.as_handle().is_none() {
+            return Err(EcmaError::TypeError(
+                "Iterator value is not an entry object".into(),
+            ));
+        }
+        let k = vm.get_prop_ic(item, "0", u32::MAX, 0)?;
+        vm.push_root(k);
+        let v = vm.get_prop_ic(item, "1", u32::MAX, 0)?;
+        vm.push_root(v);
+        map_set(vm, map_val, &[k, v])?;
+    }
     Ok(())
 }
 

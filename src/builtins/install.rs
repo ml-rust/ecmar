@@ -6,6 +6,7 @@ use crate::builtins::{
 };
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
+use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::JsValue;
 use crate::vm::Vm;
 
@@ -56,6 +57,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     typed_array::install_typed_arrays(vm, typed_array_proto)?;
     typed_array::install_data_view_and_atomics(vm, obj_proto)?;
 
+    install_symbol_iterators(vm)?;
+
     let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.regexp_proto = Some(regexp_proto);
     date_symbol_regex::install_regexp(vm, regexp_proto)?;
@@ -87,6 +90,44 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.globals
         .insert("Infinity".into(), JsValue::from_f64(f64::INFINITY));
     vm.globals.insert("undefined".into(), JsValue::undefined());
+
+    Ok(())
+}
+
+fn symbol_iterator_this(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = iterator::make_iterator_handle(vm, this)?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
+    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+        return Ok(());
+    };
+    let sym = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
+    if sym.is_undefined() {
+        return Ok(());
+    }
+    let iter_key = vm.to_property_key(sym);
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+
+    for (proto, alias) in [
+        (vm.array_proto, Some("values")),
+        (vm.map_proto, Some("entries")),
+        (vm.set_proto, Some("values")),
+        (vm.string_proto, None),
+        (vm.typed_array_proto, None),
+    ] {
+        let Some(p) = proto else {
+            continue;
+        };
+        let method = match alias.and_then(|name| vm.heap.get_own_property(p, name, &vm.shapes)) {
+            Some(existing) => existing,
+            None => vm.alloc_builtin(symbol_iterator_this)?,
+        };
+        let _ = vm
+            .heap
+            .define_property(p, &iter_key, method, desc, &mut vm.shapes)?;
+    }
 
     Ok(())
 }

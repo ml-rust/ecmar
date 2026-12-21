@@ -808,7 +808,8 @@ impl Vm {
                 {
                     return self.heap.alloc_string(ch.to_string());
                 }
-                Ok(JsValue::undefined())
+                let name = self.to_property_key(key);
+                self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
             HeapKind::Proxy => crate::builtins::proxy_get(self, handle, key, obj),
             HeapKind::TypedArray => {
@@ -868,7 +869,10 @@ impl Vm {
                 let name = self.to_property_key(key);
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
-            _ => Ok(JsValue::undefined()),
+            _ => {
+                let name = self.to_property_key(key);
+                self.get_prop_ic(obj, &name, u32::MAX, 0)
+            }
         }
     }
 
