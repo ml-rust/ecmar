@@ -684,15 +684,40 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                         other => other?,
                     }
                 } else if va.is_string() || vb.is_string() {
-                    let sa = vm.to_js_string(va)?;
-                    let sb = vm.to_js_string(vb)?;
-                    let joined = format!("{sa}{sb}");
-                    match vm.heap.alloc_string(joined) {
-                        Err(EcmaError::OutOfMemory) => {
-                            vm.collect_garbage();
-                            vm.heap.alloc_string(format!("{sa}{sb}"))?
+                    if let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb)) {
+                        let mut joined = String::with_capacity(sa.len() + sb.len());
+                        joined.push_str(sa);
+                        joined.push_str(sb);
+                        match vm.heap.alloc_string(joined) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb))
+                                else {
+                                    return Err(EcmaError::OutOfMemory);
+                                };
+                                let mut retry = String::with_capacity(sa.len() + sb.len());
+                                retry.push_str(sa);
+                                retry.push_str(sb);
+                                vm.heap.alloc_string(retry)?
+                            }
+                            other => other?,
                         }
-                        other => other?,
+                    } else {
+                        let sa = vm.to_js_string(va)?;
+                        let sb = vm.to_js_string(vb)?;
+                        let mut joined = String::with_capacity(sa.len() + sb.len());
+                        joined.push_str(&sa);
+                        joined.push_str(&sb);
+                        match vm.heap.alloc_string(joined) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                let mut retry = String::with_capacity(sa.len() + sb.len());
+                                retry.push_str(&sa);
+                                retry.push_str(&sb);
+                                vm.heap.alloc_string(retry)?
+                            }
+                            other => other?,
+                        }
                     }
                 } else if vm.heap.as_bigint(va).is_some() || vm.heap.as_bigint(vb).is_some() {
                     return Err(EcmaError::TypeError(

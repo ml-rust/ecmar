@@ -890,20 +890,19 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         n.trunc() as usize
     };
-    let out = {
+    let ch = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
         if is_ascii {
-            idx.checked_add(1)
-                .and_then(|end| s.get(idx..end))
-                .map(str::to_owned)
-                .unwrap_or_default()
+            s.as_bytes().get(idx).copied().map(Ok)
         } else {
-            non_ascii_char_at_utf16(s, idx)
-                .map(|c| c.to_string())
-                .unwrap_or_default()
+            non_ascii_char_at_utf16(s, idx).map(|c| Err(c.to_string()))
         }
     };
-    vm.heap.alloc_string(out)
+    match ch {
+        Some(Ok(byte)) => vm.get_or_alloc_ascii_char(byte),
+        Some(Err(out)) => vm.heap.alloc_string(out),
+        None => vm.heap.alloc_string(String::new()),
+    }
 }
 
 fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

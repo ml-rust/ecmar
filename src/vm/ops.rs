@@ -1093,7 +1093,7 @@ impl Vm {
     pub(crate) fn get_index(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<JsValue> {
         let Some(handle) = obj.as_handle() else {
             if obj.is_number() {
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 return self.get_proto_property(self.number_proto, obj, &name);
             }
             return Ok(JsValue::undefined());
@@ -1123,7 +1123,7 @@ impl Vm {
                         .filter(|v| !v.is_empty())
                         .unwrap_or_else(JsValue::undefined));
                 }
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 if name == "length" {
                     let len = match self.heap.get(handle) {
                         Some(HeapObject::Array(a)) => a.len(),
@@ -1156,19 +1156,18 @@ impl Vm {
                     && num <= usize::MAX as f64
                 {
                     let idx = num as usize;
-                    let ch_str = match self.heap.get_string_info(handle) {
-                        Some((s, true)) => idx
-                            .checked_add(1)
-                            .and_then(|end| s.get(idx..end))
-                            .map(str::to_owned),
-                        Some((s, false)) => s.chars().nth(idx).map(|c| c.to_string()),
+                    let ch = match self.heap.get_string_info(handle) {
+                        Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
+                        Some((s, false)) => s.chars().nth(idx).map(|c| Err(c.to_string())),
                         None => None,
                     };
-                    if let Some(out) = ch_str {
-                        return self.heap.alloc_string(out);
+                    match ch {
+                        Some(Ok(byte)) => return self.get_or_alloc_ascii_char(byte),
+                        Some(Err(out)) => return self.heap.alloc_string(out),
+                        None => {}
                     }
                 }
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
             HeapKind::Proxy => crate::builtins::proxy_get(self, handle, key, obj),
@@ -1186,7 +1185,7 @@ impl Vm {
                     )
                     .unwrap_or_else(JsValue::undefined));
                 }
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
                     let ta = *ta;
                     if name == "length" || name == "byteLength" {
@@ -1230,14 +1229,15 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
-                self.get_proto_property(proto.or(self.object_proto), obj, &name)
+                let owned = name.into_owned();
+                self.get_proto_property(proto.or(self.object_proto), obj, &owned)
             }
             HeapKind::Function | HeapKind::NativeFn => {
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
             _ => {
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
         }
@@ -1272,7 +1272,7 @@ impl Vm {
                 {
                     return self.set_array_index(handle, num as usize, val);
                 }
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 if name == "length" {
                     return self.set_array_length(handle, val);
                 }
@@ -1324,7 +1324,7 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Object => {
-                let name = self.to_property_key(key);
+                let name = self.to_property_key(key).into_owned();
                 if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -1348,11 +1348,11 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Function => {
-                let prop = self.to_property_key(key);
+                let prop = self.to_property_key(key).into_owned();
                 self.set_prop_ic(obj, &prop, val, u32::MAX, 0)
             }
             HeapKind::NativeFn => {
-                let prop = self.to_property_key(key);
+                let prop = self.to_property_key(key).into_owned();
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
                     self.set_native_prop(nid, &prop, val)?;
@@ -1575,7 +1575,7 @@ impl Vm {
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_delete_property(self, h, key),
             HeapKind::Object => {
-                let k = self.to_property_key(key);
+                let k = self.to_property_key(key).into_owned();
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
                 if deleted
                     && matches!(self.heap.get(h), Some(HeapObject::Object(o)) if o.is_prototype)

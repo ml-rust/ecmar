@@ -143,7 +143,7 @@ fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> Option<String> {
     if sym.is_undefined() {
         return None;
     }
-    let key = vm.to_property_key(sym);
+    let key = vm.to_property_key(sym).into_owned();
     let tag_val = vm.get_property(target, &key).ok()?;
     vm.heap.as_str(tag_val).map(str::to_owned)
 }
@@ -883,7 +883,9 @@ fn resolve_define_target(
 
 fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let key = vm.to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let key = vm
+        .to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined))
+        .into_owned();
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     if let Some(target_h) = resolve_define_target(vm, target, "Object.defineProperty")? {
         apply_define_property(vm, target_h, &key, desc)?;
@@ -1192,12 +1194,12 @@ fn obj_get_own_property_descriptor(
         {
             key_val
         } else {
-            let s = vm.to_property_key(key_val);
+            let s = vm.to_property_key(key_val).into_owned();
             vm.heap.alloc_string(s)?
         };
         return crate::builtins::proxy_get_own_descriptor(vm, target_h, key_arg);
     }
-    let key = vm.to_property_key(key_val);
+    let key = vm.to_property_key(key_val).into_owned();
     let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
@@ -1370,7 +1372,7 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
                 ));
             }
         };
-        let key_str = vm.to_property_key(k);
+        let key_str = vm.to_property_key(k).into_owned();
         let _ = vm.heap.set_property(out, &key_str, v, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(out))
@@ -1781,7 +1783,7 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             }
         }
         HeapKind::RegExp => matches!(
-            key.as_str(),
+            key.as_ref(),
             "source" | "flags" | "ignoreCase" | "multiline" | "dotAll" | "global" | "lastIndex"
         ),
         HeapKind::Symbol => key == "description",
@@ -1811,7 +1813,8 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
         },
         HeapKind::Map | HeapKind::Set => key == "size",
         HeapKind::Proxy => {
-            let key_val = vm.heap.alloc_string(key)?;
+            let key_owned = key.into_owned();
+            let key_val = vm.heap.alloc_string(key_owned)?;
             let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
             !desc.is_undefined()
         }

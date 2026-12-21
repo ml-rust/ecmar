@@ -1,5 +1,6 @@
 //! Core VM state, configuration, telemetry, call frames, and host-function dispatch.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
@@ -310,6 +311,8 @@ pub struct Vm {
     pub(crate) reg_pool: Vec<Vec<JsValue>>,
     /// Cached GC-rooted strings returned by `typeof`.
     pub(crate) typeof_strings: [Option<Handle>; 8],
+    /// Lazily-populated GC-rooted 1-character ASCII string handle cache.
+    pub(crate) ascii_chars: [Option<Handle>; 128],
     /// GC-rooted `Constant::String` handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
@@ -477,6 +480,7 @@ impl Vm {
             frames: Vec::new(),
             reg_pool: Vec::new(),
             typeof_strings: [None; 8],
+            ascii_chars: [None; 128],
             proto_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
@@ -1129,6 +1133,9 @@ impl Vm {
         for s in self.typeof_strings.iter().copied().flatten() {
             roots.push(JsValue::from_handle(s));
         }
+        for s in self.ascii_chars.iter().copied().flatten() {
+            roots.push(JsValue::from_handle(s));
+        }
         for proto_strs in &self.proto_str_cache {
             for s in proto_strs.iter().copied().flatten() {
                 roots.push(JsValue::from_handle(s));
@@ -1283,17 +1290,33 @@ impl Vm {
         Ok(self.format_value(val))
     }
 
+    /// Returns a cached GC-rooted 1-character string for ASCII byte `byte` (`< 128`),
+    /// allocating and caching it on first miss.
+    pub(crate) fn get_or_alloc_ascii_char(&mut self, byte: u8) -> EcmaResult<JsValue> {
+        if let Some(Some(handle)) = self.ascii_chars.get(byte as usize) {
+            return Ok(JsValue::from_handle(*handle));
+        }
+        let val = self.heap.alloc_string(String::from(char::from(byte)))?;
+        if let Some(slot) = self.ascii_chars.get_mut(byte as usize) {
+            *slot = val.as_handle();
+        }
+        Ok(val)
+    }
+
     /// Converts a property key value to its internal string storage key.
     ///
     /// Symbols are encoded with [`SYMBOL_KEY_PREFIX`] and their unique numeric id so
     /// distinct symbols with identical descriptions never collide with each other or strings.
-    pub(crate) fn to_property_key(&self, key: JsValue) -> String {
+    pub(crate) fn to_property_key(&self, key: JsValue) -> Cow<'_, str> {
+        if let Some(s) = self.heap.as_str(key) {
+            return Cow::Borrowed(s);
+        }
         if let Some(h) = key.as_handle()
             && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
         {
-            return format!("{SYMBOL_KEY_PREFIX}{}", sym.id);
+            return Cow::Owned(format!("{SYMBOL_KEY_PREFIX}{}", sym.id));
         }
-        self.format_value(key)
+        Cow::Owned(self.format_value(key))
     }
 
     /// Returns `true` if `key` is an internal encoded `Symbol` property key.
@@ -1420,10 +1443,12 @@ impl Vm {
         f64::NAN
     }
 
-    /// Evaluates ECMAScript truthiness with heap string-length check.
+    /// Evaluates ECMAScript truthiness with heap string-length and BigInt checks.
     pub fn is_truthy(&self, val: JsValue) -> bool {
         if let Some(s) = self.heap.as_str(val) {
             !s.is_empty()
+        } else if let Some(b) = self.heap.as_bigint(val) {
+            b != 0
         } else {
             val.is_truthy_without_heap()
         }
@@ -1501,6 +1526,45 @@ mod tests {
         let fifth = vm.eval_source("readG()")?;
         assert_eq!(fifth.as_int(), Some(99));
 
+        Ok(())
+    }
+
+    #[test]
+    fn bigint_zero_is_falsy() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        assert_eq!(realm.eval("Boolean(0n) === false")?.as_bool(), Some(true));
+        assert_eq!(realm.eval("Boolean(1n) === true")?.as_bool(), Some(true));
+        assert_eq!(realm.eval("!0n === true")?.as_bool(), Some(true));
+        assert_eq!(
+            realm
+                .eval("let taken = false; if (0n) { taken = true; } taken;")?
+                .as_bool(),
+            Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_char_cache_survives_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let first_a = realm.eval("'abc'[0]")?;
+        let first_b = realm.eval("'abc'.charAt(1)")?;
+
+        let cached_a = realm.vm().ascii_chars[b'a' as usize];
+        let cached_b = realm.vm().ascii_chars[b'b' as usize];
+        assert_eq!(cached_a, first_a.as_handle());
+        assert_eq!(cached_b, first_b.as_handle());
+        assert!(cached_a.is_some());
+        assert!(cached_b.is_some());
+
+        let _ = realm.collect_garbage();
+        assert_eq!(realm.vm().ascii_chars[b'a' as usize], cached_a);
+        assert_eq!(realm.vm().ascii_chars[b'b' as usize], cached_b);
+
+        let second_a = realm.eval("'abc'[0]")?;
+        let second_b = realm.eval("'abc'.charAt(1)")?;
+        assert_eq!(second_a.as_handle(), cached_a);
+        assert_eq!(second_b.as_handle(), cached_b);
         Ok(())
     }
 }

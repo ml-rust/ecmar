@@ -121,7 +121,7 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
     if sym.is_undefined() {
         return Ok(());
     }
-    let iter_key = vm.to_property_key(sym);
+    let iter_key = vm.to_property_key(sym).into_owned();
     let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
 
     for (proto, alias) in [

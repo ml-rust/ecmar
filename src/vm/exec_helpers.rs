@@ -72,9 +72,19 @@ impl Vm {
         } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
             self.heap.alloc_bigint(ba.wrapping_add(bb))?
         } else if va.is_string() || vb.is_string() {
-            let sa = self.to_js_string(va)?;
-            let sb = self.to_js_string(vb)?;
-            self.heap.alloc_string(format!("{sa}{sb}"))?
+            if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
+                let mut out = String::with_capacity(sa.len() + sb.len());
+                out.push_str(sa);
+                out.push_str(sb);
+                self.heap.alloc_string(out)?
+            } else {
+                let sa = self.to_js_string(va)?;
+                let sb = self.to_js_string(vb)?;
+                let mut out = String::with_capacity(sa.len() + sb.len());
+                out.push_str(&sa);
+                out.push_str(&sb);
+                self.heap.alloc_string(out)?
+            }
         } else if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
             return Err(EcmaError::TypeError(
                 "Cannot mix BigInt and other types".into(),
@@ -202,7 +212,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.to_property_key(key_v);
+        let name = self.to_property_key(key_v).into_owned();
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
             if matches!(self.heap.get(t), Some(HeapObject::Object(o)) if o.is_prototype) {
@@ -247,7 +257,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.to_property_key(key_v);
+        let name = self.to_property_key(key_v).into_owned();
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             self.attach_accessor_on(t, &name, fn_v, is_setter)?;
         }
@@ -269,7 +279,7 @@ impl Vm {
         let Some(target) = obj_v.as_handle() else {
             return Ok(());
         };
-        let name = self.to_property_key(key_v);
+        let name = self.to_property_key(key_v).into_owned();
         self.attach_accessor_on(target, &name, fn_v, is_setter)
     }
 
@@ -1286,7 +1296,7 @@ impl Vm {
             if sym.is_undefined() {
                 continue;
             }
-            let key = self.to_property_key(sym);
+            let key = self.to_property_key(sym).into_owned();
             let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
             if method.is_nullish() {
                 continue;
