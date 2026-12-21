@@ -620,9 +620,14 @@ struct IrState<'a> {
     helpers_ptr: Value,
     val_vars: Vec<Variable>,
     boxed_mask: Vec<bool>,
+    live_at: Vec<u64>,
     sigs: HelperSigs,
     args_slot: Option<StackSlot>,
     resume_pc_var: Variable,
+    fuel_var: Variable,
+    ic_hits_var: Variable,
+    fast_meta_ptr_var: Variable,
+    fast_meta_len_var: Variable,
     tmp_f64_a: Variable,
     tmp_f64_b: Variable,
     tmp_bool: Variable,
@@ -647,7 +652,70 @@ impl<'a> IrState<'a> {
         builder.def_var(self.resume_pc_var, v);
     }
 
+    fn live_mask(&self, pc: u32) -> u64 {
+        self.live_at.get(pc as usize).copied().unwrap_or(0)
+    }
+
+    fn flush_fuel(&self, builder: &mut FunctionBuilder<'_>) {
+        let fuel = builder.use_var(self.fuel_var);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            fuel,
+            self.ctx_ptr,
+            offset_of!(JitContext, fuel) as i32,
+        );
+    }
+
+    fn reload_fuel(&self, builder: &mut FunctionBuilder<'_>) {
+        let fuel = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, fuel) as i32,
+        );
+        builder.def_var(self.fuel_var, fuel);
+    }
+
+    fn reload_fast_meta(&self, builder: &mut FunctionBuilder<'_>) {
+        let ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, fast_meta_ptr) as i32,
+        );
+        let len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, fast_meta_len) as i32,
+        );
+        builder.def_var(self.fast_meta_ptr_var, ptr);
+        builder.def_var(self.fast_meta_len_var, len);
+    }
+
+    fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
+        self.flush_fuel(builder);
+        let hits = builder.use_var(self.ic_hits_var);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            hits,
+            self.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+    }
+
+    fn store_resume_pc(&self, builder: &mut FunctionBuilder<'_>) {
+        let pc = builder.use_var(self.resume_pc_var);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            pc,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc) as i32,
+        );
+    }
+
     fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
+        self.emit_flush_regs(builder, self.live_mask(pc));
         self.set_resume_pc(builder, pc);
         builder.ins().jump(self.bailout_block, &[]);
     }
@@ -664,6 +732,7 @@ impl<'a> IrState<'a> {
         let ok = builder.create_block();
         builder.ins().brif(is_err, err_prep, &[], ok, &[]);
         builder.switch_to_block(err_prep);
+        self.emit_flush_regs(builder, self.live_mask(pc));
         self.set_resume_pc(builder, pc);
         builder.ins().jump(self.error_block, &[]);
         builder.switch_to_block(ok);
@@ -709,7 +778,10 @@ impl<'a> IrState<'a> {
         Some(())
     }
 
-    fn emit_flush_regs(&self, builder: &mut FunctionBuilder<'_>) {
+    fn emit_flush_regs(&self, builder: &mut FunctionBuilder<'_>, mask: u64) {
+        if mask == 0 {
+            return;
+        }
         let regs_ptr = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted(),
@@ -717,24 +789,16 @@ impl<'a> IrState<'a> {
             offset_of!(JitContext, regs_ptr) as i32,
         );
         for (r, &var) in self.val_vars.iter().enumerate() {
-            if !self.boxed_mask.get(r).copied().unwrap_or(false) {
+            if r < 64
+                && (mask & (1u64 << r)) != 0
+                && !self.boxed_mask.get(r).copied().unwrap_or(false)
+            {
                 let val = builder.use_var(var);
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), val, regs_ptr, (r * 8) as i32);
             }
         }
-    }
-
-    fn flush_regs_and_pc(&self, builder: &mut FunctionBuilder<'_>) {
-        self.emit_flush_regs(builder);
-        let pc = builder.use_var(self.resume_pc_var);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            pc,
-            self.ctx_ptr,
-            offset_of!(JitContext, resume_pc) as i32,
-        );
     }
 
     fn is_int(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
@@ -1024,6 +1088,298 @@ fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<us
     starts
 }
 
+fn reg_bit(reg: u16) -> u64 {
+    if (reg as usize) < 64 { 1u64 << reg } else { 0 }
+}
+
+fn reg_range_mask(start: u16, count: u16) -> u64 {
+    let mut m = 0u64;
+    for i in 0..count {
+        m |= reg_bit(start.saturating_add(i));
+    }
+    m
+}
+
+/// Returns `(use_mask, def_mask)` for a single bytecode instruction.
+/// Conservative fallback returns `(all_mask, 0)` so no live register or GC root
+/// can ever be dropped.
+fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
+    match op {
+        OpCode::Nop
+        | OpCode::Jump { .. }
+        | OpCode::LoopBack { .. }
+        | OpCode::ThrowTypeError { .. }
+        | OpCode::PopTry
+        | OpCode::PopWith => (0, 0),
+
+        OpCode::LoadConst { dst, .. }
+        | OpCode::LoadSmi { dst, .. }
+        | OpCode::LoadUndef { dst }
+        | OpCode::LoadNull { dst }
+        | OpCode::LoadBool { dst, .. }
+        | OpCode::LoadThis { dst }
+        | OpCode::LoadNewTarget { dst }
+        | OpCode::GetGlobal { dst, .. }
+        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::NewObject { dst }
+        | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::NewRegExp { dst, .. }
+        | OpCode::MakeClosure { dst, .. }
+        | OpCode::ImportMeta { dst } => (0, reg_bit(dst)),
+
+        OpCode::SetGlobal { src, .. }
+        | OpCode::SetUpvalue { src, .. }
+        | OpCode::BindSuperThis { src }
+        | OpCode::Return { src }
+        | OpCode::Throw { src }
+        | OpCode::PushWith { obj: src }
+        | OpCode::BoxLocal { reg: src }
+        | OpCode::CloseLocal { reg: src } => (reg_bit(src), 0),
+
+        OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => (reg_bit(cond), 0),
+        OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => (reg_bit(val), 0),
+
+        OpCode::IncLocal { dst } => (reg_bit(dst), reg_bit(dst)),
+
+        OpCode::Move { dst, src }
+        | OpCode::Neg { dst, src }
+        | OpCode::Pos { dst, src }
+        | OpCode::Not { dst, src }
+        | OpCode::BitNot { dst, src }
+        | OpCode::Typeof { dst, src }
+        | OpCode::GetPropIc { dst, obj: src, .. }
+        | OpCode::GetPrivate { dst, obj: src, .. }
+        | OpCode::HasPrivate { dst, obj: src, .. }
+        | OpCode::ObjectKeys { dst, obj: src }
+        | OpCode::ArraySlice { dst, arr: src, .. }
+        | OpCode::GetIterator { dst, src, .. }
+        | OpCode::Await { dst, src }
+        | OpCode::Yield { dst, src }
+        | OpCode::DynamicImport { dst, src } => (reg_bit(src), reg_bit(dst)),
+
+        OpCode::SetPropIc { obj, val, .. }
+        | OpCode::SetPrivate { obj, val, .. }
+        | OpCode::InitPrivate { obj, val, .. }
+        | OpCode::ArrayPush { arr: obj, val }
+        | OpCode::ArraySpread { arr: obj, src: val }
+        | OpCode::ObjectSpread { dst: obj, src: val }
+        | OpCode::AttachMethod {
+            ctor: obj,
+            func: val,
+            ..
+        }
+        | OpCode::AttachAccessor {
+            ctor: obj,
+            func: val,
+            ..
+        }
+        | OpCode::InheritClass {
+            sub_ctor: obj,
+            super_ctor: val,
+        }
+        | OpCode::DefineObjectProto { obj, proto: val } => (reg_bit(obj) | reg_bit(val), 0),
+
+        OpCode::SetIndex { obj, key, val }
+        | OpCode::AttachMethodKey {
+            ctor: obj,
+            key,
+            func: val,
+            ..
+        }
+        | OpCode::AttachAccessorKey {
+            ctor: obj,
+            key,
+            func: val,
+            ..
+        }
+        | OpCode::DefineObjectAccessor {
+            obj,
+            key,
+            func: val,
+            ..
+        } => (reg_bit(obj) | reg_bit(key) | reg_bit(val), 0),
+
+        OpCode::GetIndex { dst, obj, key }
+        | OpCode::DeleteProp { dst, obj, key }
+        | OpCode::ObjectRest {
+            dst,
+            src: obj,
+            exclude_arr: key,
+        }
+        | OpCode::IteratorNext {
+            dst,
+            iter: obj,
+            val: key,
+        } => (reg_bit(obj) | reg_bit(key), reg_bit(dst)),
+
+        OpCode::Add { dst, a, b }
+        | OpCode::AddInt { dst, a, b }
+        | OpCode::Sub { dst, a, b }
+        | OpCode::Mul { dst, a, b }
+        | OpCode::Div { dst, a, b }
+        | OpCode::Mod { dst, a, b }
+        | OpCode::Pow { dst, a, b }
+        | OpCode::BitAnd { dst, a, b }
+        | OpCode::BitOr { dst, a, b }
+        | OpCode::BitXor { dst, a, b }
+        | OpCode::Shl { dst, a, b }
+        | OpCode::Shr { dst, a, b }
+        | OpCode::UShr { dst, a, b }
+        | OpCode::EqEq { dst, a, b }
+        | OpCode::BangEq { dst, a, b }
+        | OpCode::StrictEq { dst, a, b }
+        | OpCode::StrictNe { dst, a, b }
+        | OpCode::Lt { dst, a, b }
+        | OpCode::LessInt { dst, a, b }
+        | OpCode::LtEq { dst, a, b }
+        | OpCode::Gt { dst, a, b }
+        | OpCode::GtEq { dst, a, b }
+        | OpCode::In { dst, a, b }
+        | OpCode::Instanceof { dst, a, b } => (reg_bit(a) | reg_bit(b), reg_bit(dst)),
+
+        OpCode::NewArray { dst, start, count } => (reg_range_mask(start, count), reg_bit(dst)),
+
+        OpCode::Call {
+            dst,
+            callee,
+            base,
+            argc,
+        }
+        | OpCode::New {
+            dst,
+            callee,
+            base,
+            argc,
+        } => (reg_bit(callee) | reg_range_mask(base, argc), reg_bit(dst)),
+
+        OpCode::CallMethod {
+            dst,
+            this_reg,
+            callee,
+            base,
+            argc,
+        }
+        | OpCode::SuperCall {
+            dst,
+            this_reg,
+            callee,
+            base,
+            argc,
+        } => (
+            reg_bit(this_reg) | reg_bit(callee) | reg_range_mask(base, argc),
+            reg_bit(dst),
+        ),
+
+        OpCode::CallSpread {
+            dst,
+            callee,
+            args_arr,
+        }
+        | OpCode::NewSpread {
+            dst,
+            callee,
+            args_arr,
+        } => (reg_bit(callee) | reg_bit(args_arr), reg_bit(dst)),
+
+        OpCode::CallMethodSpread {
+            dst,
+            this_reg,
+            callee,
+            args_arr,
+        }
+        | OpCode::SuperCallSpread {
+            dst,
+            this_reg,
+            callee,
+            args_arr,
+        } => (
+            reg_bit(this_reg) | reg_bit(callee) | reg_bit(args_arr),
+            reg_bit(dst),
+        ),
+
+        OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. } => {
+            (all_mask, 0)
+        }
+    }
+}
+
+/// Computes per-PC live-in register bitmasks via backward dataflow over the CFG.
+fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
+    let n = code.len();
+    let all_mask = if reg_count >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << reg_count) - 1
+    };
+    let mut use_def = Vec::with_capacity(n);
+    for &op in code {
+        use_def.push(op_use_def(op, all_mask));
+    }
+    let mut live_in = vec![0u64; n];
+    if n == 0 {
+        return live_in;
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pc in (0..n).rev() {
+            let op = code[pc];
+            let mut live_out = 0u64;
+            match op {
+                OpCode::Jump { target } | OpCode::LoopBack { target } => {
+                    if let Some(&t) = live_in.get(target as usize) {
+                        live_out |= t;
+                    }
+                }
+                OpCode::Return { .. } | OpCode::Throw { .. } | OpCode::EndFinally { .. } => {}
+                OpCode::JumpIfFalse { target, .. }
+                | OpCode::JumpIfTrue { target, .. }
+                | OpCode::JumpIfNullish { target, .. }
+                | OpCode::JumpIfUndef { target, .. } => {
+                    if let Some(&fall) = live_in.get(pc + 1) {
+                        live_out |= fall;
+                    }
+                    if let Some(&t) = live_in.get(target as usize) {
+                        live_out |= t;
+                    }
+                }
+                OpCode::PushTry {
+                    catch_target,
+                    finally_target,
+                    ..
+                } => {
+                    if let Some(&fall) = live_in.get(pc + 1) {
+                        live_out |= fall;
+                    }
+                    if catch_target != u32::MAX
+                        && let Some(&t) = live_in.get(catch_target as usize)
+                    {
+                        live_out |= t;
+                    }
+                    if finally_target != u32::MAX
+                        && let Some(&t) = live_in.get(finally_target as usize)
+                    {
+                        live_out |= t;
+                    }
+                }
+                _ => {
+                    if let Some(&fall) = live_in.get(pc + 1) {
+                        live_out |= fall;
+                    }
+                }
+            }
+            let (use_m, def_m) = use_def[pc];
+            let next_in = ((live_out & !def_m) | use_m) & all_mask;
+            if next_in != live_in[pc] {
+                live_in[pc] = next_in;
+                changed = true;
+            }
+        }
+    }
+    live_in
+}
+
 fn build_ir(
     builder: &mut FunctionBuilder<'_>,
     proto: &FunctionProto,
@@ -1059,7 +1415,12 @@ fn build_ir(
     for _ in 0..reg_count {
         val_vars.push(builder.declare_var(types::I64));
     }
+    let live_at = compute_liveness(&proto.code, reg_count);
     let resume_pc_var = builder.declare_var(types::I32);
+    let fuel_var = builder.declare_var(types::I64);
+    let ic_hits_var = builder.declare_var(types::I64);
+    let fast_meta_ptr_var = builder.declare_var(ptr_ty);
+    let fast_meta_len_var = builder.declare_var(ptr_ty);
     let tmp_f64_a = builder.declare_var(types::F64);
     let tmp_f64_b = builder.declare_var(types::F64);
     let tmp_bool = builder.declare_var(types::I8);
@@ -1098,6 +1459,29 @@ fn build_ir(
         .ins()
         .iconst(types::I32, osr_entry.unwrap_or(0) as i64);
     builder.def_var(resume_pc_var, zero_pc);
+    let fuel_init = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, fuel) as i32,
+    );
+    builder.def_var(fuel_var, fuel_init);
+    let zero_i64 = builder.ins().iconst(types::I64, 0);
+    builder.def_var(ic_hits_var, zero_i64);
+    let fm_ptr_init = builder.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, fast_meta_ptr) as i32,
+    );
+    builder.def_var(fast_meta_ptr_var, fm_ptr_init);
+    let fm_len_init = builder.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, fast_meta_len) as i32,
+    );
+    builder.def_var(fast_meta_len_var, fm_len_init);
 
     for (r, &var) in val_vars.iter().enumerate() {
         if osr_entry.is_some() || r < proto.param_count as usize {
@@ -1124,9 +1508,14 @@ fn build_ir(
         helpers_ptr,
         val_vars,
         boxed_mask,
+        live_at,
         sigs,
         args_slot,
         resume_pc_var,
+        fuel_var,
+        ic_hits_var,
+        fast_meta_ptr_var,
+        fast_meta_len_var,
         tmp_f64_a,
         tmp_f64_b,
         tmp_bool,
@@ -1137,21 +1526,24 @@ fn build_ir(
     };
 
     builder.switch_to_block(fuel_exhausted_block);
-    state.flush_regs_and_pc(builder);
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder);
     let fuel_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
     builder.ins().return_(&[fuel_code]);
 
     builder.switch_to_block(bailout_block);
-    state.flush_regs_and_pc(builder);
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder);
     let bail_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
     builder.ins().return_(&[bail_code]);
 
     builder.switch_to_block(error_block);
-    state.flush_regs_and_pc(builder);
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder);
     let err_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -1337,6 +1729,7 @@ fn emit_op(
         }
         OpCode::Return { src } => {
             let val = state.read_reg(builder, src, pc)?;
+            state.flush_exit_state(builder);
             builder.ins().store(
                 MemFlagsData::trusted(),
                 val,
@@ -1393,13 +1786,16 @@ fn emit_single_op_fallback(
     pc: u32,
     dst_opt: Option<u16>,
 ) -> Option<bool> {
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, exec_single_op));
     let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
     let _ = builder
         .ins()
         .call_indirect(state.sigs.exec_single_op, fn_ptr, &[state.ctx_ptr, pc_v]);
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     if let Some(dst) = dst_opt
         && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
     {
@@ -1436,7 +1832,7 @@ fn emit_load_const(
             state.write_reg(builder, dst, bits, pc)?;
         }
         Constant::String(_) => {
-            state.emit_flush_regs(builder);
+            state.emit_flush_regs(builder, state.live_mask(pc));
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_const_str));
             let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
             let inst = builder.ins().call_indirect(
@@ -1446,6 +1842,7 @@ fn emit_load_const(
             );
             let val = *builder.inst_results(inst).first()?;
             state.check_helper_error(builder, pc + 1);
+            state.reload_fast_meta(builder);
             state.write_reg(builder, dst, val, pc + 1)?;
         }
         _ => return None,
@@ -1475,13 +1872,14 @@ fn emit_new_object(
     pc: u32,
     dst: u16,
 ) -> Option<bool> {
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_object));
     let inst = builder
         .ins()
         .call_indirect(state.sigs.new_object, fn_ptr, &[state.ctx_ptr]);
     let val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
 }
@@ -1507,7 +1905,7 @@ fn emit_new_array(
     } else {
         builder.ins().iconst(state.ptr_ty, 0)
     };
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
     let count_v = builder.ins().iconst(types::I32, i64::from(count));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_array));
     let inst = builder.ins().call_indirect(
@@ -1517,6 +1915,7 @@ fn emit_new_array(
     );
     let val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
 }
@@ -1581,12 +1980,14 @@ fn emit_typeof(
     builder.ins().jump(done_blk, &[null_ty.into()]);
 
     builder.switch_to_block(slow_blk);
+    state.emit_flush_regs(builder, state.live_mask(pc));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, typeof_val));
     let inst = builder
         .ins()
         .call_indirect(state.sigs.typeof_val, fn_ptr, &[state.ctx_ptr, val]);
     let ty = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.ins().jump(done_blk, &[ty.into()]);
 
     builder.switch_to_block(done_blk);
@@ -1739,12 +2140,14 @@ fn emit_box_local(
     pc: u32,
     reg: u16,
 ) -> Option<bool> {
+    state.emit_flush_regs(builder, state.live_mask(pc));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, box_local));
     let reg_v = builder.ins().iconst(types::I32, i64::from(reg));
     let _ = builder
         .ins()
         .call_indirect(state.sigs.box_local, fn_ptr, &[state.ctx_ptr, reg_v]);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     Some(false)
 }
 
@@ -1774,18 +2177,8 @@ fn emit_load_fast_meta_entry(
     } else {
         builder.ins().uextend(state.ptr_ty, slot_i32)
     };
-    let meta_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, fast_meta_ptr) as i32,
-    );
-    let meta_len = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, fast_meta_len) as i32,
-    );
+    let meta_ptr = builder.use_var(state.fast_meta_ptr_var);
+    let meta_len = builder.use_var(state.fast_meta_len_var);
     let in_bounds = builder
         .ins()
         .icmp(IntCC::UnsignedLessThan, slot_idx, meta_len);
@@ -1834,7 +2227,8 @@ fn emit_get_prop(
         .unwrap_or(&[]);
 
     if ic_entries.is_empty() {
-        state.emit_flush_regs(builder);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -1844,7 +2238,9 @@ fn emit_get_prop(
             &[state.ctx_ptr, obj_v, name_v, ic_v],
         );
         let val = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
         state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
         state.write_reg(builder, dst, val, pc + 1)?;
         return Some(false);
     }
@@ -1885,19 +2281,9 @@ fn emit_get_prop(
         let val = builder
             .ins()
             .load(types::I64, MemFlagsData::trusted(), data_ptr, byte_off);
-        let hits = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, ic_hits) as i32,
-        );
+        let hits = builder.use_var(state.ic_hits_var);
         let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            hits_next,
-            state.ctx_ptr,
-            offset_of!(JitContext, ic_hits) as i32,
-        );
+        builder.def_var(state.ic_hits_var, hits_next);
         builder.def_var(state.tmp_i64, val);
         builder.ins().jump(done_block, &[]);
 
@@ -1906,7 +2292,8 @@ fn emit_get_prop(
     builder.ins().jump(slow_block, &[]);
 
     builder.switch_to_block(slow_block);
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -1916,7 +2303,9 @@ fn emit_get_prop(
         &[state.ctx_ptr, obj_v, name_v, ic_v],
     );
     let slow_val = *builder.inst_results(inst).first()?;
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.def_var(state.tmp_i64, slow_val);
     builder.ins().jump(done_block, &[]);
 
@@ -1945,7 +2334,8 @@ fn emit_set_prop(
         .unwrap_or(&[]);
 
     if ic_entries.is_empty() {
-        state.emit_flush_regs(builder);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -1954,7 +2344,9 @@ fn emit_set_prop(
             fn_ptr,
             &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
         );
+        state.reload_fuel(builder);
         state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
         return Some(false);
     }
 
@@ -1994,19 +2386,9 @@ fn emit_set_prop(
         builder
             .ins()
             .store(MemFlagsData::trusted(), val_v, data_ptr, byte_off);
-        let hits = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, ic_hits) as i32,
-        );
+        let hits = builder.use_var(state.ic_hits_var);
         let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            hits_next,
-            state.ctx_ptr,
-            offset_of!(JitContext, ic_hits) as i32,
-        );
+        builder.def_var(state.ic_hits_var, hits_next);
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(next_check);
@@ -2014,7 +2396,8 @@ fn emit_set_prop(
     builder.ins().jump(slow_block, &[]);
 
     builder.switch_to_block(slow_block);
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -2023,7 +2406,9 @@ fn emit_set_prop(
         fn_ptr,
         &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
     );
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
@@ -2100,14 +2485,17 @@ fn emit_get_index(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_index));
     let inst =
         builder
             .ins()
             .call_indirect(state.sigs.get_index, fn_ptr, &[state.ctx_ptr, obj_v, key_v]);
     let slow_val = *builder.inst_results(inst).first()?;
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.def_var(state.tmp_i64, slow_val);
     builder.ins().jump(done_block, &[]);
 
@@ -2179,14 +2567,17 @@ fn emit_set_index(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
     let _ = builder.ins().call_indirect(
         state.sigs.set_index,
         fn_ptr,
         &[state.ctx_ptr, obj_v, key_v, val_v],
     );
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
@@ -2222,7 +2613,8 @@ fn emit_call(
     } else {
         builder.ins().iconst(state.ptr_ty, 0)
     };
-    state.emit_flush_regs(builder);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
     let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
     let inst = builder.ins().call_indirect(
@@ -2231,7 +2623,9 @@ fn emit_call(
         &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v],
     );
     let ret = *builder.inst_results(inst).first()?;
+    state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     state.write_reg(builder, dst, ret, pc + 1)?;
     Some(false)
 }
@@ -2319,13 +2713,16 @@ fn emit_arith(
             .brif(both_num, num_add_blk, &[], slow_add_blk, &[]);
 
         builder.switch_to_block(slow_add_blk);
-        state.emit_flush_regs(builder);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, add_slow));
         let inst = builder
             .ins()
             .call_indirect(state.sigs.add_slow, fn_ptr, &[state.ctx_ptr, a, b]);
         let slow_res = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
         state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
         builder.def_var(state.tmp_i64, slow_res);
         builder.ins().jump(done_blk, &[]);
 
@@ -2776,30 +3173,20 @@ fn emit_loop_back(
     target: u32,
 ) -> Option<bool> {
     let blk = blocks.get(target as usize).copied().flatten()?;
-    let fuel = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, fuel) as i32,
-    );
+    let fuel = builder.use_var(state.fuel_var);
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
     let exhausted_prep = builder.create_block();
     let cont = builder.create_block();
     builder.ins().brif(is_empty, exhausted_prep, &[], cont, &[]);
 
     builder.switch_to_block(exhausted_prep);
+    state.emit_flush_regs(builder, state.live_mask(pc));
     state.set_resume_pc(builder, pc);
     builder.ins().jump(state.fuel_exhausted_block, &[]);
 
     builder.switch_to_block(cont);
-    let one = builder.ins().iconst(types::I64, 1);
-    let next_fuel = builder.ins().isub(fuel, one);
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        next_fuel,
-        state.ctx_ptr,
-        offset_of!(JitContext, fuel) as i32,
-    );
+    let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
+    builder.def_var(state.fuel_var, next_fuel);
     builder.ins().jump(blk, &[]);
     Some(true)
 }
@@ -3648,5 +4035,37 @@ mod tests {
             is_eligible(&loop_fn),
             "loop function should remain eligible"
         );
+    }
+
+    #[test]
+    fn liveness_tracks_loop_carried_and_dead_regs() {
+        // r0: sum (loop-carried)
+        // r1: i (loop-carried)
+        // r2: limit (loop-carried)
+        // r3: dead temporary assigned once before loop and never read
+        // r4: loop-local condition overwritten each iteration
+        let code = vec![
+            OpCode::LoadSmi { dst: 3, val: 99 },        // 0: dead def of r3
+            OpCode::LoadSmi { dst: 0, val: 0 },         // 1: sum = 0
+            OpCode::LoadSmi { dst: 1, val: 0 },         // 2: i = 0
+            OpCode::LoadSmi { dst: 2, val: 10 },        // 3: limit = 10
+            OpCode::Add { dst: 0, a: 0, b: 1 },         // 4: loop header: sum += i
+            OpCode::IncLocal { dst: 1 },                // 5: i += 1
+            OpCode::Lt { dst: 4, a: 1, b: 2 },          // 6: cond = i < limit
+            OpCode::JumpIfFalse { cond: 4, target: 9 }, // 7: exit if !cond
+            OpCode::LoopBack { target: 4 },             // 8: back-edge to header
+            OpCode::Return { src: 0 },                  // 9: return sum
+        ];
+        let live = compute_liveness(&code, 5);
+        // Before loop header (pc 4): r0, r1, r2 are live; r3 (dead) and r4 (clobbered) are not.
+        assert_eq!(live[4], (1 << 0) | (1 << 1) | (1 << 2));
+        // Before back-edge (pc 8): r0, r1, r2 are live across the back-edge.
+        assert_eq!(live[8], (1 << 0) | (1 << 1) | (1 << 2));
+        // Before JumpIfFalse (pc 7): r0, r1, r2, r4 are live.
+        assert_eq!(live[7], (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
+        // Before Return (pc 9): only r0 is live.
+        assert_eq!(live[9], 1 << 0);
+        // r3 is never live anywhere.
+        assert!(live.iter().all(|&m| (m & (1 << 3)) == 0));
     }
 }
