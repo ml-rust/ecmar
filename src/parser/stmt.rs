@@ -245,7 +245,7 @@ impl Parser {
         if decls.len() == 1 {
             Ok(decls.pop().unwrap_or(Stmt::Empty))
         } else {
-            Ok(Stmt::Block(decls))
+            Ok(Stmt::VarDeclList(decls))
         }
     }
 

@@ -16,6 +16,12 @@ impl Compiler {
                 let tmp = c.alloc_temp()?;
                 c.compile_expr(expr, tmp)
             }),
+            Stmt::VarDeclList(decls) => {
+                for d in decls {
+                    self.compile_stmt(d)?;
+                }
+                Ok(())
+            }
             Stmt::Block(stmts) => {
                 self.push_scope()?;
                 self.predeclare_bindings(stmts)?;
@@ -288,6 +294,9 @@ impl Compiler {
             match stmt {
                 Stmt::VarDecl { kind, pattern, .. } => {
                     self.predeclare_pattern(pattern, *kind == VarKind::Const)?;
+                }
+                Stmt::VarDeclList(decls) => {
+                    self.predeclare_bindings(decls)?;
                 }
                 Stmt::Class(class) => {
                     if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty())

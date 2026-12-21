@@ -186,6 +186,8 @@ pub enum Stmt {
     Expr(Expr),
     /// Block statement `{ ... }`.
     Block(Vec<Stmt>),
+    /// Comma-separated variable declaration list in the enclosing scope (no block scope).
+    VarDeclList(Vec<Stmt>),
     /// Single variable declaration or destructuring binding.
     VarDecl {
         /// `let`, `const`, or `var`.

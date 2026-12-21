@@ -381,7 +381,7 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
         Stmt::Function(_) | Stmt::Class(_) => false,
         Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
-        Stmt::Block(ss) => has_top_level_await(ss),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
         Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_await),
         Stmt::Labeled { body, .. } => stmt_has_await(body),
         Stmt::Switch { discr, cases } => {

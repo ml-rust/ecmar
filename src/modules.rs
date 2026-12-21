@@ -263,7 +263,7 @@ impl Vm {
 fn collect_decl_exports(stmt: &Stmt, out: &mut HashMap<String, String>) {
     match stmt {
         Stmt::VarDecl { pattern, .. } => collect_pattern_names(pattern, out),
-        Stmt::Block(stmts) => {
+        Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
             for s in stmts {
                 collect_decl_exports(s, out);
             }
