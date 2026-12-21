@@ -233,7 +233,15 @@ impl Compiler {
             .emit(OpCode::LoadUndef { dst: result_reg });
 
         let len = program.body.len();
+        for stmt in &program.body {
+            if let Stmt::Function(f) = stmt {
+                compiler.compile_func_stmt(f)?;
+            }
+        }
         for (i, stmt) in program.body.iter().enumerate() {
+            if matches!(stmt, Stmt::Function(_)) {
+                continue;
+            }
             let is_last = i + 1 == len;
             if is_last && let Stmt::Expr(expr) = stmt {
                 compiler.compile_expr(expr, result_reg)?;

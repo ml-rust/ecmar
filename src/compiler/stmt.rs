@@ -505,7 +505,7 @@ impl Compiler {
         self.emit_bind_pattern(pattern, val_reg, Some(kind))
     }
 
-    fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
+    pub(super) fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
         let name = func.name.clone().unwrap_or_default();
         if self.cur()?.is_script {
             self.with_saved_regs(|c| {
@@ -676,7 +676,14 @@ impl Compiler {
         self.predeclare_hoisted_vars(&func.body)?;
         self.predeclare_bindings(&func.body)?;
         for stmt in &func.body {
-            self.compile_stmt(stmt)?;
+            if let Stmt::Function(f) = stmt {
+                self.compile_func_stmt(f)?;
+            }
+        }
+        for stmt in &func.body {
+            if !matches!(stmt, Stmt::Function(_)) {
+                self.compile_stmt(stmt)?;
+            }
         }
 
         let ret_reg = self.alloc_temp()?;
