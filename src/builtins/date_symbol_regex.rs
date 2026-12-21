@@ -411,6 +411,57 @@ fn try_octal_class_escape(chars: &[char], i: usize) -> Option<(u8, usize)> {
     Some((val as u8, len))
 }
 
+fn try_unicode_prop_alias(
+    chars: &[char],
+    i: usize,
+    in_class: bool,
+) -> Option<(&'static str, usize)> {
+    if i + 3 >= chars.len()
+        || chars[i] != '\\'
+        || !matches!(chars[i + 1], 'p' | 'P')
+        || chars[i + 2] != '{'
+    {
+        return None;
+    }
+    let negated = chars[i + 1] == 'P';
+    let mut j = i + 3;
+    while j < chars.len() && chars[j] != '}' {
+        j += 1;
+    }
+    if j >= chars.len() {
+        return None;
+    }
+    let name: String = chars[i + 3..j].iter().collect();
+    let len = j - i + 1;
+    let mapped = match (name.as_str(), negated, in_class) {
+        ("Combining_Mark" | "Mark", false, _) => "\\p{M}",
+        ("Combining_Mark" | "Mark", true, _) => "\\P{M}",
+        ("Letter", false, _) => "\\p{L}",
+        ("Letter", true, _) => "\\P{L}",
+        ("Number", false, _) => "\\p{N}",
+        ("Number", true, _) => "\\P{N}",
+        ("Punctuation", false, _) => "\\p{P}",
+        ("Punctuation", true, _) => "\\P{P}",
+        ("Symbol", false, _) => "\\p{S}",
+        ("Symbol", true, _) => "\\P{S}",
+        ("Separator", false, _) => "\\p{Z}",
+        ("Separator", true, _) => "\\P{Z}",
+        ("Other", false, _) => "\\p{C}",
+        ("Other", true, _) => "\\P{C}",
+        ("White_Space", false, _) => "\\s",
+        ("White_Space", true, _) => "\\S",
+        ("Emoji_Modifier", false, true) => "\\u{1F3FB}-\\u{1F3FF}",
+        ("Emoji_Modifier", false, false) => "[\\u{1F3FB}-\\u{1F3FF}]",
+        ("Emoji_Modifier", true, false) => "[^\\u{1F3FB}-\\u{1F3FF}]",
+        ("ASCII", false, true) => "\\x00-\\x7F",
+        ("ASCII", false, false) => "[\\x00-\\x7F]",
+        ("Hex_Digit", false, true) => "0-9A-Fa-f",
+        ("Hex_Digit", false, false) => "[0-9A-Fa-f]",
+        _ => return None,
+    };
+    Some((mapped, len))
+}
+
 fn translate_js_pattern(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
@@ -422,6 +473,14 @@ fn translate_js_pattern(source: &str) -> String {
         let ch = chars[i];
         if in_class {
             match ch {
+                '\\' if try_unicode_prop_alias(&chars, i, true).is_some() => {
+                    if let Some((rep, len)) = try_unicode_prop_alias(&chars, i, true) {
+                        out.push_str(rep);
+                        i += len;
+                    }
+                    at_class_start = false;
+                    after_shorthand = true;
+                }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
                     out.push_str("\\u{FFFD}");
                     at_class_start = false;
@@ -483,6 +542,12 @@ fn translate_js_pattern(source: &str) -> String {
             }
         } else {
             match ch {
+                '\\' if try_unicode_prop_alias(&chars, i, false).is_some() => {
+                    if let Some((rep, len)) = try_unicode_prop_alias(&chars, i, false) {
+                        out.push_str(rep);
+                        i += len;
+                    }
+                }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
                     out.push_str("\\u{FFFD}");
                     i += 6;

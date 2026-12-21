@@ -760,7 +760,7 @@ impl Compiler {
         dst: u16,
         bind_global: Option<&str>,
     ) -> EcmaResult<()> {
-        let inner_binding_reg = if bind_global.is_none() && !self.cur()?.is_script {
+        let inner_binding_reg = if bind_global.is_none() {
             if let Some(inner_name) = class.name.as_deref().filter(|n| !n.is_empty()) {
                 if self
                     .resolve_local_at(self.funcs.len() - 1, inner_name)
@@ -1001,11 +1001,6 @@ impl Compiler {
             || !static_private_methods.is_empty()
             || !class.static_blocks.is_empty()
         {
-            let static_self_name = if bind_global.is_none() && self.cur()?.is_script {
-                class.name.as_deref().filter(|n| !n.is_empty())
-            } else {
-                None
-            };
             self.with_saved_regs(|c| {
                 let init_fn_decl = FuncDecl {
                     name: Some("<static_init>".into()),
@@ -1022,7 +1017,7 @@ impl Compiler {
                     &static_fields,
                     &static_private_methods,
                     &class.static_blocks,
-                    static_self_name,
+                    None,
                     static_super_ctx.clone(),
                 )?;
                 let ignore_dst = c.alloc_temp()?;
@@ -1036,10 +1031,10 @@ impl Compiler {
                 Ok(())
             })?;
         }
-        if inner_binding_reg.is_some() {
+        if pushed_super_scope {
             self.pop_scope()?;
         }
-        if pushed_super_scope {
+        if inner_binding_reg.is_some() {
             self.pop_scope()?;
         }
         Ok(())

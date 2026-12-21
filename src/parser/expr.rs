@@ -827,7 +827,7 @@ impl Parser {
             return Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Function(FuncDecl {
-                    name: fn_name,
+                    name: None,
                     params,
                     body,
                     is_async,

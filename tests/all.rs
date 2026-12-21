@@ -2711,3 +2711,45 @@ fn derived_field_init_after_super_reflect_construct_new_target_and_nested_try_fi
     assert_eq!(realm.format_value(out), "hello||true:rendered:42||7:true");
     Ok(())
 }
+
+#[test]
+fn array_length_truncate_unicode_prop_aliases_concise_method_and_named_class_expr() -> EcmaResult<()>
+{
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Array.length truncation and extension (Vue 3 scheduler)
+            const a = [1, 2, 3];
+            a.length = 0;
+            const len0 = a.length;
+            a.length = 2;
+            const len2 = `${a.length}:${0 in a}`;
+
+            // 2. Unicode property aliases (Observable Plot)
+            const markRe = /[\p{Combining_Mark}\p{Emoji_Modifier}]+/u;
+            const markOk = markRe.test("e\u0301") && !markRe.test("abc");
+
+            // 3. Concise object method must NOT self-bind its name (Svelte)
+            function makeFrag() {
+                let c;
+                return {
+                    c() { c = 42; },
+                    getC() { return c; }
+                };
+            }
+            const frag = makeFrag();
+            frag.c();
+            const svelteOk = frag.getC();
+
+            // 4. Named class expression inner binding at top-level script scope (TipTap / ProseMirror)
+            let C = class Inner {
+                static make() { return [1].map(() => new Inner()); }
+            };
+            const clsOk = C.make()[0] instanceof C;
+
+            `${len0}|${len2}||${markOk}||${svelteOk}||${clsOk}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "0|2:false||true||42||true");
+    Ok(())
+}

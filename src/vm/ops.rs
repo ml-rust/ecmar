@@ -665,13 +665,14 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Array => {
+                if name == "length" {
+                    return self.set_array_length(handle, val);
+                }
                 if let Ok(idx) = name.parse::<usize>() {
                     return self.set_array_index(handle, idx, val);
                 }
-                if name != "length" {
-                    let bag = self.resolve_prop_target(handle)?;
-                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
-                }
+                let bag = self.resolve_prop_target(handle)?;
+                let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 Ok(())
             }
             HeapKind::Proxy => {
@@ -889,15 +890,16 @@ impl Vm {
                     return self.set_array_index(handle, num as usize, val);
                 }
                 let name = self.format_value(key);
+                if name == "length" {
+                    return self.set_array_length(handle, val);
+                }
                 if let Ok(idx) = name.parse::<usize>()
                     && idx.to_string() == name
                 {
                     return self.set_array_index(handle, idx, val);
                 }
-                if name != "length" {
-                    let bag = self.resolve_prop_target(handle)?;
-                    let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
-                }
+                let bag = self.resolve_prop_target(handle)?;
+                let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
                 Ok(())
             }
             HeapKind::Proxy => {
@@ -965,6 +967,25 @@ impl Vm {
             }
             _ => Ok(()),
         }
+    }
+
+    fn set_array_length(&mut self, handle: Handle, val: JsValue) -> EcmaResult<()> {
+        let num = self.to_number(val);
+        if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > u32::MAX as f64 {
+            return Err(EcmaError::RangeError("Invalid array length".into()));
+        }
+        let new_len = num as usize;
+        if new_len > 10_000_000 {
+            return Err(EcmaError::RangeError("Invalid array length".into()));
+        }
+        if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle) {
+            if new_len < a.len() {
+                a.truncate(new_len);
+            } else if new_len > a.len() {
+                a.resize(new_len, JsValue::empty());
+            }
+        }
+        Ok(())
     }
 
     fn set_array_index(&mut self, handle: Handle, idx: usize, val: JsValue) -> EcmaResult<()> {
