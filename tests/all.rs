@@ -1,8 +1,12 @@
 //! Consolidated integration tests for `ecmar`.
 
+use std::any::Any;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use ecmar::{
-    EcmaError, EcmaResult, Handle, HeapKind, IcState, JsValue, PropertyIc, Realm, ShapeId,
-    ShapeTable, VmConfig,
+    EcmaError, EcmaResult, Handle, HeapKind, HostData, IcState, JsValue, PropertyAttributes,
+    PropertyIc, Realm, ShapeId, ShapeTable, VmConfig,
 };
 
 #[test]
@@ -711,5 +715,356 @@ fn cranelift_single_call_hot_loop_osr() -> EcmaResult<()> {
     assert_eq!(result.as_int(), Some(12_497_500));
     assert!(realm.stats().native_jit_compilations > 0);
     assert!(realm.stats().native_jit_executions > 0);
+    Ok(())
+}
+
+#[test]
+fn object_descriptors_accessors_and_prototype_builtins() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    // Accessor getter/setter with `this = receiver`, non-writable, non-enumerable,
+    // getOwnPropertyDescriptor, hasOwn, freeze, create, getPrototypeOf, setPrototypeOf.
+    let out = realm.eval(
+        r#"
+            let obj = { _v: 10 };
+            Object.defineProperty(obj, "val", {
+                get: function() { return this._v * 2; },
+                set: function(x) { this._v = x; },
+                enumerable: true,
+                configurable: true
+            });
+            let g1 = obj.val;
+            obj.val = 21;
+            let g2 = obj.val;
+
+            Object.defineProperty(obj, "secret", {
+                value: 99,
+                writable: false,
+                enumerable: false,
+                configurable: false
+            });
+            obj.secret = 123;
+            let secDesc = Object.getOwnPropertyDescriptor(obj, "secret");
+            let valDesc = Object.getOwnPropertyDescriptor(obj, "val");
+            let keys = Object.keys(obj).join(",");
+            let hasOwnSecret = Object.hasOwn(obj, "secret");
+            let hasOwnMissing = Object.hasOwn(obj, "nope");
+
+            // Inherited accessor must run with `this = child`.
+            let child = Object.create(obj, {
+                _v: { value: 5, writable: true, enumerable: true, configurable: true }
+            });
+            let childInheritedVal = child.val;
+            let protoOk = Object.getPrototypeOf(child) === obj;
+            let childHasOwnVal = Object.hasOwn(child, "val");
+
+            let alt = { tag: "alt" };
+            Object.setPrototypeOf(child, alt);
+            let newProtoTag = child.tag;
+            let newProtoOk = Object.getPrototypeOf(child) === alt;
+
+            // Object.freeze prevents mutation and new properties.
+            let frozen = Object.freeze({ a: 1 });
+            frozen.a = 999;
+            frozen.b = 2;
+
+            `${g1}:${g2}:${obj.secret}:${secDesc.writable}:${secDesc.enumerable}:${secDesc.configurable}:${typeof valDesc.get}:${keys}:${hasOwnSecret}:${hasOwnMissing}:${childInheritedVal}:${protoOk}:${childHasOwnVal}:${newProtoTag}:${newProtoOk}:${frozen.a}:${frozen.b}`;
+            "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "20:42:99:false:false:false:function:_v,val:true:false:10:true:false:alt:true:1:undefined"
+    );
+
+    // Rust host API define_property / define_accessor.
+    let target = realm.eval("hostTarget = {}; hostTarget;")?;
+    let target_h = target
+        .as_handle()
+        .ok_or(EcmaError::TypeError("no handle".into()))?;
+    realm.define_property(
+        target_h,
+        "ro",
+        JsValue::from_int(7),
+        PropertyAttributes {
+            writable: false,
+            enumerable: true,
+            configurable: true,
+        },
+    )?;
+    let getter =
+        realm.alloc_host_method(Box::new(|_vm, _this, _args| Ok(JsValue::from_int(55))))?;
+    realm.define_accessor(
+        target_h,
+        "computed",
+        Some(getter),
+        None,
+        PropertyAttributes::ACCESSOR_DEFAULT,
+    )?;
+    let host_out = realm.eval(
+        r#"
+            hostTarget.ro = 999;
+            `${hostTarget.ro}:${hostTarget.computed}`;
+            "#,
+    )?;
+    assert_eq!(realm.format_value(host_out), "7:55");
+    Ok(())
+}
+
+struct TrackedHostData {
+    label: String,
+    kept: JsValue,
+    dropped: Rc<Cell<bool>>,
+}
+
+impl HostData for TrackedHostData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.kept);
+    }
+}
+
+impl Drop for TrackedHostData {
+    fn drop(&mut self) {
+        self.dropped.set(true);
+    }
+}
+
+#[test]
+fn host_data_downcast_gc_trace_and_drop() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let dropped_live = Rc::new(Cell::new(false));
+    let dropped_dead = Rc::new(Cell::new(false));
+
+    // Live host object keeping an otherwise-unreferenced JS object alive via trace().
+    let live_obj = realm.eval("globalThis_keep = {}; globalThis_keep;")?;
+    let live_h = live_obj
+        .as_handle()
+        .ok_or(EcmaError::TypeError("no handle".into()))?;
+    let kept_child = {
+        let vm = realm.vm_mut();
+        let child = vm.heap.alloc_object(None)?;
+        let _ = vm
+            .heap
+            .set_property(child, "alive", JsValue::from_int(42), &mut vm.shapes)?;
+        child
+    };
+    realm.set_host_data(
+        live_h,
+        Box::new(TrackedHostData {
+            label: "node-1".into(),
+            kept: JsValue::from_handle(kept_child),
+            dropped: Rc::clone(&dropped_live),
+        }),
+    )?;
+
+    // Unreachable host object that should be collected and dropped.
+    let dead_h = realm.vm_mut().heap.alloc_object(None)?;
+    realm.set_host_data(
+        dead_h,
+        Box::new(TrackedHostData {
+            label: "dead".into(),
+            kept: JsValue::undefined(),
+            dropped: Rc::clone(&dropped_dead),
+        }),
+    )?;
+
+    let _ = realm.collect_garbage();
+    assert!(!dropped_live.get());
+    assert!(dropped_dead.get());
+
+    // Downcast & verify traced child survived GC.
+    let label = realm
+        .host_data::<TrackedHostData>(live_h)
+        .map(|d| d.label.clone());
+    assert_eq!(label.as_deref(), Some("node-1"));
+    let child_val = realm
+        .vm()
+        .heap
+        .get_own_property(kept_child, "alive", realm.shapes());
+    assert_eq!(child_val.and_then(JsValue::as_int), Some(42));
+    Ok(())
+}
+
+#[test]
+fn host_methods_and_native_constructors() -> EcmaResult<()> {
+    struct Counter {
+        value: i32,
+    }
+    impl HostData for Counter {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let mut realm = Realm::new()?;
+    let proto = realm.register_constructor(
+        "Counter",
+        Box::new(|vm, this_val, args| {
+            let start = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+            if let Some(h) = this_val.as_handle() {
+                vm.set_host_data(h, Box::new(Counter { value: start }))?;
+            }
+            Ok(JsValue::undefined())
+        }),
+    )?;
+    realm.register_host_method(
+        proto,
+        "add",
+        Box::new(|vm, this_val, args| {
+            let delta = args.first().and_then(|v| v.as_int()).unwrap_or(1);
+            let Some(h) = this_val.as_handle() else {
+                return Err(EcmaError::TypeError("expected Counter".into()));
+            };
+            let Some(c) = vm.host_data_mut::<Counter>(h) else {
+                return Err(EcmaError::TypeError("missing Counter host data".into()));
+            };
+            c.value += delta;
+            Ok(JsValue::from_int(c.value))
+        }),
+    )?;
+
+    let out = realm.eval(
+        r#"
+            let c = new Counter(10);
+            let isInst = c instanceof Counter;
+            let notInst = ({}) instanceof Counter;
+            let a = c.add(5);
+            let b = c.add(7);
+            `${isInst}:${notInst}:${a}:${b}`;
+            "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true:false:15:22");
+    Ok(())
+}
+
+#[test]
+fn enqueue_microtask_and_watchdog_and_call_depth() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        max_call_depth: 16,
+        ..VmConfig::default()
+    })?;
+
+    // enqueue_microtask runs in FIFO order on drain_microtasks.
+    realm.eval("let log = [];")?;
+    let cb1 = realm.eval("(() => log.push('first'))")?;
+    let cb2 = realm.eval("(() => log.push('second'))")?;
+    realm.enqueue_microtask(cb1);
+    realm.enqueue_microtask(cb2);
+    realm.drain_microtasks()?;
+    let log = realm.eval("log.join(',')")?;
+    assert_eq!(realm.format_value(log), "first,second");
+
+    // Configurable max_call_depth triggers RangeError.
+    let depth_err = realm.eval("function rec(n) { return rec(n + 1); } rec(0);");
+    assert!(matches!(depth_err, Err(EcmaError::RangeError(_))));
+
+    // Watchdog timeout aborts loops and cannot be caught by try/catch.
+    let ticks = Rc::new(Cell::new(0u32));
+    let ticks_wd = Rc::clone(&ticks);
+    realm.set_watchdog(Some(Box::new(move || {
+        let next = ticks_wd.get() + 1;
+        ticks_wd.set(next);
+        next >= 2
+    })));
+    let timeout_err = realm.eval("try { while (true) {} } catch (e) { 'caught'; }");
+    assert_eq!(timeout_err, Err(EcmaError::Timeout));
+    assert!(ticks.get() >= 2);
+    Ok(())
+}
+
+#[test]
+fn object_define_property_and_proto_invariants() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    // Object.setPrototypeOf rejects self-cycles and multi-hop cycles.
+    let self_cycle = realm.eval("let a = {}; Object.setPrototypeOf(a, a);");
+    assert!(matches!(self_cycle, Err(EcmaError::TypeError(_))));
+    let multi_cycle =
+        realm.eval("let x = {}; let y = Object.create(x); Object.setPrototypeOf(x, y);");
+    assert!(matches!(multi_cycle, Err(EcmaError::TypeError(_))));
+
+    // Object.setPrototypeOf rejects frozen targets when changing prototype,
+    // and allows setting the same prototype.
+    let frozen_same = realm.eval(
+        "let f = Object.freeze({ k: 1 }); Object.setPrototypeOf(f, Object.getPrototypeOf(f)) === f;",
+    )?;
+    assert_eq!(frozen_same.as_bool(), Some(true));
+    let frozen_change = realm.eval("Object.setPrototypeOf(f, { other: 2 });");
+    assert!(matches!(frozen_change, Err(EcmaError::TypeError(_))));
+
+    // Redefining a non-configurable non-writable data property with a different
+    // value throws TypeError; same value (including NaN) succeeds.
+    let redef_diff = realm.eval(
+        r#"
+            let o = {};
+            Object.defineProperty(o, "c", { value: 42, writable: false, enumerable: true, configurable: false });
+            Object.defineProperty(o, "c", { value: 99 });
+        "#,
+    );
+    assert!(matches!(redef_diff, Err(EcmaError::TypeError(_))));
+
+    let redef_same = realm.eval(
+        r#"
+            Object.defineProperty(o, "c", { value: 42 });
+            Object.defineProperty(o, "n", { value: 0 / 0, writable: false, enumerable: true, configurable: false });
+            Object.defineProperty(o, "n", { value: 0 / 0 });
+            o.c;
+        "#,
+    )?;
+    assert_eq!(redef_same.as_int(), Some(42));
+
+    // Generic descriptor (no get/set/value/writable) preserves accessor kind.
+    let acc_out = realm.eval(
+        r#"
+            let holder = { _x: 5 };
+            Object.defineProperty(holder, "x", {
+                get: function() { return this._x * 3; },
+                enumerable: true,
+                configurable: true
+            });
+            Object.defineProperty(holder, "x", { enumerable: false });
+            let d = Object.getOwnPropertyDescriptor(holder, "x");
+            `${holder.x}:${d.enumerable}:${typeof d.get}:${d.value}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(acc_out), "15:false:function:undefined");
+    Ok(())
+}
+
+#[test]
+fn host_ctor_prototype_survives_gc_inside_ctor() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let proto = realm.register_constructor(
+        "GcWidget",
+        Box::new(|vm, _this_val, _args| {
+            let _ = vm.collect_garbage();
+            Ok(JsValue::undefined())
+        }),
+    )?;
+    realm.register_host_method(
+        proto,
+        "ping",
+        Box::new(|_vm, _this_val, _args| Ok(JsValue::from_int(7))),
+    )?;
+
+    let out = realm.eval(
+        r#"
+            let w = new GcWidget();
+            let isInst = w instanceof GcWidget;
+            let pong = w.ping();
+            `${isInst}:${pong}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true:7");
     Ok(())
 }

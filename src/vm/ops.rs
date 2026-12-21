@@ -2,8 +2,9 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
+use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::state::Vm;
+use crate::vm::state::{NativeCallable, Vm};
 
 impl Vm {
     /// Checks strict equality (`===`), comparing string contents by value.
@@ -109,11 +110,7 @@ impl Vm {
                     .and_then(|ic| ic.lookup(shape))
                 {
                     self.stats.ic_hits += 1;
-                    let val = match self.heap.get(handle) {
-                        Some(HeapObject::Object(o)) => o.slots.get(slot as usize).copied(),
-                        _ => None,
-                    };
-                    return Ok(val.unwrap_or_else(JsValue::undefined));
+                    return self.read_object_slot(handle, slot, obj);
                 }
                 self.stats.ic_misses += 1;
 
@@ -126,11 +123,7 @@ impl Vm {
                     {
                         ic.record(shape, slot);
                     }
-                    let val = match self.heap.get(handle) {
-                        Some(HeapObject::Object(o)) => o.slots.get(slot as usize).copied(),
-                        _ => None,
-                    };
-                    return Ok(val.unwrap_or_else(JsValue::undefined));
+                    return self.read_object_slot(handle, slot, obj);
                 }
 
                 // Prototype chain walk.
@@ -138,7 +131,7 @@ impl Vm {
                     Some(HeapObject::Object(o)) => o.proto,
                     _ => None,
                 };
-                self.get_proto_property(proto.or(self.object_proto), name)
+                self.get_proto_property(proto.or(self.object_proto), obj, name)
             }
             HeapKind::Array => {
                 if name == "length" {
@@ -153,7 +146,7 @@ impl Vm {
                 {
                     return Ok(a.get(idx).copied().unwrap_or_else(JsValue::undefined));
                 }
-                self.get_proto_property(self.array_proto, name)
+                self.get_proto_property(self.array_proto, obj, name)
             }
             HeapKind::String => {
                 if name == "length" {
@@ -163,9 +156,9 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.string_proto, name)
+                self.get_proto_property(self.string_proto, obj, name)
             }
-            HeapKind::Promise => self.get_proto_property(self.promise_proto, name),
+            HeapKind::Promise => self.get_proto_property(self.promise_proto, obj, name),
             HeapKind::Map => {
                 if name == "size" {
                     let len = match self.heap.get(handle) {
@@ -174,7 +167,7 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.map_proto, name)
+                self.get_proto_property(self.map_proto, obj, name)
             }
             HeapKind::Set => {
                 if name == "size" {
@@ -184,7 +177,7 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.set_proto, name)
+                self.get_proto_property(self.set_proto, obj, name)
             }
             HeapKind::Symbol => {
                 if name == "description" {
@@ -197,7 +190,7 @@ impl Vm {
                         None => Ok(JsValue::undefined()),
                     };
                 }
-                self.get_proto_property(self.symbol_proto, name)
+                self.get_proto_property(self.symbol_proto, obj, name)
             }
             HeapKind::ArrayBuffer => {
                 if name == "byteLength" {
@@ -207,7 +200,7 @@ impl Vm {
                     };
                     return Ok(Self::number_to_value(len as f64));
                 }
-                self.get_proto_property(self.object_proto, name)
+                self.get_proto_property(self.object_proto, obj, name)
             }
             HeapKind::TypedArray => {
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
@@ -227,7 +220,7 @@ impl Vm {
                     return Ok(crate::builtins::typed_array_get(&self.heap, handle, idx)
                         .unwrap_or_else(JsValue::undefined));
                 }
-                self.get_proto_property(self.typed_array_proto, name)
+                self.get_proto_property(self.typed_array_proto, obj, name)
             }
             HeapKind::RegExp => {
                 if let Some(HeapObject::RegExp(re)) = self.heap.get(handle) {
@@ -248,7 +241,7 @@ impl Vm {
                         _ => {}
                     }
                 }
-                self.get_proto_property(self.regexp_proto, name)
+                self.get_proto_property(self.regexp_proto, obj, name)
             }
             HeapKind::Function => {
                 if name == "prototype"
@@ -263,15 +256,53 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.object_proto, name)
+                self.get_proto_property(self.object_proto, obj, name)
             }
-            HeapKind::NativeFn => Ok(JsValue::undefined()),
+            HeapKind::NativeFn => {
+                if name == "prototype"
+                    && let Some(HeapObject::NativeFn(id)) = self.heap.get(handle)
+                    && let Some(NativeCallable::HostCtor { prototype, .. }) =
+                        self.natives.get(id.0 as usize)
+                {
+                    return Ok(JsValue::from_handle(*prototype));
+                }
+                Ok(JsValue::undefined())
+            }
         }
     }
 
+    /// Reads an own property slot, invoking any accessor getter with `this = receiver`.
+    fn read_object_slot(
+        &mut self,
+        handle: Handle,
+        slot: u32,
+        receiver: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let (val, getter) = match self.heap.get(handle) {
+            Some(HeapObject::Object(o)) => {
+                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                    && let PropertyKind::Accessor { getter, .. } = desc.kind
+                {
+                    (None, Some(getter))
+                } else {
+                    (o.slots.get(slot as usize).copied(), None)
+                }
+            }
+            _ => (None, None),
+        };
+        if let Some(getter_opt) = getter {
+            return match getter_opt {
+                Some(g) => self.call_value(g, receiver, &[]),
+                None => Ok(JsValue::undefined()),
+            };
+        }
+        Ok(val.unwrap_or_else(JsValue::undefined))
+    }
+
     pub(crate) fn get_proto_property(
-        &self,
+        &mut self,
         mut proto: Option<Handle>,
+        receiver: JsValue,
         name: &str,
     ) -> EcmaResult<JsValue> {
         let mut guard = 0usize;
@@ -280,15 +311,49 @@ impl Vm {
                 break;
             }
             guard += 1;
-            if let Some(val) = self.heap.get_own_property(h, name, &self.shapes) {
-                return Ok(val);
-            }
-            proto = match self.heap.get(h) {
-                Some(HeapObject::Object(o)) => o.proto,
-                _ => None,
+            let (found_slot, next_proto) = match self.heap.get(h) {
+                Some(HeapObject::Object(o)) => (self.shapes.lookup(o.shape, name), o.proto),
+                _ => (None, None),
             };
+            if let Some(slot) = found_slot {
+                return self.read_object_slot(h, slot, receiver);
+            }
+            proto = next_proto;
         }
         Ok(JsValue::undefined())
+    }
+
+    /// Finds an accessor setter on `handle` or its prototype chain.
+    ///
+    /// Returns `Some(setter_opt)` if an accessor descriptor exists (where `None`
+    /// means a getter-only property that ignores writes).
+    fn find_accessor_setter(
+        &self,
+        mut handle: Option<Handle>,
+        name: &str,
+    ) -> Option<Option<JsValue>> {
+        let mut guard = 0usize;
+        while let Some(h) = handle {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::Object(o)) => {
+                    if let Some(slot) = self.shapes.lookup(o.shape, name) {
+                        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                            && let PropertyKind::Accessor { setter, .. } = desc.kind
+                        {
+                            return Some(setter);
+                        }
+                        return None;
+                    }
+                    handle = o.proto;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
@@ -307,15 +372,17 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
-                let shape = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => o.shape,
+                let (shape, has_descriptors, frozen) = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => (o.shape, o.descriptors.is_some(), o.frozen),
                     _ => return Ok(()),
                 };
-                if let Some(slot) = self
-                    .protos
-                    .get_mut(proto_id as usize)
-                    .and_then(|p| p.ics.get_mut(ic_idx as usize))
-                    .and_then(|ic| ic.lookup(shape))
+                if !has_descriptors
+                    && !frozen
+                    && let Some(slot) = self
+                        .protos
+                        .get_mut(proto_id as usize)
+                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .and_then(|ic| ic.lookup(shape))
                 {
                     self.stats.ic_hits += 1;
                     if let Some(HeapObject::Object(o)) = self.heap.get_mut(handle)
@@ -326,17 +393,24 @@ impl Vm {
                     }
                 }
                 self.stats.ic_misses += 1;
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    }
+                    return Ok(());
+                }
                 let slot = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
-                let new_shape = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => o.shape,
-                    _ => shape,
+                let (new_shape, cacheable) = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => (o.shape, o.descriptors.is_none() && !o.frozen),
+                    _ => (shape, false),
                 };
-                if let Some(ic) = self
-                    .protos
-                    .get_mut(proto_id as usize)
-                    .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                if cacheable
+                    && let Some(ic) = self
+                        .protos
+                        .get_mut(proto_id as usize)
+                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
                 {
                     ic.record(new_shape, slot);
                 }
@@ -427,7 +501,7 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.array_proto, &name)
+                self.get_proto_property(self.array_proto, obj, &name)
             }
             HeapKind::String => {
                 if let Some(num) = key.as_number()
@@ -465,18 +539,18 @@ impl Vm {
                         ));
                     }
                 }
-                self.get_proto_property(self.typed_array_proto, &name)
+                self.get_proto_property(self.typed_array_proto, obj, &name)
             }
             HeapKind::Object => {
                 let name = self.format_value(key);
-                if let Some(val) = self.heap.get_own_property(handle, &name, &self.shapes) {
-                    return Ok(val);
-                }
-                let proto = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => o.proto,
-                    _ => None,
+                let (own_slot, proto) = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => (self.shapes.lookup(o.shape, &name), o.proto),
+                    _ => (None, None),
                 };
-                self.get_proto_property(proto.or(self.object_proto), &name)
+                if let Some(slot) = own_slot {
+                    return self.read_object_slot(handle, slot, obj);
+                }
+                self.get_proto_property(proto.or(self.object_proto), obj, &name)
             }
             _ => Ok(JsValue::undefined()),
         }
@@ -505,6 +579,12 @@ impl Vm {
             }
             HeapKind::Object => {
                 let name = self.format_value(key);
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    }
+                    return Ok(());
+                }
                 let _ = self
                     .heap
                     .set_property(handle, &name, val, &mut self.shapes)?;
@@ -542,7 +622,19 @@ impl Vm {
             Some(HeapObject::Object(o)) => self
                 .shapes
                 .get(o.shape)
-                .map(|s| s.keys().to_vec())
+                .map(|s| {
+                    s.keys()
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| {
+                            o.descriptors
+                                .as_ref()
+                                .and_then(|d| d.get(&(*idx as u32)))
+                                .is_none_or(|desc| desc.attrs.enumerable)
+                        })
+                        .map(|(_, k)| k.clone())
+                        .collect()
+                })
                 .unwrap_or_default(),
             Some(HeapObject::Array(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
             _ => Vec::new(),

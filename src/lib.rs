@@ -20,6 +20,7 @@ pub mod ic;
 pub mod jit;
 pub mod lexer;
 pub mod parser;
+pub mod property;
 pub mod runtime;
 pub mod shape;
 pub mod tier1;
@@ -29,7 +30,11 @@ pub mod vm;
 pub use error::{EcmaError, EcmaResult};
 pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, UpvalueId};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
+pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable};
 pub use value::{Handle, HeapKind, JsValue};
-pub use vm::{ConsoleEntry, ConsoleLevel, HostFn, Microtask, Vm, VmConfig, VmStats};
+pub use vm::{
+    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, HostMethodFn, Microtask, Vm,
+    VmConfig, VmStats,
+};

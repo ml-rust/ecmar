@@ -5,7 +5,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::tier1::optimize_proto;
 use crate::value::{HeapKind, JsValue};
-use crate::vm::state::{CallFrame, DEFAULT_MAX_CALL_DEPTH, NativeCallable, TryHandler, Vm};
+use crate::vm::state::{CallFrame, NativeCallable, TryHandler, Vm};
 
 impl Vm {
     /// Executes a compiled top-level script prototype.
@@ -34,7 +34,7 @@ impl Vm {
         args: &[JsValue],
     ) -> EcmaResult<JsValue> {
         self.consume_fuel()?;
-        if self.frames.len() >= DEFAULT_MAX_CALL_DEPTH {
+        if self.frames.len() >= self.max_call_depth {
             return Err(EcmaError::RangeError(
                 "maximum call stack size exceeded".into(),
             ));
@@ -60,6 +60,14 @@ impl Vm {
                 let res = match &mut callable {
                     NativeCallable::Builtin(f) => f(self, this_val, args),
                     NativeCallable::Host(f) => f(self, args),
+                    NativeCallable::HostMethod(f) => f(self, this_val, args),
+                    NativeCallable::HostCtor { ctor, prototype } => {
+                        let root_mark = self.save_roots();
+                        self.push_root(JsValue::from_handle(*prototype));
+                        let r = ctor(self, this_val, args);
+                        self.restore_roots(root_mark);
+                        r
+                    }
                 };
                 if let Some(slot_back) = self.natives.get_mut(id) {
                     *slot_back = callable;
@@ -179,6 +187,9 @@ impl Vm {
                 f.ip += 1;
             }
             self.stats.instructions_executed += 1;
+            if (self.stats.instructions_executed & 1023) == 0 {
+                self.check_watchdog()?;
+            }
 
             match self.exec_one(frame_idx, proto_id, op) {
                 Ok(Some(ret)) => return Ok(ret),
@@ -193,7 +204,10 @@ impl Vm {
     }
 
     fn handle_exception(&mut self, frame_idx: usize, err: &EcmaError) -> EcmaResult<bool> {
-        if matches!(err, EcmaError::FuelExhausted | EcmaError::OutOfMemory) {
+        if matches!(
+            err,
+            EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+        ) {
             return Ok(false);
         }
         let handler = self

@@ -1,8 +1,9 @@
 //! Bounded heap storage with tracing mark-sweep garbage collection.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::error::{EcmaError, EcmaResult};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
 
@@ -24,7 +25,6 @@ pub struct NativeFnId(pub u32);
 pub struct UpvalueId(pub u32);
 
 /// Ordinary ECMAScript object backed by a hidden class and fixed slot storage.
-#[derive(Debug, Clone)]
 pub struct JsObject {
     /// Current hidden class describing property offsets.
     pub shape: ShapeId,
@@ -32,6 +32,25 @@ pub struct JsObject {
     pub slots: Vec<JsValue>,
     /// Optional prototype object handle.
     pub proto: Option<Handle>,
+    /// Lazily allocated descriptor metadata for non-default or accessor slots.
+    pub descriptors: Option<Box<HashMap<u32, PropertyDescriptor>>>,
+    /// Whether this object has been frozen via `Object.freeze`.
+    pub frozen: bool,
+    /// Optional opaque Rust state attached by the embedder.
+    pub host_data: Option<Box<dyn HostData>>,
+}
+
+impl std::fmt::Debug for JsObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsObject")
+            .field("shape", &self.shape)
+            .field("slots", &self.slots)
+            .field("proto", &self.proto)
+            .field("descriptors", &self.descriptors)
+            .field("frozen", &self.frozen)
+            .field("has_host_data", &self.host_data.is_some())
+            .finish()
+    }
 }
 
 /// ECMAScript closure referencing a compiled bytecode prototype and upvalue cells.
@@ -162,7 +181,7 @@ pub struct JsRegExp {
 }
 
 /// Heap-allocated object variants managed by [`Heap`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum HeapObject {
     /// UTF-8 string value.
     String(String),
@@ -364,6 +383,9 @@ impl Heap {
             shape: ShapeId::ROOT,
             slots: Vec::new(),
             proto,
+            descriptors: None,
+            frozen: false,
+            host_data: None,
         }))
     }
 
@@ -418,6 +440,9 @@ impl Heap {
     }
 
     /// Sets a named property on an ordinary object, transitioning its hidden class if needed.
+    ///
+    /// Respects frozen objects and non-writable data descriptors by leaving the
+    /// existing slot unchanged (sloppy-mode semantics).
     pub fn set_property(
         &mut self,
         handle: Handle,
@@ -425,14 +450,37 @@ impl Heap {
         value: JsValue,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (shape, slot_count) = match self.get(handle) {
-            Some(HeapObject::Object(o)) => (o.shape, o.slots.len()),
+        let (shape, slot_count, frozen, existing_slot, writable) = match self.get(handle) {
+            Some(HeapObject::Object(o)) => {
+                let existing = shapes.lookup(o.shape, key);
+                let writable = existing
+                    .and_then(|s| o.descriptors.as_ref()?.get(&s))
+                    .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
+                (o.shape, o.slots.len(), o.frozen, existing, writable)
+            }
             _ => {
                 return Err(EcmaError::TypeError(
                     "Cannot set property on non-object".into(),
                 ));
             }
         };
+        if let Some(slot) = existing_slot {
+            if !writable {
+                return Ok(slot);
+            }
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+                if o.slots.len() <= slot as usize {
+                    o.slots.resize(slot as usize + 1, JsValue::undefined());
+                }
+                if let Some(s) = o.slots.get_mut(slot as usize) {
+                    *s = value;
+                }
+            }
+            return Ok(slot);
+        }
+        if frozen {
+            return Ok(0);
+        }
         let (new_shape, slot, added) = shapes.try_transition(shape, key)?;
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
@@ -447,6 +495,207 @@ impl Heap {
             }
         }
         Ok(slot)
+    }
+
+    /// Defines or redefines a property with an explicit [`PropertyDescriptor`].
+    pub fn define_property(
+        &mut self,
+        handle: Handle,
+        key: &str,
+        value: JsValue,
+        desc: PropertyDescriptor,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<u32> {
+        let (shape, slot_count, frozen, existing_slot, existing_desc, existing_val) = match self
+            .get(handle)
+        {
+            Some(HeapObject::Object(o)) => {
+                let existing = shapes.lookup(o.shape, key);
+                let existing_desc = existing.and_then(|s| o.descriptors.as_ref()?.get(&s).copied());
+                let existing_val = existing
+                    .and_then(|s| o.slots.get(s as usize).copied())
+                    .unwrap_or_else(JsValue::undefined);
+                (
+                    o.shape,
+                    o.slots.len(),
+                    o.frozen,
+                    existing,
+                    existing_desc,
+                    existing_val,
+                )
+            }
+            _ => {
+                return Err(EcmaError::TypeError(
+                    "Cannot define property on non-object".into(),
+                ));
+            }
+        };
+        if existing_slot.is_none() && frozen {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property '{key}': object is frozen"
+            )));
+        }
+        if let Some(prev) = existing_desc
+            && !prev.attrs.configurable
+        {
+            if desc.attrs.configurable
+                || desc.attrs.enumerable != prev.attrs.enumerable
+                || desc.kind != prev.kind
+                || (!prev.attrs.writable && desc.attrs.writable)
+            {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot redefine non-configurable property '{key}'"
+                )));
+            }
+            if matches!(prev.kind, PropertyKind::Data) && !prev.attrs.writable {
+                let same_value = value.to_bits() == existing_val.to_bits()
+                    || (value.as_f64().is_some_and(f64::is_nan)
+                        && existing_val.as_f64().is_some_and(f64::is_nan));
+                if !same_value {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot redefine non-configurable property '{key}'"
+                    )));
+                }
+                return Ok(existing_slot.unwrap_or(0));
+            }
+        }
+        let (new_shape, slot, added) = shapes.try_transition(shape, key)?;
+        if added && slot as usize >= slot_count {
+            self.grow_accounting(VALUE_BYTES)?;
+        }
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.shape = new_shape;
+            if o.slots.len() <= slot as usize {
+                o.slots.resize(slot as usize + 1, JsValue::undefined());
+            }
+            if let Some(s) = o.slots.get_mut(slot as usize) {
+                *s = match desc.kind {
+                    PropertyKind::Data => value,
+                    PropertyKind::Accessor { .. } => JsValue::undefined(),
+                };
+            }
+            if desc.is_non_default() {
+                o.descriptors
+                    .get_or_insert_with(|| Box::new(HashMap::new()))
+                    .insert(slot, desc);
+            } else if let Some(map) = o.descriptors.as_mut() {
+                map.remove(&slot);
+            }
+        }
+        Ok(slot)
+    }
+
+    /// Returns the own slot value and [`PropertyDescriptor`] for `key`, if present.
+    pub fn get_property_descriptor(
+        &self,
+        handle: Handle,
+        key: &str,
+        shapes: &ShapeTable,
+    ) -> Option<(JsValue, PropertyDescriptor)> {
+        let HeapObject::Object(o) = self.get(handle)? else {
+            return None;
+        };
+        let slot = shapes.lookup(o.shape, key)?;
+        let val = o
+            .slots
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_else(JsValue::undefined);
+        let desc = o
+            .descriptors
+            .as_ref()
+            .and_then(|d| d.get(&slot).copied())
+            .unwrap_or_else(PropertyDescriptor::data_default);
+        Some((val, desc))
+    }
+
+    /// Returns `true` if `slot` on `handle` is enumerable (defaults to `true`).
+    #[inline]
+    pub fn is_enumerable_slot(&self, handle: Handle, slot: u32) -> bool {
+        match self.get(handle) {
+            Some(HeapObject::Object(o)) => o
+                .descriptors
+                .as_ref()
+                .and_then(|d| d.get(&slot))
+                .is_none_or(|desc| desc.attrs.enumerable),
+            _ => true,
+        }
+    }
+
+    /// Freezes an ordinary object (`Object.freeze`): forbids new properties and
+    /// marks all existing own properties non-configurable (and data properties
+    /// non-writable).
+    pub fn freeze_object(&mut self, handle: Handle, shapes: &ShapeTable) -> EcmaResult<()> {
+        let slot_count = match self.get(handle) {
+            Some(HeapObject::Object(o)) => shapes.get(o.shape).map_or(0, |s| s.slot_count()),
+            _ => return Ok(()),
+        };
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.frozen = true;
+            if slot_count > 0 {
+                let descs = o
+                    .descriptors
+                    .get_or_insert_with(|| Box::new(HashMap::new()));
+                for slot in 0..slot_count as u32 {
+                    let entry = descs
+                        .entry(slot)
+                        .or_insert_with(PropertyDescriptor::data_default);
+                    entry.attrs.configurable = false;
+                    if matches!(entry.kind, PropertyKind::Data) {
+                        entry.attrs.writable = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches opaque Rust [`HostData`] to an ordinary object.
+    pub fn set_host_data(&mut self, handle: Handle, data: Box<dyn HostData>) -> EcmaResult<()> {
+        match self.get_mut(handle) {
+            Some(HeapObject::Object(o)) => {
+                o.host_data = Some(data);
+                Ok(())
+            }
+            _ => Err(EcmaError::TypeError(
+                "Cannot attach host data to non-object".into(),
+            )),
+        }
+    }
+
+    /// Returns a typed reference to the object's attached [`HostData`].
+    pub fn host_data<T: HostData>(&self, handle: Handle) -> Option<&T> {
+        let HeapObject::Object(o) = self.get(handle)? else {
+            return None;
+        };
+        o.host_data.as_deref()?.as_any().downcast_ref::<T>()
+    }
+
+    /// Returns a typed mutable reference to the object's attached [`HostData`].
+    pub fn host_data_mut<T: HostData>(&mut self, handle: Handle) -> Option<&mut T> {
+        let HeapObject::Object(o) = self.get_mut(handle)? else {
+            return None;
+        };
+        o.host_data.as_deref_mut()?.as_any_mut().downcast_mut::<T>()
+    }
+
+    /// Removes and returns the object's attached [`HostData`], if any.
+    pub fn take_host_data(&mut self, handle: Handle) -> Option<Box<dyn HostData>> {
+        let HeapObject::Object(o) = self.get_mut(handle)? else {
+            return None;
+        };
+        o.host_data.take()
+    }
+
+    /// Returns the own property attributes for `key`, if `handle` is an ordinary object.
+    pub fn get_property_attributes(
+        &self,
+        handle: Handle,
+        key: &str,
+        shapes: &ShapeTable,
+    ) -> Option<PropertyAttributes> {
+        self.get_property_descriptor(handle, key, shapes)
+            .map(|(_, d)| d.attrs)
     }
 
     /// Gets a named property directly on an object (without prototype walk).
@@ -544,6 +793,29 @@ impl Heap {
                     if let Some(h) = val.as_handle() {
                         worklist.push_back(h);
                     }
+                }
+                if let Some(descs) = &o.descriptors {
+                    for desc in descs.values() {
+                        if let PropertyKind::Accessor { getter, setter } = desc.kind {
+                            if let Some(g) = getter
+                                && let Some(h) = g.as_handle()
+                            {
+                                worklist.push_back(h);
+                            }
+                            if let Some(s) = setter
+                                && let Some(h) = s.as_handle()
+                            {
+                                worklist.push_back(h);
+                            }
+                        }
+                    }
+                }
+                if let Some(host_data) = &o.host_data {
+                    host_data.trace(&mut |val| {
+                        if let Some(h) = val.as_handle() {
+                            worklist.push_back(h);
+                        }
+                    });
                 }
             }
             HeapObject::Array(elements) => {

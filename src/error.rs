@@ -20,6 +20,8 @@ pub enum EcmaError {
     OutOfMemory,
     /// Execution exhausted the configured cooperative fuel budget.
     FuelExhausted,
+    /// Execution exceeded the configured watchdog timeout.
+    Timeout,
     /// Uncaught value thrown by user code.
     Thrown(String),
 }
@@ -33,6 +35,7 @@ impl fmt::Display for EcmaError {
             Self::RangeError(msg) => write!(f, "RangeError: {msg}"),
             Self::OutOfMemory => write!(f, "OutOfMemory: heap limit exceeded"),
             Self::FuelExhausted => write!(f, "FuelExhausted: instruction budget depleted"),
+            Self::Timeout => write!(f, "RangeError: script watchdog timeout"),
             Self::Thrown(msg) => write!(f, "{msg}"),
         }
     }

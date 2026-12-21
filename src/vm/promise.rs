@@ -89,21 +89,31 @@ impl Vm {
     /// Executes all queued Promise microtask jobs in strict FIFO order.
     pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
         while let Some(task) = self.microtasks.pop_front() {
-            let Microtask::RunReaction {
-                result_promise,
-                handler,
-                value,
-                is_fulfill,
-            } = task;
-            let root_mark = self.save_roots();
-            self.push_root(JsValue::from_handle(result_promise));
-            if let Some(cb) = handler {
-                self.push_root(cb);
+            match task {
+                Microtask::RunReaction {
+                    result_promise,
+                    handler,
+                    value,
+                    is_fulfill,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(result_promise));
+                    if let Some(cb) = handler {
+                        self.push_root(cb);
+                    }
+                    self.push_root(value);
+                    let step_res = self.run_microtask(result_promise, handler, value, is_fulfill);
+                    self.restore_roots(root_mark);
+                    step_res?;
+                }
+                Microtask::RunCallback(cb) => {
+                    let root_mark = self.save_roots();
+                    self.push_root(cb);
+                    let step_res = self.call_value(cb, JsValue::undefined(), &[]);
+                    self.restore_roots(root_mark);
+                    let _ = step_res?;
+                }
             }
-            self.push_root(value);
-            let step_res = self.run_microtask(result_promise, handler, value, is_fulfill);
-            self.restore_roots(root_mark);
-            step_res?;
         }
         Ok(())
     }

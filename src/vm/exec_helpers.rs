@@ -4,7 +4,27 @@ use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, JsClosure, PromiseState};
 use crate::value::{HeapKind, JsValue};
-use crate::vm::state::Vm;
+use crate::vm::state::{NativeCallable, Vm};
+
+/// Returns `true` if a constructor return value should override the newly allocated instance.
+#[inline]
+fn is_constructor_object_override(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|rh| {
+        matches!(
+            rh.kind(),
+            HeapKind::Object
+                | HeapKind::Array
+                | HeapKind::Function
+                | HeapKind::NativeFn
+                | HeapKind::Map
+                | HeapKind::Set
+                | HeapKind::RegExp
+                | HeapKind::Promise
+                | HeapKind::TypedArray
+                | HeapKind::ArrayBuffer
+        )
+    })
+}
 
 /// Maximum prototype-chain hops before breaking to prevent cycles.
 const MAX_PROTO_DEPTH: usize = 64;
@@ -229,7 +249,18 @@ impl Vm {
                 }
                 self.regexp_proto
             }
-            HeapKind::NativeFn => None,
+            HeapKind::NativeFn => {
+                if key == "prototype"
+                    && let Some(HeapObject::NativeFn(id)) = self.heap.get(handle)
+                    && matches!(
+                        self.natives.get(id.0 as usize),
+                        Some(NativeCallable::HostCtor { .. })
+                    )
+                {
+                    return true;
+                }
+                None
+            }
         };
         let mut cur = proto;
         let mut guard = 0usize;
@@ -254,10 +285,15 @@ impl Vm {
         let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle()) else {
             return false;
         };
-        let Some(HeapObject::Function(f)) = self.heap.get(ch) else {
-            return false;
+        let target_proto = match self.heap.get(ch) {
+            Some(HeapObject::Function(f)) => f.prototype,
+            Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
+                Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
+                _ => None,
+            },
+            _ => None,
         };
-        let Some(target_proto) = f.prototype else {
+        let Some(target_proto) = target_proto else {
             return false;
         };
         let mut cur = match self.heap.get(ih) {
@@ -344,6 +380,27 @@ impl Vm {
             return Err(EcmaError::TypeError("Constructor is not callable".into()));
         };
         if ch.kind() == HeapKind::NativeFn {
+            let ctor_proto = match self.heap.get(ch) {
+                Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
+                    Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(proto) = ctor_proto {
+                let instance = self.heap.alloc_object(Some(proto))?;
+                let inst_val = JsValue::from_handle(instance);
+                let root_mark = self.save_roots();
+                self.push_root(inst_val);
+                let result = self.call_value(ctor, inst_val, args);
+                self.restore_roots(root_mark);
+                let result = result?;
+                return if is_constructor_object_override(result) {
+                    Ok(result)
+                } else {
+                    Ok(inst_val)
+                };
+            }
             return self.call_value(ctor, JsValue::undefined(), args);
         }
         let proto = match self.heap.get(ch) {
@@ -352,10 +409,12 @@ impl Vm {
         };
         let instance = self.heap.alloc_object(proto.or(self.object_proto))?;
         let inst_val = JsValue::from_handle(instance);
-        let result = self.call_value(ctor, inst_val, args)?;
-        if let Some(rh) = result.as_handle()
-            && rh.kind() == HeapKind::Object
-        {
+        let root_mark = self.save_roots();
+        self.push_root(inst_val);
+        let result = self.call_value(ctor, inst_val, args);
+        self.restore_roots(root_mark);
+        let result = result?;
+        if is_constructor_object_override(result) {
             Ok(result)
         } else {
             Ok(inst_val)

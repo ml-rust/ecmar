@@ -6,8 +6,8 @@ mod ops;
 mod promise;
 mod state;
 
-pub(crate) use state::BuiltinFn;
+pub(crate) use state::{BuiltinFn, NativeCallable};
 pub use state::{
-    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, MAX_CONSOLE_ENTRIES, Microtask, Vm,
-    VmConfig, VmStats,
+    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES,
+    Microtask, Vm, VmConfig, VmStats,
 };

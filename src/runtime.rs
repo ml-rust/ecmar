@@ -5,9 +5,10 @@ use crate::bytecode::OpCode;
 use crate::compiler::Compiler;
 use crate::error::EcmaResult;
 use crate::parser::Parser;
+use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
-use crate::value::JsValue;
-use crate::vm::{ConsoleEntry, HostFn, Vm, VmConfig, VmStats};
+use crate::value::{Handle, JsValue};
+use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, Vm, VmConfig, VmStats};
 
 /// Isolated ECMAScript realm owning a heap, shape table, bytecode prototypes, and VM.
 pub struct Realm {
@@ -59,6 +60,82 @@ impl Realm {
     /// Registers a Rust host callback as a global binding in this realm.
     pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
         self.vm.register_host_fn(name, f)
+    }
+
+    /// Allocates a `this`-receiving host method callable.
+    pub fn alloc_host_method(&mut self, f: HostMethodFn) -> EcmaResult<JsValue> {
+        self.vm.alloc_host_method(f)
+    }
+
+    /// Attaches a `this`-receiving host method onto an object or prototype.
+    pub fn register_host_method(
+        &mut self,
+        target: Handle,
+        name: &str,
+        f: HostMethodFn,
+    ) -> EcmaResult<()> {
+        self.vm.register_host_method(target, name, f)
+    }
+
+    /// Creates a native host constructor paired with a fresh `.prototype` object.
+    ///
+    /// Returns `(constructor_handle, prototype_handle)`.
+    pub fn create_constructor(&mut self, ctor: HostMethodFn) -> EcmaResult<(Handle, Handle)> {
+        self.vm.create_constructor(ctor)
+    }
+
+    /// Creates a native host constructor, registers it globally under `name`,
+    /// and returns its `.prototype` handle.
+    pub fn register_constructor(&mut self, name: &str, ctor: HostMethodFn) -> EcmaResult<Handle> {
+        self.vm.register_constructor(name, ctor)
+    }
+
+    /// Defines a data property with explicit attributes on `obj`.
+    pub fn define_property(
+        &mut self,
+        obj: Handle,
+        key: &str,
+        value: JsValue,
+        attrs: PropertyAttributes,
+    ) -> EcmaResult<()> {
+        self.vm.define_property(obj, key, value, attrs)
+    }
+
+    /// Defines an accessor property (getter and/or setter) on `obj`.
+    pub fn define_accessor(
+        &mut self,
+        obj: Handle,
+        key: &str,
+        getter: Option<JsValue>,
+        setter: Option<JsValue>,
+        attrs: PropertyAttributes,
+    ) -> EcmaResult<()> {
+        self.vm.define_accessor(obj, key, getter, setter, attrs)
+    }
+
+    /// Attaches opaque Rust [`HostData`] to an ordinary object.
+    pub fn set_host_data(&mut self, obj: Handle, data: Box<dyn HostData>) -> EcmaResult<()> {
+        self.vm.set_host_data(obj, data)
+    }
+
+    /// Returns a typed shared reference to the [`HostData`] attached to `obj`.
+    pub fn host_data<T: HostData>(&self, obj: Handle) -> Option<&T> {
+        self.vm.host_data::<T>(obj)
+    }
+
+    /// Returns a typed mutable reference to the [`HostData`] attached to `obj`.
+    pub fn host_data_mut<T: HostData>(&mut self, obj: Handle) -> Option<&mut T> {
+        self.vm.host_data_mut::<T>(obj)
+    }
+
+    /// Enqueues a standalone callback onto the FIFO microtask queue.
+    pub fn enqueue_microtask(&mut self, callback: JsValue) {
+        self.vm.enqueue_microtask(callback);
+    }
+
+    /// Installs or clears the optional wall-clock watchdog callback.
+    pub fn set_watchdog(&mut self, watchdog: Option<Box<dyn Fn() -> bool>>) {
+        self.vm.set_watchdog(watchdog);
     }
 
     /// Runs tracing mark-sweep garbage collection and returns bytes reclaimed.

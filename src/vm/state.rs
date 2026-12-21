@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::bytecode::FunctionProto;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
 
@@ -60,7 +61,6 @@ pub struct VmStats {
 }
 
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmConfig {
     /// Strict maximum heap allocation limit in bytes.
     pub max_heap_bytes: usize,
@@ -68,6 +68,22 @@ pub struct VmConfig {
     pub fuel: u64,
     /// Hotness count required to promote a function to Tier-1.
     pub hot_threshold: u32,
+    /// Maximum JavaScript call-stack depth before raising `RangeError`.
+    pub max_call_depth: usize,
+    /// Optional wall-clock watchdog returning `true` when execution must abort.
+    pub watchdog: Option<Box<dyn Fn() -> bool>>,
+}
+
+impl std::fmt::Debug for VmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmConfig")
+            .field("max_heap_bytes", &self.max_heap_bytes)
+            .field("fuel", &self.fuel)
+            .field("hot_threshold", &self.hot_threshold)
+            .field("max_call_depth", &self.max_call_depth)
+            .field("has_watchdog", &self.watchdog.is_some())
+            .finish()
+    }
 }
 
 impl Default for VmConfig {
@@ -76,12 +92,17 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            watchdog: None,
         }
     }
 }
 
 /// Host callback signature registered via `Realm::register_host_fn`.
 pub type HostFn = Box<dyn FnMut(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
+
+/// Host method or constructor callback receiving `this` explicitly.
+pub type HostMethodFn = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
 /// Internal native function implementation.
 pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
@@ -90,6 +111,11 @@ pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsVal
 pub(crate) enum NativeCallable {
     Builtin(BuiltinFn),
     Host(HostFn),
+    HostMethod(HostMethodFn),
+    HostCtor {
+        ctor: HostMethodFn,
+        prototype: Handle,
+    },
 }
 
 /// Queued microtask job executed in FIFO order by `drain_microtasks`.
@@ -106,6 +132,8 @@ pub enum Microtask {
         /// `true` if settling from a fulfillment, `false` from rejection.
         is_fulfill: bool,
     },
+    /// Invokes a standalone callback with no arguments (e.g. `queueMicrotask`).
+    RunCallback(JsValue),
 }
 
 /// Exception handler frame inside a [`CallFrame`].
@@ -173,6 +201,10 @@ pub struct Vm {
     pub fuel: u64,
     /// Tier-1 promotion threshold.
     pub hot_threshold: u32,
+    /// Maximum JavaScript call-stack depth before raising `RangeError`.
+    pub max_call_depth: usize,
+    /// Optional wall-clock watchdog returning `true` when execution must abort.
+    pub(crate) watchdog: Option<Box<dyn Fn() -> bool>>,
     /// Active call stack.
     pub(crate) frames: Vec<CallFrame>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
@@ -231,6 +263,8 @@ impl Vm {
             stats: VmStats::default(),
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
+            max_call_depth: config.max_call_depth,
+            watchdog: config.watchdog,
             frames: Vec::new(),
             temp_roots: Vec::new(),
             object_proto: None,
@@ -294,6 +328,122 @@ impl Vm {
         Ok(())
     }
 
+    /// Allocates a `this`-receiving host method callable and returns its [`JsValue`].
+    pub fn alloc_host_method(&mut self, f: HostMethodFn) -> EcmaResult<JsValue> {
+        let id = crate::heap::NativeFnId(self.natives.len() as u32);
+        self.natives.push(NativeCallable::HostMethod(f));
+        let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Attaches a `this`-receiving host method onto an object or prototype.
+    pub fn register_host_method(
+        &mut self,
+        target: Handle,
+        name: &str,
+        f: HostMethodFn,
+    ) -> EcmaResult<()> {
+        let val = self.alloc_host_method(f)?;
+        let _ = self
+            .heap
+            .set_property(target, name, val, &mut self.shapes)?;
+        Ok(())
+    }
+
+    /// Creates a native host constructor paired with a fresh `.prototype` object.
+    ///
+    /// Returns `(constructor_handle, prototype_handle)`.
+    pub fn create_constructor(&mut self, ctor: HostMethodFn) -> EcmaResult<(Handle, Handle)> {
+        let prototype = self.heap.alloc_object(self.object_proto)?;
+        let id = crate::heap::NativeFnId(self.natives.len() as u32);
+        self.natives
+            .push(NativeCallable::HostCtor { ctor, prototype });
+        let ctor_handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        Ok((ctor_handle, prototype))
+    }
+
+    /// Creates a native host constructor, binds it to `name` in globals, and
+    /// returns its `.prototype` handle for attaching instance methods.
+    pub fn register_constructor(&mut self, name: &str, ctor: HostMethodFn) -> EcmaResult<Handle> {
+        let (ctor_handle, prototype) = self.create_constructor(ctor)?;
+        self.globals
+            .insert(name.to_owned(), JsValue::from_handle(ctor_handle));
+        Ok(prototype)
+    }
+
+    /// Defines a data property with explicit attributes on `obj`.
+    pub fn define_property(
+        &mut self,
+        obj: Handle,
+        key: &str,
+        value: JsValue,
+        attrs: PropertyAttributes,
+    ) -> EcmaResult<()> {
+        let _ = self.heap.define_property(
+            obj,
+            key,
+            value,
+            PropertyDescriptor::data(attrs),
+            &mut self.shapes,
+        )?;
+        Ok(())
+    }
+
+    /// Defines an accessor property (getter and/or setter) on `obj`.
+    pub fn define_accessor(
+        &mut self,
+        obj: Handle,
+        key: &str,
+        getter: Option<JsValue>,
+        setter: Option<JsValue>,
+        attrs: PropertyAttributes,
+    ) -> EcmaResult<()> {
+        let _ = self.heap.define_property(
+            obj,
+            key,
+            JsValue::undefined(),
+            PropertyDescriptor::accessor(getter, setter, attrs),
+            &mut self.shapes,
+        )?;
+        Ok(())
+    }
+
+    /// Attaches opaque Rust [`HostData`] to an ordinary object.
+    pub fn set_host_data(&mut self, obj: Handle, data: Box<dyn HostData>) -> EcmaResult<()> {
+        self.heap.set_host_data(obj, data)
+    }
+
+    /// Returns a typed shared reference to the [`HostData`] attached to `obj`.
+    pub fn host_data<T: HostData>(&self, obj: Handle) -> Option<&T> {
+        self.heap.host_data::<T>(obj)
+    }
+
+    /// Returns a typed mutable reference to the [`HostData`] attached to `obj`.
+    pub fn host_data_mut<T: HostData>(&mut self, obj: Handle) -> Option<&mut T> {
+        self.heap.host_data_mut::<T>(obj)
+    }
+
+    /// Enqueues a standalone callback onto the FIFO microtask queue.
+    pub fn enqueue_microtask(&mut self, callback: JsValue) {
+        self.microtasks.push_back(Microtask::RunCallback(callback));
+    }
+
+    /// Installs or clears the optional wall-clock watchdog callback.
+    pub fn set_watchdog(&mut self, watchdog: Option<Box<dyn Fn() -> bool>>) {
+        self.watchdog = watchdog;
+    }
+
+    /// Checks the optional wall-clock watchdog, returning [`EcmaError::Timeout`] if triggered.
+    #[inline]
+    pub(crate) fn check_watchdog(&self) -> EcmaResult<()> {
+        if let Some(ref wd) = self.watchdog
+            && wd()
+        {
+            return Err(EcmaError::Timeout);
+        }
+        Ok(())
+    }
+
     /// Decrements fuel by 1, returning [`EcmaError::FuelExhausted`] when depleted.
     #[inline]
     pub(crate) fn consume_fuel(&mut self) -> EcmaResult<()> {
@@ -339,17 +489,28 @@ impl Vm {
             }
         }
         for task in &self.microtasks {
-            let Microtask::RunReaction {
-                result_promise,
-                handler,
-                value,
-                ..
-            } = task;
-            roots.push(JsValue::from_handle(*result_promise));
-            if let Some(h) = handler {
-                roots.push(*h);
+            match task {
+                Microtask::RunReaction {
+                    result_promise,
+                    handler,
+                    value,
+                    ..
+                } => {
+                    roots.push(JsValue::from_handle(*result_promise));
+                    if let Some(h) = handler {
+                        roots.push(*h);
+                    }
+                    roots.push(*value);
+                }
+                Microtask::RunCallback(cb) => {
+                    roots.push(*cb);
+                }
             }
-            roots.push(*value);
+        }
+        for native in &self.natives {
+            if let NativeCallable::HostCtor { prototype, .. } = native {
+                roots.push(JsValue::from_handle(*prototype));
+            }
         }
         for proto in [
             self.object_proto,
