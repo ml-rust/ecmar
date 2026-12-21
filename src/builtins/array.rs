@@ -448,8 +448,42 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
-    let len = elems.len();
+    if let Some(h) = this.as_handle()
+        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
+    {
+        let len = elems.len();
+        let elems = elems.clone();
+        let start = args
+            .first()
+            .filter(|v| !v.is_undefined())
+            .map(|v| resolve_idx(vm.to_number(*v), len))
+            .unwrap_or(0);
+        let end = args
+            .get(1)
+            .filter(|v| !v.is_undefined())
+            .map(|v| resolve_idx(vm.to_number(*v), len))
+            .unwrap_or(len);
+        let sliced = if start < end {
+            elems[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let out = vm.heap.alloc_array(sliced)?;
+        return Ok(JsValue::from_handle(out));
+    }
+
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Array.prototype.slice called on null or undefined".into(),
+        ));
+    }
+    let len_val = vm.get_property(this, "length")?;
+    let raw_len = vm.to_number(len_val);
+    let len = if raw_len.is_finite() && raw_len > 0.0 {
+        (raw_len.trunc() as usize).min(65_535)
+    } else {
+        0
+    };
     let start = args
         .first()
         .filter(|v| !v.is_undefined())
@@ -460,13 +494,14 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         .filter(|v| !v.is_undefined())
         .map(|v| resolve_idx(vm.to_number(*v), len))
         .unwrap_or(len);
-    let sliced = if start < end {
-        elems[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-    let h = vm.heap.alloc_array(sliced)?;
-    Ok(JsValue::from_handle(h))
+    let count = end.saturating_sub(start);
+    let mut sliced = Vec::with_capacity(count);
+    for i in start..end {
+        let elem = vm.get_index(this, JsValue::from_int(i as i32))?;
+        sliced.push(elem);
+    }
+    let out = vm.heap.alloc_array(sliced)?;
+    Ok(JsValue::from_handle(out))
 }
 
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -191,7 +191,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.format_value(key_v);
+        let name = self.to_property_key(key_v);
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
         }
@@ -232,7 +232,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
-        let name = self.format_value(key_v);
+        let name = self.to_property_key(key_v);
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             self.attach_accessor_on(t, &name, fn_v, is_setter)?;
         }
@@ -254,7 +254,7 @@ impl Vm {
         let Some(target) = obj_v.as_handle() else {
             return Ok(());
         };
-        let name = self.format_value(key_v);
+        let name = self.to_property_key(key_v);
         self.attach_accessor_on(target, &name, fn_v, is_setter)
     }
 
@@ -387,7 +387,7 @@ impl Vm {
 
     /// Executes `OpCode::In`, walking the prototype chain with a cycle guard.
     pub(super) fn exec_in(&self, frame_idx: usize, dst: u16, a: u16, b: u16) -> bool {
-        let key = self.format_value(self.read_reg(frame_idx, a));
+        let key = self.to_property_key(self.read_reg(frame_idx, a));
         let obj = self.read_reg(frame_idx, b);
         let _ = dst;
         let Some(handle) = obj.as_handle() else {
@@ -1163,7 +1163,7 @@ impl Vm {
             if sym.is_undefined() {
                 continue;
             }
-            let key = self.format_value(sym);
+            let key = self.to_property_key(sym);
             let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
             if method.is_nullish() {
                 continue;

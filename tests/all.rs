@@ -2797,3 +2797,31 @@ fn native_class_extends_array_to_number_split_boundary_and_per_iter_loop_closure
     );
     Ok(())
 }
+
+#[test]
+fn unique_symbol_keys_native_fn_to_string_and_generic_array_slice() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Distinct Symbol("") keys must not collide (Vue Router inject/provide)
+            const s1 = Symbol("");
+            const s2 = Symbol("");
+            const bag = {};
+            bag[s1] = "route";
+            bag[s2] = 0;
+            const symOk = `${bag[s1]}|${bag[s2]}|${s1 in bag}|${Object.keys(bag).length}`;
+
+            // 2. NativeFn toString matches jQuery/Sizzle native check
+            const nativeRe = /^[^{]+\{\s*\[native \w/;
+            const nativeOk = nativeRe.test(String(Array.isArray)) && nativeRe.test(Array.isArray.toString());
+
+            // 3. Generic Array.prototype.slice.call on array-like objects
+            const sliced = Array.prototype.slice.call({ 0: "x", 1: "y", 2: "z", length: 3 }, 1);
+            const sliceOk = sliced.join(",");
+
+            `${symOk}||${nativeOk}||${sliceOk}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "route|0|true|0||true||y,z");
+    Ok(())
+}

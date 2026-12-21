@@ -15,6 +15,9 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Default cooperative fuel budget (50 million loop/call ticks).
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 
+/// Internal prefix used to encode unique `Symbol` property keys without colliding with strings.
+pub(crate) const SYMBOL_KEY_PREFIX: &str = "\u{0001}__sym_";
+
 /// Default hotness threshold before promoting a function from Tier-0 to Tier-1.
 pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
 
@@ -1026,6 +1029,25 @@ impl Vm {
         Ok(self.format_value(val))
     }
 
+    /// Converts a property key value to its internal string storage key.
+    ///
+    /// Symbols are encoded with [`SYMBOL_KEY_PREFIX`] and their unique numeric id so
+    /// distinct symbols with identical descriptions never collide with each other or strings.
+    pub(crate) fn to_property_key(&self, key: JsValue) -> String {
+        if let Some(h) = key.as_handle()
+            && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
+        {
+            return format!("{SYMBOL_KEY_PREFIX}{}", sym.id);
+        }
+        self.format_value(key)
+    }
+
+    /// Returns `true` if `key` is an internal encoded `Symbol` property key.
+    #[inline]
+    pub(crate) fn is_symbol_key(key: &str) -> bool {
+        key.starts_with(SYMBOL_KEY_PREFIX)
+    }
+
     /// Formats a [`JsValue`] into its human-readable ECMAScript string representation.
     pub fn format_value(&self, val: JsValue) -> String {
         if let Some(i) = val.as_int() {
@@ -1065,7 +1087,8 @@ impl Vm {
                     .collect::<Vec<_>>()
                     .join(","),
                 Some(HeapObject::Object(_)) => "[object Object]".into(),
-                Some(HeapObject::Function(_) | HeapObject::NativeFn(_)) => "[Function]".into(),
+                Some(HeapObject::Function(_)) => "function () {}".into(),
+                Some(HeapObject::NativeFn(_)) => "function () { [native code] }".into(),
                 Some(HeapObject::Promise(_)) => "[object Promise]".into(),
                 Some(HeapObject::Map(_)) => "[object Map]".into(),
                 Some(HeapObject::Set(_)) => "[object Set]".into(),

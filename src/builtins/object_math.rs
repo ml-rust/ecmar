@@ -142,7 +142,7 @@ fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> Option<String> {
     if sym.is_undefined() {
         return None;
     }
-    let key = vm.format_value(sym);
+    let key = vm.to_property_key(sym);
     let tag_val = vm.get_property(target, &key).ok()?;
     vm.heap.as_str(tag_val).map(str::to_owned)
 }
@@ -254,7 +254,7 @@ fn obj_proto_property_is_enumerable(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let key = vm.to_property_key(args.first().copied().unwrap_or_else(JsValue::undefined));
     let Some(h) = this.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
@@ -297,6 +297,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
     let call_fn = vm.alloc_builtin(fn_call)?;
     let apply_fn = vm.alloc_builtin(fn_apply)?;
     let bind_fn = vm.alloc_builtin(fn_bind)?;
+    let to_string_fn = vm.alloc_builtin(fn_to_string)?;
     let _ = vm
         .heap
         .set_property(fn_proto, "call", call_fn, &mut vm.shapes)?;
@@ -306,8 +307,16 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
     let _ = vm
         .heap
         .set_property(fn_proto, "bind", bind_fn, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(fn_proto, "toString", to_string_fn, &mut vm.shapes)?;
     vm.function_proto = Some(fn_proto);
     Ok(())
+}
+
+fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_fn_receiver(this)?;
+    vm.heap.alloc_string(vm.format_value(this))
 }
 
 fn check_fn_receiver(this: JsValue) -> EcmaResult<()> {
@@ -839,7 +848,7 @@ fn resolve_define_target(
 
 fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let key = vm.to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     if let Some(target_h) = resolve_define_target(vm, target, "Object.defineProperty")? {
         apply_define_property(vm, target_h, &key, desc)?;
@@ -901,7 +910,13 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
         Some(HeapObject::Object(o)) => vm
             .shapes
             .get(o.shape)
-            .map(|s| s.keys().to_vec())
+            .map(|s| {
+                s.keys()
+                    .iter()
+                    .filter(|k| !Vm::is_symbol_key(k))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default(),
         Some(HeapObject::Array(a)) => {
             let mut keys: Vec<String> = (0..a.len()).map(|i| i.to_string()).collect();
@@ -919,9 +934,13 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             let mut keys = f
                 .props
                 .and_then(|p| match vm.heap.get(p) {
-                    Some(HeapObject::Object(o)) => {
-                        vm.shapes.get(o.shape).map(|s| s.keys().to_vec())
-                    }
+                    Some(HeapObject::Object(o)) => vm.shapes.get(o.shape).map(|s| {
+                        s.keys()
+                            .iter()
+                            .filter(|k| !Vm::is_symbol_key(k))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    }),
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -1107,7 +1126,7 @@ fn obj_get_own_property_descriptor(
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::undefined());
     };
-    let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let key = vm.to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
@@ -1268,7 +1287,7 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
                 ));
             }
         };
-        let key_str = vm.format_value(k);
+        let key_str = vm.to_property_key(k);
         let _ = vm.heap.set_property(out, &key_str, v, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(out))
@@ -1514,7 +1533,7 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = vm.format_value(key_val);
+    let key = vm.to_property_key(key_val);
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
