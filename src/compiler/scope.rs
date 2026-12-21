@@ -34,13 +34,15 @@ pub(super) struct LoopCtx {
     pub(super) continue_jumps: Vec<usize>,
 }
 
-/// Active `try` block context for abrupt exits (`return`, `break`, `continue`).
+/// Active `try` block or `with` scope context for abrupt exits (`return`, `break`, `continue`).
 #[derive(Debug, Clone)]
 pub(super) struct TryCtx {
     /// Optional `finally` body to inline on abrupt exit.
     pub(super) finally_body: Option<Vec<Stmt>>,
-    /// Number of enclosing loops active when this `try` was entered.
+    /// Number of enclosing loops active when this `try` or `with` was entered.
     pub(super) loop_depth: usize,
+    /// `true` for a `with` scope (unwound via `PopWith`), `false` for a `try` block (`PopTry`).
+    pub(super) is_with: bool,
 }
 
 /// Per-function compilation state.
@@ -60,6 +62,7 @@ pub(super) struct FuncState {
     pub(super) locals: Vec<Local>,
     pub(super) upvalues: Vec<UpvalueDesc>,
     pub(super) scope_depth: u32,
+    pub(super) with_depth: u32,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
     pub(super) boxed_reg_watermark: u16,
@@ -96,6 +99,7 @@ impl FuncState {
             locals: Vec::new(),
             upvalues: Vec::new(),
             scope_depth: 0,
+            with_depth: 0,
             next_reg: 0,
             max_reg: 0,
             boxed_reg_watermark: 0,
@@ -475,6 +479,7 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
                 || t.catch_body.as_deref().is_some_and(has_top_level_await)
                 || t.finally_body.as_deref().is_some_and(has_top_level_await)
         }
+        Stmt::With { object, body } => expr_has_await(object) || stmt_has_await(body),
         Stmt::Export(ex) => match ex {
             crate::ast::ExportDecl::Default(e) => expr_has_await(e),
             crate::ast::ExportDecl::Decl(s) => stmt_has_await(s),
@@ -621,6 +626,9 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
                 || t.finally_body
                     .as_deref()
                     .is_some_and(|ss| stmts_mention_ident(ss, name))
+        }
+        Stmt::With { object, body } => {
+            expr_mentions_ident(object, name) || stmt_mentions_ident(body, name)
         }
         Stmt::Export(ex) => match ex {
             crate::ast::ExportDecl::Default(e) => expr_mentions_ident(e, name),

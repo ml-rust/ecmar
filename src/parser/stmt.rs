@@ -15,6 +15,7 @@ pub struct Parser {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
     pub(super) depth: usize,
+    pub(super) is_module: bool,
 }
 
 impl Parser {
@@ -24,6 +25,7 @@ impl Parser {
             tokens,
             pos: 0,
             depth: 0,
+            is_module: false,
         }
     }
 
@@ -58,6 +60,7 @@ impl Parser {
 
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
+        self.is_module = is_module;
         let mut body = Vec::new();
         while !self.is_eof() {
             body.push(self.parse_stmt()?);
@@ -213,6 +216,7 @@ impl Parser {
             TokenKind::Do => self.parse_do_while(),
             TokenKind::For => self.parse_for(),
             TokenKind::Try => self.parse_try(),
+            TokenKind::With => self.parse_with(),
             TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Colon) => {
                 let label = self.expect_ident()?;
                 self.expect(&TokenKind::Colon)?;
@@ -685,6 +689,20 @@ impl Parser {
         }))
     }
 
+    fn parse_with(&mut self) -> EcmaResult<Stmt> {
+        if self.is_module {
+            return Err(EcmaError::SyntaxError(
+                "Strict mode code may not include a with statement".into(),
+            ));
+        }
+        self.advance();
+        self.expect(&TokenKind::LParen)?;
+        let object = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::With { object, body })
+    }
+
     fn eat_contextual(&mut self, word: &str) -> bool {
         if matches!(self.peek(), TokenKind::Ident(s) if s == word) {
             self.advance();
@@ -715,7 +733,7 @@ impl Parser {
     }
 
     fn parse_import_attributes(&mut self) -> EcmaResult<Option<String>> {
-        if !self.eat_contextual("with") {
+        if !self.eat(&TokenKind::With) {
             return Ok(None);
         }
         self.expect(&TokenKind::LBrace)?;

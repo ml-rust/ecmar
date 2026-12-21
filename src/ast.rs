@@ -283,6 +283,13 @@ pub enum Stmt {
     },
     /// `try` / `catch` / `finally`.
     Try(TryStmt),
+    /// `with (object) body`
+    With {
+        /// Object expression pushed onto the scope chain.
+        object: Expr,
+        /// Body statement executed with `object` in scope.
+        body: Box<Stmt>,
+    },
     /// ES module `import` declaration.
     Import(ImportDecl),
     /// ES module `export` declaration.

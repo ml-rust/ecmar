@@ -525,6 +525,7 @@ impl Parser {
             TokenKind::Void => Ok("void".into()),
             TokenKind::Delete => Ok("delete".into()),
             TokenKind::Instanceof => Ok("instanceof".into()),
+            TokenKind::With => Ok("with".into()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected property name, got {other:?}"
             ))),

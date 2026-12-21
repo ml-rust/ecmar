@@ -190,6 +190,7 @@ pub(crate) struct TryHandler {
     pub(crate) catch_target: u32,
     pub(crate) catch_reg: u16,
     pub(crate) finally_target: u32,
+    pub(crate) with_depth: usize,
 }
 
 /// Active bytecode call frame.
@@ -203,6 +204,7 @@ pub(crate) struct CallFrame {
     pub(crate) upvalues: Vec<UpvalueId>,
     pub(crate) this_val: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
+    pub(crate) with_stack: Vec<JsValue>,
     pub(crate) pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
     /// Outer `Promise` handle when executing an `async` function frame.
     pub(crate) async_promise: Option<Handle>,
@@ -226,6 +228,7 @@ impl CallFrame {
             upvalues,
             this_val,
             try_stack: Vec::new(),
+            with_stack: Vec::new(),
             pending_throws: Vec::new(),
             async_promise: None,
             generator: None,
@@ -816,6 +819,7 @@ impl Vm {
         roots.extend(self.temp_roots.iter().copied());
         for frame in &self.frames {
             roots.extend(frame.regs.iter().copied());
+            roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);
             for uv in frame.boxed.iter().flatten() {
                 roots.push(self.heap.get_upvalue(*uv));
@@ -859,6 +863,7 @@ impl Vm {
                 roots.push(JsValue::from_handle(gen_h));
             }
             roots.extend(cont.frame.regs.iter().copied());
+            roots.extend(cont.frame.with_stack.iter().copied());
             roots.push(cont.frame.this_val);
             for uv in cont
                 .frame

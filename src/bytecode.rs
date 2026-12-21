@@ -706,6 +706,25 @@ pub enum OpCode {
     },
     /// Pops the top exception handler entry.
     PopTry,
+    /// Pushes `ToObject(obj)` onto the current frame's `with` scope stack.
+    PushWith {
+        /// Source register holding the object expression result.
+        obj: u16,
+    },
+    /// Pops the top object from the current frame's `with` scope stack.
+    PopWith,
+    /// Searches the `with` scope stack (top-down) for `name_idx`.
+    ///
+    /// Writes `true` to `dst` and the matching object to `out_obj` on hit,
+    /// or `false` to `dst` on miss.
+    HasWithProp {
+        /// Destination register receiving the boolean match result.
+        dst: u16,
+        /// Identifier name constant index.
+        name_idx: u16,
+        /// Destination register receiving the matching scope object on hit.
+        out_obj: u16,
+    },
     /// Completes a `finally` block, rethrowing any pending exception targeting it.
     EndFinally {
         /// Start instruction index of the matching `finally` handler.

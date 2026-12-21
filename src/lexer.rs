@@ -140,6 +140,8 @@ pub enum TokenKind {
     Delete,
     /// `instanceof`
     Instanceof,
+    /// `with`
+    With,
 
     // Punctuators
     /// `(`
@@ -890,6 +892,7 @@ impl<'a> Lexer<'a> {
             "void" => TokenKind::Void,
             "delete" => TokenKind::Delete,
             "instanceof" => TokenKind::Instanceof,
+            "with" => TokenKind::With,
             _ => TokenKind::Ident(s),
         })
     }

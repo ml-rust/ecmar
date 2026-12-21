@@ -127,6 +127,7 @@ impl Compiler {
                 body,
             } => self.compile_for_in(*kind, pattern, object, body),
             Stmt::Try(try_stmt) => self.compile_try(try_stmt),
+            Stmt::With { object, body } => self.compile_with(object, body),
             Stmt::Import(_) => Ok(()),
             Stmt::Export(export) => self.compile_export(export),
         }
@@ -326,9 +327,10 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
-                self.predeclare_hoisted_vars_stmt(body)
-            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => self.predeclare_hoisted_vars_stmt(body),
             Stmt::For { init, body, .. } => {
                 if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
                     for (pattern, _) in decls {
@@ -1484,6 +1486,11 @@ impl Compiler {
             let Some(ctx) = self.cur_mut()?.try_stack.pop() else {
                 break;
             };
+            if ctx.is_with {
+                self.cur_mut()?.emit(OpCode::PopWith);
+                popped.push(ctx);
+                continue;
+            }
             self.cur_mut()?.emit(OpCode::PopTry);
             let res = if let Some(body) = &ctx.finally_body {
                 (|| -> EcmaResult<()> {
@@ -1506,6 +1513,26 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_with(&mut self, object: &Expr, body: &Stmt) -> EcmaResult<()> {
+        let obj_reg = self.alloc_temp()?;
+        self.compile_expr(object, obj_reg)?;
+        self.cur_mut()?.emit(OpCode::PushWith { obj: obj_reg });
+        let loop_depth = self.cur()?.loops.len();
+        let state = self.cur_mut()?;
+        state.with_depth += 1;
+        state.try_stack.push(TryCtx {
+            finally_body: None,
+            loop_depth,
+            is_with: true,
+        });
+        let res = self.compile_stmt(body);
+        let state = self.cur_mut()?;
+        state.try_stack.pop();
+        state.with_depth = state.with_depth.saturating_sub(1);
+        state.emit(OpCode::PopWith);
+        res
+    }
+
     fn compile_try(&mut self, try_stmt: &TryStmt) -> EcmaResult<()> {
         let has_finally = try_stmt.finally_body.is_some();
         let catch_reg = self.alloc_temp()?;
@@ -1519,6 +1546,7 @@ impl Compiler {
         self.cur_mut()?.try_stack.push(TryCtx {
             finally_body: try_stmt.finally_body.clone(),
             loop_depth,
+            is_with: false,
         });
 
         self.push_scope()?;

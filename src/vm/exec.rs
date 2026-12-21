@@ -470,6 +470,9 @@ impl Vm {
         let Some(h) = handler else {
             return Ok(false);
         };
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.with_stack.truncate(h.with_depth);
+        }
         if h.catch_target != u32::MAX {
             let val = self.error_to_js_value(err)?;
             self.write_reg(frame_idx, h.catch_reg, val);
@@ -479,6 +482,7 @@ impl Vm {
                         catch_target: u32::MAX,
                         catch_reg: 0,
                         finally_target: h.finally_target,
+                        with_depth: h.with_depth,
                     });
                 }
                 f.ip = h.catch_target as usize;
@@ -1383,10 +1387,12 @@ impl Vm {
                 finally_target,
             } => {
                 if let Some(f) = self.frames.get_mut(frame_idx) {
+                    let with_depth = f.with_stack.len();
                     f.try_stack.push(TryHandler {
                         catch_target,
                         catch_reg,
                         finally_target,
+                        with_depth,
                     });
                 }
             }
@@ -1394,6 +1400,21 @@ impl Vm {
                 if let Some(f) = self.frames.get_mut(frame_idx) {
                     f.try_stack.pop();
                 }
+            }
+            OpCode::PushWith { obj } => {
+                self.exec_push_with(frame_idx, obj)?;
+            }
+            OpCode::PopWith => {
+                if let Some(f) = self.frames.get_mut(frame_idx) {
+                    f.with_stack.pop();
+                }
+            }
+            OpCode::HasWithProp {
+                dst,
+                name_idx,
+                out_obj,
+            } => {
+                self.exec_has_with_prop(frame_idx, proto_id, dst, name_idx, out_obj)?;
             }
             OpCode::EndFinally { finally_target } => {
                 let pending = self.frames.get_mut(frame_idx).and_then(|f| {

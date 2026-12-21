@@ -385,11 +385,68 @@ impl Vm {
         }
     }
 
+    /// Executes `OpCode::PushWith`, coercing `null`/`undefined` to `TypeError`.
+    pub(super) fn exec_push_with(&mut self, frame_idx: usize, obj_reg: u16) -> EcmaResult<()> {
+        let val = self.read_reg(frame_idx, obj_reg);
+        if val.is_nullish() {
+            return Err(EcmaError::TypeError(
+                "Cannot convert undefined or null to object".into(),
+            ));
+        }
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.with_stack.push(val);
+        }
+        Ok(())
+    }
+
+    /// Executes `OpCode::HasWithProp`, searching `frame.with_stack` from top to bottom.
+    pub(super) fn exec_has_with_prop(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        dst: u16,
+        name_idx: u16,
+        out_obj: u16,
+    ) -> EcmaResult<()> {
+        let stack = self
+            .frames
+            .get(frame_idx)
+            .map(|f| f.with_stack.clone())
+            .unwrap_or_default();
+        if stack.is_empty() {
+            self.write_reg(frame_idx, dst, JsValue::from_bool(false));
+            return Ok(());
+        }
+        let name = self.read_const_string(proto_id, name_idx);
+        for obj in stack.into_iter().rev() {
+            let has = if let Some(h) = obj.as_handle()
+                && h.kind() == HeapKind::Proxy
+            {
+                let key = self.heap.alloc_string(name.clone())?;
+                crate::builtins::proxy_has(self, h, key)?
+            } else {
+                self.has_property_str(obj, &name)
+            };
+            if has {
+                self.write_reg(frame_idx, out_obj, obj);
+                self.write_reg(frame_idx, dst, JsValue::from_bool(true));
+                return Ok(());
+            }
+        }
+        self.write_reg(frame_idx, dst, JsValue::from_bool(false));
+        Ok(())
+    }
+
     /// Executes `OpCode::In`, walking the prototype chain with a cycle guard.
     pub(super) fn exec_in(&self, frame_idx: usize, dst: u16, a: u16, b: u16) -> bool {
         let key = self.to_property_key(self.read_reg(frame_idx, a));
         let obj = self.read_reg(frame_idx, b);
         let _ = dst;
+        self.has_property_str(obj, &key)
+    }
+
+    /// Returns `true` if `key` exists as an own or inherited property on `obj`.
+    pub(crate) fn has_property_str(&self, obj: JsValue, key: &str) -> bool {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
@@ -397,7 +454,7 @@ impl Vm {
             HeapKind::Object => {
                 if self
                     .heap
-                    .get_own_property(handle, &key, &self.shapes)
+                    .get_own_property(handle, key, &self.shapes)
                     .is_some()
                 {
                     return true;
@@ -428,7 +485,7 @@ impl Vm {
                     && let Some(props) = f.props
                     && self
                         .heap
-                        .get_own_property(props, &key, &self.shapes)
+                        .get_own_property(props, key, &self.shapes)
                         .is_some()
                 {
                     return true;
@@ -463,7 +520,7 @@ impl Vm {
                 self.shared_array_buffer_proto.or(self.object_proto)
             }
             HeapKind::DataView => {
-                if matches!(key.as_str(), "buffer" | "byteOffset" | "byteLength") {
+                if matches!(key, "buffer" | "byteOffset" | "byteLength") {
                     return true;
                 }
                 self.data_view_proto.or(self.object_proto)
@@ -489,7 +546,7 @@ impl Vm {
             }
             HeapKind::RegExp => {
                 if matches!(
-                    key.as_str(),
+                    key,
                     "source"
                         | "flags"
                         | "ignoreCase"
@@ -525,10 +582,7 @@ impl Vm {
                         return true;
                     }
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && self
-                            .heap
-                            .get_own_property(bag, &key, &self.shapes)
-                            .is_some()
+                        && self.heap.get_own_property(bag, key, &self.shapes).is_some()
                     {
                         return true;
                     }
@@ -551,7 +605,7 @@ impl Vm {
             guard += 1;
             match self.heap.get(h) {
                 Some(HeapObject::Object(o)) => {
-                    if self.heap.get_own_property(h, &key, &self.shapes).is_some() {
+                    if self.heap.get_own_property(h, key, &self.shapes).is_some() {
                         return true;
                     }
                     cur = o.proto;
@@ -563,7 +617,7 @@ impl Vm {
                     if let Some(props) = f.props
                         && self
                             .heap
-                            .get_own_property(props, &key, &self.shapes)
+                            .get_own_property(props, key, &self.shapes)
                             .is_some()
                     {
                         return true;
@@ -573,10 +627,7 @@ impl Vm {
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && self
-                            .heap
-                            .get_own_property(bag, &key, &self.shapes)
-                            .is_some()
+                        && self.heap.get_own_property(bag, key, &self.shapes).is_some()
                     {
                         return true;
                     }
@@ -1062,6 +1113,7 @@ impl Vm {
                 catch_target,
                 catch_reg,
                 finally_target,
+                with_depth: 0,
             })
             .collect();
         let async_promise = if snapshot.is_async {

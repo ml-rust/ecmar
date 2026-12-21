@@ -2860,3 +2860,183 @@ fn private_method_before_field_proxy_has_own_and_try_block_scope() -> EcmaResult
     assert_eq!(realm.format_value(out), "3||true|false||outer-preserved");
     Ok(())
 }
+
+#[test]
+fn with_statement_semantics_and_unwinding() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Property name keyword support (`obj.with` and `{ with: 1 }`).
+            const kw = { with: 7 };
+            const kwOk = kw.with === 7;
+
+            // 2. Underscore/Backbone style `with (obj || {}) { ... }`.
+            function render(obj) {
+                let __p = "";
+                with (obj || {}) {
+                    __p += "hi " + name + "!";
+                }
+                return __p;
+            }
+            const basicOk = render({ name: "world" }) === "hi world!";
+
+            // 3. Nested `with` and shadowing.
+            const a = { x: 1, y: 2 };
+            const b = { y: 20, z: 30 };
+            let x = 100;
+            let nested = "";
+            with (a) {
+                with (b) {
+                    nested = [x, y, z].join(",");
+                }
+            }
+            const nestedOk = nested === "1,20,30" && x === 100;
+
+            // 4. Assignment, compound assignment, and update expressions.
+            const mutObj = { count: 10, val: 5 };
+            let localVal = 99;
+            with (mutObj) {
+                count = 11;
+                count += 1;
+                val++;
+                ++val;
+                localVal = 50;
+            }
+            const mutOk = mutObj.count === 12 && mutObj.val === 7 && localVal === 50;
+
+            // 5. `typeof` and `delete`.
+            const delObj = { gone: 42, present: "ok" };
+            let tPresent = "";
+            let tMissing = "";
+            let dGone = false;
+            with (delObj) {
+                tPresent = typeof present;
+                tMissing = typeof noSuchWithBinding;
+                dGone = delete gone;
+            }
+            const typeofDeleteOk =
+                tPresent === "string" &&
+                tMissing === "undefined" &&
+                dGone === true &&
+                !("gone" in delObj);
+
+            // 6. Method call inside `with` preserves receiver `this`.
+            const receiver = {
+                prefix: "hello",
+                greet(who) { return this.prefix + ":" + who; }
+            };
+            let greeted = "";
+            with (receiver) {
+                greeted = greet("ecmar");
+            }
+            const thisOk = greeted === "hello:ecmar";
+
+            // 7. Exception unwinding restores outer scope.
+            let outerName = "outer";
+            try {
+                with ({ outerName: "inner" }) {
+                    throw "boom";
+                }
+            } catch (e) {
+                // `outerName` must resolve to the outer lexical binding.
+            }
+            const throwUnwindOk = outerName === "outer";
+
+            // 8. `return`, `break`, and `continue` unwinding inside `with`.
+            function retUnwind() {
+                let v = "outer";
+                try {
+                    with ({ v: "inner" }) {
+                        return v;
+                    }
+                } finally {
+                    if (v !== "outer") {
+                        return "leaked:" + v;
+                    }
+                }
+            }
+            let loopV = "outer";
+            for (let i = 0; i < 3; i++) {
+                with ({ loopV: "inner" }) {
+                    if (i === 1) continue;
+                    if (i === 2) break;
+                }
+            }
+            const controlUnwindOk = retUnwind() === "inner" && loopV === "outer";
+
+            // 9. `with (null)` / `with (undefined)` throws TypeError.
+            let nullErr = "";
+            try {
+                with (null) {}
+            } catch (e) {
+                nullErr = e.name;
+            }
+            let undefErr = "";
+            try {
+                with (undefined) {}
+            } catch (e) {
+                undefErr = e.name;
+            }
+            const nullishOk = nullErr === "TypeError" && undefErr === "TypeError";
+
+            // 10. Prototype chain lookup inside `with`.
+            const proto = { inherited: 55 };
+            const child = Object.create(proto);
+            let gotInherited = 0;
+            with (child) {
+                gotInherited = inherited;
+            }
+            const protoOk = gotInherited === 55;
+
+            [kwOk, basicOk, nestedOk, mutOk, typeofDeleteOk, thisOk, throwUnwindOk, controlUnwindOk, nullishOk, protoOk].join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true,true,true,true,true,true,true,true,true,true"
+    );
+
+    // 11. ES module (strict mode) rejects `with`.
+    let mod_err = ecmar::parser::Parser::parse_module_source("with ({}) {}");
+    assert!(matches!(mod_err, Err(EcmaError::SyntaxError(_))));
+    Ok(())
+}
+
+#[test]
+fn async_for_of_preserves_const_binding_across_awaits() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+            const recorded = [];
+            const resolvers = [];
+            function defer() {
+                let res;
+                const p = new Promise(r => { res = r; });
+                resolvers.push(res);
+                return p;
+            }
+
+            async function run(items) {
+                const seen = [];
+                for (const step of items) {
+                    const tag = await defer();
+                    seen.push(step + ":" + tag);
+                    recorded.push(step);
+                }
+                return seen.join(",");
+            }
+
+            let out = "";
+            run(["a", "b", "c", "d"]).then(v => { out = v; });
+        "#,
+    )?;
+    for tag in ["1", "2", "3", "4"] {
+        realm.eval(&format!("resolvers.shift()('{tag}');"))?;
+        realm.drain_microtasks()?;
+    }
+    let out = realm.eval("out")?;
+    let recorded = realm.eval("recorded.join(',')")?;
+    assert_eq!(realm.format_value(out), "a:1,b:2,c:3,d:4");
+    assert_eq!(realm.format_value(recorded), "a,b,c,d");
+    Ok(())
+}
