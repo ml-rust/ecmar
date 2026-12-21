@@ -258,6 +258,16 @@ pub(crate) struct LastRegExpMatch {
     pub(crate) groups: Vec<Option<(usize, usize)>>,
 }
 
+/// `#[repr(C)]` entry in the epoch-gated `GetGlobal` inline cache.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalIcEntry {
+    /// Global epoch at which `value` was cached (`0` means empty/invalid).
+    pub epoch: u64,
+    /// Cached raw NaN-boxed `JsValue`.
+    pub value: JsValue,
+}
+
 /// Core ECMAScript execution engine.
 pub struct Vm {
     /// Bounded mark-sweep heap.
@@ -271,7 +281,7 @@ pub struct Vm {
     /// Monotonic epoch incremented on every global mutation and GC run.
     pub(crate) global_epoch: u64,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
-    pub(crate) proto_global_ic: Vec<Vec<(u64, JsValue)>>,
+    pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
     pub(crate) natives: Vec<NativeCallable>,
     /// FIFO Promise microtask queue.
@@ -607,6 +617,16 @@ impl Vm {
         self.global_epoch = self.global_epoch.wrapping_add(1);
         if self.global_epoch == 0 {
             self.global_epoch = 1;
+        }
+    }
+
+    /// Returns raw pointer and length for `proto_global_ic[proto_id]`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn global_ic_raw(&self, proto_id: u32) -> (*const GlobalIcEntry, usize) {
+        match self.proto_global_ic.get(proto_id as usize) {
+            Some(row) if !row.is_empty() => (row.as_ptr(), row.len()),
+            _ => (std::ptr::null(), 0),
         }
     }
 
@@ -1353,7 +1373,7 @@ mod tests {
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
-            .any(|&(e, v)| e == vm.global_epoch && v.as_int() == Some(10));
+            .any(|e| e.epoch == vm.global_epoch && e.value.as_int() == Some(10));
         assert!(has_current_entry);
         assert!(vm.global_epoch >= epoch_before_first_call);
 
@@ -1384,7 +1404,7 @@ mod tests {
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
-            .any(|&(e, _)| e == vm.global_epoch);
+            .any(|e| e.epoch == vm.global_epoch);
         assert!(!stale_match);
         let fifth = vm.eval_source("readG()")?;
         assert_eq!(fifth.as_int(), Some(99));

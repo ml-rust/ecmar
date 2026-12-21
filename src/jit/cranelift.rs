@@ -24,6 +24,7 @@ use crate::heap::{FAST_META_ARRAY, FastSlotMeta};
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::runtime::{JitContext, JitHelpers};
 use crate::value::JsValue;
+use crate::vm::GlobalIcEntry;
 
 /// Return status: `ctx.out_bits` holds a raw NaN-boxed `JsValue` payload.
 pub const JIT_STATUS_OK_INT: i32 = 0;
@@ -250,22 +251,72 @@ impl JitCompiler {
     }
 }
 
-/// Returns `true` when `proto` can be compiled by the Cranelift backend.
+/// Returns `true` when `proto` can be compiled profitably by the Cranelift backend.
 pub fn is_eligible(proto: &FunctionProto) -> bool {
     if proto.is_async || proto.is_generator || proto.has_rest || proto.code.is_empty() {
         return false;
     }
     let reg_count = proto.reg_count as usize;
-    if reg_count == 0 || usize::from(proto.param_count) > reg_count {
+    let code_len = proto.code.len();
+    if reg_count == 0
+        || usize::from(proto.param_count) > reg_count
+        || reg_count > 64
+        || code_len > 512
+    {
         return false;
     }
-    let code_len = proto.code.len();
+    let mut has_loop_back = false;
+    let mut single_op_count = 0usize;
     for op in &proto.code {
         if !is_op_supported(*op, proto, reg_count, code_len) {
             return false;
         }
+        if matches!(*op, OpCode::LoopBack { .. }) {
+            has_loop_back = true;
+        }
+        if is_single_op_fallback(*op) {
+            single_op_count += 1;
+        }
     }
-    true
+    has_loop_back || single_op_count == 0 || single_op_count * 3 <= code_len
+}
+
+fn is_single_op_fallback(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::In { .. }
+            | OpCode::Instanceof { .. }
+            | OpCode::ObjectKeys { .. }
+            | OpCode::MakeClosure { .. }
+            | OpCode::New { .. }
+            | OpCode::NewRegExp { .. }
+            | OpCode::DeleteProp { .. }
+            | OpCode::ArraySlice { .. }
+            | OpCode::ObjectRest { .. }
+            | OpCode::Pow { .. }
+            | OpCode::LoadNewTarget { .. }
+            | OpCode::CallSpread { .. }
+            | OpCode::CallMethodSpread { .. }
+            | OpCode::NewSpread { .. }
+            | OpCode::GetTemplateObject { .. }
+            | OpCode::GetPrivate { .. }
+            | OpCode::HasPrivate { .. }
+            | OpCode::GetIterator { .. }
+            | OpCode::IteratorNext { .. }
+            | OpCode::CloseLocal { .. }
+            | OpCode::ArrayPush { .. }
+            | OpCode::ArraySpread { .. }
+            | OpCode::ObjectSpread { .. }
+            | OpCode::Throw { .. }
+            | OpCode::ThrowTypeError { .. }
+            | OpCode::AttachMethod { .. }
+            | OpCode::AttachMethodKey { .. }
+            | OpCode::AttachAccessor { .. }
+            | OpCode::AttachAccessorKey { .. }
+            | OpCode::InheritClass { .. }
+            | OpCode::SetPrivate { .. }
+            | OpCode::InitPrivate { .. }
+    )
 }
 
 fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len: usize) -> bool {
@@ -1347,7 +1398,6 @@ fn emit_typeof(
     src: u16,
 ) -> Option<bool> {
     let val = state.read_reg(builder, src, pc)?;
-    state.emit_flush_regs(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, typeof_val));
     let inst = builder
         .ins()
@@ -1365,14 +1415,81 @@ fn emit_get_global(
     dst: u16,
     name_idx: u16,
 ) -> Option<bool> {
+    let slow_block = builder.create_block();
+    let check_epoch_block = builder.create_block();
+    let hit_block = builder.create_block();
+    let done_block = builder.create_block();
+
+    let ics_len = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_ics_len) as i32,
+    );
+    let idx_const = builder.ins().iconst(state.ptr_ty, i64::from(name_idx));
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, idx_const, ics_len);
+    builder
+        .ins()
+        .brif(in_bounds, check_epoch_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_epoch_block);
+    let epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_epoch_ptr) as i32,
+    );
+    let cur_epoch = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+    let ics_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_ics_ptr) as i32,
+    );
+    let byte_off = builder.ins().iconst(
+        state.ptr_ty,
+        (usize::from(name_idx) * std::mem::size_of::<GlobalIcEntry>()) as i64,
+    );
+    let entry_ptr = builder.ins().iadd(ics_ptr, byte_off);
+    let entry_epoch = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(GlobalIcEntry, epoch) as i32,
+    );
+    let nonzero_epoch = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_epoch, 0);
+    let same_epoch = builder.ins().icmp(IntCC::Equal, entry_epoch, cur_epoch);
+    let hit = builder.ins().band(nonzero_epoch, same_epoch);
+    builder.ins().brif(hit, hit_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(hit_block);
+    let cached_val = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(GlobalIcEntry, value) as i32,
+    );
+    builder.def_var(state.tmp_i64, cached_val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_global));
     let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let inst = builder
         .ins()
         .call_indirect(state.sigs.get_global, fn_ptr, &[state.ctx_ptr, idx_v]);
-    let val = *builder.inst_results(inst).first()?;
+    let slow_val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
-    state.write_reg(builder, dst, val, pc + 1)?;
+    builder.def_var(state.tmp_i64, slow_val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
+    let merged_val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, merged_val, pc + 1)?;
     Some(false)
 }
 
@@ -2556,17 +2673,19 @@ mod tests {
         assert!(is_eligible(&proto), "expected proto to be JIT-eligible");
         let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
 
-        let mut regs = vec![JsValue::undefined().to_bits(); reg_count];
         for (i, arg) in args.iter().enumerate() {
-            regs[i] = arg.to_bits();
+            vm.frames[frame_idx].regs[i] = *arg;
         }
+        let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
+        let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let mut ctx = JitContext {
             vm: &mut vm,
             frame_idx,
             proto_id,
             has_error: 0,
-            regs_ptr: regs.as_mut_ptr(),
+            regs_ptr,
             reg_count,
             fuel: 1000,
             out_bits: 0,
@@ -2575,6 +2694,9 @@ mod tests {
             this_bits: this_val.to_bits(),
             fast_meta_ptr,
             fast_meta_len,
+            global_epoch_ptr,
+            global_ics_ptr,
+            global_ics_len,
             ic_hits: 0,
             pending_error: None,
         };
@@ -2879,17 +3001,19 @@ mod tests {
             Vec::new(),
             JsValue::undefined(),
         ));
-        let mut regs = vec![JsValue::undefined().to_bits(); reg_count];
         for (i, arg) in args.iter().enumerate() {
-            regs[i] = arg.to_bits();
+            vm.frames[frame_idx].regs[i] = *arg;
         }
+        let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
+        let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
         let mut ctx = JitContext {
             vm,
             frame_idx,
             proto_id,
             has_error: 0,
-            regs_ptr: regs.as_mut_ptr(),
+            regs_ptr,
             reg_count,
             fuel: 1000,
             out_bits: 0,
@@ -2898,6 +3022,9 @@ mod tests {
             this_bits: JsValue::undefined().to_bits(),
             fast_meta_ptr,
             fast_meta_len,
+            global_epoch_ptr,
+            global_ics_ptr,
+            global_ics_len,
             ic_hits: 0,
             pending_error: None,
         };
@@ -3169,6 +3296,10 @@ mod tests {
                     start: 7,
                     count: 6,
                 },
+                OpCode::Nop,
+                OpCode::Nop,
+                OpCode::Nop,
+                OpCode::Nop,
                 OpCode::Return { src: 0 },
             ],
             vec![

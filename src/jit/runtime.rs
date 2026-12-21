@@ -5,9 +5,9 @@
 use std::slice;
 
 use crate::error::EcmaError;
-use crate::heap::FastSlotMeta;
+use crate::heap::{FastSlotMeta, HeapObject};
 use crate::value::{HeapKind, JsValue};
-use crate::vm::Vm;
+use crate::vm::{GlobalIcEntry, Vm};
 
 /// Execution context passed as the sole argument to every Cranelift-compiled entry point.
 #[repr(C)]
@@ -38,6 +38,12 @@ pub struct JitContext {
     pub fast_meta_ptr: *const FastSlotMeta,
     /// Number of entries in `fast_meta_ptr`.
     pub fast_meta_len: usize,
+    /// Pointer to `Vm::global_epoch`.
+    pub global_epoch_ptr: *const u64,
+    /// Base pointer to `Vm::proto_global_ic[proto_id]`.
+    pub global_ics_ptr: *const GlobalIcEntry,
+    /// Number of entries in `global_ics_ptr`.
+    pub global_ics_len: usize,
     /// Number of native inline-cache hits accumulated during this JIT execution.
     pub ic_hits: u64,
     /// Pending ECMAScript error produced by a runtime trampoline.
@@ -163,39 +169,24 @@ fn with_ctx_vm_rooted<R>(
         return default;
     }
     // SAFETY: `ctx` and its fields remain live and exclusively owned for the duration of
-    // this synchronous trampoline call. `regs_ptr` points to `reg_count` initialized `u64`
-    // NaN-boxed `JsValue` bit patterns flushed by the JIT before the call.
-    let (vm_ptr, frame_idx, proto_id, regs_ptr, reg_count) = unsafe {
-        (
-            (*ctx).vm,
-            (*ctx).frame_idx,
-            (*ctx).proto_id,
-            (*ctx).regs_ptr,
-            (*ctx).reg_count,
-        )
-    };
+    // this synchronous trampoline call. `regs_ptr` aliases `vm.frames[frame_idx].regs`,
+    // which is already traced by `Vm::collect_garbage`.
+    let (vm_ptr, frame_idx, proto_id) = unsafe { ((*ctx).vm, (*ctx).frame_idx, (*ctx).proto_id) };
     if vm_ptr.is_null() {
         return default;
     }
     // SAFETY: `vm_ptr` is exclusively borrowed for this call frame; the JIT holds only raw
     // `*mut JitContext` and never aliases `Vm`.
     let vm = unsafe { &mut *vm_ptr };
-    let root_mark = vm.save_roots();
-    if reg_count > 0 && !regs_ptr.is_null() {
-        // SAFETY: `regs_ptr` points to `reg_count` valid initialized `u64` values owned by
-        // the caller's register buffer, which remains live across this synchronous call.
-        let regs = unsafe { slice::from_raw_parts(regs_ptr, reg_count) };
-        for &bits in regs {
-            vm.push_root(JsValue::from_bits(bits));
-        }
-    }
     let res = f(vm, frame_idx, proto_id);
-    vm.restore_roots(root_mark);
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
     // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
+        (*ctx).global_ics_ptr = gic_ptr;
+        (*ctx).global_ics_len = gic_len;
     }
     match res {
         Ok(v) => v,
@@ -211,12 +202,16 @@ pub extern "C" fn jit_float_mod(a: f64, b: f64) -> f64 {
     a % b
 }
 
-/// Reads a global binding by constant-pool index `name_idx`.
+/// Reads a global binding by constant-pool index `name_idx`, populating `proto_global_ic`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, proto_id| {
+            let p_idx = proto_id as usize;
+            let n_idx = name_idx as usize;
+            let epoch = vm.global_epoch;
             let name = vm.read_const_string(proto_id, name_idx as u16);
             let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
                 vm.modules
@@ -225,10 +220,39 @@ pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
                     .map(JsValue::from_handle)
                     .unwrap_or_else(JsValue::undefined)
             } else {
-                vm.globals
+                let v = vm
+                    .globals
                     .get(&name)
                     .copied()
-                    .unwrap_or_else(JsValue::undefined)
+                    .unwrap_or_else(JsValue::undefined);
+                if vm.proto_global_ic.len() <= p_idx {
+                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+                }
+                let const_len = vm
+                    .protos
+                    .get(p_idx)
+                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                    if row.len() < const_len {
+                        row.resize(
+                            const_len,
+                            GlobalIcEntry {
+                                epoch: 0,
+                                value: JsValue::undefined(),
+                            },
+                        );
+                    }
+                    if let Some(slot) = row.get_mut(n_idx) {
+                        *slot = GlobalIcEntry { epoch, value: v };
+                    }
+                }
+                let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
+                // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
+                unsafe {
+                    (*ctx).global_ics_ptr = gic_ptr;
+                    (*ctx).global_ics_len = gic_len;
+                }
+                v
             };
             Ok(val.to_bits())
         },
@@ -349,14 +373,13 @@ pub(crate) extern "C" fn jit_call(
         return JsValue::undefined().to_bits();
     }
     let count = argc as usize;
-    let mut args = Vec::with_capacity(count);
-    if count > 0 && !args_ptr.is_null() {
-        // SAFETY: Cranelift stack slot holds `argc` initialized `u64` NaN-boxed values.
-        let raw_slice = unsafe { slice::from_raw_parts(args_ptr, count) };
-        for &bits in raw_slice {
-            args.push(JsValue::from_bits(bits));
-        }
-    }
+    let args: &[JsValue] = if count > 0 && !args_ptr.is_null() {
+        // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values,
+        // and `JsValue` is `#[repr(transparent)]` over `u64`.
+        unsafe { slice::from_raw_parts(args_ptr.cast::<JsValue>(), count) }
+    } else {
+        &[]
+    };
     // Sync fuel from JIT context into VM before calling out, then back after return.
     // SAFETY: `ctx` is valid and exclusively accessed for this trampoline call.
     let saved_fuel = unsafe { (*ctx).fuel };
@@ -365,12 +388,56 @@ pub(crate) extern "C" fn jit_call(
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
             vm.fuel = saved_fuel;
-            let res = vm.call_value(
-                JsValue::from_bits(callee_bits),
-                JsValue::from_bits(this_bits),
-                &args,
-            );
-            // SAFETY: `ctx` remains valid after `call_value` returns; update remaining fuel.
+            let callee = JsValue::from_bits(callee_bits);
+            let this_val = JsValue::from_bits(this_bits);
+            let res = if vm.frames.len() < vm.max_call_depth
+                && let Some(handle) = callee.as_handle()
+                && handle.kind() == HeapKind::Function
+                && let Some(HeapObject::Function(f)) = vm.heap.get(handle)
+                && !f.is_async
+                && !f.is_generator
+                && f.bound_new_target.is_none()
+                && vm
+                    .jit_table
+                    .get(f.proto_id as usize)
+                    .and_then(|e| e.as_ref())
+                    .and_then(|o| o.as_ref())
+                    .is_some()
+                && vm
+                    .protos
+                    .get(f.proto_id as usize)
+                    .is_some_and(|p| p.arguments_reg.is_none())
+            {
+                let callee_proto_id = f.proto_id;
+                let upvalues = f.upvalues.clone();
+                let bound_this = f.bound_this;
+                let is_arrow = vm
+                    .protos
+                    .get(callee_proto_id as usize)
+                    .is_some_and(|p| p.is_arrow);
+                let mut effective_this = bound_this.unwrap_or(this_val);
+                if !is_arrow
+                    && effective_this.is_nullish()
+                    && let Some(global_this) = vm.globals.get("globalThis").copied()
+                {
+                    effective_this = global_this;
+                }
+                match vm.consume_fuel() {
+                    Ok(()) => match vm.try_exec_native_jit(
+                        callee_proto_id,
+                        args,
+                        effective_this,
+                        &upvalues,
+                    ) {
+                        Some(r) => r,
+                        None => vm.call_value(callee, this_val, args),
+                    },
+                    Err(e) => Err(e),
+                }
+            } else {
+                vm.call_value(callee, this_val, args)
+            };
+            // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
             unsafe {
                 (*ctx).fuel = vm.fuel;
             }
@@ -554,15 +621,16 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
     )
 }
 
-/// Executes a single bytecode instruction at `pc` via `Vm::exec_one`, syncing non-boxed registers.
+/// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
+///
+/// `ctx.regs_ptr` aliases `vm.frames[frame_idx].regs`, so no register copying is needed.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     if ctx.is_null() {
         return 1;
     }
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
-    let (regs_ptr, reg_count, saved_fuel) =
-        unsafe { ((*ctx).regs_ptr, (*ctx).reg_count, (*ctx).fuel) };
+    let saved_fuel = unsafe { (*ctx).fuel };
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
         let Some(op) = vm
             .protos
@@ -572,19 +640,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         else {
             return Ok(0);
         };
-        if !regs_ptr.is_null()
-            && reg_count > 0
-            && let Some(frame) = vm.frames.get_mut(frame_idx)
-        {
-            let n = reg_count.min(frame.regs.len());
-            // SAFETY: `regs_ptr` points to `reg_count` initialized `u64` slots flushed by the JIT.
-            let raw = unsafe { slice::from_raw_parts(regs_ptr, n) };
-            for (r, &bits) in raw.iter().enumerate() {
-                let is_boxed = frame.has_boxed && matches!(frame.boxed.get(r), Some(Some(_)));
-                if !is_boxed && let Some(slot) = frame.regs.get_mut(r) {
-                    *slot = JsValue::from_bits(bits);
-                }
-            }
+        if let Some(frame) = vm.frames.get_mut(frame_idx) {
             frame.ip = pc as usize + 1;
         }
         vm.fuel = saved_fuel;
@@ -594,20 +650,6 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             (*ctx).fuel = vm.fuel;
         }
         exec_res?;
-        if !regs_ptr.is_null()
-            && reg_count > 0
-            && let Some(frame) = vm.frames.get(frame_idx)
-        {
-            let n = reg_count.min(frame.regs.len());
-            // SAFETY: `regs_ptr` points to `reg_count` writable `u64` slots owned by the caller.
-            let raw = unsafe { slice::from_raw_parts_mut(regs_ptr, n) };
-            for (r, out) in raw.iter_mut().enumerate() {
-                let is_boxed = frame.has_boxed && matches!(frame.boxed.get(r), Some(Some(_)));
-                if !is_boxed && let Some(val) = frame.regs.get(r) {
-                    *out = val.to_bits();
-                }
-            }
-        }
         Ok(0)
     })
 }

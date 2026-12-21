@@ -1539,33 +1539,27 @@ impl Vm {
             }
             self.osr_cache.insert(key.clone(), compiled);
         }
-        let Some(reg_count) = self
-            .protos
-            .get(proto_id as usize)
-            .map(|p| p.reg_count as usize)
-        else {
-            return OsrOutcome::Skip;
-        };
-        let mut regs_buf = vec![JsValue::undefined().to_bits(); reg_count];
-        for (r, slot) in regs_buf.iter_mut().enumerate() {
-            *slot = self.read_reg(frame_idx, r as u16).to_bits();
-        }
         let Some(compiled) = self.osr_cache.get(&key).and_then(|c| c.clone()) else {
             return OsrOutcome::Skip;
         };
-        let boxed_regs = compiled.boxed_regs().to_vec();
-        let this_bits = self
-            .frames
-            .get(frame_idx)
-            .map_or_else(|| JsValue::undefined().to_bits(), |f| f.this_val.to_bits());
+        let (reg_count, this_bits, regs_ptr) = match self.frames.get_mut(frame_idx) {
+            Some(f) => (
+                f.regs.len(),
+                f.this_val.to_bits(),
+                f.regs.as_mut_ptr().cast::<u64>(),
+            ),
+            None => return OsrOutcome::Skip,
+        };
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
             frame_idx,
             proto_id,
             has_error: 0,
-            regs_ptr: regs_buf.as_mut_ptr(),
+            regs_ptr,
             reg_count,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
@@ -1574,6 +1568,9 @@ impl Vm {
             this_bits,
             fast_meta_ptr,
             fast_meta_len,
+            global_epoch_ptr,
+            global_ics_ptr,
+            global_ics_len,
             ic_hits: 0,
             pending_error: None,
         };
@@ -1583,14 +1580,6 @@ impl Vm {
         self.stats.native_jit_executions += 1;
 
         let restore_frame = |vm: &mut Vm, resume_pc: u32| {
-            for (r, &bits) in regs_buf.iter().enumerate() {
-                if !boxed_regs.contains(&(r as u16))
-                    && let Some(frame) = vm.frames.get_mut(frame_idx)
-                    && let Some(slot) = frame.regs.get_mut(r)
-                {
-                    *slot = JsValue::from_bits(bits);
-                }
-            }
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
                 frame.ip = resume_pc as usize;
             }
@@ -1667,7 +1656,7 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(super) fn try_exec_native_jit(
+    pub(crate) fn try_exec_native_jit(
         &mut self,
         proto_id: u32,
         args: &[JsValue],
@@ -1688,14 +1677,9 @@ impl Vm {
             }
         })?;
         let mut frame_regs = self.alloc_regs(reg_count);
-        let mut regs_buf = self.alloc_regs(reg_count);
         for i in 0..param_count {
-            let v = args.get(i).copied().unwrap_or_else(JsValue::undefined);
             if let Some(slot) = frame_regs.get_mut(i) {
-                *slot = v;
-            }
-            if let Some(slot) = regs_buf.get_mut(i) {
-                *slot = v;
+                *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
             }
         }
         let frame = CallFrame {
@@ -1713,18 +1697,23 @@ impl Vm {
             async_promise: None,
             generator: None,
         };
-        let boxed_regs = compiled.boxed_regs().to_vec();
 
         self.frames.push(frame);
         let frame_idx = self.frames.len() - 1;
+        let regs_ptr = match self.frames.get_mut(frame_idx) {
+            Some(f) => f.regs.as_mut_ptr().cast::<u64>(),
+            None => std::ptr::null_mut(),
+        };
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
             frame_idx,
             proto_id,
             has_error: 0,
-            regs_ptr: regs_buf.as_mut_ptr().cast::<u64>(),
+            regs_ptr,
             reg_count: reg_count as usize,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
@@ -1733,6 +1722,9 @@ impl Vm {
             this_bits: this_val.to_bits(),
             fast_meta_ptr,
             fast_meta_len,
+            global_epoch_ptr,
+            global_ics_ptr,
+            global_ics_len,
             ic_hits: 0,
             pending_error: None,
         };
@@ -1749,14 +1741,6 @@ impl Vm {
                 .take()
                 .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
             crate::jit::JitOutcome::Bailout { resume_pc } => {
-                for (r, &val) in regs_buf.iter().enumerate() {
-                    if !boxed_regs.contains(&(r as u16))
-                        && let Some(frame) = self.frames.get_mut(frame_idx)
-                        && let Some(slot) = frame.regs.get_mut(r)
-                    {
-                        *slot = val;
-                    }
-                }
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = resume_pc as usize;
                 }
@@ -1767,10 +1751,6 @@ impl Vm {
                 })
             }
         };
-        if self.reg_pool.len() < 32 && regs_buf.capacity() <= 256 {
-            regs_buf.clear();
-            self.reg_pool.push(regs_buf);
-        }
         if let Some(frame) = self.frames.pop() {
             self.recycle_frame(frame);
         }

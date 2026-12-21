@@ -696,8 +696,8 @@ impl Vm {
                         .get(p_idx)
                         .and_then(|row| row.get(n_idx))
                         .copied()
-                        .filter(|&(e, _)| e == epoch)
-                        .map(|(_, v)| v);
+                        .filter(|e| e.epoch == epoch)
+                        .map(|e| e.value);
                     let val = if let Some(v) = cached {
                         v
                     } else {
@@ -733,9 +733,15 @@ impl Vm {
                                 .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
                             let row = &mut self.proto_global_ic[p_idx];
                             if row.len() < const_len {
-                                row.resize(const_len, (0, JsValue::undefined()));
+                                row.resize(
+                                    const_len,
+                                    crate::vm::GlobalIcEntry {
+                                        epoch: 0,
+                                        value: JsValue::undefined(),
+                                    },
+                                );
                             }
-                            row[n_idx] = (epoch, v);
+                            row[n_idx] = crate::vm::GlobalIcEntry { epoch, value: v };
                             v
                         }
                     };
