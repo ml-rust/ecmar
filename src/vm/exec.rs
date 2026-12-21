@@ -71,7 +71,7 @@ impl Vm {
             ));
         }
         let Some(handle) = callee.as_handle() else {
-            return Err(EcmaError::TypeError("Value is not a function".into()));
+            return Err(EcmaError::TypeError(self.format_not_a_function(callee)));
         };
         match handle.kind() {
             HeapKind::NativeFn => {
@@ -122,7 +122,61 @@ impl Vm {
             }
             HeapKind::Function => self.call_js_function(handle, this_val, args),
             HeapKind::Proxy => crate::builtins::proxy_apply(self, handle, this_val, args),
-            _ => Err(EcmaError::TypeError("Value is not a function".into())),
+            _ => Err(EcmaError::TypeError(self.format_not_a_function(callee))),
+        }
+    }
+
+    fn format_not_a_function(&self, callee: JsValue) -> String {
+        let mut hint = String::new();
+        if let Some(frame) = self.frames.last()
+            && let Some(proto) = self.protos.get(frame.proto_id as usize)
+        {
+            let call_ip = frame.ip.saturating_sub(1);
+            let callee_reg = match proto.code.get(call_ip) {
+                Some(
+                    OpCode::Call { callee, .. }
+                    | OpCode::CallMethod { callee, .. }
+                    | OpCode::CallSpread { callee, .. }
+                    | OpCode::CallMethodSpread { callee, .. }
+                    | OpCode::New { callee, .. },
+                ) => Some(*callee),
+                _ => None,
+            };
+            if let Some(reg) = callee_reg {
+                let start = call_ip.saturating_sub(12);
+                for op in proto.code[start..call_ip].iter().rev() {
+                    match *op {
+                        OpCode::GetPropIc { dst, name_idx, .. } if dst == reg => {
+                            let key = self.read_const_string(frame.proto_id, name_idx);
+                            hint = format!(" (property '{key}')");
+                            break;
+                        }
+                        OpCode::GetGlobal { dst, name_idx } if dst == reg => {
+                            let key = self.read_const_string(frame.proto_id, name_idx);
+                            hint = format!(" (global '{key}')");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let stack: Vec<&str> = self
+            .frames
+            .iter()
+            .rev()
+            .take(4)
+            .filter_map(|f| self.protos.get(f.proto_id as usize))
+            .map(|p| p.name.as_deref().unwrap_or("<script>"))
+            .collect();
+        let val_str = self.format_value(callee);
+        if stack.is_empty() {
+            format!("Value '{val_str}'{hint} is not a function")
+        } else {
+            format!(
+                "Value '{val_str}'{hint} is not a function [{}]",
+                stack.join(" <- ")
+            )
         }
     }
 
