@@ -65,6 +65,16 @@ pub struct JitHelpers {
     pub set_upvalue: extern "C" fn(*mut JitContext, u32, u64) -> i32,
     /// Ensures a local register is backed by a heap upvalue cell.
     pub box_local: extern "C" fn(*mut JitContext, u32) -> i32,
+    /// Reads the active call frame's `this` binding.
+    pub load_this: extern "C" fn(*mut JitContext) -> u64,
+    /// Allocates and returns a string constant from `proto.constants[idx]`.
+    pub load_const_str: extern "C" fn(*mut JitContext, u32) -> u64,
+    /// Evaluates ECMAScript `typeof` on a value.
+    pub typeof_val: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Allocates an empty ordinary object.
+    pub new_object: extern "C" fn(*mut JitContext) -> u64,
+    /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
+    pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -82,6 +92,11 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     get_upvalue: jit_get_upvalue,
     set_upvalue: jit_set_upvalue,
     box_local: jit_box_local,
+    load_this: jit_load_this,
+    load_const_str: jit_load_const_str,
+    typeof_val: jit_typeof_val,
+    new_object: jit_new_object,
+    new_array: jit_new_array,
 };
 
 #[inline]
@@ -374,4 +389,78 @@ pub extern "C" fn jit_box_local(ctx: *mut JitContext, reg: u32) -> i32 {
         vm.exec_box_local(frame_idx, reg as u16)?;
         Ok(0)
     })
+}
+
+/// Reads the active call frame's `this` binding.
+pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
+    with_ctx_vm(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, frame_idx, _proto_id| {
+            let val = vm
+                .frames
+                .get(frame_idx)
+                .map(|f| f.this_val)
+                .unwrap_or_else(JsValue::undefined);
+            Ok(val.to_bits())
+        },
+    )
+}
+
+/// Returns a cached string constant from `proto.constants[idx]`.
+pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, proto_id| {
+            let h = vm.get_or_alloc_const_string(proto_id, idx)?;
+            Ok(JsValue::from_handle(h).to_bits())
+        },
+    )
+}
+
+/// Evaluates ECMAScript `typeof` on `val_bits`.
+pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let ty = vm.typeof_value(JsValue::from_bits(val_bits))?;
+            Ok(ty.to_bits())
+        },
+    )
+}
+
+/// Allocates an empty ordinary object inheriting from `Object.prototype`.
+pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let h = vm.heap.alloc_object(vm.object_proto)?;
+            Ok(JsValue::from_handle(h).to_bits())
+        },
+    )
+}
+
+/// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, count: u32) -> u64 {
+    let len = count as usize;
+    let mut elems = Vec::with_capacity(len);
+    if len > 0 && !elems_ptr.is_null() {
+        // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values.
+        let raw_slice = unsafe { slice::from_raw_parts(elems_ptr, len) };
+        for &bits in raw_slice {
+            elems.push(JsValue::from_bits(bits));
+        }
+    }
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let h = vm.heap.alloc_array(elems)?;
+            Ok(JsValue::from_handle(h).to_bits())
+        },
+    )
 }

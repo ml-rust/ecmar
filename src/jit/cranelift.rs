@@ -257,22 +257,34 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
     match op {
         OpCode::Nop => true,
         OpCode::LoadConst { dst, idx } => {
-            valid_reg(dst) && matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
+            valid_reg(dst)
+                && matches!(
+                    proto.constants.get(idx as usize),
+                    Some(Constant::Number(_) | Constant::String(_))
+                )
         }
         OpCode::LoadSmi { dst, .. }
         | OpCode::LoadBool { dst, .. }
         | OpCode::LoadUndef { dst }
         | OpCode::LoadNull { dst }
+        | OpCode::LoadThis { dst }
+        | OpCode::NewObject { dst }
         | OpCode::IncLocal { dst }
         | OpCode::GetGlobal { dst, .. }
         | OpCode::GetUpvalue { dst, .. }
         | OpCode::Return { src: dst } => valid_reg(dst),
+        OpCode::NewArray { dst, start, count } => {
+            valid_reg(dst) && (usize::from(start) + usize::from(count) <= reg_count)
+        }
         OpCode::SetGlobal { src, .. }
         | OpCode::SetUpvalue { src, .. }
         | OpCode::BoxLocal { reg: src } => valid_reg(src),
-        OpCode::Move { dst, src } | OpCode::Neg { dst, src } | OpCode::Not { dst, src } => {
-            valid_reg(dst) && valid_reg(src)
-        }
+        OpCode::Move { dst, src }
+        | OpCode::Neg { dst, src }
+        | OpCode::Pos { dst, src }
+        | OpCode::Not { dst, src }
+        | OpCode::BitNot { dst, src }
+        | OpCode::Typeof { dst, src } => valid_reg(dst) && valid_reg(src),
         OpCode::GetPropIc { dst, obj, .. } => valid_reg(dst) && valid_reg(obj),
         OpCode::SetPropIc { obj, val, .. } => valid_reg(obj) && valid_reg(val),
         OpCode::GetIndex { dst, obj, key } => valid_reg(dst) && valid_reg(obj) && valid_reg(key),
@@ -305,6 +317,12 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::Mul { dst, a, b }
         | OpCode::Div { dst, a, b }
         | OpCode::Mod { dst, a, b }
+        | OpCode::BitAnd { dst, a, b }
+        | OpCode::BitOr { dst, a, b }
+        | OpCode::BitXor { dst, a, b }
+        | OpCode::Shl { dst, a, b }
+        | OpCode::Shr { dst, a, b }
+        | OpCode::UShr { dst, a, b }
         | OpCode::Lt { dst, a, b }
         | OpCode::LessInt { dst, a, b }
         | OpCode::LtEq { dst, a, b }
@@ -317,6 +335,9 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         OpCode::Jump { target } | OpCode::LoopBack { target } => valid_target(target),
         OpCode::JumpIfFalse { cond, target } | OpCode::JumpIfTrue { cond, target } => {
             valid_reg(cond) && valid_target(target)
+        }
+        OpCode::JumpIfNullish { val, target } | OpCode::JumpIfUndef { val, target } => {
+            valid_reg(val) && valid_target(target)
         }
         _ => false,
     }
@@ -341,6 +362,9 @@ fn max_call_argc(code: &[OpCode]) -> usize {
             OpCode::Call { argc, .. } | OpCode::CallMethod { argc, .. } => {
                 max_argc = max_argc.max(usize::from(argc));
             }
+            OpCode::NewArray { count, .. } => {
+                max_argc = max_argc.max(usize::from(count));
+            }
             _ => {}
         }
     }
@@ -361,6 +385,11 @@ struct HelperSigs {
     get_upvalue: SigRef,
     set_upvalue: SigRef,
     box_local: SigRef,
+    load_this: SigRef,
+    load_const_str: SigRef,
+    typeof_val: SigRef,
+    new_object: SigRef,
+    new_array: SigRef,
 }
 
 impl HelperSigs {
@@ -404,6 +433,11 @@ impl HelperSigs {
             set_upvalue: builder
                 .import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
             box_local: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
+            load_this: builder.import_signature(mk(&[ptr_ty], types::I64)),
+            load_const_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
+            typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
+            new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
         }
     }
 }
@@ -694,7 +728,10 @@ fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<us
                     starts.insert(idx + 1);
                 }
             }
-            OpCode::JumpIfFalse { target, .. } | OpCode::JumpIfTrue { target, .. } => {
+            OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. } => {
                 starts.insert(target as usize);
                 if idx + 1 < code.len() {
                     starts.insert(idx + 1);
@@ -897,6 +934,11 @@ fn emit_op(
             state.write_reg(builder, dst, bits, pc)?;
             Some(false)
         }
+        OpCode::LoadThis { dst } => emit_load_this(builder, state, pc, dst),
+        OpCode::NewObject { dst } => emit_new_object(builder, state, pc, dst),
+        OpCode::NewArray { dst, start, count } => {
+            emit_new_array(builder, state, pc, dst, start, count)
+        }
         OpCode::Move { dst, src } => {
             let v = state.read_reg(builder, src, pc)?;
             state.write_reg(builder, dst, v, pc)?;
@@ -942,8 +984,17 @@ fn emit_op(
         OpCode::Mul { dst, a, b } => emit_arith(builder, state, pc, dst, a, b, ArithKind::Mul),
         OpCode::Div { dst, a, b } => emit_arith(builder, state, pc, dst, a, b, ArithKind::Div),
         OpCode::Mod { dst, a, b } => emit_arith(builder, state, pc, dst, a, b, ArithKind::Mod),
+        OpCode::BitAnd { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::And),
+        OpCode::BitOr { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::Or),
+        OpCode::BitXor { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::Xor),
+        OpCode::Shl { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::Shl),
+        OpCode::Shr { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::Shr),
+        OpCode::UShr { dst, a, b } => emit_bitwise(builder, state, pc, dst, a, b, BitOp::UShr),
         OpCode::Neg { dst, src } => emit_neg(builder, state, pc, dst, src),
+        OpCode::Pos { dst, src } => emit_pos(builder, state, pc, dst, src),
         OpCode::Not { dst, src } => emit_not(builder, state, pc, dst, src),
+        OpCode::BitNot { dst, src } => emit_bit_not(builder, state, pc, dst, src),
+        OpCode::Typeof { dst, src } => emit_typeof(builder, state, pc, dst, src),
         OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => emit_num_cmp(
             builder,
             state,
@@ -1000,6 +1051,12 @@ fn emit_op(
         OpCode::JumpIfTrue { cond, target } => {
             emit_branch(builder, state, pc, blocks, next_block, cond, target, true)
         }
+        OpCode::JumpIfNullish { val, target } => {
+            emit_branch_nullish(builder, state, pc, blocks, next_block, val, target)
+        }
+        OpCode::JumpIfUndef { val, target } => {
+            emit_branch_undef(builder, state, pc, blocks, next_block, val, target)
+        }
         OpCode::Return { src } => {
             let val = state.read_reg(builder, src, pc)?;
             builder.ins().store(
@@ -1025,13 +1082,114 @@ fn emit_load_const(
     dst: u16,
     idx: u16,
 ) -> Option<bool> {
-    let Constant::Number(n) = state.proto.constants.get(idx as usize)? else {
-        return None;
-    };
-    let bits = builder
+    match state.proto.constants.get(idx as usize)? {
+        Constant::Number(n) => {
+            let bits = builder
+                .ins()
+                .iconst(types::I64, JsValue::from_f64(*n).to_bits() as i64);
+            state.write_reg(builder, dst, bits, pc)?;
+        }
+        Constant::String(_) => {
+            state.emit_flush_regs(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_const_str));
+            let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
+            let inst = builder.ins().call_indirect(
+                state.sigs.load_const_str,
+                fn_ptr,
+                &[state.ctx_ptr, idx_v],
+            );
+            let val = *builder.inst_results(inst).first()?;
+            state.check_helper_error(builder, pc + 1);
+            state.write_reg(builder, dst, val, pc + 1)?;
+        }
+        _ => return None,
+    }
+    Some(false)
+}
+
+fn emit_load_this(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+) -> Option<bool> {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_this));
+    let inst = builder
         .ins()
-        .iconst(types::I64, JsValue::from_f64(*n).to_bits() as i64);
-    state.write_reg(builder, dst, bits, pc)?;
+        .call_indirect(state.sigs.load_this, fn_ptr, &[state.ctx_ptr]);
+    let val = *builder.inst_results(inst).first()?;
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+fn emit_new_object(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+) -> Option<bool> {
+    state.emit_flush_regs(builder);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_object));
+    let inst = builder
+        .ins()
+        .call_indirect(state.sigs.new_object, fn_ptr, &[state.ctx_ptr]);
+    let val = *builder.inst_results(inst).first()?;
+    state.check_helper_error(builder, pc + 1);
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+fn emit_new_array(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    start: u16,
+    count: u16,
+) -> Option<bool> {
+    let elems_ptr = if count > 0 {
+        let slot = state.args_slot?;
+        let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+        for i in 0..count {
+            let elem_v = state.read_reg(builder, start + i, pc)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), elem_v, ptr, (i * 8) as i32);
+        }
+        ptr
+    } else {
+        builder.ins().iconst(state.ptr_ty, 0)
+    };
+    state.emit_flush_regs(builder);
+    let count_v = builder.ins().iconst(types::I32, i64::from(count));
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_array));
+    let inst = builder.ins().call_indirect(
+        state.sigs.new_array,
+        fn_ptr,
+        &[state.ctx_ptr, elems_ptr, count_v],
+    );
+    let val = *builder.inst_results(inst).first()?;
+    state.check_helper_error(builder, pc + 1);
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+fn emit_typeof(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    src: u16,
+) -> Option<bool> {
+    let val = state.read_reg(builder, src, pc)?;
+    state.emit_flush_regs(builder);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, typeof_val));
+    let inst = builder
+        .ins()
+        .call_indirect(state.sigs.typeof_val, fn_ptr, &[state.ctx_ptr, val]);
+    let ty = *builder.inst_results(inst).first()?;
+    state.check_helper_error(builder, pc + 1);
+    state.write_reg(builder, dst, ty, pc + 1)?;
     Some(false)
 }
 
@@ -1398,6 +1556,150 @@ fn emit_inc_local(
     Some(false)
 }
 
+#[derive(Clone, Copy)]
+enum BitOp {
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    UShr,
+}
+
+fn emit_bitwise(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    a_reg: u16,
+    b_reg: u16,
+    op: BitOp,
+) -> Option<bool> {
+    let a = state.read_reg(builder, a_reg, pc)?;
+    let b = state.read_reg(builder, b_reg, pc)?;
+
+    let both_int = {
+        let ia = state.is_int(builder, a);
+        let ib = state.is_int(builder, b);
+        builder.ins().band(ia, ib)
+    };
+    let int_blk = builder.create_block();
+    let deopt_here = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.ins().brif(both_int, int_blk, &[], deopt_here, &[]);
+
+    builder.switch_to_block(deopt_here);
+    state.jump_deopt(builder, pc);
+
+    builder.switch_to_block(int_blk);
+    let ai = builder.ins().ireduce(types::I32, a);
+    let bi = builder.ins().ireduce(types::I32, b);
+    let boxed = match op {
+        BitOp::And => {
+            let res = builder.ins().band(ai, bi);
+            state.box_i32(builder, res)
+        }
+        BitOp::Or => {
+            let res = builder.ins().bor(ai, bi);
+            state.box_i32(builder, res)
+        }
+        BitOp::Xor => {
+            let res = builder.ins().bxor(ai, bi);
+            state.box_i32(builder, res)
+        }
+        BitOp::Shl => {
+            let mask = builder.ins().iconst(types::I32, 31);
+            let sh = builder.ins().band(bi, mask);
+            let res = builder.ins().ishl(ai, sh);
+            state.box_i32(builder, res)
+        }
+        BitOp::Shr => {
+            let mask = builder.ins().iconst(types::I32, 31);
+            let sh = builder.ins().band(bi, mask);
+            let res = builder.ins().sshr(ai, sh);
+            state.box_i32(builder, res)
+        }
+        BitOp::UShr => {
+            let mask = builder.ins().iconst(types::I32, 31);
+            let sh = builder.ins().band(bi, mask);
+            let res = builder.ins().ushr(ai, sh);
+            // Values >= 2^31 have the sign bit set as i32; box them as f64 per ECMA-262.
+            let is_high = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+            let f64_blk = builder.create_block();
+            let smi_blk = builder.create_block();
+            builder.ins().brif(is_high, f64_blk, &[], smi_blk, &[]);
+
+            builder.switch_to_block(f64_blk);
+            let f = builder.ins().fcvt_from_uint(types::F64, res);
+            let boxed_f = state.box_f64(builder, f);
+            builder.def_var(state.tmp_i64, boxed_f);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(smi_blk);
+            let boxed_i = state.box_i32(builder, res);
+            builder.def_var(state.tmp_i64, boxed_i);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            let out = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, out, pc + 1)?;
+            return Some(false);
+        }
+    };
+    builder.def_var(state.tmp_i64, boxed);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(done_blk);
+    let out = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, out, pc + 1)?;
+    Some(false)
+}
+
+fn emit_pos(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    src: u16,
+) -> Option<bool> {
+    let a = state.read_reg(builder, src, pc)?;
+    let is_num = state.is_number(builder, a);
+    let ok_blk = builder.create_block();
+    let deopt_here = builder.create_block();
+    builder.ins().brif(is_num, ok_blk, &[], deopt_here, &[]);
+
+    builder.switch_to_block(deopt_here);
+    state.jump_deopt(builder, pc);
+
+    builder.switch_to_block(ok_blk);
+    state.write_reg(builder, dst, a, pc + 1)?;
+    Some(false)
+}
+
+fn emit_bit_not(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    src: u16,
+) -> Option<bool> {
+    let a = state.read_reg(builder, src, pc)?;
+    let is_i = state.is_int(builder, a);
+    let int_blk = builder.create_block();
+    let deopt_here = builder.create_block();
+    builder.ins().brif(is_i, int_blk, &[], deopt_here, &[]);
+
+    builder.switch_to_block(deopt_here);
+    state.jump_deopt(builder, pc);
+
+    builder.switch_to_block(int_blk);
+    let ai = builder.ins().ireduce(types::I32, a);
+    let res = builder.ins().bnot(ai);
+    let boxed = state.box_i32(builder, res);
+    state.write_reg(builder, dst, boxed, pc + 1)?;
+    Some(false)
+}
+
 fn emit_neg(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -1620,4 +1922,398 @@ fn emit_branch(
     };
     builder.ins().brif(take, target_blk, &[], fall_blk, &[]);
     Some(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_branch_nullish(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    next_block: Option<Block>,
+    val: u16,
+    target: u32,
+) -> Option<bool> {
+    let target_blk = blocks.get(target as usize).copied().flatten()?;
+    let fall_blk = next_block?;
+    let v = state.read_reg(builder, val, pc)?;
+    let is_nullish = state.is_nullish(builder, v);
+    builder
+        .ins()
+        .brif(is_nullish, target_blk, &[], fall_blk, &[]);
+    Some(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_branch_undef(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    next_block: Option<Block>,
+    val: u16,
+    target: u32,
+) -> Option<bool> {
+    let target_blk = blocks.get(target as usize).copied().flatten()?;
+    let fall_blk = next_block?;
+    let v = state.read_reg(builder, val, pc)?;
+    let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
+    builder.ins().brif(is_undef, target_blk, &[], fall_blk, &[]);
+    Some(true)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::bytecode::Tier;
+    use crate::heap::HeapObject;
+    use crate::jit::runtime::DEFAULT_JIT_HELPERS;
+    use crate::vm::{CallFrame, Vm, VmConfig};
+
+    fn make_proto(
+        param_count: u16,
+        reg_count: u16,
+        code: Vec<OpCode>,
+        constants: Vec<Constant>,
+    ) -> FunctionProto {
+        FunctionProto {
+            name: None,
+            param_count,
+            has_rest: false,
+            reg_count,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            arguments_reg: None,
+            code,
+            constants,
+            upvalues: Vec::new(),
+            ics: Vec::new(),
+            template_sites: Vec::new(),
+            tier: Tier::Tier0,
+            hotness: 0,
+        }
+    }
+
+    fn run_proto(proto: FunctionProto, args: &[JsValue], this_val: JsValue) -> (Vm, JitOutcome) {
+        let mut vm = Vm::new(VmConfig::default());
+        let proto_id = vm.protos.len() as u32;
+        let reg_count = proto.reg_count as usize;
+        vm.protos.push(proto.clone());
+        let frame_idx = vm.frames.len();
+        vm.frames.push(CallFrame::new(
+            proto_id,
+            proto.reg_count,
+            Vec::new(),
+            this_val,
+        ));
+
+        let compiler = JitCompiler::new().expect("host JIT compiler");
+        assert!(is_eligible(&proto), "expected proto to be JIT-eligible");
+        let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
+
+        let mut regs = vec![JsValue::undefined().to_bits(); reg_count];
+        for (i, arg) in args.iter().enumerate() {
+            regs[i] = arg.to_bits();
+        }
+        let mut ctx = JitContext {
+            vm: &mut vm,
+            frame_idx,
+            proto_id,
+            has_error: 0,
+            regs_ptr: regs.as_mut_ptr(),
+            reg_count,
+            fuel: 1000,
+            out_bits: 0,
+            resume_pc: 0,
+            helpers: &DEFAULT_JIT_HELPERS,
+            pending_error: None,
+        };
+        let outcome = compiled.execute(&mut ctx);
+        (vm, outcome)
+    }
+
+    #[test]
+    fn jit_load_this_returns_frame_this() {
+        let proto = make_proto(
+            0,
+            1,
+            vec![OpCode::LoadThis { dst: 0 }, OpCode::Return { src: 0 }],
+            Vec::new(),
+        );
+        let (_, outcome) = run_proto(proto, &[], JsValue::from_int(42));
+        assert_eq!(outcome, JitOutcome::Value(JsValue::from_int(42).to_bits()));
+    }
+
+    #[test]
+    fn jit_load_const_string_allocates_string() {
+        let proto = make_proto(
+            0,
+            1,
+            vec![
+                OpCode::LoadConst { dst: 0, idx: 0 },
+                OpCode::Return { src: 0 },
+            ],
+            vec![Constant::String("hello".to_owned())],
+        );
+        let (vm, outcome) = run_proto(proto, &[], JsValue::undefined());
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("hello"));
+    }
+
+    #[test]
+    fn jit_jump_if_nullish_semantics() {
+        let proto = make_proto(
+            1,
+            2,
+            vec![
+                OpCode::JumpIfNullish { val: 0, target: 2 },
+                OpCode::Return { src: 0 },
+                OpCode::LoadSmi { dst: 1, val: 99 },
+                OpCode::Return { src: 1 },
+            ],
+            Vec::new(),
+        );
+        let (_, out_null) = run_proto(proto.clone(), &[JsValue::null()], JsValue::undefined());
+        assert_eq!(out_null, JitOutcome::Value(JsValue::from_int(99).to_bits()));
+        let (_, out_undef) =
+            run_proto(proto.clone(), &[JsValue::undefined()], JsValue::undefined());
+        assert_eq!(
+            out_undef,
+            JitOutcome::Value(JsValue::from_int(99).to_bits())
+        );
+        let (_, out_zero) = run_proto(proto, &[JsValue::from_int(0)], JsValue::undefined());
+        assert_eq!(out_zero, JitOutcome::Value(JsValue::from_int(0).to_bits()));
+    }
+
+    #[test]
+    fn jit_jump_if_undef_semantics() {
+        let proto = make_proto(
+            1,
+            2,
+            vec![
+                OpCode::JumpIfUndef { val: 0, target: 2 },
+                OpCode::Return { src: 0 },
+                OpCode::LoadSmi { dst: 1, val: 7 },
+                OpCode::Return { src: 1 },
+            ],
+            Vec::new(),
+        );
+        let (_, out_undef) =
+            run_proto(proto.clone(), &[JsValue::undefined()], JsValue::undefined());
+        assert_eq!(out_undef, JitOutcome::Value(JsValue::from_int(7).to_bits()));
+        let (_, out_null) = run_proto(proto, &[JsValue::null()], JsValue::undefined());
+        assert_eq!(out_null, JitOutcome::Value(JsValue::null().to_bits()));
+    }
+
+    #[test]
+    fn jit_pos_passes_numbers_and_bails_on_non_number() {
+        let proto = make_proto(
+            1,
+            2,
+            vec![OpCode::Pos { dst: 1, src: 0 }, OpCode::Return { src: 1 }],
+            Vec::new(),
+        );
+        let (_, out_smi) = run_proto(
+            proto.clone(),
+            &[JsValue::from_int(12)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_smi, JitOutcome::Value(JsValue::from_int(12).to_bits()));
+        let (_, out_f64) = run_proto(
+            proto.clone(),
+            &[JsValue::from_f64(3.5)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_f64, JitOutcome::Value(JsValue::from_f64(3.5).to_bits()));
+        let (_, out_bail) = run_proto(proto, &[JsValue::undefined()], JsValue::undefined());
+        assert_eq!(out_bail, JitOutcome::Bailout { resume_pc: 0 });
+    }
+
+    #[test]
+    fn jit_bitwise_and_ushr_large_result() {
+        let make_bin = |op: fn(u16, u16, u16) -> OpCode| {
+            make_proto(
+                2,
+                3,
+                vec![op(2, 0, 1), OpCode::Return { src: 2 }],
+                Vec::new(),
+            )
+        };
+        let (_, out_and) = run_proto(
+            make_bin(|dst, a, b| OpCode::BitAnd { dst, a, b }),
+            &[JsValue::from_int(0b1101), JsValue::from_int(0b0111)],
+            JsValue::undefined(),
+        );
+        assert_eq!(
+            out_and,
+            JitOutcome::Value(JsValue::from_int(0b0101).to_bits())
+        );
+
+        let (_, out_or) = run_proto(
+            make_bin(|dst, a, b| OpCode::BitOr { dst, a, b }),
+            &[JsValue::from_int(0b1001), JsValue::from_int(0b0110)],
+            JsValue::undefined(),
+        );
+        assert_eq!(
+            out_or,
+            JitOutcome::Value(JsValue::from_int(0b1111).to_bits())
+        );
+
+        let (_, out_xor) = run_proto(
+            make_bin(|dst, a, b| OpCode::BitXor { dst, a, b }),
+            &[JsValue::from_int(0b1100), JsValue::from_int(0b1010)],
+            JsValue::undefined(),
+        );
+        assert_eq!(
+            out_xor,
+            JitOutcome::Value(JsValue::from_int(0b0110).to_bits())
+        );
+
+        // Shift count masked by & 31: 1 << 33 === 1 << 1 === 2.
+        let (_, out_shl) = run_proto(
+            make_bin(|dst, a, b| OpCode::Shl { dst, a, b }),
+            &[JsValue::from_int(1), JsValue::from_int(33)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_shl, JitOutcome::Value(JsValue::from_int(2).to_bits()));
+
+        let (_, out_shr) = run_proto(
+            make_bin(|dst, a, b| OpCode::Shr { dst, a, b }),
+            &[JsValue::from_int(-8), JsValue::from_int(2)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_shr, JitOutcome::Value(JsValue::from_int(-2).to_bits()));
+
+        // (-1) >>> 0 === 4294967295 (must be boxed as f64 since > i32::MAX).
+        let (_, out_ushr_big) = run_proto(
+            make_bin(|dst, a, b| OpCode::UShr { dst, a, b }),
+            &[JsValue::from_int(-1), JsValue::from_int(0)],
+            JsValue::undefined(),
+        );
+        assert_eq!(
+            out_ushr_big,
+            JitOutcome::Value(JsValue::from_f64(u32::MAX as f64).to_bits())
+        );
+
+        // (-1) >>> 1 === 2147483647 (fits in SMI).
+        let (_, out_ushr_smi) = run_proto(
+            make_bin(|dst, a, b| OpCode::UShr { dst, a, b }),
+            &[JsValue::from_int(-1), JsValue::from_int(1)],
+            JsValue::undefined(),
+        );
+        assert_eq!(
+            out_ushr_smi,
+            JitOutcome::Value(JsValue::from_int(i32::MAX).to_bits())
+        );
+
+        // Non-SMI operand triggers bailout at the bitwise PC.
+        let (_, out_bail) = run_proto(
+            make_bin(|dst, a, b| OpCode::BitAnd { dst, a, b }),
+            &[JsValue::from_f64(1.5), JsValue::from_int(1)],
+            JsValue::undefined(),
+        );
+        assert_eq!(out_bail, JitOutcome::Bailout { resume_pc: 0 });
+
+        let not_proto = make_proto(
+            1,
+            2,
+            vec![OpCode::BitNot { dst: 1, src: 0 }, OpCode::Return { src: 1 }],
+            Vec::new(),
+        );
+        let (_, out_not) = run_proto(not_proto, &[JsValue::from_int(0)], JsValue::undefined());
+        assert_eq!(out_not, JitOutcome::Value(JsValue::from_int(-1).to_bits()));
+    }
+
+    #[test]
+    fn jit_typeof_new_object_and_new_array() {
+        let typeof_proto = make_proto(
+            1,
+            2,
+            vec![OpCode::Typeof { dst: 1, src: 0 }, OpCode::Return { src: 1 }],
+            Vec::new(),
+        );
+        let (vm, outcome) = run_proto(
+            typeof_proto.clone(),
+            &[JsValue::from_int(5)],
+            JsValue::undefined(),
+        );
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("number"));
+
+        let (vm, outcome) = run_proto(typeof_proto, &[JsValue::null()], JsValue::undefined());
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("object"));
+
+        let obj_proto = make_proto(
+            0,
+            1,
+            vec![OpCode::NewObject { dst: 0 }, OpCode::Return { src: 0 }],
+            Vec::new(),
+        );
+        let (vm, outcome) = run_proto(obj_proto, &[], JsValue::undefined());
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        let handle = JsValue::from_bits(bits).as_handle().expect("object handle");
+        assert!(matches!(vm.heap.get(handle), Some(HeapObject::Object(_))));
+
+        let empty_arr_proto = make_proto(
+            0,
+            1,
+            vec![
+                OpCode::NewArray {
+                    dst: 0,
+                    start: 0,
+                    count: 0,
+                },
+                OpCode::Return { src: 0 },
+            ],
+            Vec::new(),
+        );
+        let (vm, outcome) = run_proto(empty_arr_proto, &[], JsValue::undefined());
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        let handle = JsValue::from_bits(bits).as_handle().expect("array handle");
+        assert!(matches!(vm.heap.get(handle), Some(HeapObject::Array(a)) if a.is_empty()));
+
+        let arr_proto = make_proto(
+            2,
+            3,
+            vec![
+                OpCode::NewArray {
+                    dst: 2,
+                    start: 0,
+                    count: 2,
+                },
+                OpCode::Return { src: 2 },
+            ],
+            Vec::new(),
+        );
+        let (vm, outcome) = run_proto(
+            arr_proto,
+            &[JsValue::from_int(10), JsValue::from_int(20)],
+            JsValue::undefined(),
+        );
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        let handle = JsValue::from_bits(bits).as_handle().expect("array handle");
+        match vm.heap.get(handle) {
+            Some(HeapObject::Array(a)) => {
+                assert_eq!(a.len(), 2);
+                assert_eq!(a[0].to_bits(), JsValue::from_int(10).to_bits());
+                assert_eq!(a[1].to_bits(), JsValue::from_int(20).to_bits());
+            }
+            other => panic!("expected array, got {other:?}"),
+        }
+    }
 }

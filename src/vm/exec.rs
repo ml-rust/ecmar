@@ -510,11 +510,11 @@ impl Vm {
         let mut last_gc_inst = self.stats.instructions_executed;
         let mut gc_interval: u64 = 1024;
         let mut oom_retry_ip: Option<usize> = None;
+        let (proto_id, mut ip) = match self.frames.get(frame_idx) {
+            Some(f) => (f.proto_id, f.ip),
+            None => return Ok(FrameExit::Return(JsValue::undefined())),
+        };
         loop {
-            let (proto_id, ip) = match self.frames.get(frame_idx) {
-                Some(f) => (f.proto_id, f.ip),
-                None => return Ok(FrameExit::Return(JsValue::undefined())),
-            };
             let op = match self
                 .protos
                 .get(proto_id as usize)
@@ -524,9 +524,8 @@ impl Vm {
                 Some(op) => op,
                 None => return Ok(FrameExit::Return(JsValue::undefined())),
             };
-            if let Some(f) = self.frames.get_mut(frame_idx) {
-                f.ip += 1;
-            }
+            let cur_ip = ip;
+            ip += 1;
             self.stats.instructions_executed += 1;
             if (self.stats.instructions_executed & 255) == 0 {
                 let max = self.heap.max_heap_bytes();
@@ -555,33 +554,76 @@ impl Vm {
             let step = match op {
                 OpCode::Nop => Ok(None),
                 OpCode::LoadSmi { dst, val } => {
-                    self.write_reg(frame_idx, dst, JsValue::from_int(val));
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::from_int(val);
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::from_int(val));
+                    }
                     Ok(None)
                 }
                 OpCode::LoadUndef { dst } => {
-                    self.write_reg(frame_idx, dst, JsValue::undefined());
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::undefined();
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::undefined());
+                    }
                     Ok(None)
                 }
                 OpCode::LoadNull { dst } => {
-                    self.write_reg(frame_idx, dst, JsValue::null());
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::null();
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::null());
+                    }
                     Ok(None)
                 }
                 OpCode::LoadBool { dst, val } => {
-                    self.write_reg(frame_idx, dst, JsValue::from_bool(val));
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(val);
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(val));
+                    }
                     Ok(None)
                 }
                 OpCode::LoadThis { dst } => {
-                    let t = self
-                        .frames
-                        .get(frame_idx)
-                        .map(|f| f.this_val)
-                        .unwrap_or_else(JsValue::undefined);
-                    self.write_reg(frame_idx, dst, t);
+                    let frame = &mut self.frames[frame_idx];
+                    let t = frame.this_val;
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = t;
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, t);
+                    }
                     Ok(None)
                 }
                 OpCode::Move { dst, src } => {
-                    let v = self.read_reg(frame_idx, src);
-                    self.write_reg(frame_idx, dst, v);
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let v = regs
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let Some(slot) = regs.get_mut(dst as usize) {
+                            *slot = v;
+                        }
+                    } else {
+                        let v = self.read_reg(frame_idx, src);
+                        self.write_reg(frame_idx, dst, v);
+                    }
                     Ok(None)
                 }
                 OpCode::LoadConst { dst, idx } => {
@@ -591,15 +633,50 @@ impl Vm {
                         .and_then(|p| p.constants.get(idx as usize))
                     {
                         Some(Constant::Number(n)) => {
-                            let n = *n;
-                            self.write_reg(frame_idx, dst, JsValue::from_f64(n));
+                            let val = JsValue::from_f64(*n);
+                            let frame = &mut self.frames[frame_idx];
+                            if !frame.has_boxed {
+                                if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                                    *slot = val;
+                                }
+                            } else {
+                                self.write_reg(frame_idx, dst, val);
+                            }
                             Ok(None)
+                        }
+                        Some(Constant::String(_)) => {
+                            self.frames[frame_idx].ip = ip;
+                            let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
+                            res.map(|h| {
+                                let val = JsValue::from_handle(h);
+                                let frame = &mut self.frames[frame_idx];
+                                if !frame.has_boxed {
+                                    if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                                        *slot = val;
+                                    }
+                                } else {
+                                    self.write_reg(frame_idx, dst, val);
+                                }
+                                None
+                            })
                         }
                         None => {
-                            self.write_reg(frame_idx, dst, JsValue::undefined());
+                            let frame = &mut self.frames[frame_idx];
+                            if !frame.has_boxed {
+                                if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                                    *slot = JsValue::undefined();
+                                }
+                            } else {
+                                self.write_reg(frame_idx, dst, JsValue::undefined());
+                            }
                             Ok(None)
                         }
-                        _ => self.exec_one(frame_idx, proto_id, op),
+                        _ => {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::GetGlobal { dst, name_idx } => {
@@ -612,7 +689,9 @@ impl Vm {
                             Constant::Number(_) | Constant::BigInt(_) => None,
                         })
                         .unwrap_or("");
-                    let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
+                    let val = if name.as_bytes().first() == Some(&b'_')
+                        && let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_")
+                    {
                         self.modules
                             .get(mod_url)
                             .copied()
@@ -624,11 +703,29 @@ impl Vm {
                             .copied()
                             .unwrap_or_else(JsValue::undefined)
                     };
-                    self.write_reg(frame_idx, dst, val);
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = val;
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, val);
+                    }
                     Ok(None)
                 }
                 OpCode::SetGlobal { name_idx, src } => {
-                    let val = self.read_reg(frame_idx, src);
+                    let val = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            frame
+                                .regs
+                                .get(src as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            self.read_reg(frame_idx, src)
+                        }
+                    };
                     let name = self
                         .protos
                         .get(proto_id as usize)
@@ -648,173 +745,623 @@ impl Vm {
                 OpCode::GetPropIc {
                     dst,
                     obj,
-                    name_idx: _,
+                    name_idx,
                     ic_idx,
                 } => {
-                    let receiver = self.read_reg(frame_idx, obj);
+                    let receiver = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            frame
+                                .regs
+                                .get(obj as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            self.read_reg(frame_idx, obj)
+                        }
+                    };
                     if let Some(val) = self.try_get_prop_ic_fast(receiver, proto_id, ic_idx) {
-                        self.write_reg(frame_idx, dst, val);
+                        let frame = &mut self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                                *slot = val;
+                            }
+                        } else {
+                            self.write_reg(frame_idx, dst, val);
+                        }
                         Ok(None)
+                    } else if let Some(h) = receiver.as_handle()
+                        && h.kind() == HeapKind::Proxy
+                    {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self
+                            .get_or_alloc_const_string(proto_id, u32::from(name_idx))
+                            .and_then(|key_h| {
+                                crate::builtins::proxy_get_with_handle(self, h, key_h, receiver)
+                            });
+                        ip = self.frames[frame_idx].ip;
+                        r.map(|val| {
+                            let frame = &mut self.frames[frame_idx];
+                            if !frame.has_boxed {
+                                if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                                    *slot = val;
+                                }
+                            } else {
+                                self.write_reg(frame_idx, dst, val);
+                            }
+                            None
+                        })
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_one(frame_idx, proto_id, op);
+                        ip = self.frames[frame_idx].ip;
+                        r
                     }
                 }
                 OpCode::SetPropIc {
                     obj,
-                    name_idx: _,
+                    name_idx,
                     val,
                     ic_idx,
                 } => {
-                    let receiver = self.read_reg(frame_idx, obj);
-                    let v = self.read_reg(frame_idx, val);
+                    let (receiver, v) = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            let regs = &frame.regs;
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(val as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        } else {
+                            (self.read_reg(frame_idx, obj), self.read_reg(frame_idx, val))
+                        }
+                    };
                     if self.try_set_prop_ic_fast(receiver, v, proto_id, ic_idx) {
                         Ok(None)
+                    } else if let Some(h) = receiver.as_handle()
+                        && h.kind() == HeapKind::Proxy
+                    {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self
+                            .get_or_alloc_const_string(proto_id, u32::from(name_idx))
+                            .and_then(|key_h| {
+                                crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)
+                            });
+                        ip = self.frames[frame_idx].ip;
+                        r.map(|_| None)
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_one(frame_idx, proto_id, op);
+                        ip = self.frames[frame_idx].ip;
+                        r
                     }
                 }
                 OpCode::GetIndex { dst, obj, key } => {
-                    let o = self.read_reg(frame_idx, obj);
-                    let k = self.read_reg(frame_idx, key);
-                    self.get_index(o, k).map(|v| {
-                        self.write_reg(frame_idx, dst, v);
-                        None
-                    })
-                }
-                OpCode::SetIndex { obj, key, val } => {
-                    let o = self.read_reg(frame_idx, obj);
-                    let k = self.read_reg(frame_idx, key);
-                    let v = self.read_reg(frame_idx, val);
-                    self.set_index(o, k, v).map(|()| None)
-                }
-                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        let res = match ia.checked_add(ib) {
-                            Some(sum) => JsValue::from_int(sum),
-                            None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
-                        };
-                        self.write_reg(frame_idx, dst, res);
+                    let (o, k) = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            let regs = &frame.regs;
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(key as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        } else {
+                            (self.read_reg(frame_idx, obj), self.read_reg(frame_idx, key))
+                        }
+                    };
+                    if let Some(oh) = o.as_handle()
+                        && oh.kind() == HeapKind::Array
+                        && let Some(idx_i32) = k.as_int()
+                        && idx_i32 >= 0
+                        && let Some(HeapObject::Array(a)) = self.heap.get(oh)
+                        && let Some(slot) = a.get(idx_i32 as usize)
+                        && !slot.is_empty()
+                    {
+                        let val = *slot;
+                        let frame = &mut self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            if let Some(dst_slot) = frame.regs.get_mut(dst as usize) {
+                                *dst_slot = val;
+                            }
+                        } else {
+                            self.write_reg(frame_idx, dst, val);
+                        }
                         Ok(None)
                     } else {
-                        self.exec_add(frame_idx, dst, a, b).map(|()| None)
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.get_index(o, k);
+                        ip = self.frames[frame_idx].ip;
+                        r.map(|v| {
+                            let frame = &mut self.frames[frame_idx];
+                            if !frame.has_boxed {
+                                if let Some(dst_slot) = frame.regs.get_mut(dst as usize) {
+                                    *dst_slot = v;
+                                }
+                            } else {
+                                self.write_reg(frame_idx, dst, v);
+                            }
+                            None
+                        })
+                    }
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    let (o, k, v) = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            let regs = &frame.regs;
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(key as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(val as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        } else {
+                            (
+                                self.read_reg(frame_idx, obj),
+                                self.read_reg(frame_idx, key),
+                                self.read_reg(frame_idx, val),
+                            )
+                        }
+                    };
+                    if let Some(oh) = o.as_handle()
+                        && oh.kind() == HeapKind::Array
+                        && let Some(idx_i32) = k.as_int()
+                        && idx_i32 >= 0
+                        && let Some(HeapObject::Array(a)) = self.heap.get_mut(oh)
+                        && let Some(slot) = a.get_mut(idx_i32 as usize)
+                    {
+                        *slot = v;
+                        Ok(None)
+                    } else {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.set_index(o, k, v);
+                        ip = self.frames[frame_idx].ip;
+                        r.map(|()| None)
+                    }
+                }
+                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            let res = match ia.checked_add(ib) {
+                                Some(sum) => JsValue::from_int(sum),
+                                None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_add(frame_idx, dst, a, b).map(|()| None);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
+                    } else {
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            let res = match ia.checked_add(ib) {
+                                Some(sum) => JsValue::from_int(sum),
+                                None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
+                            };
+                            self.write_reg(frame_idx, dst, res);
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_add(frame_idx, dst, a, b).map(|()| None);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::IncLocal { dst } => {
-                    let v = self.read_reg(frame_idx, dst);
-                    let res = if let Some(i) = v.as_int() {
-                        match i.checked_add(1) {
-                            Some(n) => JsValue::from_int(n),
-                            None => JsValue::from_f64(f64::from(i) + 1.0),
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let v = frame
+                            .regs
+                            .get(dst as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let res = if let Some(i) = v.as_int() {
+                            match i.checked_add(1) {
+                                Some(n) => JsValue::from_int(n),
+                                None => JsValue::from_f64(f64::from(i) + 1.0),
+                            }
+                        } else {
+                            Self::number_to_value(self.to_number(v) + 1.0)
+                        };
+                        if let Some(slot) = self.frames[frame_idx].regs.get_mut(dst as usize) {
+                            *slot = res;
                         }
                     } else {
-                        Self::number_to_value(self.to_number(v) + 1.0)
-                    };
-                    self.write_reg(frame_idx, dst, res);
+                        let v = self.read_reg(frame_idx, dst);
+                        let res = if let Some(i) = v.as_int() {
+                            match i.checked_add(1) {
+                                Some(n) => JsValue::from_int(n),
+                                None => JsValue::from_f64(f64::from(i) + 1.0),
+                            }
+                        } else {
+                            Self::number_to_value(self.to_number(v) + 1.0)
+                        };
+                        self.write_reg(frame_idx, dst, res);
+                    }
                     Ok(None)
                 }
                 OpCode::Sub { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        self.write_reg(frame_idx, dst, Self::number_to_value(x - y));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x - y);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            self.write_reg(frame_idx, dst, Self::number_to_value(x - y));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::Mul { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        self.write_reg(frame_idx, dst, Self::number_to_value(x * y));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x * y);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            self.write_reg(frame_idx, dst, Self::number_to_value(x * y));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::Div { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        self.write_reg(frame_idx, dst, Self::number_to_value(x / y));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x / y);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            self.write_reg(frame_idx, dst, Self::number_to_value(x / y));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia < ib));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia < ib);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            self.write_reg(frame_idx, dst, JsValue::from_bool(ia < ib));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::LtEq { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia <= ib));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia <= ib);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            self.write_reg(frame_idx, dst, JsValue::from_bool(ia <= ib));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::Gt { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia > ib));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia > ib);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            self.write_reg(frame_idx, dst, JsValue::from_bool(ia > ib));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::GtEq { dst, a, b } => {
-                    let va = self.read_reg(frame_idx, a);
-                    let vb = self.read_reg(frame_idx, b);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        self.write_reg(frame_idx, dst, JsValue::from_bool(ia >= ib));
-                        Ok(None)
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        let regs = &mut frame.regs;
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia >= ib);
+                            }
+                            Ok(None)
+                        } else {
+                            frame.ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     } else {
-                        self.exec_one(frame_idx, proto_id, op)
+                        let va = self.read_reg(frame_idx, a);
+                        let vb = self.read_reg(frame_idx, b);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            self.write_reg(frame_idx, dst, JsValue::from_bool(ia >= ib));
+                            Ok(None)
+                        } else {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_one(frame_idx, proto_id, op);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
                 }
                 OpCode::StrictEq { dst, a, b } => {
-                    let eq =
-                        self.strict_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
-                    self.write_reg(frame_idx, dst, JsValue::from_bool(eq));
-                    Ok(None)
-                }
-                OpCode::StrictNe { dst, a, b } => {
-                    let eq =
-                        self.strict_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
-                    self.write_reg(frame_idx, dst, JsValue::from_bool(!eq));
-                    Ok(None)
-                }
-                OpCode::Jump { target } => {
-                    if let Some(f) = self.frames.get_mut(frame_idx) {
-                        f.ip = target as usize;
+                    let (va, vb) = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            let regs = &frame.regs;
+                            (
+                                regs.get(a as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(b as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        } else {
+                            (self.read_reg(frame_idx, a), self.read_reg(frame_idx, b))
+                        }
+                    };
+                    let eq = self.strict_eq(va, vb);
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(eq);
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(eq));
                     }
                     Ok(None)
                 }
+                OpCode::StrictNe { dst, a, b } => {
+                    let (va, vb) = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            let regs = &frame.regs;
+                            (
+                                regs.get(a as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(b as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        } else {
+                            (self.read_reg(frame_idx, a), self.read_reg(frame_idx, b))
+                        }
+                    };
+                    let eq = self.strict_eq(va, vb);
+                    let frame = &mut self.frames[frame_idx];
+                    if !frame.has_boxed {
+                        if let Some(slot) = frame.regs.get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(!eq);
+                        }
+                    } else {
+                        self.write_reg(frame_idx, dst, JsValue::from_bool(!eq));
+                    }
+                    Ok(None)
+                }
+                OpCode::Jump { target } => {
+                    ip = target as usize;
+                    Ok(None)
+                }
                 OpCode::JumpIfFalse { cond, target } => {
-                    if !self.is_truthy(self.read_reg(frame_idx, cond))
-                        && let Some(f) = self.frames.get_mut(frame_idx)
-                    {
-                        f.ip = target as usize;
+                    let val = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            frame
+                                .regs
+                                .get(cond as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            self.read_reg(frame_idx, cond)
+                        }
+                    };
+                    if !self.is_truthy(val) {
+                        ip = target as usize;
                     }
                     Ok(None)
                 }
                 OpCode::JumpIfTrue { cond, target } => {
-                    if self.is_truthy(self.read_reg(frame_idx, cond))
-                        && let Some(f) = self.frames.get_mut(frame_idx)
-                    {
-                        f.ip = target as usize;
+                    let val = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            frame
+                                .regs
+                                .get(cond as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            self.read_reg(frame_idx, cond)
+                        }
+                    };
+                    if self.is_truthy(val) {
+                        ip = target as usize;
                     }
                     Ok(None)
                 }
@@ -823,6 +1370,7 @@ impl Vm {
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     #[cfg(feature = "jit")]
                     if is_hot {
+                        self.frames[frame_idx].ip = ip;
                         match self.try_exec_osr(frame_idx, proto_id, target) {
                             crate::vm::exec_helpers::OsrOutcome::Return(val) => {
                                 return Ok(FrameExit::Return(val));
@@ -831,6 +1379,7 @@ impl Vm {
                                 return Err(err);
                             }
                             crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                                ip = self.frames[frame_idx].ip;
                                 continue;
                             }
                             crate::vm::exec_helpers::OsrOutcome::Skip => {}
@@ -838,13 +1387,23 @@ impl Vm {
                     }
                     #[cfg(not(feature = "jit"))]
                     let _ = is_hot;
-                    if let Some(f) = self.frames.get_mut(frame_idx) {
-                        f.ip = target as usize;
-                    }
+                    ip = target as usize;
                     Ok(None)
                 }
                 OpCode::Return { src } => {
-                    return Ok(FrameExit::Return(self.read_reg(frame_idx, src)));
+                    let val = {
+                        let frame = &self.frames[frame_idx];
+                        if !frame.has_boxed {
+                            frame
+                                .regs
+                                .get(src as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined)
+                        } else {
+                            self.read_reg(frame_idx, src)
+                        }
+                    };
+                    return Ok(FrameExit::Return(val));
                 }
                 OpCode::Call { .. }
                 | OpCode::CallMethod { .. }
@@ -853,31 +1412,44 @@ impl Vm {
                 | OpCode::CallSpread { .. }
                 | OpCode::CallMethodSpread { .. }
                 | OpCode::SuperCallSpread { .. }
-                | OpCode::NewSpread { .. } => self.exec_call_op(frame_idx, op).map(|()| None),
-                _ => self.exec_one(frame_idx, proto_id, op),
+                | OpCode::NewSpread { .. } => {
+                    self.frames[frame_idx].ip = ip;
+                    let r = self.exec_call_op(frame_idx, op).map(|()| None);
+                    ip = self.frames[frame_idx].ip;
+                    r
+                }
+                _ => {
+                    self.frames[frame_idx].ip = ip;
+                    let r = self.exec_one(frame_idx, proto_id, op);
+                    ip = self.frames[frame_idx].ip;
+                    r
+                }
             };
             match step {
                 Ok(Some(exit)) => return Ok(exit),
                 Ok(None) => {
                     oom_retry_ip = None;
                 }
-                Err(EcmaError::OutOfMemory) if oom_retry_ip != Some(ip) => {
+                Err(EcmaError::OutOfMemory) if oom_retry_ip != Some(cur_ip) => {
                     let reclaimed = self.collect_garbage();
                     if reclaimed > 0 {
-                        oom_retry_ip = Some(ip);
-                        if let Some(f) = self.frames.get_mut(frame_idx) {
-                            f.ip = ip;
-                        }
+                        oom_retry_ip = Some(cur_ip);
+                        ip = cur_ip;
+                        self.frames[frame_idx].ip = cur_ip;
                         continue;
                     }
+                    self.frames[frame_idx].ip = ip;
                     if !self.handle_exception(frame_idx, &EcmaError::OutOfMemory)? {
                         return Err(EcmaError::OutOfMemory);
                     }
+                    ip = self.frames[frame_idx].ip;
                 }
                 Err(err) => {
+                    self.frames[frame_idx].ip = ip;
                     if !self.handle_exception(frame_idx, &err)? {
                         return Err(err);
                     }
+                    ip = self.frames[frame_idx].ip;
                 }
             }
         }
@@ -1199,7 +1771,10 @@ impl Vm {
                 let val = match c {
                     Some(Constant::Number(n)) => JsValue::from_f64(n),
                     Some(Constant::BigInt(n)) => self.heap.alloc_bigint(n)?,
-                    Some(Constant::String(s)) => self.heap.alloc_string(s)?,
+                    Some(Constant::String(_)) => {
+                        let h = self.get_or_alloc_const_string(proto_id, u32::from(idx))?;
+                        JsValue::from_handle(h)
+                    }
                     None => JsValue::undefined(),
                 };
                 self.write_reg(frame_idx, dst, val);
@@ -1318,8 +1893,15 @@ impl Vm {
                 ic_idx,
             } => {
                 let receiver = self.read_reg(frame_idx, obj);
-                let name = self.read_const_string(proto_id, name_idx);
-                let val = self.get_prop_ic(receiver, &name, proto_id, ic_idx)?;
+                let val = if let Some(h) = receiver.as_handle()
+                    && h.kind() == HeapKind::Proxy
+                {
+                    let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
+                    crate::builtins::proxy_get_with_handle(self, h, key_h, receiver)?
+                } else {
+                    let name = self.read_const_string(proto_id, name_idx);
+                    self.get_prop_ic(receiver, &name, proto_id, ic_idx)?
+                };
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetPropIc {
@@ -1330,8 +1912,15 @@ impl Vm {
             } => {
                 let receiver = self.read_reg(frame_idx, obj);
                 let v = self.read_reg(frame_idx, val);
-                let name = self.read_const_string(proto_id, name_idx);
-                self.set_prop_ic(receiver, &name, v, proto_id, ic_idx)?;
+                if let Some(h) = receiver.as_handle()
+                    && h.kind() == HeapKind::Proxy
+                {
+                    let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
+                    let _ = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
+                } else {
+                    let name = self.read_const_string(proto_id, name_idx);
+                    self.set_prop_ic(receiver, &name, v, proto_id, ic_idx)?;
+                }
             }
             OpCode::GetIndex { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);

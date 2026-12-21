@@ -427,7 +427,11 @@ impl Vm {
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
-                crate::builtins::proxy_get(self, handle, key, obj)
+                if let Some(kh) = key.as_handle() {
+                    crate::builtins::proxy_get_with_handle(self, handle, kh, obj)
+                } else {
+                    crate::builtins::proxy_get(self, handle, key, obj)
+                }
             }
             HeapKind::WeakMap => self.get_proto_property(self.weak_map_proto, obj, name),
             HeapKind::WeakSet => self.get_proto_property(self.weak_set_proto, obj, name),
@@ -814,7 +818,11 @@ impl Vm {
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
-                let _ = crate::builtins::proxy_set(self, handle, key, val, obj)?;
+                if let Some(kh) = key.as_handle() {
+                    let _ = crate::builtins::proxy_set_with_handle(self, handle, kh, val, obj)?;
+                } else {
+                    let _ = crate::builtins::proxy_set(self, handle, key, val, obj)?;
+                }
                 Ok(())
             }
             HeapKind::TypedArray => {
@@ -896,6 +904,16 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Array => {
+                if let Some(i) = key.as_int()
+                    && i >= 0
+                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                {
+                    return Ok(a
+                        .get(i as usize)
+                        .copied()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(JsValue::undefined));
+                }
                 if let Some(num) = key.as_number()
                     && num.is_finite()
                     && num >= 0.0
@@ -1038,6 +1056,18 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Array => {
+                if let Some(i) = key.as_int()
+                    && i >= 0
+                {
+                    let idx = i as usize;
+                    if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle)
+                        && let Some(slot) = a.get_mut(idx)
+                    {
+                        *slot = val;
+                        return Ok(());
+                    }
+                    return self.set_array_index(handle, idx, val);
+                }
                 if let Some(num) = key.as_number()
                     && num.is_finite()
                     && num >= 0.0

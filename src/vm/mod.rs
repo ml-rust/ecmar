@@ -6,6 +6,8 @@ mod ops;
 mod promise;
 mod state;
 
+#[cfg(test)]
+pub(crate) use state::CallFrame;
 pub(crate) use state::{BuiltinFn, NativeCallable};
 pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES,

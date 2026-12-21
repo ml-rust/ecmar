@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::bytecode::{FunctionProto, OpCode};
+use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
@@ -291,6 +291,8 @@ pub struct Vm {
     pub(crate) reg_pool: Vec<Vec<JsValue>>,
     /// Cached GC-rooted strings returned by `typeof`.
     pub(crate) typeof_strings: [Option<Handle>; 8],
+    /// GC-rooted `Constant::String` handle cache indexed by `[proto_id][const_idx]`.
+    pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
     /// Type-indexed opaque host state attached to this VM by embedders.
@@ -420,6 +422,7 @@ impl Vm {
             frames: Vec::new(),
             reg_pool: Vec::new(),
             typeof_strings: [None; 8],
+            proto_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
             object_proto: None,
@@ -1017,6 +1020,11 @@ impl Vm {
         for s in self.typeof_strings.iter().copied().flatten() {
             roots.push(JsValue::from_handle(s));
         }
+        for proto_strs in &self.proto_str_cache {
+            for s in proto_strs.iter().copied().flatten() {
+                roots.push(JsValue::from_handle(s));
+            }
+        }
         if let Some(exc) = self.pending_exception {
             roots.push(exc);
         }
@@ -1041,6 +1049,47 @@ impl Vm {
         }
         self.stats.gc_runs = self.heap.gc_runs();
         reclaimed
+    }
+
+    /// Returns the GC-rooted string handle for `(proto_id, idx)`, allocating and caching it once.
+    #[inline]
+    pub(crate) fn get_or_alloc_const_string(
+        &mut self,
+        proto_id: u32,
+        idx: u32,
+    ) -> EcmaResult<Handle> {
+        let p_idx = proto_id as usize;
+        let c_idx = idx as usize;
+        if let Some(h) = self
+            .proto_str_cache
+            .get(p_idx)
+            .and_then(|v| v.get(c_idx))
+            .copied()
+            .flatten()
+        {
+            return Ok(h);
+        }
+        let s = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
+            Some(Constant::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let val = self.heap.alloc_string(s)?;
+        let handle = val
+            .as_handle()
+            .ok_or_else(|| EcmaError::TypeError("Expected string handle".into()))?;
+        if self.proto_str_cache.len() <= p_idx {
+            self.proto_str_cache.resize_with(p_idx + 1, Vec::new);
+        }
+        let const_len = self
+            .protos
+            .get(p_idx)
+            .map_or(c_idx + 1, |p| p.constants.len().max(c_idx + 1));
+        let row = &mut self.proto_str_cache[p_idx];
+        if row.len() < const_len {
+            row.resize(const_len, None);
+        }
+        row[c_idx] = Some(handle);
+        Ok(handle)
     }
 
     /// Reads a register from the active frame, dereferencing any boxed upvalue cell.

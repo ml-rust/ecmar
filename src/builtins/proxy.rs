@@ -175,6 +175,24 @@ pub(crate) fn proxy_get(
     })
 }
 
+/// Dispatches `Proxy` `get` trap using an already-allocated string or symbol key handle.
+#[inline]
+pub(crate) fn proxy_get_with_handle(
+    vm: &mut Vm,
+    proxy_h: Handle,
+    key: Handle,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    with_proxy_guard(vm, |vm| {
+        let key = JsValue::from_handle(key);
+        let (target, handler) = proxy_parts(vm, proxy_h)?;
+        if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
+            return vm.call_value(trap, handler, &[target, key, receiver]);
+        }
+        vm.get_index(target, key)
+    })
+}
+
 /// Dispatches `Proxy` `set` trap or forwards to `target`.
 pub(crate) fn proxy_set(
     vm: &mut Vm,
@@ -185,6 +203,27 @@ pub(crate) fn proxy_set(
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
         let key = to_proxy_key(vm, key)?;
+        let (target, handler) = proxy_parts(vm, proxy_h)?;
+        if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
+            let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
+            return Ok(vm.is_truthy(out));
+        }
+        vm.set_index(target, key, value)?;
+        Ok(true)
+    })
+}
+
+/// Dispatches `Proxy` `set` trap using an already-allocated string or symbol key handle.
+#[inline]
+pub(crate) fn proxy_set_with_handle(
+    vm: &mut Vm,
+    proxy_h: Handle,
+    key: Handle,
+    value: JsValue,
+    receiver: JsValue,
+) -> EcmaResult<bool> {
+    with_proxy_guard(vm, |vm| {
+        let key = JsValue::from_handle(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
