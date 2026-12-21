@@ -1529,8 +1529,10 @@ impl Vm {
             let Some(proto) = self.protos.get(proto_id as usize) else {
                 return OsrOutcome::Skip;
             };
+            let mut osr_boxed = initial_boxed.clone();
+            osr_boxed.extend(self.collect_captured_local_regs(proto_id));
             let compiled = compiler
-                .compile_osr(proto, target, &initial_boxed)
+                .compile_osr(proto, target, &osr_boxed)
                 .map(std::sync::Arc::new);
             if compiled.is_some() {
                 self.stats.native_jit_compilations += 1;
@@ -1616,18 +1618,43 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn collect_captured_local_regs(&self, proto_id: u32) -> Vec<u16> {
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for op in &proto.code {
+            if let crate::bytecode::OpCode::MakeClosure {
+                proto_id: child_id, ..
+            } = *op
+                && let Some(child) = self.protos.get(child_id as usize)
+            {
+                for desc in &child.upvalues {
+                    if let UpvalueDesc::Local(reg) = *desc {
+                        out.push(reg);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
         if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
             return;
         }
+        let extra_boxed = self.collect_captured_local_regs(proto_id);
         let Some(compiler) = self.jit_compiler.as_ref() else {
             return;
         };
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
-        let compiled = compiler.compile(proto).map(std::sync::Arc::new);
+        let compiled = compiler
+            .compile_with_boxed(proto, &extra_boxed)
+            .map(std::sync::Arc::new);
         if compiled.is_some() {
             self.stats.native_jit_compilations += 1;
         }

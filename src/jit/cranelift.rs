@@ -168,7 +168,20 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        let boxed_regs = collect_boxed_regs(proto, &[]);
+        self.compile_with_boxed(proto, &[])
+    }
+
+    /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
+    /// (for locals lazily captured by `OpCode::MakeClosure`).
+    pub fn compile_with_boxed(
+        &self,
+        proto: &FunctionProto,
+        extra_boxed: &[u16],
+    ) -> Option<CompiledNativeFn> {
+        if !is_eligible(proto) {
+            return None;
+        }
+        let boxed_regs = collect_boxed_regs(proto, extra_boxed);
         let code_bytes = self.emit_machine_code(proto, None, &boxed_regs)?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;

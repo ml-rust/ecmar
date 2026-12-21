@@ -3562,3 +3562,40 @@ fn new_target_direct_super_reflect_and_arrow() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "true|true|true|true|true");
     Ok(())
 }
+
+#[test]
+fn jit_hoisted_closure_captures_destructured_param() -> EcmaResult<()> {
+    let cfg = VmConfig {
+        hot_threshold: 4,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    let out = realm.eval(
+        r#"
+            function useKeyListener({ target, event, callbacks }) {
+                function connect() {
+                    return target.addEventListener(event, callbacks.onKey);
+                }
+                return { connect };
+            }
+            let sum = 0;
+            for (let i = 0; i < 32; i++) {
+                const target = {
+                    addEventListener(ev, fn) {
+                        return ev.length + fn(i);
+                    }
+                };
+                const handle = useKeyListener({
+                    target,
+                    event: "keydown",
+                    callbacks: { onKey: (x) => x * 2 }
+                });
+                sum += handle.connect();
+            }
+            sum;
+        "#,
+    )?;
+    // 32 * 7 + 2 * (0 + 1 + ... + 31) = 224 + 992 = 1216
+    assert_eq!(out.as_int(), Some(1216));
+    Ok(())
+}
