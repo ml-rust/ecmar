@@ -1627,7 +1627,7 @@ impl Vm {
                     return OsrOutcome::Skip;
                 };
                 let compiled = compiler
-                    .compile_osr(proto, target, &osr_boxed)
+                    .compile_osr(proto, target, &osr_boxed, &self.protos)
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
@@ -1650,7 +1650,7 @@ impl Vm {
                     self.protos.get(proto_id as usize),
                 ) {
                     (Some(compiler), Some(proto)) => compiler
-                        .compile_osr(proto, target, &osr_boxed)
+                        .compile_osr(proto, target, &osr_boxed, &self.protos)
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
@@ -1697,7 +1697,7 @@ impl Vm {
                     return OsrOutcome::Skip;
                 };
                 let compiled = compiler
-                    .compile_osr(proto, target, &osr_boxed)
+                    .compile_osr(proto, target, &osr_boxed, &self.protos)
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
@@ -1719,7 +1719,7 @@ impl Vm {
                     self.protos.get(proto_id as usize),
                 ) {
                     (Some(compiler), Some(proto)) => compiler
-                        .compile_osr(proto, target, &osr_boxed)
+                        .compile_osr(proto, target, &osr_boxed, &self.protos)
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
@@ -1889,7 +1889,7 @@ impl Vm {
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
-                    .compile_with_boxed(proto, &extra_boxed)
+                    .compile_with_boxed(proto, &extra_boxed, &self.protos)
                     .map(std::sync::Arc::new),
                 _ => None,
             };
@@ -1918,7 +1918,7 @@ impl Vm {
             return;
         };
         let compiled = compiler
-            .compile_with_boxed(proto, &extra_boxed)
+            .compile_with_boxed(proto, &extra_boxed, &self.protos)
             .map(std::sync::Arc::new);
         if compiled.is_some() {
             self.heap.enable_fast_meta();
@@ -2202,7 +2202,7 @@ mod jit_deopt_tests {
         }
         let _ = run_script(
             &mut vm,
-            "function bit(x) { return x | 0; } for (let i = 0; i < 1000; i++) { bit(1); }",
+            "let sink = 0; function bit(x) { sink = 1; return x | 0; } for (let i = 0; i < 1000; i++) { bit(1); }",
         )?;
         let has_compiled = vm
             .jit_table
@@ -2353,7 +2353,7 @@ mod jit_deopt_tests {
         }
         let _ = run_script(
             &mut vm,
-            "function getX(o) { return o.x; } function getY(o) { return o.y; } for (let i = 0; i < 1000; i++) { getX({ x: 1 }); getY({ y: 2 }); }",
+            "let sink = 0; function getX(o) { sink = 1; return o.x; } function getY(o) { sink = 2; return o.y; } for (let i = 0; i < 1000; i++) { getX({ x: 1 }); getY({ y: 2 }); }",
         )?;
         let get_x_id = vm
             .protos
@@ -2507,7 +2507,9 @@ mod jit_deopt_tests {
         // 1. Hot leaf calls (B05/B09-style) exercise direct native-to-native call path.
         let sum_val = realm.eval(
             r#"
+                let sink = 0;
                 function addLeaf(a, b) {
+                    sink = a;
                     return a + b;
                 }
                 function driveLeaf(n) {
@@ -2725,6 +2727,69 @@ mod jit_deopt_tests {
             Some("é")
         );
         assert_eq!(get_idx(10).as_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_inline_pure_callee_and_getter_with_invalidation() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let src = r#"
+            function leaf(x, y) { return (x + y) * 2; }
+            function check(v) { return typeof v === "number" ? v : (typeof v).length; }
+            function hot(n, fn, obj) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += fn(i, 3);
+                    s += check(i);
+                    s += obj.val;
+                }
+                return s;
+            }
+            const proto = {};
+            Object.defineProperty(proto, "val", {
+                configurable: true,
+                get() { return this.base + this.off; }
+            });
+            const obj = Object.create(proto);
+            obj.base = 10;
+            obj.off = 5;
+
+            const r1 = hot(200, leaf, obj);
+            const swapped = function(x, y) { return x - y; };
+            const r2 = hot(10, swapped, obj);
+            Object.defineProperty(proto, "val", {
+                configurable: true,
+                get() { return 100; }
+            });
+            const r3 = hot(10, leaf, obj);
+            const altProto = { val: 7 };
+            Object.setPrototypeOf(obj, altProto);
+            const r4 = hot(10, leaf, obj);
+            [r1, r2, r3, r4]
+        "#;
+        let result = realm.eval(src)?;
+        let handle = result
+            .as_handle()
+            .ok_or_else(|| EcmaError::TypeError("expected array result".into()))?;
+        let get_idx = |i: usize| -> JsValue {
+            realm
+                .vm()
+                .heap
+                .get(handle)
+                .and_then(|o| match o {
+                    HeapObject::Array(a) => a.get(i).copied(),
+                    _ => None,
+                })
+                .unwrap_or_else(JsValue::undefined)
+        };
+        // r1: sum_{i=0..200} ((i+3)*2 + i + 15) = 3 * 19900 + 200 * 21 = 63900
+        assert_eq!(get_idx(0).as_number(), Some(63900.0));
+        // r2: sum_{i=0..10} ((i-3) + i + 15) = 2 * 45 + 10 * 12 = 210
+        assert_eq!(get_idx(1).as_number(), Some(210.0));
+        // r3: sum_{i=0..10} ((i+3)*2 + i + 100) = 3 * 45 + 10 * 106 = 1195
+        assert_eq!(get_idx(2).as_number(), Some(1195.0));
+        // r4: sum_{i=0..10} ((i+3)*2 + i + 7) = 3 * 45 + 10 * 13 = 265
+        assert_eq!(get_idx(3).as_number(), Some(265.0));
         Ok(())
     }
 }

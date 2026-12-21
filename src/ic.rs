@@ -43,6 +43,8 @@ pub struct ProtoIcEntry {
     pub holder_slot: u32,
     /// Getter function to invoke directly on accessor hits, or `None` for plain data slots.
     pub getter: Option<JsValue>,
+    /// Prototype id of `getter` when it is a plain non-closure, unbound JS function.
+    pub getter_proto_id: Option<u32>,
     /// Global prototype epoch at which this entry was recorded.
     pub proto_epoch: u64,
 }

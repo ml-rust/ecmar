@@ -58,6 +58,8 @@ const STRING_HANDLE_PREFIX: i64 = 0xfffd_0000_u32 as i64;
 const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
 const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
 const FUNCTION_HANDLE_PREFIX: i64 = 0xfffd_0003_u32 as i64;
+const BIGINT_HANDLE_PREFIX: i64 =
+    0xfffd_0000_u32 as i64 | (crate::value::HeapKind::BigInt as u8 as i64);
 const INT_TAG_PREFIX: i64 = 0xfff9_0000_u32 as i64;
 
 /// Outcome of executing a [`CompiledNativeFn`].
@@ -211,7 +213,7 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[])
+        self.compile_with_boxed(proto, &[], &[])
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -220,12 +222,13 @@ impl JitCompiler {
         &mut self,
         proto: &FunctionProto,
         extra_boxed: &[u16],
+        protos: &[FunctionProto],
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
         }
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
-        let code_bytes = self.emit_machine_code(proto, None, &boxed_regs)?;
+        let code_bytes = self.emit_machine_code(proto, None, &boxed_regs, protos)?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
         Some(CompiledNativeFn {
@@ -243,12 +246,14 @@ impl JitCompiler {
         proto: &FunctionProto,
         entry_pc: u32,
         initial_boxed: &[u16],
+        protos: &[FunctionProto],
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
             return None;
         }
         let boxed_regs = collect_boxed_regs(proto, initial_boxed);
-        let code_bytes = self.emit_machine_code(proto, Some(entry_pc as usize), &boxed_regs)?;
+        let code_bytes =
+            self.emit_machine_code(proto, Some(entry_pc as usize), &boxed_regs, protos)?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
         Some(CompiledNativeFn {
@@ -263,6 +268,7 @@ impl JitCompiler {
         proto: &FunctionProto,
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
+        protos: &[FunctionProto],
     ) -> Option<Vec<u8>> {
         self.ctx.clear();
         let ptr_ty = self.isa.pointer_type();
@@ -279,6 +285,7 @@ impl JitCompiler {
                 proto,
                 osr_entry,
                 boxed_regs,
+                protos,
                 ptr_ty,
                 call_conv,
                 self.has_native_floor,
@@ -679,6 +686,7 @@ impl HelperSigs {
 
 struct IrState<'a> {
     proto: &'a FunctionProto,
+    protos: &'a [FunctionProto],
     ptr_ty: types::Type,
     ctx_ptr: Value,
     helpers_ptr: Value,
@@ -1448,11 +1456,13 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
     live_in
 }
 
-fn build_ir(
+#[allow(clippy::too_many_arguments)]
+fn build_ir<'a>(
     builder: &mut FunctionBuilder<'_>,
-    proto: &FunctionProto,
+    proto: &'a FunctionProto,
     osr_entry: Option<usize>,
     boxed_regs: &[u16],
+    protos: &'a [FunctionProto],
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_native_floor: bool,
@@ -1506,10 +1516,12 @@ fn build_ir(
     } else {
         None
     };
-    let has_direct_call_site = proto
-        .call_ics
-        .iter()
-        .any(|ic| matches!(ic.target, crate::ic::CallTarget::JsProto { .. }));
+    let has_direct_call_site = proto.call_ics.iter().any(|ic| match ic.target {
+        crate::ic::CallTarget::JsProto { proto_id } => !protos
+            .get(proto_id as usize)
+            .is_some_and(is_pure_inline_callee),
+        _ => false,
+    });
     let child_ctx_slot = if has_direct_call_site {
         Some(builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -1691,6 +1703,7 @@ fn build_ir(
 
     let state = IrState {
         proto,
+        protos,
         ptr_ty,
         ctx_ptr,
         helpers_ptr,
@@ -2421,6 +2434,1191 @@ fn emit_load_fast_meta_entry(
     (entry_ptr, actual_shape, actual_len)
 }
 
+/// Returns `true` if `proto` is a small, forward-only, side-effect-free leaf function
+/// eligible for speculative inline expansion inside a caller.
+fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
+    if proto.is_generator
+        || proto.is_async
+        || proto.has_rest
+        || proto.is_arrow
+        || proto.arguments_reg.is_some()
+        || !proto.upvalues.is_empty()
+        || proto.code.is_empty()
+        || proto.code.len() > 40
+        || proto.reg_count > 16
+    {
+        return false;
+    }
+    let len = proto.code.len();
+    for (pc, op) in proto.code.iter().enumerate() {
+        let pc_u32 = pc as u32;
+        let ok = match *op {
+            OpCode::LoadUndef { .. }
+            | OpCode::LoadNull { .. }
+            | OpCode::LoadBool { .. }
+            | OpCode::LoadSmi { .. }
+            | OpCode::LoadThis { .. }
+            | OpCode::Move { .. }
+            | OpCode::Nop => true,
+            OpCode::LoadConst { idx, .. } => {
+                matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
+            }
+            OpCode::Add { .. }
+            | OpCode::Sub { .. }
+            | OpCode::Mul { .. }
+            | OpCode::Div { .. }
+            | OpCode::Mod { .. }
+            | OpCode::Neg { .. }
+            | OpCode::Pos { .. }
+            | OpCode::BitAnd { .. }
+            | OpCode::BitOr { .. }
+            | OpCode::BitXor { .. }
+            | OpCode::BitNot { .. }
+            | OpCode::Shl { .. }
+            | OpCode::Shr { .. }
+            | OpCode::UShr { .. }
+            | OpCode::IncLocal { .. }
+            | OpCode::AddInt { .. }
+            | OpCode::EqEq { .. }
+            | OpCode::BangEq { .. }
+            | OpCode::StrictEq { .. }
+            | OpCode::StrictNe { .. }
+            | OpCode::Lt { .. }
+            | OpCode::LtEq { .. }
+            | OpCode::Gt { .. }
+            | OpCode::GtEq { .. }
+            | OpCode::LessInt { .. }
+            | OpCode::Not { .. }
+            | OpCode::Typeof { .. }
+            | OpCode::GetIndex { .. }
+            | OpCode::Return { .. } => true,
+            OpCode::Jump { target }
+            | OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. } => target > pc_u32 && (target as usize) < len,
+            OpCode::GetPropIc {
+                name_idx, ic_idx, ..
+            } => {
+                let is_length = matches!(
+                    proto.constants.get(name_idx as usize),
+                    Some(Constant::String(s)) if s.as_ref() == "length"
+                );
+                let has_ic = proto.ics.get(ic_idx as usize).is_some_and(|ic| {
+                    !ic.entries().is_empty()
+                        || ic.proto_entry().is_some_and(|e| {
+                            e.getter.is_none()
+                                && matches!(
+                                    e.receiver_kind,
+                                    crate::value::HeapKind::Object
+                                        | crate::value::HeapKind::Array
+                                        | crate::value::HeapKind::String
+                                )
+                                && e.holder_slot
+                                    .checked_mul(8)
+                                    .and_then(|v| i32::try_from(v).ok())
+                                    .is_some()
+                        })
+                });
+                is_length || has_ic
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Emits a guarded inline expansion of a pure leaf `callee` into fresh SSA variables.
+///
+/// Any return stores the result into `state.tmp_i64` and jumps to `done_blk`.
+/// Any IC miss, unsupported tag, or overflow jumps directly to `slow_blk` before any
+/// caller state is modified.
+fn emit_inlined_pure_callee(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee: &FunctionProto,
+    this_v: Value,
+    arg_vals: &[Value],
+    slow_blk: Block,
+    done_blk: Block,
+) {
+    let reg_count = callee.reg_count as usize;
+    let mut vars = Vec::with_capacity(reg_count);
+    for _ in 0..reg_count {
+        vars.push(builder.declare_var(types::I64));
+    }
+    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    for (i, &var) in vars.iter().enumerate() {
+        let init = arg_vals.get(i).copied().unwrap_or(undef_v);
+        builder.def_var(var, init);
+    }
+
+    // Create a block for every jump target in the callee.
+    let mut target_blocks: Vec<Option<Block>> = vec![None; callee.code.len()];
+    for op in &callee.code {
+        let target = match *op {
+            OpCode::Jump { target }
+            | OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. } => Some(target as usize),
+            _ => None,
+        };
+        if let Some(t) = target
+            && let Some(slot) = target_blocks.get_mut(t)
+            && slot.is_none()
+        {
+            *slot = Some(builder.create_block());
+        }
+    }
+
+    let read_local = |b: &mut FunctionBuilder<'_>, r: u16| -> Value {
+        if let Some(&v) = vars.get(r as usize) {
+            b.use_var(v)
+        } else {
+            b.ins().iconst(types::I64, TAG_UNDEFINED)
+        }
+    };
+    let write_local = |b: &mut FunctionBuilder<'_>, r: u16, val: Value| {
+        if let Some(&v) = vars.get(r as usize) {
+            b.def_var(v, val);
+        }
+    };
+    let unbox_num_or_slow = |b: &mut FunctionBuilder<'_>, v: Value| -> Value {
+        let f_blk = b.create_block();
+        let i_blk = b.create_block();
+        let join_blk = b.create_block();
+        let res_p = b.append_block_param(join_blk, types::F64);
+        let _ = res_p;
+        let tag_mask = b.ins().iconst(types::I64, TAG_PREFIX_MASK);
+        let masked = b.ins().band(v, tag_mask);
+        let is_int = b.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+        let not_int_blk = b.create_block();
+        b.ins().brif(is_int, i_blk, &[], not_int_blk, &[]);
+
+        b.switch_to_block(i_blk);
+        let low = b.ins().ireduce(types::I32, v);
+        let fi = b.ins().fcvt_from_sint(types::F64, low);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
+
+        b.switch_to_block(not_int_blk);
+        let is_nan_boxed = b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, masked, TAG_INT);
+        b.ins().brif(is_nan_boxed, slow_blk, &[], f_blk, &[]);
+
+        b.switch_to_block(f_blk);
+        let ff = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
+
+        b.switch_to_block(join_blk);
+        b.block_params(join_blk)[0]
+    };
+    let unbox_i32_or_slow = |b: &mut FunctionBuilder<'_>, v: Value| -> Value {
+        let i_blk = b.create_block();
+        let f_blk = b.create_block();
+        let join_blk = b.create_block();
+        b.append_block_param(join_blk, types::I32);
+        let tag_mask = b.ins().iconst(types::I64, TAG_PREFIX_MASK);
+        let masked = b.ins().band(v, tag_mask);
+        let is_int = b.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+        let not_int_blk = b.create_block();
+        b.ins().brif(is_int, i_blk, &[], not_int_blk, &[]);
+
+        b.switch_to_block(i_blk);
+        let low = b.ins().ireduce(types::I32, v);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(low)]);
+
+        b.switch_to_block(not_int_blk);
+        let is_nan_boxed = b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, masked, TAG_INT);
+        b.ins().brif(is_nan_boxed, slow_blk, &[], f_blk, &[]);
+
+        b.switch_to_block(f_blk);
+        let ff = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+        let fn_ptr = state.load_helper_fn(b, offset_of!(JitHelpers, to_int32));
+        let inst = b.ins().call_indirect(state.sigs.to_int32, fn_ptr, &[ff]);
+        let fi = b.inst_results(inst)[0];
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
+
+        b.switch_to_block(join_blk);
+        b.block_params(join_blk)[0]
+    };
+    let box_i32 = |b: &mut FunctionBuilder<'_>, v: Value| -> Value {
+        let ext = b.ins().uextend(types::I64, v);
+        let tag = b.ins().iconst(types::I64, TAG_INT);
+        b.ins().bor(ext, tag)
+    };
+    let box_f64 = |b: &mut FunctionBuilder<'_>, f: Value| -> Value { state.box_f64(b, f) };
+    let box_bool = |b: &mut FunctionBuilder<'_>, cond: Value| -> Value {
+        let ext = b.ins().uextend(types::I64, cond);
+        let tag = b.ins().iconst(types::I64, TAG_BOOL);
+        b.ins().bor(ext, tag)
+    };
+    let emit_truthy = |b: &mut FunctionBuilder<'_>, v: Value| -> Value {
+        let f_blk = b.create_block();
+        let i_blk = b.create_block();
+        let b_blk = b.create_block();
+        let non_f_blk = b.create_block();
+        let not_int_blk = b.create_block();
+        let not_bool_blk = b.create_block();
+        let join_blk = b.create_block();
+        b.append_block_param(join_blk, types::I8);
+
+        let tag_mask = b.ins().iconst(types::I64, TAG_PREFIX_MASK);
+        let masked = b.ins().band(v, tag_mask);
+        let is_int = b.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+        b.ins().brif(is_int, i_blk, &[], not_int_blk, &[]);
+
+        b.switch_to_block(i_blk);
+        let low = b.ins().ireduce(types::I32, v);
+        let nz = b.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(nz)]);
+
+        b.switch_to_block(not_int_blk);
+        let is_bool = b.ins().icmp_imm_s(IntCC::Equal, masked, TAG_BOOL);
+        b.ins().brif(is_bool, b_blk, &[], not_bool_blk, &[]);
+
+        b.switch_to_block(b_blk);
+        let low = b.ins().ireduce(types::I32, v);
+        let nz = b.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(nz)]);
+
+        b.switch_to_block(not_bool_blk);
+        let is_nullish = b.ins().icmp_imm_s(IntCC::Equal, v, TAG_NULL);
+        let is_undef = b.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
+        let null_or_undef = b.ins().bor(is_nullish, is_undef);
+        b.ins().brif(null_or_undef, non_f_blk, &[], f_blk, &[]);
+
+        b.switch_to_block(non_f_blk);
+        let zero = b.ins().iconst(types::I8, 0);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(zero)]);
+
+        b.switch_to_block(f_blk);
+        let is_handle = b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, masked, TAG_HANDLE);
+        let handle_blk = b.create_block();
+        let handle_helper = b.create_block();
+        let handle_true = b.create_block();
+        let num_blk = b.create_block();
+        b.ins().brif(is_handle, handle_blk, &[], num_blk, &[]);
+
+        b.switch_to_block(handle_blk);
+        let kind = state.handle_kind(b, v);
+        let is_str = b.ins().icmp_imm_s(
+            IntCC::Equal,
+            kind,
+            i64::from(crate::value::HeapKind::String as u8),
+        );
+        let is_bi = b.ins().icmp_imm_s(
+            IntCC::Equal,
+            kind,
+            i64::from(crate::value::HeapKind::BigInt as u8),
+        );
+        let is_str_or_bigint = b.ins().bor(is_str, is_bi);
+        b.ins()
+            .brif(is_str_or_bigint, handle_helper, &[], handle_true, &[]);
+
+        b.switch_to_block(handle_true);
+        let one = b.ins().iconst(types::I8, 1);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(one)]);
+
+        b.switch_to_block(handle_helper);
+        let fn_ptr = state.load_helper_fn(b, offset_of!(JitHelpers, is_truthy));
+        let inst = b
+            .ins()
+            .call_indirect(state.sigs.is_truthy, fn_ptr, &[state.ctx_ptr, v]);
+        let res_i32 = b.inst_results(inst)[0];
+        let res_b = b.ins().icmp_imm_s(IntCC::NotEqual, res_i32, 0);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(res_b)]);
+
+        b.switch_to_block(num_blk);
+        let ff = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+        let zero_f = b.ins().f64const(0.0);
+        let ordered = b.ins().fcmp(FloatCC::Ordered, ff, ff);
+        let nz = b.ins().fcmp(FloatCC::NotEqual, ff, zero_f);
+        let truthy = b.ins().band(ordered, nz);
+        b.ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(truthy)]);
+
+        b.switch_to_block(join_blk);
+        b.block_params(join_blk)[0]
+    };
+
+    let mut terminated = false;
+    for (pc, op) in callee.code.iter().enumerate() {
+        if let Some(blk) = target_blocks.get(pc).copied().flatten() {
+            if !terminated {
+                builder.ins().jump(blk, &[]);
+            }
+            builder.switch_to_block(blk);
+            terminated = false;
+        }
+        if terminated {
+            continue;
+        }
+        match *op {
+            OpCode::Nop => {}
+            OpCode::LoadUndef { dst } => {
+                let v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                write_local(builder, dst, v);
+            }
+            OpCode::LoadNull { dst } => {
+                let v = builder.ins().iconst(types::I64, TAG_NULL);
+                write_local(builder, dst, v);
+            }
+            OpCode::LoadBool { dst, val } => {
+                let bits = if val { TAG_BOOL | 1 } else { TAG_BOOL };
+                let v = builder.ins().iconst(types::I64, bits);
+                write_local(builder, dst, v);
+            }
+            OpCode::LoadSmi { dst, val } => {
+                let v = builder
+                    .ins()
+                    .iconst(types::I64, TAG_INT | (u64::from(val as u32) as i64));
+                write_local(builder, dst, v);
+            }
+            OpCode::LoadConst { dst, idx } => {
+                if let Some(Constant::Number(n)) = callee.constants.get(idx as usize) {
+                    let v = builder.ins().iconst(types::I64, n.to_bits() as i64);
+                    write_local(builder, dst, v);
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                }
+            }
+            OpCode::LoadThis { dst } => {
+                write_local(builder, dst, this_v);
+            }
+            OpCode::Move { dst, src } => {
+                let v = read_local(builder, src);
+                write_local(builder, dst, v);
+            }
+            OpCode::Add { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let res = builder.ins().fadd(fa, fb);
+                let boxed = box_f64(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Sub { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let res = builder.ins().fsub(fa, fb);
+                let boxed = box_f64(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Mul { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let res = builder.ins().fmul(fa, fb);
+                let boxed = box_f64(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Div { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let res = builder.ins().fdiv(fa, fb);
+                let boxed = box_f64(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Mod { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, ib, 0);
+                let is_min = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, ia, i64::from(i32::MIN));
+                let is_neg1 = builder.ins().icmp_imm_s(IntCC::Equal, ib, -1);
+                let is_overflow = builder.ins().band(is_min, is_neg1);
+                let bad = builder.ins().bor(is_zero, is_overflow);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(bad, slow_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let rem = builder.ins().srem(ia, ib);
+                let boxed = box_i32(builder, rem);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Neg { dst, src } => {
+                let v = read_local(builder, src);
+                let f = unbox_num_or_slow(builder, v);
+                let res = builder.ins().fneg(f);
+                let boxed = box_f64(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Pos { dst, src } => {
+                let v = read_local(builder, src);
+                let f = unbox_num_or_slow(builder, v);
+                let boxed = box_f64(builder, f);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::BitAnd { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().band(ia, ib);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::BitOr { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().bor(ia, ib);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::BitXor { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().bxor(ia, ib);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::BitNot { dst, src } => {
+                let v = read_local(builder, src);
+                let ia = unbox_i32_or_slow(builder, v);
+                let res = builder.ins().bnot(ia);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Shl { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().ishl(ia, ib);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Shr { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().sshr(ia, ib);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::UShr { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let res = builder.ins().ushr(ia, ib);
+                let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(is_neg, slow_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::IncLocal { dst } => {
+                let v = read_local(builder, dst);
+                let ia = unbox_i32_or_slow(builder, v);
+                let one = builder.ins().iconst(types::I32, 1);
+                let (res, overflow) = builder.ins().sadd_overflow(ia, one);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(overflow, slow_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::AddInt { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let (res, overflow) = builder.ins().sadd_overflow(ia, ib);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(overflow, slow_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let boxed = box_i32(builder, res);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Lt { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let cond = builder.ins().fcmp(FloatCC::LessThan, fa, fb);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::LtEq { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let cond = builder.ins().fcmp(FloatCC::LessThanOrEqual, fa, fb);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Gt { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let cond = builder.ins().fcmp(FloatCC::GreaterThan, fa, fb);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::GtEq { dst, a, b } => {
+                let va = read_local(builder, a);
+                let fa = unbox_num_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let fb = unbox_num_or_slow(builder, vb);
+                let cond = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, fa, fb);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::LessInt { dst, a, b } => {
+                let va = read_local(builder, a);
+                let ia = unbox_i32_or_slow(builder, va);
+                let vb = read_local(builder, b);
+                let ib = unbox_i32_or_slow(builder, vb);
+                let cond = builder.ins().icmp(IntCC::SignedLessThan, ia, ib);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::EqEq { dst, a, b } | OpCode::BangEq { dst, a, b } => {
+                let is_ne = matches!(*op, OpCode::BangEq { .. });
+                let va = read_local(builder, a);
+                let vb = read_local(builder, b);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let ma = builder.ins().band(va, tag_mask);
+                let mb = builder.ins().band(vb, tag_mask);
+                let a_int = builder.ins().icmp_imm_s(IntCC::Equal, ma, TAG_INT);
+                let b_int = builder.ins().icmp_imm_s(IntCC::Equal, mb, TAG_INT);
+                let both_int = builder.ins().band(a_int, b_int);
+                let int_blk = builder.create_block();
+                builder.ins().brif(both_int, int_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(int_blk);
+                let cc = if is_ne { IntCC::NotEqual } else { IntCC::Equal };
+                let cond = builder.ins().icmp(cc, va, vb);
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::StrictEq { dst, a, b } | OpCode::StrictNe { dst, a, b } => {
+                let is_ne = matches!(*op, OpCode::StrictNe { .. });
+                let va = read_local(builder, a);
+                let vb = read_local(builder, b);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let ma = builder.ins().band(va, tag_mask);
+                let mb = builder.ins().band(vb, tag_mask);
+                let a_int = builder.ins().icmp_imm_s(IntCC::Equal, ma, TAG_INT);
+                let b_int = builder.ins().icmp_imm_s(IntCC::Equal, mb, TAG_INT);
+                let both_int = builder.ins().band(a_int, b_int);
+                let a_f64 = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, ma, TAG_INT);
+                let b_f64 = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, mb, TAG_INT);
+                let a_num = builder.ins().bor(a_int, a_f64);
+                let b_num = builder.ins().bor(b_int, b_f64);
+                let both_num = builder.ins().band(a_num, b_num);
+
+                let int_blk = builder.create_block();
+                let not_both_int = builder.create_block();
+                let num_blk = builder.create_block();
+                let non_num_blk = builder.create_block();
+                let bits_eq_blk = builder.create_block();
+                let bits_ne_blk = builder.create_block();
+                let join_blk = builder.create_block();
+                builder.append_block_param(join_blk, types::I8);
+
+                builder
+                    .ins()
+                    .brif(both_int, int_blk, &[], not_both_int, &[]);
+
+                builder.switch_to_block(int_blk);
+                let int_cc = if is_ne { IntCC::NotEqual } else { IntCC::Equal };
+                let int_cond = builder.ins().icmp(int_cc, va, vb);
+                builder.ins().jump(
+                    join_blk,
+                    &[cranelift_codegen::ir::BlockArg::Value(int_cond)],
+                );
+
+                builder.switch_to_block(not_both_int);
+                builder.ins().brif(both_num, num_blk, &[], non_num_blk, &[]);
+
+                builder.switch_to_block(num_blk);
+                let fa = unbox_num_or_slow(builder, va);
+                let fb = unbox_num_or_slow(builder, vb);
+                let eq_f = builder.ins().fcmp(FloatCC::Equal, fa, fb);
+                let num_cond = if is_ne {
+                    builder.ins().bxor_imm_s(eq_f, 1)
+                } else {
+                    eq_f
+                };
+                builder.ins().jump(
+                    join_blk,
+                    &[cranelift_codegen::ir::BlockArg::Value(num_cond)],
+                );
+
+                builder.switch_to_block(non_num_blk);
+                let bits_eq = builder.ins().icmp(IntCC::Equal, va, vb);
+                builder
+                    .ins()
+                    .brif(bits_eq, bits_eq_blk, &[], bits_ne_blk, &[]);
+
+                builder.switch_to_block(bits_eq_blk);
+                let eq_res = builder.ins().iconst(types::I8, i64::from(!is_ne));
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(eq_res)]);
+
+                builder.switch_to_block(bits_ne_blk);
+                let pa = builder.ins().ushr_imm_s(va, 32);
+                let pb = builder.ins().ushr_imm_s(vb, 32);
+                let a_str = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, pa, STRING_HANDLE_PREFIX);
+                let b_str = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, pb, STRING_HANDLE_PREFIX);
+                let both_str = builder.ins().band(a_str, b_str);
+                let a_bi = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, pa, BIGINT_HANDLE_PREFIX);
+                let b_bi = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, pb, BIGINT_HANDLE_PREFIX);
+                let both_bi = builder.ins().band(a_bi, b_bi);
+                let may_eq = builder.ins().bor(both_str, both_bi);
+                let ne_ok_blk = builder.create_block();
+                builder.ins().brif(may_eq, slow_blk, &[], ne_ok_blk, &[]);
+
+                builder.switch_to_block(ne_ok_blk);
+                let ne_res = builder.ins().iconst(types::I8, i64::from(is_ne));
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(ne_res)]);
+
+                builder.switch_to_block(join_blk);
+                let cond = builder.block_params(join_blk)[0];
+                let boxed = box_bool(builder, cond);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Not { dst, src } => {
+                let v = read_local(builder, src);
+                let t = emit_truthy(builder, v);
+                let inv = builder.ins().bxor_imm_s(t, 1);
+                let boxed = box_bool(builder, inv);
+                write_local(builder, dst, boxed);
+            }
+            OpCode::Typeof { dst, src } => {
+                let v = read_local(builder, src);
+                let join_blk = builder.create_block();
+                builder.append_block_param(join_blk, types::I64);
+                let load_typeof = |b: &mut FunctionBuilder<'_>, idx: usize| -> Value {
+                    b.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        (offset_of!(JitContext, typeof_bits) + idx * 8) as i32,
+                    )
+                };
+                let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
+                let next = builder.create_block();
+                let u_blk = builder.create_block();
+                builder.ins().brif(is_undef, u_blk, &[], next, &[]);
+                builder.switch_to_block(u_blk);
+                let uv = load_typeof(builder, 0);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(uv)]);
+
+                builder.switch_to_block(next);
+                let is_null = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_NULL);
+                let n_blk = builder.create_block();
+                let next2 = builder.create_block();
+                builder.ins().brif(is_null, n_blk, &[], next2, &[]);
+                builder.switch_to_block(n_blk);
+                let nv = load_typeof(builder, 7);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(nv)]);
+
+                builder.switch_to_block(next2);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let masked = builder.ins().band(v, tag_mask);
+                let is_bool = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_BOOL);
+                let b_blk = builder.create_block();
+                let next3 = builder.create_block();
+                builder.ins().brif(is_bool, b_blk, &[], next3, &[]);
+                builder.switch_to_block(b_blk);
+                let bv = load_typeof(builder, 1);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(bv)]);
+
+                builder.switch_to_block(next3);
+                let is_int = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+                let is_float = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, masked, TAG_INT);
+                let is_num = builder.ins().bor(is_int, is_float);
+                let num_blk = builder.create_block();
+                let next4 = builder.create_block();
+                builder.ins().brif(is_num, num_blk, &[], next4, &[]);
+                builder.switch_to_block(num_blk);
+                let numv = load_typeof(builder, 2);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(numv)]);
+
+                builder.switch_to_block(next4);
+                let shift_32 = builder.ins().iconst(types::I64, 32);
+                let prefix = builder.ins().ushr(v, shift_32);
+                let is_str = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                let str_blk = builder.create_block();
+                let next5 = builder.create_block();
+                builder.ins().brif(is_str, str_blk, &[], next5, &[]);
+                builder.switch_to_block(str_blk);
+                let strv = load_typeof(builder, 3);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(strv)]);
+
+                builder.switch_to_block(next5);
+                let is_obj = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, OBJECT_HANDLE_PREFIX);
+                let is_arr = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+                let is_obj_or_arr = builder.ins().bor(is_obj, is_arr);
+                let obj_blk = builder.create_block();
+                let next6 = builder.create_block();
+                builder.ins().brif(is_obj_or_arr, obj_blk, &[], next6, &[]);
+                builder.switch_to_block(obj_blk);
+                let objv = load_typeof(builder, 7);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(objv)]);
+
+                builder.switch_to_block(next6);
+                let is_fn = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
+                let fn_blk = builder.create_block();
+                builder.ins().brif(is_fn, fn_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(fn_blk);
+                let fnv = load_typeof(builder, 6);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(fnv)]);
+
+                builder.switch_to_block(join_blk);
+                let res = builder.block_params(join_blk)[0];
+                write_local(builder, dst, res);
+            }
+            OpCode::Jump { target } => {
+                if let Some(blk) = target_blocks.get(target as usize).copied().flatten() {
+                    builder.ins().jump(blk, &[]);
+                    terminated = true;
+                }
+            }
+            OpCode::JumpIfFalse { cond, target } => {
+                if let Some(t_blk) = target_blocks.get(target as usize).copied().flatten() {
+                    let vc = read_local(builder, cond);
+                    let t = emit_truthy(builder, vc);
+                    let fall = builder.create_block();
+                    builder.ins().brif(t, fall, &[], t_blk, &[]);
+                    builder.switch_to_block(fall);
+                }
+            }
+            OpCode::JumpIfTrue { cond, target } => {
+                if let Some(t_blk) = target_blocks.get(target as usize).copied().flatten() {
+                    let vc = read_local(builder, cond);
+                    let t = emit_truthy(builder, vc);
+                    let fall = builder.create_block();
+                    builder.ins().brif(t, t_blk, &[], fall, &[]);
+                    builder.switch_to_block(fall);
+                }
+            }
+            OpCode::JumpIfNullish { val, target } => {
+                if let Some(t_blk) = target_blocks.get(target as usize).copied().flatten() {
+                    let v = read_local(builder, val);
+                    let is_null = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_NULL);
+                    let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
+                    let is_nullish = builder.ins().bor(is_null, is_undef);
+                    let fall = builder.create_block();
+                    builder.ins().brif(is_nullish, t_blk, &[], fall, &[]);
+                    builder.switch_to_block(fall);
+                }
+            }
+            OpCode::JumpIfUndef { val, target } => {
+                if let Some(t_blk) = target_blocks.get(target as usize).copied().flatten() {
+                    let v = read_local(builder, val);
+                    let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
+                    let fall = builder.create_block();
+                    builder.ins().brif(is_undef, t_blk, &[], fall, &[]);
+                    builder.switch_to_block(fall);
+                }
+            }
+            OpCode::GetPropIc {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            } => {
+                let obj_v = read_local(builder, obj);
+                let is_length = matches!(
+                    callee.constants.get(name_idx as usize),
+                    Some(Constant::String(s)) if s.as_ref() == "length"
+                );
+                let prop_done = builder.create_block();
+                builder.append_block_param(prop_done, types::I64);
+                if is_length {
+                    const TYPEOF_LENGTHS: [i64; 8] = [9, 7, 6, 6, 6, 6, 8, 6];
+                    for (idx, &len_val) in TYPEOF_LENGTHS.iter().enumerate() {
+                        let tb = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            state.ctx_ptr,
+                            (offset_of!(JitContext, typeof_bits) + idx * 8) as i32,
+                        );
+                        let eq = builder.ins().icmp(IntCC::Equal, obj_v, tb);
+                        let hit_b = builder.create_block();
+                        let next_b = builder.create_block();
+                        builder.ins().brif(eq, hit_b, &[], next_b, &[]);
+                        builder.switch_to_block(hit_b);
+                        let smi = builder.ins().iconst(types::I64, TAG_INT | len_val);
+                        builder
+                            .ins()
+                            .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(smi)]);
+                        builder.switch_to_block(next_b);
+                    }
+                    let (_meta, meta_shape, _meta_len) = emit_load_fast_meta_entry(
+                        builder,
+                        state,
+                        obj_v,
+                        ARRAY_HANDLE_PREFIX,
+                        slow_blk,
+                    );
+                    let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                    let is_arr = builder.ins().icmp(IntCC::Equal, meta_shape, arr_tag);
+                    let arr_hit = builder.create_block();
+                    builder.ins().brif(is_arr, arr_hit, &[], slow_blk, &[]);
+                    builder.switch_to_block(arr_hit);
+                    let smi = box_i32(builder, _meta_len);
+                    builder
+                        .ins()
+                        .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(smi)]);
+                } else if let Some(ic) = callee.ics.get(ic_idx as usize) {
+                    let entries = ic.entries();
+                    let proto_ic = ic.proto_entry().filter(|e| {
+                        e.getter.is_none()
+                            && matches!(
+                                e.receiver_kind,
+                                crate::value::HeapKind::Object
+                                    | crate::value::HeapKind::Array
+                                    | crate::value::HeapKind::String
+                            )
+                            && e.holder_slot
+                                .checked_mul(8)
+                                .and_then(|v| i32::try_from(v).ok())
+                                .is_some()
+                    });
+                    let proto_b = if !entries.is_empty() && proto_ic.is_some() {
+                        Some(builder.create_block())
+                    } else {
+                        None
+                    };
+                    let own_miss = proto_b.unwrap_or(slow_blk);
+                    if !entries.is_empty() {
+                        let (entry_ptr, actual_shape, actual_len) = emit_load_fast_meta_entry(
+                            builder,
+                            state,
+                            obj_v,
+                            OBJECT_HANDLE_PREFIX,
+                            own_miss,
+                        );
+                        for entry in entries {
+                            let Some(byte_off) = entry
+                                .slot
+                                .checked_mul(8)
+                                .and_then(|v| i32::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let want_shape =
+                                builder.ins().iconst(types::I32, i64::from(entry.shape.0));
+                            let slot_const =
+                                builder.ins().iconst(types::I32, i64::from(entry.slot));
+                            let shape_ok =
+                                builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+                            let slot_ok =
+                                builder
+                                    .ins()
+                                    .icmp(IntCC::UnsignedLessThan, slot_const, actual_len);
+                            let hit = builder.ins().band(shape_ok, slot_ok);
+                            let hit_b = builder.create_block();
+                            let next_b = builder.create_block();
+                            builder.ins().brif(hit, hit_b, &[], next_b, &[]);
+                            builder.switch_to_block(hit_b);
+                            let data_ptr = builder.ins().load(
+                                state.ptr_ty,
+                                MemFlagsData::trusted(),
+                                entry_ptr,
+                                offset_of!(FastSlotMeta, data_ptr) as i32,
+                            );
+                            let val = builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                data_ptr,
+                                byte_off,
+                            );
+                            let hits = builder.use_var(state.ic_hits_var);
+                            let hits_next = builder.ins().iadd_imm_s(hits, 1);
+                            builder.def_var(state.ic_hits_var, hits_next);
+                            builder
+                                .ins()
+                                .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
+                            builder.switch_to_block(next_b);
+                        }
+                        builder.ins().jump(own_miss, &[]);
+                    }
+                    if let Some(entry) = proto_ic {
+                        if let Some(pb) = proto_b {
+                            builder.switch_to_block(pb);
+                        }
+                        let epoch_ptr = builder.ins().load(
+                            state.ptr_ty,
+                            MemFlagsData::trusted(),
+                            state.ctx_ptr,
+                            offset_of!(JitContext, proto_epoch_ptr) as i32,
+                        );
+                        let cur_epoch =
+                            builder
+                                .ins()
+                                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+                        let want_epoch = builder.ins().iconst(types::I64, entry.proto_epoch as i64);
+                        let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+                        let recv_b = builder.create_block();
+                        builder.ins().brif(epoch_ok, recv_b, &[], slow_blk, &[]);
+                        builder.switch_to_block(recv_b);
+                        let holder_check = builder.create_block();
+                        match entry.receiver_kind {
+                            crate::value::HeapKind::Object => {
+                                let (recv_ptr, recv_shape, _) = emit_load_fast_meta_entry(
+                                    builder,
+                                    state,
+                                    obj_v,
+                                    OBJECT_HANDLE_PREFIX,
+                                    slow_blk,
+                                );
+                                let want_shape = builder
+                                    .ins()
+                                    .iconst(types::I32, i64::from(entry.receiver_shape.0));
+                                let shape_ok =
+                                    builder.ins().icmp(IntCC::Equal, recv_shape, want_shape);
+                                let recv_proto = builder.ins().load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    recv_ptr,
+                                    offset_of!(FastSlotMeta, proto_index) as i32,
+                                );
+                                let want_proto_idx =
+                                    entry.expected_proto.map_or(u32::MAX, |h| h.index());
+                                let want_proto =
+                                    builder.ins().iconst(types::I32, i64::from(want_proto_idx));
+                                let proto_ok =
+                                    builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
+                                let ok = builder.ins().band(shape_ok, proto_ok);
+                                builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
+                            }
+                            crate::value::HeapKind::Array => {
+                                let shift_32 = builder.ins().iconst(types::I64, 32);
+                                let prefix = builder.ins().ushr(obj_v, shift_32);
+                                let want_prefix =
+                                    builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
+                                let prefix_ok =
+                                    builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                let props_len_ptr = builder.ins().load(
+                                    state.ptr_ty,
+                                    MemFlagsData::trusted(),
+                                    state.ctx_ptr,
+                                    offset_of!(JitContext, array_props_len_ptr) as i32,
+                                );
+                                let props_len = builder.ins().load(
+                                    types::I64,
+                                    MemFlagsData::trusted(),
+                                    props_len_ptr,
+                                    0,
+                                );
+                                let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
+                                let ok = builder.ins().band(prefix_ok, no_props);
+                                builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
+                            }
+                            crate::value::HeapKind::String => {
+                                let shift_32 = builder.ins().iconst(types::I64, 32);
+                                let prefix = builder.ins().ushr(obj_v, shift_32);
+                                let want_prefix =
+                                    builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                                let ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
+                            }
+                            _ => {
+                                builder.ins().jump(slow_blk, &[]);
+                            }
+                        }
+                        builder.switch_to_block(holder_check);
+                        let holder_idx = builder
+                            .ins()
+                            .iconst(state.ptr_ty, i64::from(entry.holder_handle.index()));
+                        let meta_ptr = builder.use_var(state.fast_meta_ptr_var);
+                        let meta_len = builder.use_var(state.fast_meta_len_var);
+                        let in_bounds =
+                            builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThan, holder_idx, meta_len);
+                        let holder_load = builder.create_block();
+                        builder
+                            .ins()
+                            .brif(in_bounds, holder_load, &[], slow_blk, &[]);
+                        builder.switch_to_block(holder_load);
+                        let stride = builder
+                            .ins()
+                            .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
+                        let holder_off = builder.ins().imul(holder_idx, stride);
+                        let holder_entry_ptr = builder.ins().iadd(meta_ptr, holder_off);
+                        let holder_data_ptr = builder.ins().load(
+                            state.ptr_ty,
+                            MemFlagsData::trusted(),
+                            holder_entry_ptr,
+                            offset_of!(FastSlotMeta, data_ptr) as i32,
+                        );
+                        let holder_len = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            holder_entry_ptr,
+                            offset_of!(FastSlotMeta, len) as i32,
+                        );
+                        let non_null =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::NotEqual, holder_data_ptr, 0);
+                        let slot_const = builder
+                            .ins()
+                            .iconst(types::I32, i64::from(entry.holder_slot));
+                        let slot_ok =
+                            builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThan, slot_const, holder_len);
+                        let ok = builder.ins().band(non_null, slot_ok);
+                        let hit_b = builder.create_block();
+                        builder.ins().brif(ok, hit_b, &[], slow_blk, &[]);
+                        builder.switch_to_block(hit_b);
+                        let val = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            holder_data_ptr,
+                            (entry.holder_slot * 8) as i32,
+                        );
+                        let hits = builder.use_var(state.ic_hits_var);
+                        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+                        builder.def_var(state.ic_hits_var, hits_next);
+                        builder
+                            .ins()
+                            .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
+                    } else if entries.is_empty() {
+                        builder.ins().jump(slow_blk, &[]);
+                    }
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                }
+                builder.switch_to_block(prop_done);
+                let val = builder.block_params(prop_done)[0];
+                write_local(builder, dst, val);
+            }
+            OpCode::GetIndex { dst, obj, key } => {
+                let obj_v = read_local(builder, obj);
+                let key_v = read_local(builder, key);
+                let (entry_ptr, shape, len) =
+                    emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_blk);
+                let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                let is_arr = builder.ins().icmp(IntCC::Equal, shape, arr_tag);
+                let key_tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let key_masked = builder.ins().band(key_v, key_tag_mask);
+                let is_int = builder.ins().icmp_imm_s(IntCC::Equal, key_masked, TAG_INT);
+                let idx_i32 = builder.ins().ireduce(types::I32, key_v);
+                let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx_i32, len);
+                let ok1 = builder.ins().band(is_arr, is_int);
+                let ok = builder.ins().band(ok1, in_bounds);
+                let hit_b = builder.create_block();
+                builder.ins().brif(ok, hit_b, &[], slow_blk, &[]);
+                builder.switch_to_block(hit_b);
+                let data_ptr = builder.ins().load(
+                    state.ptr_ty,
+                    MemFlagsData::trusted(),
+                    entry_ptr,
+                    offset_of!(FastSlotMeta, data_ptr) as i32,
+                );
+                let idx_ext = builder.ins().uextend(state.ptr_ty, idx_i32);
+                let byte_off = builder.ins().ishl_imm_s(idx_ext, 3);
+                let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
+                let val = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+                let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
+                let done_idx = builder.create_block();
+                builder.ins().brif(is_empty, slow_blk, &[], done_idx, &[]);
+                builder.switch_to_block(done_idx);
+                write_local(builder, dst, val);
+            }
+            OpCode::Return { src } => {
+                let ret_v = read_local(builder, src);
+                builder.def_var(state.tmp_i64, ret_v);
+                builder.ins().jump(done_blk, &[]);
+                terminated = true;
+            }
+            _ => {
+                builder.ins().jump(slow_blk, &[]);
+                terminated = true;
+            }
+        }
+    }
+    if !terminated {
+        let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        builder.def_var(state.tmp_i64, undef);
+        builder.ins().jump(done_blk, &[]);
+    }
+}
+
 fn emit_get_prop(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -2434,16 +3632,24 @@ fn emit_get_prop(
     let ic = state.proto.ics.get(ic_idx as usize);
     let ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
     let proto_ic = ic.and_then(|ic| ic.proto_entry()).filter(|e| {
-        e.getter.is_none()
-            && matches!(
-                e.receiver_kind,
-                crate::value::HeapKind::Object
-                    | crate::value::HeapKind::Array
-                    | crate::value::HeapKind::String
-            )
-            && e.holder_slot
+        let kind_ok = matches!(
+            e.receiver_kind,
+            crate::value::HeapKind::Object
+                | crate::value::HeapKind::Array
+                | crate::value::HeapKind::String
+        );
+        if !kind_ok {
+            return false;
+        }
+        if e.getter.is_none() {
+            e.holder_slot
                 .checked_mul(8)
                 .is_some_and(|v| i32::try_from(v).is_ok())
+        } else {
+            e.getter_proto_id
+                .and_then(|pid| state.protos.get(pid as usize))
+                .is_some_and(is_pure_inline_callee)
+        }
     });
 
     if ic_entries.is_empty() && proto_ic.is_none() {
@@ -2606,67 +3812,87 @@ fn emit_get_prop(
             }
         }
 
-        // 3. Holder bounds check and direct slot load.
+        // 3. Either inline a pure prototype getter or load a plain data slot.
         builder.switch_to_block(holder_check);
-        let holder_idx = builder
-            .ins()
-            .iconst(state.ptr_ty, i64::from(entry.holder_handle.index()));
-        let meta_ptr = builder.use_var(state.fast_meta_ptr_var);
-        let meta_len = builder.use_var(state.fast_meta_len_var);
-        let holder_in_bounds = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, holder_idx, meta_len);
-        let holder_load = builder.create_block();
-        builder
-            .ins()
-            .brif(holder_in_bounds, holder_load, &[], slow_block, &[]);
+        if entry.getter.is_some()
+            && let Some(g_pid) = entry.getter_proto_id
+            && let Some(getter_proto) = state.protos.get(g_pid as usize)
+            && is_pure_inline_callee(getter_proto)
+        {
+            let hits = builder.use_var(state.ic_hits_var);
+            let hits_next = builder.ins().iadd_imm_s(hits, 1);
+            builder.def_var(state.ic_hits_var, hits_next);
+            emit_inlined_pure_callee(
+                builder,
+                state,
+                getter_proto,
+                obj_v,
+                &[],
+                slow_block,
+                done_block,
+            );
+        } else {
+            let holder_idx = builder
+                .ins()
+                .iconst(state.ptr_ty, i64::from(entry.holder_handle.index()));
+            let meta_ptr = builder.use_var(state.fast_meta_ptr_var);
+            let meta_len = builder.use_var(state.fast_meta_len_var);
+            let holder_in_bounds =
+                builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, holder_idx, meta_len);
+            let holder_load = builder.create_block();
+            builder
+                .ins()
+                .brif(holder_in_bounds, holder_load, &[], slow_block, &[]);
 
-        builder.switch_to_block(holder_load);
-        let stride = builder
-            .ins()
-            .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
-        let holder_off = builder.ins().imul(holder_idx, stride);
-        let holder_entry_ptr = builder.ins().iadd(meta_ptr, holder_off);
-        let holder_data_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            holder_entry_ptr,
-            offset_of!(FastSlotMeta, data_ptr) as i32,
-        );
-        let holder_len = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            holder_entry_ptr,
-            offset_of!(FastSlotMeta, len) as i32,
-        );
-        let non_null = builder
-            .ins()
-            .icmp_imm_s(IntCC::NotEqual, holder_data_ptr, 0);
-        let slot_const = builder
-            .ins()
-            .iconst(types::I32, i64::from(entry.holder_slot));
-        let slot_ok = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, slot_const, holder_len);
-        let holder_ok = builder.ins().band(non_null, slot_ok);
-        let holder_hit = builder.create_block();
-        builder
-            .ins()
-            .brif(holder_ok, holder_hit, &[], slow_block, &[]);
+            builder.switch_to_block(holder_load);
+            let stride = builder
+                .ins()
+                .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
+            let holder_off = builder.ins().imul(holder_idx, stride);
+            let holder_entry_ptr = builder.ins().iadd(meta_ptr, holder_off);
+            let holder_data_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                holder_entry_ptr,
+                offset_of!(FastSlotMeta, data_ptr) as i32,
+            );
+            let holder_len = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                holder_entry_ptr,
+                offset_of!(FastSlotMeta, len) as i32,
+            );
+            let non_null = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, holder_data_ptr, 0);
+            let slot_const = builder
+                .ins()
+                .iconst(types::I32, i64::from(entry.holder_slot));
+            let slot_ok = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, slot_const, holder_len);
+            let holder_ok = builder.ins().band(non_null, slot_ok);
+            let holder_hit = builder.create_block();
+            builder
+                .ins()
+                .brif(holder_ok, holder_hit, &[], slow_block, &[]);
 
-        builder.switch_to_block(holder_hit);
-        let byte_off = (entry.holder_slot * 8) as i32;
-        let val = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            holder_data_ptr,
-            byte_off,
-        );
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
-        builder.def_var(state.tmp_i64, val);
-        builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(holder_hit);
+            let byte_off = (entry.holder_slot * 8) as i32;
+            let val = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                holder_data_ptr,
+                byte_off,
+            );
+            let hits = builder.use_var(state.ic_hits_var);
+            let hits_next = builder.ins().iadd_imm_s(hits, 1);
+            builder.def_var(state.ic_hits_var, hits_next);
+            builder.def_var(state.tmp_i64, val);
+            builder.ins().jump(done_block, &[]);
+        }
     }
 
     builder.switch_to_block(slow_block);
@@ -3277,6 +4503,95 @@ fn emit_call(
             crate::ic::CallTarget::JsProto { proto_id } => Some(proto_id),
             _ => None,
         });
+
+    if let Some(target_proto_id) = expected_proto_id
+        && let Some(callee_proto) = state.protos.get(target_proto_id as usize)
+        && is_pure_inline_callee(callee_proto)
+    {
+        let slow_blk = builder.create_block();
+        let done_blk = builder.create_block();
+        let body_blk = builder.create_block();
+
+        let (_meta_entry, actual_proto_id, actual_len) =
+            emit_load_fast_meta_entry(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
+        let tag_ok = builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            actual_len,
+            i64::from(crate::heap::FAST_META_DIRECT_FN_TAG),
+        );
+        let proto_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_proto_id));
+        let fn_ok = builder.ins().band(tag_ok, proto_ok);
+        builder.ins().brif(fn_ok, body_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(body_blk);
+        let effective_this = if callee_proto.is_strict {
+            this_v
+        } else {
+            let is_undef = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, this_v, TAG_UNDEFINED);
+            let is_null = builder.ins().icmp_imm_s(IntCC::Equal, this_v, TAG_NULL);
+            let is_nullish = builder.ins().bor(is_undef, is_null);
+            let global_this_bits = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, global_this_bits) as i32,
+            );
+            let has_global =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, global_this_bits, TAG_UNDEFINED);
+            let coerce_this = builder.ins().band(is_nullish, has_global);
+            builder.ins().select(coerce_this, global_this_bits, this_v)
+        };
+        emit_inlined_pure_callee(
+            builder,
+            state,
+            callee_proto,
+            effective_this,
+            &arg_vals,
+            slow_blk,
+            done_blk,
+        );
+
+        builder.switch_to_block(slow_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let args_ptr = if let Some(slot) = state.args_slot {
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), av, ptr, (i * 8) as i32);
+            }
+            ptr
+        } else {
+            builder.ins().iconst(state.ptr_ty, 0)
+        };
+        let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+        let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+        let call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+        let call_inst = builder.ins().call_indirect(
+            state.sigs.call,
+            call_fn,
+            &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+        );
+        let slow_ret = *builder.inst_results(call_inst).first()?;
+        state.reload_fuel(builder);
+        state.reload_fast_meta(builder);
+        state.check_helper_error(builder, pc + 1);
+        builder.def_var(state.tmp_i64, slow_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let final_ret = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, final_ret, pc + 1)?;
+        return Some(false);
+    }
 
     if let (Some(target_proto_id), Some(child_slot)) = (expected_proto_id, state.child_ctx_slot) {
         use crate::jit::runtime::{DirectCallTarget, JitFrame};

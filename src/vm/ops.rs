@@ -239,6 +239,19 @@ impl Vm {
         else {
             return;
         };
+        let getter_proto_id =
+            getter
+                .and_then(|g| g.as_handle())
+                .and_then(|h| match self.heap.get(h) {
+                    Some(HeapObject::Function(f))
+                        if f.upvalues.is_none()
+                            && f.bound_this.is_none()
+                            && f.bound_new_target.is_none() =>
+                    {
+                        Some(f.proto_id)
+                    }
+                    _ => None,
+                });
         let entry = crate::ic::ProtoIcEntry {
             receiver_kind: handle.kind(),
             receiver_shape,
@@ -246,6 +259,7 @@ impl Vm {
             holder_handle,
             holder_slot,
             getter,
+            getter_proto_id,
             proto_epoch: self.proto_epoch,
         };
         if let Some(proto) = self.protos.get_mut(proto_id as usize)
