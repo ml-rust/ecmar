@@ -1,8 +1,12 @@
 //! `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `Atomics`, and all 12 `TypedArray` views.
 
 use crate::builtins::bigint::to_bigint_value;
+use crate::builtins::iterator::{collect_iterable, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{Heap, HeapObject, JsArrayBuffer, JsDataView, JsTypedArray, TypedArrayKind};
+use crate::heap::{
+    Heap, HeapObject, IteratorSource, JsArrayBuffer, JsDataView, JsIterator, JsTypedArray,
+    TypedArrayKind,
+};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -187,6 +191,10 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             _ => None,
         }) {
             vm.set_native_prop(nid, "prototype", JsValue::from_handle(ctor_proto))?;
+            let from_fn = vm.alloc_builtin(typed_array_from_fn(kind))?;
+            vm.set_native_prop(nid, "from", from_fn)?;
+            let of_fn = vm.alloc_builtin(typed_array_of_fn(kind))?;
+            vm.set_native_prop(nid, "of", of_fn)?;
         }
         vm.globals.insert(name.into(), ctor);
     }
@@ -516,6 +524,210 @@ fn construct_typed_array(
 
     let length = parse_byte_length(vm, Some(first))?;
     let ta_handle = alloc_backed_typed_array(vm, kind, length)?;
+    Ok(JsValue::from_handle(ta_handle))
+}
+
+fn typed_array_from_fn(kind: TypedArrayKind) -> crate::vm::BuiltinFn {
+    match kind {
+        TypedArrayKind::Int8 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int8, a),
+        TypedArrayKind::Uint8 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint8, a),
+        TypedArrayKind::Uint8Clamped => {
+            |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint8Clamped, a)
+        }
+        TypedArrayKind::Int16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int16, a),
+        TypedArrayKind::Uint16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint16, a),
+        TypedArrayKind::Int32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int32, a),
+        TypedArrayKind::Uint32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint32, a),
+        TypedArrayKind::Float16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float16, a),
+        TypedArrayKind::Float32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float32, a),
+        TypedArrayKind::Float64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float64, a),
+        TypedArrayKind::BigInt64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::BigInt64, a),
+        TypedArrayKind::BigUint64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::BigUint64, a),
+    }
+}
+
+fn typed_array_of_fn(kind: TypedArrayKind) -> crate::vm::BuiltinFn {
+    match kind {
+        TypedArrayKind::Int8 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int8, a),
+        TypedArrayKind::Uint8 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint8, a),
+        TypedArrayKind::Uint8Clamped => {
+            |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint8Clamped, a)
+        }
+        TypedArrayKind::Int16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int16, a),
+        TypedArrayKind::Uint16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint16, a),
+        TypedArrayKind::Int32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int32, a),
+        TypedArrayKind::Uint32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint32, a),
+        TypedArrayKind::Float16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float16, a),
+        TypedArrayKind::Float32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float32, a),
+        TypedArrayKind::Float64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float64, a),
+        TypedArrayKind::BigInt64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::BigInt64, a),
+        TypedArrayKind::BigUint64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::BigUint64, a),
+    }
+}
+
+fn to_length(num: f64) -> usize {
+    if num.is_nan() || num <= 0.0 {
+        return 0;
+    }
+    if num.is_infinite() || num >= (usize::MAX as f64) {
+        return usize::MAX;
+    }
+    num.trunc() as usize
+}
+
+fn drain_iterator_handle(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Vec<JsValue>> {
+    let mut out = Vec::new();
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(iter_h));
+    loop {
+        match next_iterator_value(vm, iter_h) {
+            Ok(Some(v)) => {
+                vm.push_root(v);
+                out.push(v);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                vm.restore_roots(root_mark);
+                return Err(e);
+            }
+        }
+    }
+    vm.restore_roots(root_mark);
+    Ok(out)
+}
+
+fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsValue>>> {
+    let Some(h) = val.as_handle() else {
+        return Ok(None);
+    };
+    match h.kind() {
+        HeapKind::Array
+        | HeapKind::TypedArray
+        | HeapKind::String
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::Iterator
+        | HeapKind::Generator => Ok(Some(collect_iterable(vm, val)?)),
+        HeapKind::Object | HeapKind::Proxy => {
+            if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
+                let Some(ih) = iter.as_handle() else {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                };
+                let iter_h = if ih.kind() == HeapKind::Iterator {
+                    ih
+                } else {
+                    vm.heap.alloc(HeapObject::Iterator(JsIterator {
+                        source: IteratorSource::Wrapped(iter),
+                    }))?
+                };
+                return Ok(Some(drain_iterator_handle(vm, iter_h)?));
+            }
+            if h.kind() == HeapKind::Object
+                && vm.heap.get_own_property(h, "next", &vm.shapes).is_some()
+            {
+                return Ok(Some(collect_iterable(vm, val)?));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn typed_array_from(vm: &mut Vm, kind: TypedArrayKind, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let src = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    if let Some(mf) = map_fn
+        && !Vm::is_callable_value(mf)
+    {
+        return Err(EcmaError::TypeError(
+            "TypedArray.from mapfn is not a function".into(),
+        ));
+    }
+    if src.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let this_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+
+    let items = if let Some(iter_items) = try_collect_iterable(vm, src)? {
+        iter_items
+    } else {
+        let len_val = vm.get_prop_ic(src, "length", u32::MAX, 0)?;
+        let len = to_length(vm.to_number(len_val));
+        let ta_handle = alloc_backed_typed_array(vm, kind, len)?;
+        let root_mark = vm.save_roots();
+        vm.push_root(JsValue::from_handle(ta_handle));
+        for i in 0..len {
+            let elem = match vm.get_prop_ic(src, &i.to_string(), u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            let mapped = if let Some(mf) = map_fn {
+                match vm.call_value(mf, this_arg, &[elem, JsValue::from_int(i as i32)]) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.restore_roots(root_mark);
+                        return Err(e);
+                    }
+                }
+            } else {
+                elem
+            };
+            if let Err(e) = write_element_value(vm, ta_handle, i, mapped) {
+                vm.restore_roots(root_mark);
+                return Err(e);
+            }
+        }
+        vm.restore_roots(root_mark);
+        return Ok(JsValue::from_handle(ta_handle));
+    };
+
+    let ta_handle = alloc_backed_typed_array(vm, kind, items.len())?;
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(ta_handle));
+    if map_fn.is_some() {
+        for &item in &items {
+            vm.push_root(item);
+        }
+    }
+    for (i, val) in items.into_iter().enumerate() {
+        let mapped = if let Some(mf) = map_fn {
+            match vm.call_value(mf, this_arg, &[val, JsValue::from_int(i as i32)]) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(root_mark);
+                    return Err(e);
+                }
+            }
+        } else {
+            val
+        };
+        if let Err(e) = write_element_value(vm, ta_handle, i, mapped) {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    }
+    vm.restore_roots(root_mark);
+    Ok(JsValue::from_handle(ta_handle))
+}
+
+fn typed_array_of(vm: &mut Vm, kind: TypedArrayKind, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ta_handle = alloc_backed_typed_array(vm, kind, args.len())?;
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(ta_handle));
+    for (i, &val) in args.iter().enumerate() {
+        if let Err(e) = write_element_value(vm, ta_handle, i, val) {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    }
+    vm.restore_roots(root_mark);
     Ok(JsValue::from_handle(ta_handle))
 }
 
@@ -1499,4 +1711,87 @@ fn to_uint32(num: f64) -> u32 {
         return 0;
     }
     num.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::runtime::Realm;
+
+    fn eval_str(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm");
+        let val = realm.eval(src).expect("eval");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn typed_array_from_array() {
+        assert_eq!(eval_str("Uint32Array.from([1, 2, 3]).join(',')"), "1,2,3");
+    }
+
+    #[test]
+    fn typed_array_from_array_like_with_map() {
+        assert_eq!(
+            eval_str("Uint32Array.from({ length: 4 }, (_, i) => i * 2).join(',')"),
+            "0,2,4,6"
+        );
+    }
+
+    #[test]
+    fn typed_array_from_set() {
+        assert_eq!(
+            eval_str("Float64Array.from(new Set([1.5, 2.5])).join(',')"),
+            "1.5,2.5"
+        );
+    }
+
+    #[test]
+    fn typed_array_of() {
+        assert_eq!(
+            eval_str("Int32Array.of(10, -20, 30).join(',')"),
+            "10,-20,30"
+        );
+    }
+
+    #[test]
+    fn typed_array_from_clamped() {
+        assert_eq!(
+            eval_str("Uint8ClampedArray.from([-5, 300]).join(',')"),
+            "0,255"
+        );
+    }
+
+    #[test]
+    fn typed_array_from_rejects_non_callable_mapfn() {
+        let mut realm = Realm::new().expect("realm");
+        assert!(realm.eval("Uint32Array.from([1, 2], 123)").is_err());
+    }
+
+    #[test]
+    fn typed_array_from_rejects_null_and_undefined() {
+        let mut realm = Realm::new().expect("realm");
+        assert!(realm.eval("Uint32Array.from(null)").is_err());
+        assert!(realm.eval("Uint32Array.from(undefined)").is_err());
+    }
+
+    #[test]
+    fn typed_array_from_custom_iterable_called_once() {
+        let script = r#"
+            let calls = 0;
+            const src = {
+                [Symbol.iterator]() {
+                    calls++;
+                    let i = 0;
+                    return {
+                        next() {
+                            return i < 3 ? { value: i++ * 10, done: false } : { done: true };
+                        }
+                    };
+                }
+            };
+            const arr = Int32Array.from(src);
+            arr.join(',') + '|' + calls;
+        "#;
+        assert_eq!(eval_str(script), "0,10,20|1");
+    }
 }
