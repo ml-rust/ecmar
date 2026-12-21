@@ -682,6 +682,50 @@ pub enum OpCode {
         /// Source expression register.
         src: u16,
     },
+    /// Suspends a generator or async generator, yielding `src`.
+    Yield {
+        /// Destination register receiving the next `.next(val)` argument.
+        dst: u16,
+        /// Register holding the yielded value.
+        src: u16,
+    },
+    /// Obtains an iterator from `src` (array, string, generator, or `{ next }`).
+    GetIterator {
+        /// Destination register holding the iterator state or object.
+        dst: u16,
+        /// Source iterable register.
+        src: u16,
+        /// Whether this is an async iterator (`for await..of` / `async function*`).
+        is_async: bool,
+    },
+    /// Advances `iter` with input `val`, storing `{ value, done }` (or Promise of it) in `dst`.
+    IteratorNext {
+        /// Destination register receiving `{ value, done }` step result.
+        dst: u16,
+        /// Iterator register produced by `GetIterator`.
+        iter: u16,
+        /// Input value register passed to `iter.next(val)`.
+        val: u16,
+    },
+    /// Produces the current module's `import.meta` object (`{ url }`).
+    ImportMeta {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Dynamically imports a module specifier, returning a `Promise` to its namespace.
+    DynamicImport {
+        /// Destination register receiving the Promise.
+        dst: u16,
+        /// Specifier expression register.
+        src: u16,
+    },
+    /// Sets `[[Prototype]]` on an object literal for Annex B `{ __proto__: proto }`.
+    DefineObjectProto {
+        /// Target object register.
+        obj: u16,
+        /// Prototype value register.
+        proto: u16,
+    },
     /// No-op emitted after superinstruction fusion.
     Nop,
 }
@@ -699,6 +743,8 @@ pub struct FunctionProto {
     pub reg_count: u16,
     /// Whether this function is declared `async`.
     pub is_async: bool,
+    /// Whether this function is declared as a generator (`function*`).
+    pub is_generator: bool,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
     /// Instruction stream.

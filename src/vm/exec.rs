@@ -5,26 +5,47 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::tier1::optimize_proto;
 use crate::value::{HeapKind, JsValue};
-use crate::vm::state::{CallFrame, NativeCallable, TryHandler, Vm};
+use crate::vm::state::{CallFrame, FrameExit, NativeCallable, TryHandler, Vm};
 
 impl Vm {
     /// Executes a compiled top-level script prototype.
     pub(crate) fn run_script(&mut self, entry_id: u32) -> EcmaResult<JsValue> {
         self.pending_exception = None;
-        let reg_count = self
+        let (reg_count, is_async) = self
             .protos
             .get(entry_id as usize)
-            .map(|p| p.reg_count)
-            .unwrap_or(1);
-        self.frames.push(CallFrame::new(
-            entry_id,
-            reg_count,
-            Vec::new(),
-            JsValue::undefined(),
-        ));
+            .map(|p| (p.reg_count, p.is_async))
+            .unwrap_or((1, false));
+        let mut frame = CallFrame::new(entry_id, reg_count, Vec::new(), JsValue::undefined());
+        let async_promise = if is_async {
+            let p = self.heap.alloc_promise()?;
+            frame.async_promise = Some(p);
+            Some(p)
+        } else {
+            None
+        };
+        self.frames.push(frame);
         let res = self.run_frame_loop(self.frames.len() - 1);
         self.frames.pop();
-        res
+        match (res, async_promise) {
+            (Ok(FrameExit::Return(v)), Some(p)) => {
+                self.fulfill_promise(p, v);
+                Ok(v)
+            }
+            (Ok(FrameExit::SuspendedAsync(p)), _) => Ok(JsValue::from_handle(p)),
+            (Ok(FrameExit::Return(v)), None) => Ok(v),
+            (Ok(FrameExit::SuspendedYield { value, .. }), _) => Ok(value),
+            (Err(err), Some(p)) => {
+                let reason = if let Some(exc) = self.pending_exception.take() {
+                    exc
+                } else {
+                    self.error_to_js_value(&err)?
+                };
+                self.reject_promise(p, reason);
+                Err(err)
+            }
+            (Err(err), None) => Err(err),
+        }
     }
 
     /// Invokes a JS closure or native callable synchronously.
@@ -86,23 +107,29 @@ impl Vm {
         this_val: JsValue,
         args: &[JsValue],
     ) -> EcmaResult<JsValue> {
-        let (proto_id, upvalues, is_async, bound_this) = match self.heap.get(handle) {
-            Some(HeapObject::Function(f)) => {
-                (f.proto_id, f.upvalues.clone(), f.is_async, f.bound_this)
-            }
+        let (proto_id, upvalues, is_async, is_generator, bound_this) = match self.heap.get(handle) {
+            Some(HeapObject::Function(f)) => (
+                f.proto_id,
+                f.upvalues.clone(),
+                f.is_async,
+                f.is_generator,
+                f.bound_this,
+            ),
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };
-        self.maybe_promote_tier1(proto_id);
-        #[cfg(feature = "jit")]
-        if !is_async && let Some(res) = self.try_exec_native_jit(proto_id, args) {
-            return res;
+        if !is_generator {
+            self.maybe_promote_tier1(proto_id);
+            #[cfg(feature = "jit")]
+            if !is_async && let Some(res) = self.try_exec_native_jit(proto_id, args) {
+                return res;
+            }
         }
         let (reg_count, param_count, has_rest) = match self.protos.get(proto_id as usize) {
             Some(p) => (p.reg_count, p.param_count as usize, p.has_rest),
             None => return Err(EcmaError::TypeError("Missing function prototype".into())),
         };
         let effective_this = bound_this.unwrap_or(this_val);
-        let mut frame = CallFrame::new(proto_id, reg_count, upvalues, effective_this);
+        let mut frame = CallFrame::new(proto_id, reg_count, upvalues.clone(), effective_this);
         for i in 0..param_count {
             if let Some(slot) = frame.regs.get_mut(i) {
                 *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
@@ -120,15 +147,42 @@ impl Vm {
             }
         }
 
+        if is_generator {
+            let gen_obj = crate::heap::JsGenerator {
+                proto_id,
+                ip: 0,
+                regs: frame.regs,
+                boxed: Vec::new(),
+                has_boxed: false,
+                upvalues,
+                this_val: effective_this,
+                try_stack: Vec::new(),
+                yield_dst: 0,
+                state: crate::heap::GeneratorState::SuspendedStart,
+                is_async,
+            };
+            let gh = self.heap.alloc(HeapObject::Generator(gen_obj))?;
+            return Ok(JsValue::from_handle(gh));
+        }
+
+        let async_promise = if is_async {
+            let p = self.heap.alloc_promise()?;
+            frame.async_promise = Some(p);
+            Some(p)
+        } else {
+            None
+        };
+
         self.frames.push(frame);
         let frame_idx = self.frames.len() - 1;
         let res = self.run_frame_loop(frame_idx);
         self.frames.pop();
 
-        if is_async {
-            let promise = self.heap.alloc_promise()?;
+        if let Some(promise) = async_promise {
             match res {
-                Ok(val) => self.fulfill_promise(promise, val),
+                Ok(FrameExit::Return(val)) => self.fulfill_promise(promise, val),
+                Ok(FrameExit::SuspendedAsync(_)) => {}
+                Ok(FrameExit::SuspendedYield { value, .. }) => self.fulfill_promise(promise, value),
                 Err(err) => {
                     let reason = if let Some(exc) = self.pending_exception.take() {
                         exc
@@ -140,7 +194,11 @@ impl Vm {
             }
             Ok(JsValue::from_handle(promise))
         } else {
-            res
+            match res? {
+                FrameExit::Return(val) => Ok(val),
+                FrameExit::SuspendedAsync(p) => Ok(JsValue::from_handle(p)),
+                FrameExit::SuspendedYield { value, .. } => Ok(value),
+            }
         }
     }
 
@@ -173,11 +231,11 @@ impl Vm {
             .unwrap_or_default()
     }
 
-    fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<JsValue> {
+    pub(super) fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<FrameExit> {
         loop {
             let (proto_id, ip) = match self.frames.get(frame_idx) {
                 Some(f) => (f.proto_id, f.ip),
-                None => return Ok(JsValue::undefined()),
+                None => return Ok(FrameExit::Return(JsValue::undefined())),
             };
             let op = match self
                 .protos
@@ -186,7 +244,7 @@ impl Vm {
                 .copied()
             {
                 Some(op) => op,
-                None => return Ok(JsValue::undefined()),
+                None => return Ok(FrameExit::Return(JsValue::undefined())),
             };
             if let Some(f) = self.frames.get_mut(frame_idx) {
                 f.ip += 1;
@@ -206,7 +264,7 @@ impl Vm {
                 _ => self.exec_one(frame_idx, proto_id, op),
             };
             match step {
-                Ok(Some(ret)) => return Ok(ret),
+                Ok(Some(exit)) => return Ok(exit),
                 Ok(None) => {}
                 Err(err) => {
                     if !self.handle_exception(frame_idx, &err)? {
@@ -217,7 +275,7 @@ impl Vm {
         }
     }
 
-    fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
+    pub(super) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
         match err {
             EcmaError::Thrown(m) => {
                 if let Some(val) = self.pending_exception.take() {
@@ -242,7 +300,11 @@ impl Vm {
         }
     }
 
-    fn handle_exception(&mut self, frame_idx: usize, err: &EcmaError) -> EcmaResult<bool> {
+    pub(super) fn handle_exception(
+        &mut self,
+        frame_idx: usize,
+        err: &EcmaError,
+    ) -> EcmaResult<bool> {
         if matches!(
             err,
             EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
@@ -387,7 +449,7 @@ impl Vm {
         frame_idx: usize,
         proto_id: u32,
         op: OpCode,
-    ) -> EcmaResult<Option<JsValue>> {
+    ) -> EcmaResult<Option<FrameExit>> {
         match op {
             OpCode::Nop => {}
             OpCode::LoadConst { dst, idx } => {
@@ -423,11 +485,18 @@ impl Vm {
             }
             OpCode::GetGlobal { dst, name_idx } => {
                 let name = self.read_const_string(proto_id, name_idx);
-                let val = self
-                    .globals
-                    .get(&name)
-                    .copied()
-                    .unwrap_or_else(JsValue::undefined);
+                let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
+                    self.modules
+                        .get(mod_url)
+                        .copied()
+                        .map(JsValue::from_handle)
+                        .unwrap_or_else(JsValue::undefined)
+                } else {
+                    self.globals
+                        .get(&name)
+                        .copied()
+                        .unwrap_or_else(JsValue::undefined)
+                };
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetGlobal { name_idx, src } => {
@@ -781,7 +850,7 @@ impl Vm {
                 let is_hot = self.maybe_promote_tier1(proto_id);
                 #[cfg(feature = "jit")]
                 if is_hot && let Some(res) = self.try_exec_osr(frame_idx, proto_id, target) {
-                    return Ok(Some(res?));
+                    return Ok(Some(FrameExit::Return(res?)));
                 }
                 #[cfg(not(feature = "jit"))]
                 let _ = is_hot;
@@ -826,7 +895,7 @@ impl Vm {
                 self.exec_call_op(frame_idx, op)?;
             }
             OpCode::Return { src } => {
-                return Ok(Some(self.read_reg(frame_idx, src)));
+                return Ok(Some(FrameExit::Return(self.read_reg(frame_idx, src))));
             }
             OpCode::Throw { src } => {
                 let val = self.read_reg(frame_idx, src);
@@ -870,9 +939,28 @@ impl Vm {
                 }
             }
             OpCode::Await { dst, src } => {
-                let val = self.read_reg(frame_idx, src);
-                let out = self.exec_await(val)?;
-                self.write_reg(frame_idx, dst, out);
+                if let Some(exit) = self.exec_await_op(frame_idx, dst, src)? {
+                    return Ok(Some(exit));
+                }
+            }
+            OpCode::Yield { dst, src } => {
+                let value = self.read_reg(frame_idx, src);
+                return Ok(Some(FrameExit::SuspendedYield { value, dst }));
+            }
+            OpCode::GetIterator { dst, src, is_async } => {
+                self.exec_get_iterator(frame_idx, dst, src, is_async)?;
+            }
+            OpCode::IteratorNext { dst, iter, val } => {
+                self.exec_iterator_next(frame_idx, dst, iter, val)?;
+            }
+            OpCode::ImportMeta { dst } => {
+                self.exec_import_meta(frame_idx, dst)?;
+            }
+            OpCode::DynamicImport { dst, src } => {
+                self.exec_dynamic_import(frame_idx, dst, src)?;
+            }
+            OpCode::DefineObjectProto { obj, proto } => {
+                self.exec_define_object_proto(frame_idx, obj, proto);
             }
         }
         Ok(None)

@@ -1,8 +1,8 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
 use crate::ast::{
-    ClassDecl, ClassField, ClassMethod, ForInit, FuncDecl, MethodKind, Param, Pattern, Program,
-    Stmt, SwitchCase, TryStmt, VarKind,
+    ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, ForInit, FuncDecl, ImportDecl,
+    ImportSpec, MethodKind, Param, Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -46,16 +46,23 @@ impl Parser {
     pub fn parse_source(source: &str) -> EcmaResult<Program> {
         let tokens = Lexer::new(source).tokenize()?;
         let mut parser = Self::new(tokens);
-        parser.parse_program()
+        parser.parse_program(false)
+    }
+
+    /// Lexes and parses an ES module source string into a [`Program`].
+    pub fn parse_module_source(source: &str) -> EcmaResult<Program> {
+        let tokens = Lexer::new_module(source).tokenize()?;
+        let mut parser = Self::new(tokens);
+        parser.parse_program(true)
     }
 
     /// Parses a complete program until EOF.
-    pub fn parse_program(&mut self) -> EcmaResult<Program> {
+    pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
         let mut body = Vec::new();
         while !self.is_eof() {
             body.push(self.parse_stmt()?);
         }
-        Ok(Program { body })
+        Ok(Program { body, is_module })
     }
 
     pub(super) fn peek(&self) -> &TokenKind {
@@ -147,6 +154,10 @@ impl Parser {
             TokenKind::Let => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
+            TokenKind::Import if !matches!(self.peek_at(1), TokenKind::Dot | TokenKind::LParen) => {
+                self.parse_import_decl()
+            }
+            TokenKind::Export => self.parse_export_decl(),
             TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
             TokenKind::Async if matches!(self.peek_at(1), TokenKind::Function) => {
                 self.advance();
@@ -268,6 +279,7 @@ impl Parser {
         require_name: bool,
     ) -> EcmaResult<FuncDecl> {
         self.expect(&TokenKind::Function)?;
+        let is_generator = self.eat(&TokenKind::Star);
         let name = if let TokenKind::Ident(_) = self.peek() {
             Some(self.expect_ident()?)
         } else if require_name {
@@ -282,6 +294,7 @@ impl Parser {
             params,
             body,
             is_async,
+            is_generator,
             is_arrow: false,
         })
     }
@@ -361,6 +374,7 @@ impl Parser {
                         params,
                         body,
                         is_async,
+                        is_generator: false,
                         is_arrow: false,
                     },
                     is_static,
@@ -487,6 +501,7 @@ impl Parser {
 
     fn parse_for(&mut self) -> EcmaResult<Stmt> {
         self.advance();
+        let is_await = self.eat(&TokenKind::Await);
         self.expect(&TokenKind::LParen)?;
         if self.eat(&TokenKind::Semi) {
             return self.parse_for_tail(None);
@@ -509,6 +524,7 @@ impl Parser {
                     pattern,
                     iterable,
                     body,
+                    is_await,
                 });
             }
             if self.eat(&TokenKind::In) {
@@ -543,6 +559,7 @@ impl Parser {
                     pattern: Pattern::Ident(name),
                     iterable,
                     body,
+                    is_await,
                 });
             }
             self.expect(&TokenKind::In)?;
@@ -611,5 +628,189 @@ impl Parser {
             catch_body,
             finally_body,
         }))
+    }
+
+    fn eat_contextual(&mut self, word: &str) -> bool {
+        if matches!(self.peek(), TokenKind::Ident(s) if s == word) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_contextual(&mut self, word: &str) -> EcmaResult<()> {
+        if self.eat_contextual(word) {
+            Ok(())
+        } else {
+            Err(EcmaError::SyntaxError(format!(
+                "Expected '{word}', got {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    fn expect_string_lit(&mut self) -> EcmaResult<String> {
+        match self.advance() {
+            TokenKind::String(s) => Ok(s),
+            other => Err(EcmaError::SyntaxError(format!(
+                "Expected string literal, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_import_attributes(&mut self) -> EcmaResult<Option<String>> {
+        if !self.eat_contextual("with") {
+            return Ok(None);
+        }
+        self.expect(&TokenKind::LBrace)?;
+        let mut import_type = None;
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let key = self.expect_property_name()?;
+            self.expect(&TokenKind::Colon)?;
+            let val = self.expect_string_lit()?;
+            if key == "type" {
+                import_type = Some(val);
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(import_type)
+    }
+
+    fn parse_import_decl(&mut self) -> EcmaResult<Stmt> {
+        self.advance();
+        if let TokenKind::String(source) = self.peek().clone() {
+            self.advance();
+            let import_type = self.parse_import_attributes()?;
+            self.eat_semi();
+            return Ok(Stmt::Import(ImportDecl {
+                default_binding: None,
+                namespace_binding: None,
+                named: Vec::new(),
+                source,
+                import_type,
+            }));
+        }
+        let mut default_binding = None;
+        let mut namespace_binding = None;
+        let mut named = Vec::new();
+        if matches!(self.peek(), TokenKind::Ident(_)) {
+            default_binding = Some(self.expect_ident()?);
+            if self.eat(&TokenKind::Comma) {
+                self.parse_import_clause_tail(&mut namespace_binding, &mut named)?;
+            }
+        } else {
+            self.parse_import_clause_tail(&mut namespace_binding, &mut named)?;
+        }
+        self.expect_contextual("from")?;
+        let source = self.expect_string_lit()?;
+        let import_type = self.parse_import_attributes()?;
+        self.eat_semi();
+        Ok(Stmt::Import(ImportDecl {
+            default_binding,
+            namespace_binding,
+            named,
+            source,
+            import_type,
+        }))
+    }
+
+    fn parse_import_clause_tail(
+        &mut self,
+        namespace_binding: &mut Option<String>,
+        named: &mut Vec<ImportSpec>,
+    ) -> EcmaResult<()> {
+        if self.eat(&TokenKind::Star) {
+            self.expect_contextual("as")?;
+            *namespace_binding = Some(self.expect_ident()?);
+            return Ok(());
+        }
+        self.expect(&TokenKind::LBrace)?;
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let imported = self.expect_property_name()?;
+            let local = if self.eat_contextual("as") {
+                self.expect_ident()?
+            } else {
+                imported.clone()
+            };
+            named.push(ImportSpec { imported, local });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_export_decl(&mut self) -> EcmaResult<Stmt> {
+        self.advance();
+        if self.eat(&TokenKind::Default) {
+            let expr = match self.peek() {
+                TokenKind::Function => {
+                    crate::ast::Expr::Function(self.parse_func_decl(false, false)?)
+                }
+                TokenKind::Async if matches!(self.peek_at(1), TokenKind::Function) => {
+                    self.advance();
+                    crate::ast::Expr::Function(self.parse_func_decl(true, false)?)
+                }
+                TokenKind::Class => crate::ast::Expr::Class(self.parse_class_decl(false)?),
+                _ => {
+                    let e = self.parse_assign_expr()?;
+                    self.eat_semi();
+                    e
+                }
+            };
+            return Ok(Stmt::Export(ExportDecl::Default(Box::new(expr))));
+        }
+        if self.eat(&TokenKind::Star) {
+            let namespace = if self.eat_contextual("as") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            self.expect_contextual("from")?;
+            let source = self.expect_string_lit()?;
+            let import_type = self.parse_import_attributes()?;
+            self.eat_semi();
+            return Ok(Stmt::Export(ExportDecl::All {
+                namespace,
+                source,
+                import_type,
+            }));
+        }
+        if self.eat(&TokenKind::LBrace) {
+            let mut specs = Vec::new();
+            while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                let local = self.expect_property_name()?;
+                let exported = if self.eat_contextual("as") {
+                    self.expect_property_name()?
+                } else {
+                    local.clone()
+                };
+                specs.push(ExportSpec { local, exported });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            let (source, import_type) = if self.eat_contextual("from") {
+                let s = self.expect_string_lit()?;
+                let ty = self.parse_import_attributes()?;
+                (Some(s), ty)
+            } else {
+                (None, None)
+            };
+            self.eat_semi();
+            return Ok(Stmt::Export(ExportDecl::Named {
+                specs,
+                source,
+                import_type,
+            }));
+        }
+        let decl = self.parse_stmt()?;
+        Ok(Stmt::Export(ExportDecl::Decl(Box::new(decl))))
     }
 }

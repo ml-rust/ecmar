@@ -1,10 +1,8 @@
 //! High-level ECMAScript execution [`Realm`] facade.
 
 use crate::builtins::install_builtins;
-use crate::bytecode::OpCode;
-use crate::compiler::Compiler;
 use crate::error::EcmaResult;
-use crate::parser::Parser;
+use crate::modules::ModuleLoader;
 use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
@@ -36,20 +34,19 @@ impl Realm {
 
     /// Lexes, parses, compiles, and evaluates an ECMAScript source string.
     pub fn eval(&mut self, source: &str) -> EcmaResult<JsValue> {
-        let program = Parser::parse_source(source)?;
-        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
-        let base_id = self.vm.protos.len() as u32;
-        if base_id > 0 {
-            for proto in &mut new_protos {
-                for op in &mut proto.code {
-                    if let OpCode::MakeClosure { proto_id, .. } = op {
-                        *proto_id = proto_id.saturating_add(base_id);
-                    }
-                }
-            }
-        }
-        self.vm.protos.extend(new_protos);
-        self.vm.run_script(base_id + entry_id)
+        self.vm.eval_source(source)
+    }
+
+    /// Installs or clears the host [`ModuleLoader`] for ES module imports.
+    pub fn set_module_loader(&mut self, loader: Option<Box<dyn ModuleLoader>>) {
+        self.vm.set_module_loader(loader);
+    }
+
+    /// Parses, links, and evaluates an ES module source string at `url`.
+    ///
+    /// Returns the module's live namespace object.
+    pub fn eval_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
+        self.vm.eval_module(url, source)
     }
 
     /// Runs all queued Promise microtask jobs in FIFO order.

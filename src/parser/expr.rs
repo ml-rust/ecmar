@@ -98,6 +98,7 @@ impl Parser {
                 params,
                 body,
                 is_async,
+                is_generator: false,
                 is_arrow: true,
             })));
         }
@@ -192,6 +193,26 @@ impl Parser {
             TokenKind::Await => {
                 self.advance();
                 Ok(Expr::Await(Box::new(self.parse_unary()?)))
+            }
+            TokenKind::Yield => {
+                self.advance();
+                let delegate = self.eat(&TokenKind::Star);
+                let arg = if matches!(
+                    self.peek(),
+                    TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Colon
+                        | TokenKind::Eof
+                ) && !delegate
+                {
+                    None
+                } else {
+                    Some(Box::new(self.parse_assign_expr()?))
+                };
+                Ok(Expr::Yield { arg, delegate })
             }
             TokenKind::PlusPlus => {
                 self.advance();
@@ -430,18 +451,42 @@ impl Parser {
             TokenKind::True => Ok("true".into()),
             TokenKind::False => Ok("false".into()),
             TokenKind::Null => Ok("null".into()),
+            TokenKind::Let => Ok("let".into()),
+            TokenKind::Const => Ok("const".into()),
+            TokenKind::Var => Ok("var".into()),
+            TokenKind::Function => Ok("function".into()),
             TokenKind::Async => Ok("async".into()),
             TokenKind::Await => Ok("await".into()),
+            TokenKind::Yield => Ok("yield".into()),
+            TokenKind::Import => Ok("import".into()),
+            TokenKind::Export => Ok("export".into()),
+            TokenKind::Return => Ok("return".into()),
+            TokenKind::If => Ok("if".into()),
+            TokenKind::Else => Ok("else".into()),
+            TokenKind::While => Ok("while".into()),
+            TokenKind::Do => Ok("do".into()),
+            TokenKind::For => Ok("for".into()),
             TokenKind::Of => Ok("of".into()),
             TokenKind::In => Ok("in".into()),
-            TokenKind::Delete => Ok("delete".into()),
-            TokenKind::Catch => Ok("catch".into()),
-            TokenKind::Finally => Ok("finally".into()),
-            TokenKind::Static => Ok("static".into()),
-            TokenKind::Return => Ok("return".into()),
+            TokenKind::Break => Ok("break".into()),
+            TokenKind::Continue => Ok("continue".into()),
             TokenKind::Switch => Ok("switch".into()),
             TokenKind::Case => Ok("case".into()),
             TokenKind::Default => Ok("default".into()),
+            TokenKind::Class => Ok("class".into()),
+            TokenKind::Extends => Ok("extends".into()),
+            TokenKind::Static => Ok("static".into()),
+            TokenKind::New => Ok("new".into()),
+            TokenKind::This => Ok("this".into()),
+            TokenKind::Super => Ok("super".into()),
+            TokenKind::Try => Ok("try".into()),
+            TokenKind::Catch => Ok("catch".into()),
+            TokenKind::Finally => Ok("finally".into()),
+            TokenKind::Throw => Ok("throw".into()),
+            TokenKind::Typeof => Ok("typeof".into()),
+            TokenKind::Void => Ok("void".into()),
+            TokenKind::Delete => Ok("delete".into()),
+            TokenKind::Instanceof => Ok("instanceof".into()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected property name, got {other:?}"
             ))),
@@ -493,6 +538,24 @@ impl Parser {
             TokenKind::Super => {
                 self.advance();
                 Ok(Expr::Super)
+            }
+            TokenKind::Import if matches!(self.peek_at(1), TokenKind::Dot) => {
+                self.advance();
+                self.advance();
+                let prop = self.expect_ident()?;
+                if prop != "meta" {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Expected 'meta' after 'import.', got '{prop}'"
+                    )));
+                }
+                Ok(Expr::ImportMeta)
+            }
+            TokenKind::Import if matches!(self.peek_at(1), TokenKind::LParen) => {
+                self.advance();
+                self.expect(&TokenKind::LParen)?;
+                let spec = self.parse_assign_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(Expr::DynamicImport(Box::new(spec)))
             }
             TokenKind::Ident(s) => {
                 self.advance();
@@ -592,6 +655,7 @@ impl Parser {
                             params,
                             body,
                             is_async: false,
+                            is_generator: false,
                             is_arrow: false,
                         }),
                         computed: false,

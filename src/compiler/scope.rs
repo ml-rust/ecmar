@@ -1,6 +1,8 @@
 //! Compiler state, register allocation, lexical scopes, and upvalue resolution.
 
-use crate::ast::Program;
+use std::collections::HashMap;
+
+use crate::ast::{Expr, Program, Stmt};
 use crate::bytecode::{Constant, FunctionProto, OpCode, Tier, UpvalueDesc};
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::PropertyIc;
@@ -32,6 +34,7 @@ pub(super) struct FuncState {
     pub(super) has_rest: bool,
     pub(super) is_script: bool,
     pub(super) is_async: bool,
+    pub(super) is_generator: bool,
     pub(super) is_arrow: bool,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
@@ -50,6 +53,7 @@ impl FuncState {
         name: Option<String>,
         is_script: bool,
         is_async: bool,
+        is_generator: bool,
         is_arrow: bool,
     ) -> Self {
         Self {
@@ -58,6 +62,7 @@ impl FuncState {
             has_rest: false,
             is_script,
             is_async,
+            is_generator,
             is_arrow,
             code: Vec::new(),
             constants: Vec::new(),
@@ -133,6 +138,7 @@ impl FuncState {
             has_rest: self.has_rest,
             reg_count: self.max_reg.max(1),
             is_async: self.is_async,
+            is_generator: self.is_generator,
             is_arrow: self.is_arrow,
             code: self.code,
             constants: self.constants,
@@ -148,6 +154,14 @@ impl FuncState {
 pub struct Compiler {
     pub(super) funcs: Vec<FuncState>,
     pub(super) finished: Vec<FunctionProto>,
+    /// Whether compiling an ES module (disables Annex B quirks).
+    pub(super) is_module: bool,
+    /// Global variable holding the current module's namespace object.
+    pub(super) module_ns_global: Option<String>,
+    /// Maps local imported identifier -> `(ns_global_name, exported_name)`.
+    pub(super) imported_bindings: HashMap<String, (String, String)>,
+    /// Maps exported local identifier -> exported property name on `module_ns_global`.
+    pub(super) exported_bindings: HashMap<String, String>,
 }
 
 impl Compiler {
@@ -155,9 +169,48 @@ impl Compiler {
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new())
+    }
+
+    /// Compiles an ES module [`Program`] with pre-linked import namespace globals.
+    pub fn compile_module(
+        program: &Program,
+        module_ns_global: String,
+        imported_bindings: HashMap<String, (String, String)>,
+        exported_bindings: HashMap<String, String>,
+    ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        Self::compile_with_module_env(
+            program,
+            Some(module_ns_global),
+            imported_bindings,
+            exported_bindings,
+        )
+    }
+
+    fn compile_with_module_env(
+        program: &Program,
+        module_ns_global: Option<String>,
+        imported_bindings: HashMap<String, (String, String)>,
+        exported_bindings: HashMap<String, String>,
+    ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        let is_async = program.is_module && has_top_level_await(&program.body);
         let mut compiler = Self {
-            funcs: vec![FuncState::new(Some("<script>".into()), true, false, false)],
+            funcs: vec![FuncState::new(
+                Some(if program.is_module {
+                    "<module>".into()
+                } else {
+                    "<script>".into()
+                }),
+                true,
+                is_async,
+                false,
+                false,
+            )],
             finished: Vec::new(),
+            is_module: program.is_module,
+            module_ns_global,
+            imported_bindings,
+            exported_bindings,
         };
 
         let result_reg = compiler.cur_mut()?.alloc_reg()?;
@@ -168,7 +221,7 @@ impl Compiler {
         let len = program.body.len();
         for (i, stmt) in program.body.iter().enumerate() {
             let is_last = i + 1 == len;
-            if is_last && let crate::ast::Stmt::Expr(expr) = stmt {
+            if is_last && let Stmt::Expr(expr) = stmt {
                 compiler.compile_expr(expr, result_reg)?;
             } else {
                 compiler.compile_stmt(stmt)?;
@@ -282,5 +335,125 @@ impl Compiler {
         let out = f(self)?;
         self.cur_mut()?.next_reg = saved;
         Ok(out)
+    }
+}
+
+fn has_top_level_await(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        if stmt_has_await(stmt) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_has_await(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
+        Stmt::Block(ss) => has_top_level_await(ss),
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_await),
+        Stmt::Labeled { body, .. } => stmt_has_await(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_await(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_await) || has_top_level_await(&c.body)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_await(cond)
+                || stmt_has_await(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_await)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_await(cond) || stmt_has_await(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(crate::ast::ForInit::Var(_, _, e)) => e.as_ref().is_some_and(expr_has_await),
+                Some(crate::ast::ForInit::Expr(e)) => expr_has_await(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_await)
+                || update.as_ref().is_some_and(expr_has_await)
+                || stmt_has_await(body)
+        }
+        Stmt::ForOf {
+            iterable,
+            body,
+            is_await,
+            ..
+        } => *is_await || expr_has_await(iterable) || stmt_has_await(body),
+        Stmt::ForIn { object, body, .. } => expr_has_await(object) || stmt_has_await(body),
+        Stmt::Try(t) => {
+            has_top_level_await(&t.block)
+                || t.catch_body.as_deref().is_some_and(has_top_level_await)
+                || t.finally_body.as_deref().is_some_and(has_top_level_await)
+        }
+        Stmt::Export(ex) => match ex {
+            crate::ast::ExportDecl::Default(e) => expr_has_await(e),
+            crate::ast::ExportDecl::Decl(s) => stmt_has_await(s),
+            crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
+        },
+    }
+}
+
+fn expr_has_await(expr: &Expr) -> bool {
+    match expr {
+        Expr::Await(_) => true,
+        Expr::Function(_) | Expr::Class(_) => false,
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super
+        | Expr::Ident(_)
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_await(x),
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::KeyValue { key, value, .. } => {
+                expr_has_await(key) || expr_has_await(value)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_await(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
+        Expr::Unary { arg, .. } => expr_has_await(arg),
+        Expr::Update { target, .. } => expr_has_await(target),
+        Expr::Binary { left, right, .. } => expr_has_await(left) || expr_has_await(right),
+        Expr::HasPrivate { object, .. } => expr_has_await(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_has_await(cond) || expr_has_await(then_expr) || expr_has_await(else_expr),
+        Expr::Assign { target, value, .. } => expr_has_await(target) || expr_has_await(value),
+        Expr::Member { object, .. } => expr_has_await(object),
+        Expr::Index { object, index, .. } => expr_has_await(object) || expr_has_await(index),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_has_await(callee)
+                || args.iter().any(|a| match a {
+                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                        expr_has_await(x)
+                    }
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
+        Expr::DynamicImport(e) => expr_has_await(e),
     }
 }

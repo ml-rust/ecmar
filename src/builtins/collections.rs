@@ -15,18 +15,59 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .set_property(proto, "catch", catch_fn, &mut vm.shapes)?;
 
-    let ctor = vm.heap.alloc_object(vm.object_proto)?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::HostCtor {
+        ctor: Box::new(promise_ctor),
+        prototype: proto,
+    });
+    let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let resolve_fn = vm.alloc_builtin(promise_resolve)?;
     let reject_fn = vm.alloc_builtin(promise_reject)?;
-    let _ = vm
-        .heap
-        .set_property(ctor, "resolve", resolve_fn, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(ctor, "reject", reject_fn, &mut vm.shapes)?;
+    vm.set_native_prop(id.0, "resolve", resolve_fn)?;
+    vm.set_native_prop(id.0, "reject", reject_fn)?;
     vm.globals
-        .insert("Promise".into(), JsValue::from_handle(ctor));
+        .insert("Promise".into(), JsValue::from_handle(ctor_handle));
     Ok(())
+}
+
+fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let executor = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if executor
+        .as_handle()
+        .is_none_or(|h| !matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
+    {
+        return Err(EcmaError::TypeError(
+            "Promise resolver is not a function".into(),
+        ));
+    }
+    let promise = vm.heap.alloc_promise()?;
+    let res_promise = promise;
+    let resolve_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
+        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+        vm.fulfill_promise(res_promise, val);
+        Ok(JsValue::undefined())
+    }))?;
+    let rej_promise = promise;
+    let reject_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
+        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+        vm.reject_promise(rej_promise, reason);
+        Ok(JsValue::undefined())
+    }))?;
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(promise));
+    vm.push_root(resolve_fn);
+    vm.push_root(reject_fn);
+    let call_res = vm.call_value(executor, JsValue::undefined(), &[resolve_fn, reject_fn]);
+    vm.restore_roots(root_mark);
+    if let Err(err) = call_res {
+        let reason = if let Some(exc) = vm.pending_exception.take() {
+            exc
+        } else {
+            vm.heap.alloc_string(err.to_string())?
+        };
+        vm.reject_promise(promise, reason);
+    }
+    Ok(JsValue::from_handle(promise))
 }
 
 fn promise_resolve(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -16,12 +16,27 @@ impl Vm {
             _ => return,
         };
         for r in reactions {
-            self.microtasks.push_back(Microtask::RunReaction {
-                result_promise: r.result_promise,
-                handler: r.on_fulfilled,
-                value,
-                is_fulfill: true,
-            });
+            match r {
+                PromiseReaction::Then {
+                    result_promise,
+                    on_fulfilled,
+                    on_rejected: _,
+                } => {
+                    self.microtasks.push_back(Microtask::RunReaction {
+                        result_promise,
+                        handler: on_fulfilled,
+                        value,
+                        is_fulfill: true,
+                    });
+                }
+                PromiseReaction::Await { continuation_id } => {
+                    self.microtasks.push_back(Microtask::ResumeAsync {
+                        continuation_id,
+                        value,
+                        is_fulfill: true,
+                    });
+                }
+            }
         }
     }
 
@@ -35,12 +50,27 @@ impl Vm {
             _ => return,
         };
         for r in reactions {
-            self.microtasks.push_back(Microtask::RunReaction {
-                result_promise: r.result_promise,
-                handler: r.on_rejected,
-                value: reason,
-                is_fulfill: false,
-            });
+            match r {
+                PromiseReaction::Then {
+                    result_promise,
+                    on_fulfilled: _,
+                    on_rejected,
+                } => {
+                    self.microtasks.push_back(Microtask::RunReaction {
+                        result_promise,
+                        handler: on_rejected,
+                        value: reason,
+                        is_fulfill: false,
+                    });
+                }
+                PromiseReaction::Await { continuation_id } => {
+                    self.microtasks.push_back(Microtask::ResumeAsync {
+                        continuation_id,
+                        value: reason,
+                        is_fulfill: false,
+                    });
+                }
+            }
         }
     }
 
@@ -59,7 +89,7 @@ impl Vm {
         match state {
             PromiseState::Pending => {
                 if let Some(HeapObject::Promise(p)) = self.heap.get_mut(promise) {
-                    p.reactions.push(PromiseReaction {
+                    p.reactions.push(PromiseReaction::Then {
                         result_promise,
                         on_fulfilled,
                         on_rejected,
@@ -113,6 +143,18 @@ impl Vm {
                     self.restore_roots(root_mark);
                     let _ = step_res?;
                 }
+                Microtask::ResumeAsync {
+                    continuation_id,
+                    value,
+                    is_fulfill,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(value);
+                    let step_res =
+                        self.resume_async_continuation(continuation_id, value, is_fulfill);
+                    self.restore_roots(root_mark);
+                    step_res?;
+                }
             }
         }
         Ok(())
@@ -144,7 +186,7 @@ impl Vm {
                             }
                             PromiseState::Pending => {
                                 if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
-                                    p.reactions.push(PromiseReaction {
+                                    p.reactions.push(PromiseReaction::Then {
                                         result_promise,
                                         on_fulfilled: None,
                                         on_rejected: None,

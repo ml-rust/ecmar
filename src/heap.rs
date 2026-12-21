@@ -65,6 +65,8 @@ pub struct JsClosure {
     pub upvalues: Vec<UpvalueId>,
     /// Whether this function is declared `async`.
     pub is_async: bool,
+    /// Whether this function is declared as a generator (`function*`).
+    pub is_generator: bool,
     /// Prototype object attached to constructors (`class` / `function`).
     pub prototype: Option<Handle>,
     /// Own property bag for constructor/function static properties and methods.
@@ -86,15 +88,63 @@ pub enum PromiseState {
     Rejected(JsValue),
 }
 
-/// Handler registered by `Promise.prototype.then` or `.catch`.
+/// Handler registered on a `Promise` for `then`/`catch` or suspended `await`.
 #[derive(Debug, Clone)]
-pub struct PromiseReaction {
-    /// Derived promise to settle after running the callback.
-    pub result_promise: Handle,
-    /// Optional fulfillment callback.
-    pub on_fulfilled: Option<JsValue>,
-    /// Optional rejection callback.
-    pub on_rejected: Option<JsValue>,
+pub enum PromiseReaction {
+    /// Derived promise reaction registered by `Promise.prototype.then` or `.catch`.
+    Then {
+        /// Derived promise to settle after running the callback.
+        result_promise: Handle,
+        /// Optional fulfillment callback.
+        on_fulfilled: Option<JsValue>,
+        /// Optional rejection callback.
+        on_rejected: Option<JsValue>,
+    },
+    /// Suspended `async` function frame awaiting this promise.
+    Await {
+        /// Continuation identifier stored in the VM.
+        continuation_id: u64,
+    },
+}
+
+/// Lifecycle state of a generator or async generator object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratorState {
+    /// Created, not yet executed.
+    SuspendedStart,
+    /// Paused at a `yield` expression.
+    SuspendedYield,
+    /// Currently executing.
+    Executing,
+    /// Finished via `return`, uncaught `throw`, or falling off the end.
+    Completed,
+}
+
+/// Saved execution frame for an ECMAScript generator or async generator.
+#[derive(Debug, Clone)]
+pub struct JsGenerator {
+    /// Compiled bytecode prototype identifier.
+    pub proto_id: u32,
+    /// Next instruction pointer to resume from.
+    pub ip: usize,
+    /// Register file snapshot.
+    pub regs: Vec<JsValue>,
+    /// Boxed local upvalue cell table snapshot.
+    pub boxed: Vec<Option<UpvalueId>>,
+    /// Whether any local in `boxed` is captured.
+    pub has_boxed: bool,
+    /// Captured upvalues from enclosing scopes.
+    pub upvalues: Vec<UpvalueId>,
+    /// Bound `this` value.
+    pub this_val: JsValue,
+    /// Saved exception handler stack: `(catch_target, catch_reg, finally_target)`.
+    pub try_stack: Vec<(u32, u16, u32)>,
+    /// Destination register that receives the argument passed to `.next(val)`.
+    pub yield_dst: u16,
+    /// Current lifecycle state.
+    pub state: GeneratorState,
+    /// Whether this generator is an `async function*`.
+    pub is_async: bool,
 }
 
 /// ECMAScript `Promise` object.
@@ -210,6 +260,8 @@ pub enum HeapObject {
     TypedArray(JsTypedArray),
     /// Regular expression (`RegExp`).
     RegExp(JsRegExp),
+    /// Generator or async generator object.
+    Generator(JsGenerator),
 }
 
 impl HeapObject {
@@ -228,6 +280,7 @@ impl HeapObject {
             Self::ArrayBuffer(_) => HeapKind::ArrayBuffer,
             Self::TypedArray(_) => HeapKind::TypedArray,
             Self::RegExp(_) => HeapKind::RegExp,
+            Self::Generator(_) => HeapKind::Generator,
         }
     }
 
@@ -253,6 +306,7 @@ impl HeapObject {
                 Self::ArrayBuffer(buf) => buf.len(),
                 Self::TypedArray(_) => 24,
                 Self::RegExp(re) => re.source.len().saturating_add(re.flags.len()),
+                Self::Generator(g) => g.regs.len().saturating_mul(VALUE_BYTES),
             }
     }
 }
@@ -933,16 +987,45 @@ impl Heap {
                     }
                 }
                 for r in &p.reactions {
-                    worklist.push_back(r.result_promise);
-                    if let Some(v) = r.on_fulfilled
-                        && let Some(h) = v.as_handle()
+                    if let PromiseReaction::Then {
+                        result_promise,
+                        on_fulfilled,
+                        on_rejected,
+                    } = r
                     {
+                        worklist.push_back(*result_promise);
+                        if let Some(v) = on_fulfilled
+                            && let Some(h) = v.as_handle()
+                        {
+                            worklist.push_back(h);
+                        }
+                        if let Some(v) = on_rejected
+                            && let Some(h) = v.as_handle()
+                        {
+                            worklist.push_back(h);
+                        }
+                    }
+                }
+            }
+            HeapObject::Generator(g) => {
+                for val in &g.regs {
+                    if let Some(h) = val.as_handle() {
                         worklist.push_back(h);
                     }
-                    if let Some(v) = r.on_rejected
-                        && let Some(h) = v.as_handle()
+                }
+                if let Some(h) = g.this_val.as_handle() {
+                    worklist.push_back(h);
+                }
+                for uv in g.boxed.iter().flatten().chain(g.upvalues.iter()) {
+                    if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
+                        && !*m
                     {
-                        worklist.push_back(h);
+                        *m = true;
+                        if let Some(Some(val)) = upvalues.get(uv.0 as usize)
+                            && let Some(h) = val.as_handle()
+                        {
+                            worklist.push_back(h);
+                        }
                     }
                 }
             }

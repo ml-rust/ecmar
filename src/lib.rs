@@ -19,6 +19,7 @@ pub mod ic;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod lexer;
+pub mod modules;
 pub mod parser;
 pub mod property;
 pub mod runtime;
@@ -30,6 +31,7 @@ pub mod vm;
 pub use error::{EcmaError, EcmaResult};
 pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, UpvalueId};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
+pub use modules::ModuleLoader;
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable};

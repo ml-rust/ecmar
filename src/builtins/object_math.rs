@@ -27,7 +27,67 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
     vm.globals
         .insert("Object".into(), JsValue::from_handle(obj));
+
+    let proto_getter = vm.alloc_builtin(obj_proto_get)?;
+    let proto_setter = vm.alloc_builtin(obj_proto_set)?;
+    vm.define_accessor(
+        proto,
+        "__proto__",
+        Some(proto_getter),
+        Some(proto_setter),
+        PropertyAttributes::new(false, false, true),
+    )?;
     Ok(())
+}
+
+fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
+    match h.kind() {
+        HeapKind::Object => match vm.heap.get(h) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => None,
+        },
+        HeapKind::Array => vm.array_proto,
+        HeapKind::String => vm.string_proto,
+        HeapKind::Promise => vm.promise_proto,
+        HeapKind::Map => vm.map_proto,
+        HeapKind::Set => vm.set_proto,
+        HeapKind::Symbol => vm.symbol_proto,
+        HeapKind::TypedArray => vm.typed_array_proto,
+        HeapKind::RegExp => vm.regexp_proto,
+        HeapKind::Generator => match vm.heap.get(h) {
+            Some(HeapObject::Generator(g)) if g.is_async => vm.async_generator_proto,
+            _ => vm.generator_proto,
+        },
+        HeapKind::ArrayBuffer | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
+    }
+}
+
+fn obj_proto_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Ok(JsValue::null());
+    };
+    let proto = get_proto_handle(vm, h);
+    Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))
+}
+
+fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Ok(JsValue::undefined());
+    };
+    let new_proto = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let target_proto = if new_proto.is_null() {
+        None
+    } else if let Some(ph) = new_proto.as_handle()
+        && ph.kind() == HeapKind::Object
+    {
+        Some(ph)
+    } else {
+        return Ok(JsValue::undefined());
+    };
+    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
+        o.proto = target_proto;
+    }
+    Ok(JsValue::undefined())
 }
 
 pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
@@ -375,21 +435,7 @@ fn obj_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::null());
     };
-    let proto = match h.kind() {
-        HeapKind::Object => match vm.heap.get(h) {
-            Some(HeapObject::Object(o)) => o.proto,
-            _ => None,
-        },
-        HeapKind::Array => vm.array_proto,
-        HeapKind::String => vm.string_proto,
-        HeapKind::Promise => vm.promise_proto,
-        HeapKind::Map => vm.map_proto,
-        HeapKind::Set => vm.set_proto,
-        HeapKind::Symbol => vm.symbol_proto,
-        HeapKind::TypedArray => vm.typed_array_proto,
-        HeapKind::RegExp => vm.regexp_proto,
-        HeapKind::ArrayBuffer | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
-    };
+    let proto = get_proto_handle(vm, h);
     Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))
 }
 
@@ -500,6 +546,7 @@ fn obj_has_own(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         ),
         HeapKind::Symbol => key == "description",
         HeapKind::ArrayBuffer => key == "byteLength",
+        HeapKind::Generator => false,
         HeapKind::Function => {
             key == "prototype"
                 || match vm.heap.get(h) {

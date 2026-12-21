@@ -100,7 +100,8 @@ impl Compiler {
                 pattern,
                 iterable,
                 body,
-            } => self.compile_for_of(*kind, pattern, iterable, body),
+                is_await,
+            } => self.compile_for_of(*kind, pattern, iterable, body, *is_await),
             Stmt::ForIn {
                 kind,
                 pattern,
@@ -108,7 +109,70 @@ impl Compiler {
                 body,
             } => self.compile_for_in(*kind, pattern, object, body),
             Stmt::Try(try_stmt) => self.compile_try(try_stmt),
+            Stmt::Import(_) => Ok(()),
+            Stmt::Export(export) => self.compile_export(export),
         }
+    }
+
+    fn compile_export(&mut self, export: &crate::ast::ExportDecl) -> EcmaResult<()> {
+        match export {
+            crate::ast::ExportDecl::Default(expr) => self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                c.compile_expr(expr, tmp)?;
+                if let Some(ns_global) = c.module_ns_global.clone() {
+                    c.emit_set_module_export(&ns_global, "default", tmp)?;
+                }
+                Ok(())
+            }),
+            crate::ast::ExportDecl::Decl(inner) => {
+                self.compile_stmt(inner)?;
+                Ok(())
+            }
+            crate::ast::ExportDecl::Named {
+                specs,
+                source: None,
+                ..
+            } => {
+                if let Some(ns_global) = self.module_ns_global.clone() {
+                    for spec in specs {
+                        self.with_saved_regs(|c| {
+                            let tmp = c.alloc_temp()?;
+                            c.emit_read_ident(&spec.local, tmp)?;
+                            c.emit_set_module_export(&ns_global, &spec.exported, tmp)?;
+                            Ok(())
+                        })?;
+                    }
+                }
+                Ok(())
+            }
+            crate::ast::ExportDecl::Named {
+                source: Some(_), ..
+            }
+            | crate::ast::ExportDecl::All { .. } => Ok(()),
+        }
+    }
+
+    pub(super) fn emit_set_module_export(
+        &mut self,
+        ns_global: &str,
+        export_name: &str,
+        val_reg: u16,
+    ) -> EcmaResult<()> {
+        let ns_reg = self.alloc_temp()?;
+        let ns_idx = self.cur_mut()?.add_string_const(ns_global)?;
+        self.cur_mut()?.emit(OpCode::GetGlobal {
+            dst: ns_reg,
+            name_idx: ns_idx,
+        });
+        let name_idx = self.cur_mut()?.add_string_const(export_name)?;
+        let ic_idx = self.cur_mut()?.add_ic()?;
+        self.cur_mut()?.emit(OpCode::SetPropIc {
+            obj: ns_reg,
+            name_idx,
+            val: val_reg,
+            ic_idx,
+        });
+        Ok(())
     }
 
     fn compile_labeled(&mut self, label: &str, body: &Stmt) -> EcmaResult<()> {
@@ -232,6 +296,12 @@ impl Compiler {
                     }
                     let name_idx = c.cur_mut()?.add_string_const(name)?;
                     c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                    if let (Some(ns), Some(exp)) = (
+                        c.module_ns_global.clone(),
+                        c.exported_bindings.get(name).cloned(),
+                    ) {
+                        c.emit_set_module_export(&ns, &exp, tmp)?;
+                    }
                     Ok(())
                 });
             }
@@ -260,10 +330,34 @@ impl Compiler {
                 c.compile_func_value(func, tmp)?;
                 let name_idx = c.cur_mut()?.add_string_const(&name)?;
                 c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                if let (Some(ns), Some(exp)) = (
+                    c.module_ns_global.clone(),
+                    c.exported_bindings.get(&name).cloned(),
+                ) {
+                    c.emit_set_module_export(&ns, &exp, tmp)?;
+                }
                 Ok(())
             })
         } else {
-            let reg = self.declare_local(&name, false)?;
+            // Annex B sloppy-mode: hoist block-scoped function declarations to enclosing scope.
+            let reg = if !self.is_module && self.cur()?.scope_depth > 0 {
+                if let Some((existing, _)) = self.resolve_local_at(self.funcs.len() - 1, &name) {
+                    existing
+                } else {
+                    let state = self.cur_mut()?;
+                    let r = state.alloc_reg()?;
+                    state.locals.push(crate::compiler::scope::Local {
+                        name: name.clone(),
+                        depth: 0,
+                        reg: r,
+                        is_const: false,
+                        is_captured: false,
+                    });
+                    r
+                }
+            } else {
+                self.declare_local(&name, false)?
+            };
             self.compile_func_value(func, reg)
         }
     }
@@ -280,7 +374,13 @@ impl Compiler {
         private_methods: &[&ClassMethod],
         extra_stmts: &[Vec<Stmt>],
     ) -> EcmaResult<()> {
-        let mut state = FuncState::new(func.name.clone(), false, func.is_async, func.is_arrow);
+        let mut state = FuncState::new(
+            func.name.clone(),
+            false,
+            func.is_async,
+            func.is_generator,
+            func.is_arrow,
+        );
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
@@ -382,6 +482,12 @@ impl Compiler {
                 c.compile_class_value(class, tmp)?;
                 let name_idx = c.cur_mut()?.add_string_const(&name)?;
                 c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                if let (Some(ns), Some(exp)) = (
+                    c.module_ns_global.clone(),
+                    c.exported_bindings.get(&name).cloned(),
+                ) {
+                    c.emit_set_module_export(&ns, &exp, tmp)?;
+                }
                 Ok(())
             })
         } else {
@@ -401,6 +507,7 @@ impl Compiler {
                 params: Vec::new(),
                 body: Vec::new(),
                 is_async: false,
+                is_generator: false,
                 is_arrow: false,
             });
         let inst_fields: Vec<ClassField> = class
@@ -495,6 +602,7 @@ impl Compiler {
                     params: Vec::new(),
                     body: Vec::new(),
                     is_async: false,
+                    is_generator: false,
                     is_arrow: false,
                 };
                 let init_fn_reg = c.alloc_temp()?;
@@ -686,12 +794,96 @@ impl Compiler {
         pattern: &Pattern,
         iterable: &crate::ast::Expr,
         body: &Stmt,
+        is_await: bool,
     ) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         self.push_scope()?;
-        let arr_reg = self.alloc_temp()?;
-        self.compile_expr(iterable, arr_reg)?;
-        self.compile_array_iter_loop(labels, kind, pattern, arr_reg, body)?;
+        let src_reg = self.alloc_temp()?;
+        self.compile_expr(iterable, src_reg)?;
+        let iter_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetIterator {
+            dst: iter_reg,
+            src: src_reg,
+            is_async: is_await,
+        });
+        let undef_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+        let step_reg = self.alloc_temp()?;
+        let done_reg = self.alloc_temp()?;
+        let done_name = self.cur_mut()?.add_string_const("done")?;
+        let done_ic = self.cur_mut()?.add_ic()?;
+        let val_name = self.cur_mut()?.add_string_const("value")?;
+        let val_ic = self.cur_mut()?.add_ic()?;
+
+        let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
+            if !self.cur()?.is_script {
+                Some(self.declare_local(name, k == VarKind::Const)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let loop_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.loops.push(LoopCtx {
+            labels,
+            is_switch: false,
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+        });
+
+        self.cur_mut()?.emit(OpCode::IteratorNext {
+            dst: step_reg,
+            iter: iter_reg,
+            val: undef_reg,
+        });
+        if is_await {
+            self.cur_mut()?.emit(OpCode::Await {
+                dst: step_reg,
+                src: step_reg,
+            });
+        }
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: done_reg,
+            obj: step_reg,
+            name_idx: done_name,
+            ic_idx: done_ic,
+        });
+        let j_exit = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+
+        let val_reg = match item_reg {
+            Some(r) => r,
+            None => self.alloc_temp()?,
+        };
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: val_reg,
+            obj: step_reg,
+            name_idx: val_name,
+            ic_idx: val_ic,
+        });
+        if item_reg.is_none() {
+            self.emit_bind_pattern(pattern, val_reg, kind)?;
+        }
+
+        self.compile_stmt(body)?;
+        let update_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?
+            .emit(OpCode::LoopBack { target: loop_start });
+        let loop_end = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_exit, loop_end);
+
+        if let Some(ctx) = self.cur_mut()?.loops.pop() {
+            for j in ctx.break_jumps {
+                self.cur_mut()?.patch_jump(j, loop_end);
+            }
+            for j in ctx.continue_jumps {
+                self.cur_mut()?.patch_jump(j, update_start);
+            }
+        }
         self.pop_scope()
     }
 
@@ -767,7 +959,10 @@ impl Compiler {
             target: 0,
         });
 
-        let val_reg = item_reg.unwrap_or(self.alloc_temp()?);
+        let val_reg = match item_reg {
+            Some(r) => r,
+            None => self.alloc_temp()?,
+        };
         self.cur_mut()?.emit(OpCode::GetIndex {
             dst: val_reg,
             obj: arr_reg,

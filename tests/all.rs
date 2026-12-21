@@ -1338,3 +1338,328 @@ fn review_fixes_private_in_replace_all_split_switch_and_nested_labels() -> EcmaR
     assert!(matches!(dup, Err(EcmaError::SyntaxError(_))));
     Ok(())
 }
+
+#[test]
+fn eval_and_new_function() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const passthrough = eval(42);
+            const obj = { k: 1 };
+            const sameObj = eval(obj) === obj;
+            const computed = eval("10 + 20 * 2");
+            const add = new Function("a", "b", "return a + b;");
+            const mul = Function("x", "y", "return x * y;");
+            `${passthrough}|${sameObj}|${computed}|${add(3, 4)}|${mul(5, 6)}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "42|true|50|7|30");
+    Ok(())
+}
+
+#[test]
+fn async_await_real_suspension_and_rejection() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+            let resolveA;
+            let resolveB;
+            let rejectC;
+            const pA = new Promise((r) => { resolveA = r; });
+            const pB = new Promise((r) => { resolveB = r; });
+            const pC = new Promise((_, j) => { rejectC = j; });
+            let trace = [];
+
+            async function pipeline() {
+                trace.push("start");
+                const a = await pA;
+                trace.push("gotA:" + a);
+                const b = await pB;
+                trace.push("gotB:" + b);
+                let caught = "";
+                try {
+                    await pC;
+                } catch (err) {
+                    caught = "caught:" + err;
+                } finally {
+                    trace.push("finally");
+                }
+                trace.push(caught);
+                return a + b;
+            }
+
+            let finalVal = 0;
+            pipeline().then((v) => {
+                finalVal = v;
+                trace.push("done:" + v);
+            });
+            trace.push("afterCall");
+        "#,
+    )?;
+    let v1 = realm.eval(r#"trace.join(",")"#)?;
+    assert_eq!(realm.format_value(v1), "start,afterCall");
+
+    realm.eval("resolveA(10);")?;
+    realm.drain_microtasks()?;
+    let v2 = realm.eval(r#"trace.join(",")"#)?;
+    assert_eq!(realm.format_value(v2), "start,afterCall,gotA:10");
+
+    realm.eval("resolveB(32);")?;
+    realm.drain_microtasks()?;
+    let v3 = realm.eval(r#"trace.join(",")"#)?;
+    assert_eq!(realm.format_value(v3), "start,afterCall,gotA:10,gotB:32");
+
+    realm.eval(r#"rejectC("boom");"#)?;
+    realm.drain_microtasks()?;
+    let v4 = realm.eval(r#"trace.join(",") + "|" + finalVal"#)?;
+    assert_eq!(
+        realm.format_value(v4),
+        "start,afterCall,gotA:10,gotB:32,finally,caught:boom,done:42|42"
+    );
+    Ok(())
+}
+
+#[test]
+fn generators_yield_star_throw_and_async_generators() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            function* inner() {
+                yield 2;
+                yield 3;
+                return 99;
+            }
+            function* outer() {
+                yield 1;
+                const ret = yield* inner();
+                yield ret;
+            }
+            const vals = [];
+            for (const x of outer()) {
+                vals.push(x);
+            }
+
+            function* withThrow() {
+                try {
+                    const sent = yield "ask";
+                    yield "got:" + sent;
+                } catch (e) {
+                    yield "err:" + e;
+                }
+                yield "end";
+            }
+            const g = withThrow();
+            const s1 = g.next().value;
+            const s2 = g.next("ok").value;
+            const s3 = g.throw("bad").value;
+            const s4 = g.return("stop");
+
+            async function* asyncNums() {
+                yield await Promise.resolve(10);
+                yield await Promise.resolve(20);
+                yield 30;
+            }
+            let asyncSum = 0;
+            async function consume() {
+                for await (const n of asyncNums()) {
+                    asyncSum += n;
+                }
+            }
+            consume();
+            `${vals.join(",")}|${s1},${s2},${s3},${s4.value}:${s4.done}`;
+        "#,
+    )?;
+    realm.drain_microtasks()?;
+    let async_sum = realm.eval("asyncSum")?;
+    assert_eq!(
+        realm.format_value(out),
+        "1,2,3,99|ask,got:ok,err:bad,stop:true"
+    );
+    assert_eq!(realm.format_value(async_sum), "60");
+    Ok(())
+}
+
+#[test]
+fn es_modules_cyclic_json_dynamic_import_meta_and_tla() -> EcmaResult<()> {
+    struct MapLoader {
+        files: std::collections::HashMap<String, String>,
+    }
+
+    impl ecmar::ModuleLoader for MapLoader {
+        fn resolve(&self, specifier: &str, _referrer: &str) -> EcmaResult<String> {
+            let key = specifier.trim_start_matches("./").to_owned();
+            if self.files.contains_key(&key) {
+                Ok(key)
+            } else {
+                Err(EcmaError::ReferenceError(format!(
+                    "Module not found: {specifier}"
+                )))
+            }
+        }
+
+        fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
+            self.files
+                .get(resolved)
+                .cloned()
+                .ok_or_else(|| EcmaError::ReferenceError(format!("Missing module: {resolved}")))
+        }
+    }
+
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "a.js".into(),
+        r#"
+            import { getA } from "./b.js";
+            export let valueA = 1;
+            export function bumpA() { valueA += 41; }
+            export function readFromB() { return getA(); }
+        "#
+        .into(),
+    );
+    files.insert(
+        "b.js".into(),
+        r#"
+            import { valueA } from "./a.js";
+            export function getA() { return valueA; }
+        "#
+        .into(),
+    );
+    files.insert("data.json".into(), r#"{"answer": 7}"#.into());
+    files.insert(
+        "dyn.js".into(),
+        r#"
+            export const label = "dynamic-ok";
+        "#
+        .into(),
+    );
+    files.insert(
+        "reexport.js".into(),
+        r#"
+            export * as aNs from "./a.js";
+            export { label as dynLabel } from "./dyn.js";
+        "#
+        .into(),
+    );
+
+    let mut realm = Realm::new()?;
+    realm.set_module_loader(Some(Box::new(MapLoader { files })));
+    let ns = realm.eval_module(
+        "main.js",
+        r#"
+            import { valueA, bumpA, readFromB } from "./a.js";
+            import data from "./data.json" with { type: "json" };
+            import { aNs, dynLabel } from "./reexport.js";
+            const before = readFromB();
+            bumpA();
+            const after = valueA;
+            const afterViaB = aNs.readFromB();
+            const resolved = await Promise.resolve(data.answer);
+            const dynMod = await import("./dyn.js");
+            export const summary = `${before}|${after}|${afterViaB}|${resolved}|${dynLabel}|${dynMod.label}|${import.meta.url}`;
+        "#,
+    )?;
+    realm.drain_microtasks()?;
+    let ns_handle = ns
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("Expected module ns".into()))?;
+    let summary = realm
+        .vm()
+        .heap
+        .get_own_property(ns_handle, "summary", realm.shapes())
+        .unwrap_or_else(JsValue::undefined);
+    assert_eq!(
+        realm.format_value(summary),
+        "1|42|42|7|dynamic-ok|dynamic-ok|main.js"
+    );
+    Ok(())
+}
+
+#[test]
+fn annex_b_proto_html_comments_octal_and_hoisting() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            <!-- HTML open comment
+            const proto = { greet() { return "hi"; } };
+            --> HTML close comment at line start
+            const obj = { __proto__: proto, name: "ecmar" };
+            const viaProto = obj.greet();
+            const sameProto = obj.__proto__ === proto;
+            const oct = "\101";
+            function testHoist() {
+                if (true) {
+                    function inner() { return "hoisted"; }
+                }
+                return inner();
+            }
+            const nextProto = { ping() { return "pong"; } };
+            const target = {};
+            target.__proto__ = nextProto;
+            `${viaProto}|${sameProto}|${oct}|${testHoist()}|${target.ping()}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "hi|true|A|hoisted|pong");
+    Ok(())
+}
+
+#[test]
+fn live_export_named_reassignment_async_gen_pending_await_and_module_octal() -> EcmaResult<()> {
+    // 1. Live bindings for `export { x }` updated on reassignment (`x = 2`).
+    let mut realm = Realm::new()?;
+    let ns = realm.eval_module(
+        "live.js",
+        r#"
+            let x = 1;
+            export { x };
+            x = 2;
+        "#,
+    )?;
+    let ns_handle = ns
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("Expected module ns".into()))?;
+    let x_val = realm
+        .vm()
+        .heap
+        .get_own_property(ns_handle, "x", realm.shapes())
+        .unwrap_or_else(JsValue::undefined);
+    assert_eq!(x_val.as_int(), Some(2));
+
+    // 2. Async generator with pending `await` before `yield`.
+    let mut gen_realm = Realm::new()?;
+    gen_realm.eval(
+        r#"
+            let resolveFirst;
+            let resolveSecond;
+            const p1 = new Promise((r) => { resolveFirst = r; });
+            const p2 = new Promise((r) => { resolveSecond = r; });
+            async function* stream() {
+                const a = await p1;
+                yield a;
+                const b = await p2;
+                yield b + 1;
+            }
+            const it = stream();
+            let got = [];
+            const r1 = it.next().then((s) => { got.push(`${s.value}:${s.done}`); });
+            resolveFirst(10);
+        "#,
+    )?;
+    gen_realm.drain_microtasks()?;
+    gen_realm.eval(
+        r#"
+            const r2 = it.next().then((s) => { got.push(`${s.value}:${s.done}`); });
+            resolveSecond(20);
+        "#,
+    )?;
+    gen_realm.drain_microtasks()?;
+    let got = gen_realm.eval("got.join(',')")?;
+    assert_eq!(gen_realm.format_value(got), "10:false,21:false");
+
+    // 3. Module-mode octal escape raises SyntaxError.
+    let mut oct_realm = Realm::new()?;
+    let err = oct_realm.eval_module("oct.js", r#"export const s = "\101";"#);
+    assert!(matches!(err, Err(EcmaError::SyntaxError(_))));
+    let err0 = oct_realm.eval_module("oct0.js", r#"export const s = "\00";"#);
+    assert!(matches!(err0, Err(EcmaError::SyntaxError(_))));
+    Ok(())
+}

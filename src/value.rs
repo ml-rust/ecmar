@@ -60,6 +60,8 @@ pub enum HeapKind {
     TypedArray = 10,
     /// ECMAScript `RegExp`.
     RegExp = 11,
+    /// ECMAScript generator or async generator object.
+    Generator = 12,
 }
 
 impl HeapKind {
@@ -78,6 +80,7 @@ impl HeapKind {
             9 => Some(Self::ArrayBuffer),
             10 => Some(Self::TypedArray),
             11 => Some(Self::RegExp),
+            12 => Some(Self::Generator),
             _ => None,
         }
     }

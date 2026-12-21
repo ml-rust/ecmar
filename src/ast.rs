@@ -5,6 +5,8 @@
 pub struct Program {
     /// Top-level statements in source order.
     pub body: Vec<Stmt>,
+    /// Whether the program was parsed as an ES module.
+    pub is_module: bool,
 }
 
 /// Binding declaration kind.
@@ -81,6 +83,8 @@ pub struct FuncDecl {
     pub body: Vec<Stmt>,
     /// Whether the function is marked `async`.
     pub is_async: bool,
+    /// Whether the function is a generator (`function*`).
+    pub is_generator: bool,
     /// Whether the function is an arrow function (lexical `this`).
     pub is_arrow: bool,
 }
@@ -249,7 +253,7 @@ pub enum Stmt {
         /// Loop body.
         body: Box<Stmt>,
     },
-    /// `for (x of iterable) body`
+    /// `for (x of iterable) body` or `for await (x of iterable) body`
     ForOf {
         /// Optional declaration kind.
         kind: Option<VarKind>,
@@ -259,6 +263,8 @@ pub enum Stmt {
         iterable: Expr,
         /// Loop body.
         body: Box<Stmt>,
+        /// Whether this is a `for await..of` loop.
+        is_await: bool,
     },
     /// `for (k in object) body`
     ForIn {
@@ -273,6 +279,70 @@ pub enum Stmt {
     },
     /// `try` / `catch` / `finally`.
     Try(TryStmt),
+    /// ES module `import` declaration.
+    Import(ImportDecl),
+    /// ES module `export` declaration.
+    Export(ExportDecl),
+}
+
+/// Named import specifier (`local` or `imported as local`).
+#[derive(Debug, Clone)]
+pub struct ImportSpec {
+    /// Exported name from source module.
+    pub imported: String,
+    /// Local binding name.
+    pub local: String,
+}
+
+/// ES module `import` declaration.
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    /// Default import binding (`import foo from "..."`).
+    pub default_binding: Option<String>,
+    /// Namespace import binding (`import * as ns from "..."`).
+    pub namespace_binding: Option<String>,
+    /// Named import specifiers (`import { a, b as c } from "..."`).
+    pub named: Vec<ImportSpec>,
+    /// Module specifier string.
+    pub source: String,
+    /// Optional import attribute `type` (e.g. `with { type: "json" }`).
+    pub import_type: Option<String>,
+}
+
+/// Named export specifier (`local` or `local as exported`).
+#[derive(Debug, Clone)]
+pub struct ExportSpec {
+    /// Local or source exported name.
+    pub local: String,
+    /// External exported name.
+    pub exported: String,
+}
+
+/// ES module `export` declaration.
+#[derive(Debug, Clone)]
+pub enum ExportDecl {
+    /// `export default expr` / `export default function ...` / `export default class ...`.
+    Default(Box<Expr>),
+    /// `export const/let/var/function/class ...`.
+    Decl(Box<Stmt>),
+    /// `export { a, b as c } [from "mod"]`.
+    Named {
+        /// Exported specifiers.
+        specs: Vec<ExportSpec>,
+        /// Optional re-export source specifier.
+        source: Option<String>,
+        /// Optional import attribute `type`.
+        import_type: Option<String>,
+    },
+    /// `export * [as ns] from "mod"`.
+    All {
+        /// Optional namespace alias (`export * as ns from "..."`).
+        namespace: Option<String>,
+        /// Re-export source specifier.
+        source: String,
+        /// Optional import attribute `type`.
+        import_type: Option<String>,
+    },
 }
 
 /// Binary operator.
@@ -531,6 +601,17 @@ pub enum Expr {
     },
     /// `await expr`.
     Await(Box<Expr>),
+    /// `yield expr` or `yield* expr`.
+    Yield {
+        /// Optional yielded expression.
+        arg: Option<Box<Expr>>,
+        /// `true` for delegating `yield*`.
+        delegate: bool,
+    },
+    /// `import.meta`.
+    ImportMeta,
+    /// Dynamic `import(specifier)`.
+    DynamicImport(Box<Expr>),
     /// Comma sequence expression `(a, b)`.
     Sequence(Vec<Expr>),
 }

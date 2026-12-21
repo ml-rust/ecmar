@@ -22,11 +22,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let src = args
-        .first()
-        .map(|v| vm.format_value(*v))
-        .unwrap_or_default();
+/// Parses a JSON source string directly into a [`JsValue`] without invoking `eval`.
+pub(crate) fn parse_json_str(vm: &mut Vm, src: &str) -> EcmaResult<JsValue> {
     let mut parser = JsonParser {
         chars: src.chars().collect(),
         pos: 0,
@@ -40,6 +37,14 @@ fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         ));
     }
     Ok(val)
+}
+
+fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let src = args
+        .first()
+        .map(|v| vm.format_value(*v))
+        .unwrap_or_default();
+    parse_json_str(vm, &src)
 }
 
 fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

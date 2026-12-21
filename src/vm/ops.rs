@@ -69,7 +69,8 @@ impl Vm {
                 | HeapKind::Set
                 | HeapKind::ArrayBuffer
                 | HeapKind::TypedArray
-                | HeapKind::RegExp => "object",
+                | HeapKind::RegExp
+                | HeapKind::Generator => "object",
             }
         } else {
             "undefined"
@@ -242,6 +243,18 @@ impl Vm {
                     }
                 }
                 self.get_proto_property(self.regexp_proto, obj, name)
+            }
+            HeapKind::Generator => {
+                let is_async = match self.heap.get(handle) {
+                    Some(HeapObject::Generator(g)) => g.is_async,
+                    _ => false,
+                };
+                let proto = if is_async {
+                    self.async_generator_proto
+                } else {
+                    self.generator_proto
+                };
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::Function => {
                 if name == "prototype"
@@ -450,6 +463,7 @@ impl Vm {
                 }
                 Ok(())
             }
+            HeapKind::Generator => Ok(()),
             HeapKind::Function => {
                 if name == "prototype" {
                     if let Some(ph) = val.as_handle()

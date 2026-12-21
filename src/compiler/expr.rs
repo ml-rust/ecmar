@@ -134,6 +134,96 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::Await { dst, src: tmp });
                 Ok(())
             }
+            Expr::Yield { arg, delegate } => {
+                if *delegate {
+                    let src_reg = self.alloc_temp()?;
+                    if let Some(inner) = arg {
+                        self.compile_expr(inner, src_reg)?;
+                    } else {
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: src_reg });
+                    }
+                    let is_async = self.cur()?.is_async;
+                    let iter_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::GetIterator {
+                        dst: iter_reg,
+                        src: src_reg,
+                        is_async,
+                    });
+                    let sent_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: sent_reg });
+                    let step_reg = self.alloc_temp()?;
+                    let done_reg = self.alloc_temp()?;
+                    let val_reg = self.alloc_temp()?;
+                    let done_name = self.cur_mut()?.add_string_const("done")?;
+                    let done_ic = self.cur_mut()?.add_ic()?;
+                    let val_name = self.cur_mut()?.add_string_const("value")?;
+                    let val_ic = self.cur_mut()?.add_ic()?;
+
+                    let loop_start = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.emit(OpCode::IteratorNext {
+                        dst: step_reg,
+                        iter: iter_reg,
+                        val: sent_reg,
+                    });
+                    if is_async {
+                        self.cur_mut()?.emit(OpCode::Await {
+                            dst: step_reg,
+                            src: step_reg,
+                        });
+                    }
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: done_reg,
+                        obj: step_reg,
+                        name_idx: done_name,
+                        ic_idx: done_ic,
+                    });
+                    let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: val_reg,
+                        obj: step_reg,
+                        name_idx: val_name,
+                        ic_idx: val_ic,
+                    });
+                    self.cur_mut()?.emit(OpCode::Yield {
+                        dst: sent_reg,
+                        src: val_reg,
+                    });
+                    self.cur_mut()?
+                        .emit(OpCode::LoopBack { target: loop_start });
+                    let done_pc = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_done, done_pc);
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst,
+                        obj: step_reg,
+                        name_idx: val_name,
+                        ic_idx: val_ic,
+                    });
+                    Ok(())
+                } else {
+                    let tmp = self.alloc_temp()?;
+                    if let Some(inner) = arg {
+                        self.compile_expr(inner, tmp)?;
+                    } else {
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                    }
+                    self.cur_mut()?.emit(OpCode::Yield { dst, src: tmp });
+                    Ok(())
+                }
+            }
+            Expr::ImportMeta => {
+                self.cur_mut()?.emit(OpCode::ImportMeta { dst });
+                Ok(())
+            }
+            Expr::DynamicImport(spec) => {
+                let tmp = self.alloc_temp()?;
+                self.compile_expr(spec, tmp)?;
+                self.cur_mut()?
+                    .emit(OpCode::DynamicImport { dst, src: tmp });
+                Ok(())
+            }
             Expr::Sequence(exprs) => {
                 for e in exprs {
                     self.compile_expr(e, dst)?;
@@ -158,6 +248,23 @@ impl Compiler {
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
             self.cur_mut()?
                 .emit(OpCode::GetUpvalue { dst, idx: uv_idx });
+            return Ok(());
+        }
+        if let Some((ns_global, exported)) = self.imported_bindings.get(name).cloned() {
+            let ns_reg = self.alloc_temp()?;
+            let ns_idx = self.cur_mut()?.add_string_const(&ns_global)?;
+            self.cur_mut()?.emit(OpCode::GetGlobal {
+                dst: ns_reg,
+                name_idx: ns_idx,
+            });
+            let name_idx = self.cur_mut()?.add_string_const(&exported)?;
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst,
+                obj: ns_reg,
+                name_idx,
+                ic_idx,
+            });
             return Ok(());
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -185,6 +292,12 @@ impl Compiler {
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
         self.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src });
+        if let (Some(ns), Some(exp)) = (
+            self.module_ns_global.clone(),
+            self.exported_bindings.get(name).cloned(),
+        ) {
+            self.emit_set_module_export(&ns, &exp, src)?;
+        }
         Ok(())
     }
 
@@ -247,14 +360,21 @@ impl Compiler {
                     let val_reg = self.alloc_temp()?;
                     self.compile_expr(value, val_reg)?;
                     if !computed && let Expr::String(name) = key {
-                        let name_idx = self.cur_mut()?.add_string_const(name)?;
-                        let ic_idx = self.cur_mut()?.add_ic()?;
-                        self.cur_mut()?.emit(OpCode::SetPropIc {
-                            obj: dst,
-                            name_idx,
-                            val: val_reg,
-                            ic_idx,
-                        });
+                        if name == "__proto__" {
+                            self.cur_mut()?.emit(OpCode::DefineObjectProto {
+                                obj: dst,
+                                proto: val_reg,
+                            });
+                        } else {
+                            let name_idx = self.cur_mut()?.add_string_const(name)?;
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::SetPropIc {
+                                obj: dst,
+                                name_idx,
+                                val: val_reg,
+                                ic_idx,
+                            });
+                        }
                     } else {
                         let key_reg = self.alloc_temp()?;
                         self.compile_expr(key, key_reg)?;

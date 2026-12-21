@@ -2,9 +2,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::bytecode::FunctionProto;
+use crate::bytecode::{FunctionProto, OpCode};
+use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
+use crate::modules::ModuleLoader;
+use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
@@ -134,6 +137,36 @@ pub enum Microtask {
     },
     /// Invokes a standalone callback with no arguments (e.g. `queueMicrotask`).
     RunCallback(JsValue),
+    /// Resumes a suspended `async` function frame after its awaited promise settles.
+    ResumeAsync {
+        /// Identifier of the saved continuation in `Vm::async_continuations`.
+        continuation_id: u64,
+        /// Fulfillment value or rejection reason.
+        value: JsValue,
+        /// `true` if resumed by fulfillment, `false` by rejection.
+        is_fulfill: bool,
+    },
+}
+
+/// Outcome returned when a call frame exits the dispatch loop.
+#[derive(Debug)]
+pub(crate) enum FrameExit {
+    /// Normal return with a value.
+    Return(JsValue),
+    /// Suspended at a pending `await`; outer promise is already wired to resume.
+    SuspendedAsync(Handle),
+    /// Suspended at a `yield` expression inside a generator.
+    SuspendedYield { value: JsValue, dst: u16 },
+}
+
+/// Saved state of an `async` function frame suspended on a pending `Promise`.
+#[derive(Debug)]
+pub(crate) struct AsyncContinuation {
+    pub(crate) frame: CallFrame,
+    pub(crate) dst: u16,
+    pub(crate) result_promise: Handle,
+    /// Owning generator handle when suspended inside an `async function*`.
+    pub(crate) generator: Option<Handle>,
 }
 
 /// Exception handler frame inside a [`CallFrame`].
@@ -156,6 +189,10 @@ pub(crate) struct CallFrame {
     pub(crate) this_val: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
     pub(crate) pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
+    /// Outer `Promise` handle when executing an `async` function frame.
+    pub(crate) async_promise: Option<Handle>,
+    /// Owning generator handle when executing a generator or async generator frame.
+    pub(crate) generator: Option<Handle>,
 }
 
 impl CallFrame {
@@ -175,6 +212,8 @@ impl CallFrame {
             this_val,
             try_stack: Vec::new(),
             pending_throws: Vec::new(),
+            async_promise: None,
+            generator: None,
         }
     }
 }
@@ -229,12 +268,26 @@ pub struct Vm {
     pub(crate) regexp_proto: Option<Handle>,
     /// Cached `Error.prototype` handle.
     pub(crate) error_proto: Option<Handle>,
+    /// Cached `Generator.prototype` handle.
+    pub(crate) generator_proto: Option<Handle>,
+    /// Cached `AsyncGenerator.prototype` handle.
+    pub(crate) async_generator_proto: Option<Handle>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
     pub(crate) error_protos: HashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
     pub(crate) native_props: HashMap<u32, Handle>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
+    /// Saved `async` function frames awaiting pending promises.
+    pub(crate) async_continuations: HashMap<u64, AsyncContinuation>,
+    /// Monotonic counter for allocating `async_continuations` identifiers.
+    pub(crate) next_async_id: u64,
+    /// Optional host-provided ES module loader.
+    pub(crate) module_loader: Option<Box<dyn ModuleLoader>>,
+    /// Cache mapping resolved module URLs to their live namespace objects.
+    pub(crate) modules: HashMap<String, Handle>,
+    /// URL of the currently executing ES module (used by `import.meta` and dynamic `import()`).
+    pub(crate) current_module_url: Option<String>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
@@ -285,9 +338,16 @@ impl Vm {
             typed_array_proto: None,
             regexp_proto: None,
             error_proto: None,
+            generator_proto: None,
+            async_generator_proto: None,
             error_protos: HashMap::new(),
             native_props: HashMap::new(),
             pending_exception: None,
+            async_continuations: HashMap::new(),
+            next_async_id: 1,
+            module_loader: None,
+            modules: HashMap::new(),
+            current_module_url: None,
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
@@ -320,6 +380,30 @@ impl Vm {
         }
         #[cfg(not(feature = "jit"))]
         let _ = enabled;
+    }
+
+    /// Rebases `MakeClosure` prototype IDs in `new_protos` and appends them to `self.protos`.
+    pub(crate) fn rebase_and_load_protos(&mut self, new_protos: &mut Vec<FunctionProto>) -> u32 {
+        let base_id = self.protos.len() as u32;
+        if base_id > 0 {
+            for proto in new_protos.iter_mut() {
+                for op in &mut proto.code {
+                    if let OpCode::MakeClosure { proto_id, .. } = op {
+                        *proto_id = proto_id.saturating_add(base_id);
+                    }
+                }
+            }
+        }
+        self.protos.append(new_protos);
+        base_id
+    }
+
+    /// Parses, compiles, and evaluates an ECMAScript script source string.
+    pub(crate) fn eval_source(&mut self, source: &str) -> EcmaResult<JsValue> {
+        let program = Parser::parse_source(source)?;
+        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
+        let base_id = self.rebase_and_load_protos(&mut new_protos);
+        self.run_script(base_id + entry_id)
     }
 
     /// Attaches a static property onto a native function or constructor by `NativeFnId`.
@@ -536,7 +620,35 @@ impl Vm {
                 Microtask::RunCallback(cb) => {
                     roots.push(*cb);
                 }
+                Microtask::ResumeAsync { value, .. } => {
+                    roots.push(*value);
+                }
             }
+        }
+        for cont in self.async_continuations.values() {
+            roots.push(JsValue::from_handle(cont.result_promise));
+            if let Some(gen_h) = cont.generator {
+                roots.push(JsValue::from_handle(gen_h));
+            }
+            roots.extend(cont.frame.regs.iter().copied());
+            roots.push(cont.frame.this_val);
+            for uv in cont
+                .frame
+                .boxed
+                .iter()
+                .flatten()
+                .chain(cont.frame.upvalues.iter())
+            {
+                roots.push(self.heap.get_upvalue(*uv));
+            }
+            for (_, _, exc) in &cont.frame.pending_throws {
+                if let Some(v) = exc {
+                    roots.push(*v);
+                }
+            }
+        }
+        for ns in self.modules.values() {
+            roots.push(JsValue::from_handle(*ns));
         }
         for native in &self.natives {
             if let NativeCallable::HostCtor { prototype, .. } = native {
@@ -554,6 +666,8 @@ impl Vm {
             self.typed_array_proto,
             self.regexp_proto,
             self.error_proto,
+            self.generator_proto,
+            self.async_generator_proto,
         ]
         .into_iter()
         .flatten()
@@ -676,6 +790,7 @@ impl Vm {
                     parts.join(",")
                 }
                 Some(HeapObject::RegExp(re)) => format!("/{}/{}", re.source, re.flags),
+                Some(HeapObject::Generator(_)) => "[object Generator]".into(),
                 None => "undefined".into(),
             };
         }

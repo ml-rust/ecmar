@@ -58,6 +58,12 @@ pub enum TokenKind {
     Async,
     /// `await`
     Await,
+    /// `yield`
+    Yield,
+    /// `import`
+    Import,
+    /// `export`
+    Export,
     /// `return`
     Return,
     /// `if`
@@ -240,6 +246,10 @@ pub struct Lexer<'a> {
     template_braces: Vec<usize>,
     /// Whether `/` starts a regex literal in the current lexer position.
     regex_allowed: bool,
+    /// Whether the lexer is currently at the start of a line (for Annex B `-->`).
+    line_start: bool,
+    /// Whether lexing an ES module (disables Annex B HTML comments and octal escapes).
+    is_module: bool,
     _src: &'a str,
 }
 
@@ -253,8 +263,17 @@ impl<'a> Lexer<'a> {
             col: 1,
             template_braces: Vec::new(),
             regex_allowed: true,
+            line_start: true,
+            is_module: false,
             _src: src,
         }
+    }
+
+    /// Creates a new lexer configured for ES module source (disables Annex B quirks).
+    pub fn new_module(src: &'a str) -> Self {
+        let mut lexer = Self::new(src);
+        lexer.is_module = true;
+        lexer
     }
 
     /// Tokenizes the entire input stream up to [`TokenKind::Eof`].
@@ -285,6 +304,7 @@ impl<'a> Lexer<'a> {
         if ch == '\n' {
             self.line += 1;
             self.col = 1;
+            self.line_start = true;
         } else {
             self.col += 1;
         }
@@ -305,6 +325,32 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if ch == '/' && self.peek_at(1) == Some('/') {
+                while let Some(c) = self.advance() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !self.is_module
+                && ch == '<'
+                && self.peek_at(1) == Some('!')
+                && self.peek_at(2) == Some('-')
+                && self.peek_at(3) == Some('-')
+            {
+                while let Some(c) = self.advance() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !self.is_module
+                && self.line_start
+                && ch == '-'
+                && self.peek_at(1) == Some('-')
+                && self.peek_at(2) == Some('>')
+            {
                 while let Some(c) = self.advance() {
                     if c == '\n' {
                         break;
@@ -342,6 +388,7 @@ impl<'a> Lexer<'a> {
                 span,
             });
         };
+        self.line_start = false;
 
         if ch == '}'
             && let Some(depth) = self.template_braces.last_mut()
@@ -493,7 +540,34 @@ impl<'a> Lexer<'a> {
             '"' => '"',
             '`' => '`',
             '$' => '$',
-            '0' => '\0',
+            '0'..='7' => {
+                if self.is_module {
+                    if esc == '0' && !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        '\0'
+                    } else {
+                        return Err(EcmaError::SyntaxError(
+                            "Octal escape sequences are not allowed in strict mode".into(),
+                        ));
+                    }
+                } else {
+                    let mut val = u32::from(esc as u8 - b'0');
+                    let max_more = if esc <= '3' { 2 } else { 1 };
+                    for _ in 0..max_more {
+                        if let Some(d @ '0'..='7') = self.peek() {
+                            let next = val * 8 + u32::from(d as u8 - b'0');
+                            if next <= 0o377 {
+                                val = next;
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    char::from_u32(val).unwrap_or('\0')
+                }
+            }
             'b' => '\u{0008}',
             'f' => '\u{000c}',
             'v' => '\u{000b}',
@@ -676,6 +750,9 @@ impl<'a> Lexer<'a> {
             "function" => TokenKind::Function,
             "async" => TokenKind::Async,
             "await" => TokenKind::Await,
+            "yield" => TokenKind::Yield,
+            "import" => TokenKind::Import,
+            "export" => TokenKind::Export,
             "return" => TokenKind::Return,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
@@ -924,6 +1001,7 @@ fn token_allows_regex(kind: &TokenKind) -> bool {
             | TokenKind::Delete
             | TokenKind::New
             | TokenKind::Await
+            | TokenKind::Yield
             | TokenKind::Else
             | TokenKind::Do
             | TokenKind::TemplateHead(_)
