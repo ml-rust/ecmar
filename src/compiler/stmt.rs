@@ -728,6 +728,7 @@ impl Compiler {
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
 
+        let mut param_defaults: Vec<(u16, &Expr)> = Vec::new();
         let mut destruct_params: Vec<(u16, &Pattern)> = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
             let reg = match &param.pattern {
@@ -739,8 +740,11 @@ impl Compiler {
                 }
             };
             if let Some(default_expr) = &param.default {
-                self.emit_default_if_undef(reg, default_expr)?;
+                param_defaults.push((reg, default_expr));
             }
+        }
+        for (reg, default_expr) in param_defaults {
+            self.emit_default_if_undef(reg, default_expr)?;
         }
         for (reg, pat) in destruct_params {
             self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
@@ -1977,6 +1981,23 @@ mod tests {
                 "#,
             )
             .expect("eval hoisted var");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn default_param_expr_does_not_clobber_later_param_registers() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                const marker = Symbol('m');
+                function create(e, t = null, n = null, r = 0, i = null, s = (e === marker ? 0 : 1), c = false, l = false) {
+                    return [e, t, n, r, i, s, c, l].join(',');
+                }
+                create('footer', 'v', 'kids', 512, undefined, undefined, true) === 'footer,v,kids,512,,1,true,false'
+                "#,
+            )
+            .expect("eval default params");
         assert_eq!(ok.as_bool(), Some(true));
     }
 }
