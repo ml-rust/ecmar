@@ -1098,6 +1098,8 @@ pub struct FastSlotMeta {
     pub shape_or_tag: u32,
     /// Number of valid `u64` elements at `data_ptr`.
     pub len: u32,
+    /// Direct prototype slot index, or `u32::MAX` when `None` / non-object.
+    pub proto_index: u32,
     /// Direct pointer to `JsValue` (`u64`) backing buffer (`JsObject::slots` or array elements).
     pub data_ptr: *mut u64,
 }
@@ -1108,6 +1110,7 @@ impl Default for FastSlotMeta {
         Self {
             shape_or_tag: FAST_META_SLOW,
             len: 0,
+            proto_index: u32::MAX,
             data_ptr: std::ptr::null_mut(),
         }
     }
@@ -1171,6 +1174,7 @@ impl Heap {
                 FastSlotMeta {
                     shape_or_tag: o.shape.0,
                     len,
+                    proto_index: o.proto.map_or(u32::MAX, |h| h.index()),
                     data_ptr: o.slots.as_mut_ptr().cast::<u64>(),
                 }
             }
@@ -1181,6 +1185,7 @@ impl Heap {
                 FastSlotMeta {
                     shape_or_tag: FAST_META_ARRAY,
                     len,
+                    proto_index: u32::MAX,
                     data_ptr: a.as_mut_ptr().cast::<u64>(),
                 }
             }

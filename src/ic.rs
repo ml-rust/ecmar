@@ -95,9 +95,15 @@ impl PropertyIc {
     }
 
     /// Records a prototype-chain cache entry for this site.
+    ///
+    /// Returns `true` when the cached entry was newly populated or updated.
     #[inline]
-    pub fn record_proto(&mut self, entry: ProtoIcEntry) {
+    pub fn record_proto(&mut self, entry: ProtoIcEntry) -> bool {
+        if self.proto_entry == Some(entry) {
+            return false;
+        }
         self.proto_entry = Some(entry);
+        true
     }
 
     /// Clears the cached prototype-chain entry for this site.
@@ -153,15 +159,17 @@ impl PropertyIc {
     }
 
     /// Records a shape-to-slot mapping, advancing the IC state machine as needed.
-    pub fn record(&mut self, shape: ShapeId, slot: u32) {
+    ///
+    /// Returns `true` when a new monomorphic or polymorphic entry was added.
+    pub fn record(&mut self, shape: ShapeId, slot: u32) -> bool {
         if self.state == IcState::Megamorphic {
-            return;
+            return false;
         }
         let len = self.len as usize;
         for entry in &mut self.entries[..len] {
             if entry.shape == shape {
                 entry.slot = slot;
-                return;
+                return false;
             }
         }
         match self.state {
@@ -169,18 +177,21 @@ impl PropertyIc {
                 self.entries[0] = IcEntry { shape, slot };
                 self.len = 1;
                 self.state = IcState::Monomorphic;
+                true
             }
             IcState::Monomorphic | IcState::Polymorphic => {
                 if len < MAX_POLY_ENTRIES {
                     self.entries[len] = IcEntry { shape, slot };
                     self.len = (len + 1) as u8;
                     self.state = IcState::Polymorphic;
+                    true
                 } else {
                     self.len = 0;
                     self.state = IcState::Megamorphic;
+                    false
                 }
             }
-            IcState::Megamorphic => {}
+            IcState::Megamorphic => false,
         }
     }
 }

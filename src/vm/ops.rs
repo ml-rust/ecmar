@@ -248,12 +248,13 @@ impl Vm {
             getter,
             proto_epoch: self.proto_epoch,
         };
-        if let Some(ic) = self
-            .protos
-            .get_mut(proto_id as usize)
-            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            && proto
+                .ics
+                .get_mut(ic_idx as usize)
+                .is_some_and(|ic| ic.record_proto(entry))
         {
-            ic.record_proto(entry);
+            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
         }
     }
 
@@ -416,12 +417,13 @@ impl Vm {
 
                     // Slow path: shape-table lookup, then populate IC on own-property hit.
                     if let Some(slot) = self.shapes.lookup(shape, name) {
-                        if let Some(ic) = self
-                            .protos
-                            .get_mut(proto_id as usize)
-                            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                            && proto
+                                .ics
+                                .get_mut(ic_idx as usize)
+                                .is_some_and(|ic| ic.record(shape, slot))
                         {
-                            ic.record(shape, slot);
+                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                         }
                         return self.read_object_slot(handle, slot, obj);
                     }
@@ -1012,12 +1014,13 @@ impl Vm {
                     self.bump_proto_epoch();
                 }
                 if cacheable
-                    && let Some(ic) = self
-                        .protos
-                        .get_mut(proto_id as usize)
-                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                    && let Some(proto) = self.protos.get_mut(proto_id as usize)
+                    && proto
+                        .ics
+                        .get_mut(ic_idx as usize)
+                        .is_some_and(|ic| ic.record(new_shape, slot))
                 {
-                    ic.record(new_shape, slot);
+                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 }
                 Ok(())
             }

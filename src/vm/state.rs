@@ -385,6 +385,8 @@ pub struct Vm {
     pub(crate) native_protos: FxHashMap<u32, Handle>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
     pub(crate) array_props: FxHashMap<Handle, Handle>,
+    /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
+    pub(crate) array_props_len: u64,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
     pub(crate) template_cache: FxHashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
@@ -423,6 +425,10 @@ pub struct Vm {
 #[cfg(feature = "jit")]
 pub(crate) const MAX_JIT_DEOPTS: u8 = 3;
 
+/// Maximum number of dynamic `ic_epoch`-triggered JIT recompilations per entry.
+#[cfg(feature = "jit")]
+pub(crate) const MAX_JIT_RECOMPILES: u8 = 2;
+
 /// Maximum combined number of entries across `osr_unboxed_cache` and `osr_boxed_cache`.
 #[cfg(feature = "jit")]
 pub(crate) const MAX_OSR_CACHE_ENTRIES: usize = 512;
@@ -436,6 +442,10 @@ pub(crate) struct JitTableEntry {
     pub(crate) deopt_count: u8,
     /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
     pub(crate) disabled: bool,
+    /// `FunctionProto::ic_epoch` at which `compiled` was last built.
+    pub(crate) compiled_ic_epoch: u32,
+    /// Number of dynamic recompilations performed for this entry.
+    pub(crate) recompile_count: u8,
 }
 
 /// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
@@ -447,6 +457,10 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) deopt_count: u8,
     /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
     pub(crate) disabled: bool,
+    /// `FunctionProto::ic_epoch` at which `compiled` was last built.
+    pub(crate) compiled_ic_epoch: u32,
+    /// Number of dynamic recompilations performed for this entry.
+    pub(crate) recompile_count: u8,
 }
 
 impl std::fmt::Debug for Vm {
@@ -521,6 +535,7 @@ impl Vm {
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
             array_props: FxHashMap::default(),
+            array_props_len: 0,
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
             regex_cache: FxHashMap::default(),
@@ -793,6 +808,7 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, bag);
+                self.array_props_len = self.array_props.len() as u64;
                 self.bump_proto_epoch();
                 Ok(bag)
             }
@@ -1167,6 +1183,7 @@ impl Vm {
             .collect_garbage_with_finalizers(&roots, &root_upvalues);
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
+        self.array_props_len = self.array_props.len() as u64;
         let mut cleared_proto_ic = false;
         for proto in &mut self.protos {
             for ic in &mut proto.ics {

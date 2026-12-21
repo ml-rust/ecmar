@@ -210,6 +210,7 @@ impl FuncState {
             template_sites: self.template_sites,
             tier: Tier::Tier0,
             hotness: 0,
+            ic_epoch: 0,
         }
     }
 }

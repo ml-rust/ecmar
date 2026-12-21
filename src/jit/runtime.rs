@@ -40,6 +40,10 @@ pub struct JitContext {
     pub fast_meta_len: usize,
     /// Pointer to `Vm::global_epoch`.
     pub global_epoch_ptr: *const u64,
+    /// Pointer to `Vm::proto_epoch`.
+    pub proto_epoch_ptr: *const u64,
+    /// Pointer to `Vm::array_props_len`.
+    pub array_props_len_ptr: *const u64,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcEntry,
     /// Number of entries in `global_ics_ptr`.

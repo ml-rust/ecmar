@@ -1,7 +1,9 @@
 //! Cohesive opcode execution helpers for [`Vm`].
 
 #[cfg(feature = "jit")]
-use super::state::{JitTableEntry, MAX_JIT_DEOPTS, MAX_OSR_CACHE_ENTRIES, OsrCacheEntry};
+use super::state::{
+    JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES, OsrCacheEntry,
+};
 use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject, JsClosure, PromiseReaction, PromiseState};
@@ -1570,8 +1572,17 @@ impl Vm {
         } else {
             None
         };
+        let Some(proto_ic_epoch) = self.protos.get(proto_id as usize).map(|p| p.ic_epoch) else {
+            return OsrOutcome::Skip;
+        };
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
+            let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && entry.compiled_ic_epoch != proto_ic_epoch
+                    && entry.recompile_count < MAX_JIT_RECOMPILES
+            });
             if !self.osr_boxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                     >= MAX_OSR_CACHE_ENTRIES
@@ -1598,8 +1609,32 @@ impl Vm {
                         compiled,
                         deopt_count: 0,
                         disabled: false,
+                        compiled_ic_epoch: proto_ic_epoch,
+                        recompile_count: 0,
                     },
                 );
+            } else if needs_recompile {
+                let mut osr_boxed = boxed.to_vec();
+                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let recompiled = match (
+                    self.jit_compiler.as_mut(),
+                    self.protos.get(proto_id as usize),
+                ) {
+                    (Some(compiler), Some(proto)) => compiler
+                        .compile_osr(proto, target, &osr_boxed)
+                        .map(std::sync::Arc::new),
+                    _ => None,
+                };
+                if recompiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                    if let Some(new_fn) = recompiled {
+                        entry.compiled = Some(new_fn);
+                    }
+                    entry.compiled_ic_epoch = proto_ic_epoch;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                }
             }
             let Some(entry) = self.osr_boxed_cache.get(&key) else {
                 return OsrOutcome::Skip;
@@ -1613,6 +1648,12 @@ impl Vm {
             compiled
         } else {
             let key = (proto_id, target);
+            let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && entry.compiled_ic_epoch != proto_ic_epoch
+                    && entry.recompile_count < MAX_JIT_RECOMPILES
+            });
             if !self.osr_unboxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                     >= MAX_OSR_CACHE_ENTRIES
@@ -1638,8 +1679,31 @@ impl Vm {
                         compiled,
                         deopt_count: 0,
                         disabled: false,
+                        compiled_ic_epoch: proto_ic_epoch,
+                        recompile_count: 0,
                     },
                 );
+            } else if needs_recompile {
+                let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let recompiled = match (
+                    self.jit_compiler.as_mut(),
+                    self.protos.get(proto_id as usize),
+                ) {
+                    (Some(compiler), Some(proto)) => compiler
+                        .compile_osr(proto, target, &osr_boxed)
+                        .map(std::sync::Arc::new),
+                    _ => None,
+                };
+                if recompiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                    if let Some(new_fn) = recompiled {
+                        entry.compiled = Some(new_fn);
+                    }
+                    entry.compiled_ic_epoch = proto_ic_epoch;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                }
             }
             let Some(entry) = self.osr_unboxed_cache.get(&key) else {
                 return OsrOutcome::Skip;
@@ -1652,6 +1716,9 @@ impl Vm {
             };
             compiled
         };
+        let Some(typeof_bits) = self.ensure_typeof_bits() else {
+            return OsrOutcome::Skip;
+        };
         let (reg_count, this_bits, regs_ptr) = match self.frames.get_mut(frame_idx) {
             Some(f) => (
                 f.regs.len(),
@@ -1663,10 +1730,9 @@ impl Vm {
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let Some(typeof_bits) = self.ensure_typeof_bits() else {
-            return OsrOutcome::Skip;
-        };
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
+        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -1683,6 +1749,8 @@ impl Vm {
             fast_meta_ptr,
             fast_meta_len,
             global_epoch_ptr,
+            proto_epoch_ptr,
+            array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
@@ -1756,7 +1824,35 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
-        if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
+        let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
+            return;
+        };
+        if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
+            let needs_recompile = !entry.disabled
+                && entry.compiled.is_some()
+                && entry.compiled_ic_epoch != proto_ic_epoch
+                && entry.recompile_count < MAX_JIT_RECOMPILES;
+            if !needs_recompile {
+                return;
+            }
+            let extra_boxed = self.collect_captured_local_regs(proto_id);
+            let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
+                (Some(compiler), Some(proto)) => compiler
+                    .compile_with_boxed(proto, &extra_boxed)
+                    .map(std::sync::Arc::new),
+                _ => None,
+            };
+            if recompiled.is_some() {
+                self.heap.enable_fast_meta();
+                self.stats.native_jit_compilations += 1;
+            }
+            if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
+                if let Some(new_fn) = recompiled {
+                    entry.compiled = Some(new_fn);
+                }
+                entry.compiled_ic_epoch = proto_ic_epoch;
+                entry.recompile_count = entry.recompile_count.saturating_add(1);
+            }
             return;
         }
         let extra_boxed = self.collect_captured_local_regs(proto_id);
@@ -1781,6 +1877,8 @@ impl Vm {
                 compiled,
                 deopt_count: 0,
                 disabled: false,
+                compiled_ic_epoch: proto_ic_epoch,
+                recompile_count: 0,
             });
         }
     }
@@ -1793,6 +1891,20 @@ impl Vm {
         this_val: JsValue,
         upvalues: Option<&std::rc::Rc<[crate::heap::UpvalueId]>>,
     ) -> Option<EcmaResult<JsValue>> {
+        let proto_ic_epoch = self.protos.get(proto_id as usize)?.ic_epoch;
+        let needs_recompile = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && entry.compiled_ic_epoch != proto_ic_epoch
+                    && entry.recompile_count < MAX_JIT_RECOMPILES
+            });
+        if needs_recompile {
+            self.maybe_compile_native_jit(proto_id);
+        }
         let compiled = self
             .jit_table
             .get(proto_id as usize)
@@ -1840,6 +1952,8 @@ impl Vm {
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
+        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -1856,6 +1970,8 @@ impl Vm {
             fast_meta_ptr,
             fast_meta_len,
             global_epoch_ptr,
+            proto_epoch_ptr,
+            array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
@@ -2117,6 +2233,161 @@ mod jit_deopt_tests {
         assert!(
             !any_deopt,
             "expected zero deopts for strict eq / truthy / typeof"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn jit_dynamic_ic_recompiles_bounded_and_respects_disabled() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let _ = run_script(
+            &mut vm,
+            "function getX(o) { return o.x; } function getY(o) { return o.y; } for (let i = 0; i < 1000; i++) { getX({ x: 1 }); getY({ y: 2 }); }",
+        )?;
+        let get_x_id = vm
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some("getX"))
+            .unwrap_or(usize::MAX);
+        assert!(
+            get_x_id != usize::MAX,
+            "expected compiled prototype for getX"
+        );
+        let get_x_u32 = get_x_id as u32;
+        let initial_compiles = vm.stats.native_jit_compilations;
+        let initial_epoch = vm.protos[get_x_id].ic_epoch;
+        let entry = vm.jit_table[get_x_id].as_ref();
+        assert!(entry.is_some_and(|e| e.compiled.is_some()
+            && e.compiled_ic_epoch == initial_epoch
+            && e.recompile_count == 0));
+
+        // Bump ic_epoch past MAX_JIT_RECOMPILES and verify recompilation stops at the bound.
+        for step in 1..=(u32::from(MAX_JIT_RECOMPILES) + 2) {
+            vm.protos[get_x_id].ic_epoch = initial_epoch.wrapping_add(step);
+            vm.maybe_compile_native_jit(get_x_u32);
+        }
+        let expected_recompiles = MAX_JIT_RECOMPILES;
+        assert_eq!(
+            vm.stats.native_jit_compilations,
+            initial_compiles + u64::from(expected_recompiles)
+        );
+        let entry = vm.jit_table[get_x_id].as_ref();
+        assert!(entry.is_some_and(|e| e.recompile_count == expected_recompiles));
+
+        // Disabled entry must never be recompiled even when ic_epoch advances.
+        let get_y_id = vm
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some("getY"))
+            .unwrap_or(usize::MAX);
+        assert!(
+            get_y_id != usize::MAX,
+            "expected compiled prototype for getY"
+        );
+        if let Some(Some(e)) = vm.jit_table.get_mut(get_y_id) {
+            e.disabled = true;
+            e.deopt_count = MAX_JIT_DEOPTS;
+        }
+        let compiles_before_disabled = vm.stats.native_jit_compilations;
+        vm.protos[get_y_id].ic_epoch = vm.protos[get_y_id].ic_epoch.wrapping_add(1);
+        vm.maybe_compile_native_jit(get_y_id as u32);
+        let _ = run_script(&mut vm, "getY({ y: 9 });")?;
+        assert_eq!(vm.stats.native_jit_compilations, compiles_before_disabled);
+        let y_entry = vm.jit_table[get_y_id].as_ref();
+        assert!(y_entry.is_some_and(|e| e.disabled && e.recompile_count == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_proto_ic_object_array_string_and_invalidation() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        // Object prototype chain IC + proto mutation + Object.setPrototypeOf invalidation.
+        let hits_before_obj = realm.vm().stats.ic_hits;
+        let obj_val = realm.eval(
+            r#"
+                const p1 = { x: 10 };
+                const p2 = { x: 99 };
+                const o = Object.create(p1);
+                function readObj(obj) {
+                    let s = 0;
+                    for (let i = 0; i < 1500; i++) s += obj.x;
+                    return s;
+                }
+                const r1 = readObj(o);
+                p1.x = 20;
+                const r2 = readObj(o);
+                Object.setPrototypeOf(o, p2);
+                const r3 = readObj(o);
+                r1 * 10000000 + r2 * 1000 + r3;
+            "#,
+        )?;
+        let expected_obj = (15_000_i64 * 10_000_000) + (30_000_i64 * 1000) + (1500_i64 * 99);
+        assert_eq!(obj_val.as_number(), Some(expected_obj as f64));
+        assert!(
+            realm.vm().stats.ic_hits > hits_before_obj,
+            "expected Object prototype IC hits in hot JIT loop"
+        );
+
+        // Array prototype IC + invalidation on own named property (array_props_len > 0).
+        let hits_before_arr = realm.vm().stats.ic_hits;
+        let arr_r1 = realm.eval(
+            r#"
+                Array.prototype.__p34 = 7;
+                const arr = [1, 2];
+                function readArr(a) {
+                    let s = 0;
+                    for (let i = 0; i < 1500; i++) s += a.__p34;
+                    return s;
+                }
+                readArr(arr);
+            "#,
+        )?;
+        assert_eq!(arr_r1.as_number(), Some(10_500.0));
+        assert!(
+            realm.vm().stats.ic_hits > hits_before_arr,
+            "expected Array prototype IC hits in hot JIT loop"
+        );
+        let arr_r2 = realm.eval(
+            r#"
+                arr.__p34 = 42;
+                const res = readArr(arr);
+                delete Array.prototype.__p34;
+                res;
+            "#,
+        )?;
+        assert_eq!(arr_r2.as_number(), Some(63_000.0));
+        assert!(
+            realm.vm().array_props_len > 0,
+            "expected array_props_len > 0 after setting custom array property"
+        );
+
+        // String prototype IC + prototype mutation invalidation.
+        let hits_before_str = realm.vm().stats.ic_hits;
+        let str_val = realm.eval(
+            r#"
+                String.prototype.__p34s = 3;
+                function readStr(str) {
+                    let s = 0;
+                    for (let i = 0; i < 1500; i++) s += str.__p34s;
+                    return s;
+                }
+                const s1 = readStr("hello");
+                String.prototype.__p34s = 5;
+                const s2 = readStr("hello");
+                delete String.prototype.__p34s;
+                s1 * 10000 + s2;
+            "#,
+        )?;
+        assert_eq!(str_val.as_number(), Some(45_007_500.0));
+        assert!(
+            realm.vm().stats.ic_hits > hits_before_str,
+            "expected String prototype IC hits in hot JIT loop"
         );
         Ok(())
     }

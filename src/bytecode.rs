@@ -895,4 +895,6 @@ pub struct FunctionProto {
     pub tier: Tier,
     /// Hotness counter incremented on calls and loop back-edges.
     pub hotness: u32,
+    /// Monotonic counter bumped whenever an inline cache on this prototype changes.
+    pub ic_epoch: u32,
 }

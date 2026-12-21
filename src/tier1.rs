@@ -203,6 +203,7 @@ mod tests {
             template_sites: Vec::new(),
             tier: Tier::Tier0,
             hotness: 0,
+            ic_epoch: 0,
         }
     }
 
