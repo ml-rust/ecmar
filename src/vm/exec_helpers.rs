@@ -737,6 +737,16 @@ impl Vm {
 
     /// Executes `OpCode::New`.
     pub(crate) fn exec_new(&mut self, ctor: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+        self.exec_new_with_target(ctor, args, None)
+    }
+
+    /// Executes constructor invocation with an optional explicit `new.target`.
+    pub(crate) fn exec_new_with_target(
+        &mut self,
+        ctor: JsValue,
+        args: &[JsValue],
+        new_target: Option<JsValue>,
+    ) -> EcmaResult<JsValue> {
         let Some(ch) = ctor.as_handle() else {
             return Err(EcmaError::TypeError(format!(
                 "Constructor is not callable: {}",
@@ -744,7 +754,7 @@ impl Vm {
             )));
         };
         if ch.kind() == HeapKind::Proxy {
-            return crate::builtins::proxy_construct(self, ch, args, ctor);
+            return crate::builtins::proxy_construct(self, ch, args, new_target.unwrap_or(ctor));
         }
         if ch.kind() == HeapKind::NativeFn {
             let ctor_proto = match self.heap.get(ch) {
@@ -755,7 +765,15 @@ impl Vm {
                 _ => None,
             };
             if let Some(proto) = ctor_proto {
-                let instance = self.heap.alloc_object(Some(proto))?;
+                let final_proto = if let Some(nt) = new_target {
+                    self.get_property(nt, "prototype")?
+                        .as_handle()
+                        .filter(|h| h.kind() == HeapKind::Object)
+                        .unwrap_or(proto)
+                } else {
+                    proto
+                };
+                let instance = self.heap.alloc_object(Some(final_proto))?;
                 let inst_val = JsValue::from_handle(instance);
                 let root_mark = self.save_roots();
                 self.push_root(inst_val);
@@ -770,7 +788,7 @@ impl Vm {
             }
             return self.call_value(ctor, JsValue::undefined(), args);
         }
-        let proto = match self.heap.get(ch) {
+        let ctor_proto = match self.heap.get(ch) {
             Some(HeapObject::Function(f)) => f.prototype,
             _ => {
                 return Err(EcmaError::TypeError(format!(
@@ -779,7 +797,16 @@ impl Vm {
                 )));
             }
         };
-        let instance = self.heap.alloc_object(proto.or(self.object_proto))?;
+        let proto = if let Some(nt) = new_target {
+            self.get_property(nt, "prototype")?
+                .as_handle()
+                .filter(|h| h.kind() == HeapKind::Object)
+                .or(ctor_proto)
+                .or(self.object_proto)
+        } else {
+            ctor_proto.or(self.object_proto)
+        };
+        let instance = self.heap.alloc_object(proto)?;
         let inst_val = JsValue::from_handle(instance);
         let root_mark = self.save_roots();
         self.push_root(inst_val);

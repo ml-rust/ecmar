@@ -1219,6 +1219,10 @@ impl Compiler {
                         });
                         self.cur_mut()?.restore_regs(base);
                     }
+                    if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
+                    {
+                        self.emit_instance_inits(&fields, &priv_methods)?;
+                    }
                     return Ok(());
                 }
                 let fn_reg = self.alloc_temp()?;

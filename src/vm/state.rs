@@ -230,6 +230,16 @@ impl CallFrame {
     }
 }
 
+/// Cached byte offsets from the most recent successful `RegExp` match, backing
+/// lazy legacy static getters (`RegExp.lastMatch`, `RegExp.leftContext`, `RegExp.$1`..`$9`, etc.).
+#[derive(Debug, Clone)]
+pub(crate) struct LastRegExpMatch {
+    pub(crate) input: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) groups: Vec<Option<(usize, usize)>>,
+}
+
 /// Core ECMAScript execution engine.
 pub struct Vm {
     /// Bounded mark-sweep heap.
@@ -326,6 +336,8 @@ pub struct Vm {
     pub(crate) native_protos: HashMap<u32, Handle>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
     pub(crate) array_props: HashMap<Handle, Handle>,
+    /// Most recent successful `RegExp` match backing lazy static getters.
+    pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -414,6 +426,7 @@ impl Vm {
             native_props: HashMap::new(),
             native_protos: HashMap::new(),
             array_props: HashMap::new(),
+            last_regexp_match: None,
             pending_exception: None,
             async_continuations: HashMap::new(),
             next_async_id: 1,
@@ -477,6 +490,22 @@ impl Vm {
         let (mut new_protos, entry_id) = Compiler::compile(&program)?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         self.run_script(base_id + entry_id)
+    }
+
+    /// Records the most recent successful `RegExp` match for lazy static getters.
+    pub(crate) fn record_regexp_match(
+        &mut self,
+        input: String,
+        start: usize,
+        end: usize,
+        groups: Vec<Option<(usize, usize)>>,
+    ) {
+        self.last_regexp_match = Some(LastRegExpMatch {
+            input,
+            start,
+            end,
+            groups,
+        });
     }
 
     /// Attaches a static property onto a native function or constructor by `NativeFnId`.

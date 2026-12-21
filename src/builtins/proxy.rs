@@ -446,9 +446,34 @@ fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let arg_list = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let call_args = match arg_list.as_handle().and_then(|h| vm.heap.get(h)) {
         Some(HeapObject::Array(a)) => a.clone(),
-        _ => Vec::new(),
+        Some(_) => {
+            let len_val = vm.get_property(arg_list, "length")?;
+            let raw_len = vm.to_number(len_val);
+            let len = if raw_len.is_finite() && raw_len > 0.0 {
+                (raw_len.trunc() as usize).min(65_535)
+            } else {
+                0
+            };
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let key = i32::try_from(i)
+                    .map(JsValue::from_int)
+                    .unwrap_or_else(|_| JsValue::from_f64(i as f64));
+                out.push(vm.get_index(arg_list, key)?);
+            }
+            out
+        }
+        None => Vec::new(),
     };
-    vm.exec_new(target, &call_args)
+    let new_target = args.get(2).copied().filter(|v| !v.is_undefined());
+    if let Some(nt) = new_target
+        && !is_callable(nt)
+    {
+        return Err(EcmaError::TypeError(
+            "Reflect.construct newTarget is not a constructor".into(),
+        ));
+    }
+    vm.exec_new_with_target(target, &call_args, new_target)
 }
 
 fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

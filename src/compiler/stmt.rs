@@ -6,8 +6,7 @@ use crate::ast::{
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
-    Compiler, FinallyCtx, FuncState, LoopCtx, next_super_name, pattern_binds_name,
-    stmts_mention_ident,
+    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, pattern_binds_name, stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -571,6 +570,53 @@ impl Compiler {
         self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx)
     }
 
+    pub(super) fn emit_instance_inits(
+        &mut self,
+        fields: &[ClassField],
+        private_methods: &[ClassMethod],
+    ) -> EcmaResult<()> {
+        let super_ctx = self.cur()?.super_ctx.clone();
+        self.with_saved_regs(|c| {
+            let this_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+            for field in fields {
+                let val_reg = c.alloc_temp()?;
+                if let Some(init) = &field.init {
+                    c.compile_expr(init, val_reg)?;
+                } else {
+                    c.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
+                }
+                let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
+                if field.is_private {
+                    c.cur_mut()?.emit(OpCode::InitPrivate {
+                        obj: this_reg,
+                        name_idx,
+                        val: val_reg,
+                    });
+                } else {
+                    let ic_idx = c.cur_mut()?.add_ic()?;
+                    c.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: this_reg,
+                        name_idx,
+                        val: val_reg,
+                        ic_idx,
+                    });
+                }
+            }
+            for pm in private_methods {
+                let mreg = c.alloc_temp()?;
+                c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
+                let name_idx = c.cur_mut()?.add_string_const(&pm.name)?;
+                c.cur_mut()?.emit(OpCode::InitPrivate {
+                    obj: this_reg,
+                    name_idx,
+                    val: mreg,
+                });
+            }
+            Ok(())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compile_func_value_with_inits(
         &mut self,
@@ -582,6 +628,7 @@ impl Compiler {
         bind_this_as: Option<&str>,
         super_ctx: Option<(String, bool)>,
     ) -> EcmaResult<()> {
+        let is_derived_ctor = super_ctx.as_ref().is_some_and(|(_, is_static)| !is_static);
         let effective_super = if super_ctx.is_some() {
             super_ctx
         } else if func.is_arrow {
@@ -596,7 +643,7 @@ impl Compiler {
             func.is_generator,
             func.is_arrow,
         );
-        state.super_ctx = effective_super.clone();
+        state.super_ctx = effective_super;
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
@@ -637,41 +684,12 @@ impl Compiler {
         }
 
         if !fields.is_empty() || !private_methods.is_empty() {
-            let this_reg = self.alloc_temp()?;
-            self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
-            for field in fields {
-                let val_reg = self.alloc_temp()?;
-                if let Some(init) = &field.init {
-                    self.compile_expr(init, val_reg)?;
-                } else {
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
-                }
-                let name_idx = self.cur_mut()?.add_string_const(&field.name)?;
-                if field.is_private {
-                    self.cur_mut()?.emit(OpCode::InitPrivate {
-                        obj: this_reg,
-                        name_idx,
-                        val: val_reg,
-                    });
-                } else {
-                    let ic_idx = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::SetPropIc {
-                        obj: this_reg,
-                        name_idx,
-                        val: val_reg,
-                        ic_idx,
-                    });
-                }
-            }
-            for pm in private_methods {
-                let mreg = self.alloc_temp()?;
-                self.compile_func_value_with_super(&pm.func, mreg, effective_super.clone())?;
-                let name_idx = self.cur_mut()?.add_string_const(&pm.name)?;
-                self.cur_mut()?.emit(OpCode::InitPrivate {
-                    obj: this_reg,
-                    name_idx,
-                    val: mreg,
-                });
+            let fields_vec = fields.to_vec();
+            let pm_vec: Vec<ClassMethod> = private_methods.iter().map(|&pm| pm.clone()).collect();
+            if is_derived_ctor {
+                self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
+            } else {
+                self.emit_instance_inits(&fields_vec, &pm_vec)?;
             }
         }
 
@@ -1418,29 +1436,33 @@ impl Compiler {
     }
 
     fn emit_finally_unwind(&mut self, min_loop_depth: usize) -> EcmaResult<()> {
-        let mut popped: Vec<FinallyCtx> = Vec::new();
+        let mut popped: Vec<TryCtx> = Vec::new();
         while self
             .cur()?
-            .finally_stack
+            .try_stack
             .last()
             .is_some_and(|ctx| ctx.loop_depth >= min_loop_depth)
         {
-            let Some(ctx) = self.cur_mut()?.finally_stack.pop() else {
+            let Some(ctx) = self.cur_mut()?.try_stack.pop() else {
                 break;
             };
             self.cur_mut()?.emit(OpCode::PopTry);
-            let res = (|| -> EcmaResult<()> {
-                for s in &ctx.body {
-                    self.compile_stmt(s)?;
-                }
+            let res = if let Some(body) = &ctx.finally_body {
+                (|| -> EcmaResult<()> {
+                    for s in body {
+                        self.compile_stmt(s)?;
+                    }
+                    Ok(())
+                })()
+            } else {
                 Ok(())
-            })();
+            };
             popped.push(ctx);
             res?;
         }
         if let Ok(state) = self.cur_mut() {
             while let Some(ctx) = popped.pop() {
-                state.finally_stack.push(ctx);
+                state.try_stack.push(ctx);
             }
         }
         Ok(())
@@ -1455,19 +1477,22 @@ impl Compiler {
             finally_target: u32::MAX,
         });
 
-        if let Some(finally_body) = &try_stmt.finally_body {
-            let loop_depth = self.cur()?.loops.len();
-            self.cur_mut()?.finally_stack.push(FinallyCtx {
-                body: finally_body.clone(),
-                loop_depth,
-            });
-        }
+        let loop_depth = self.cur()?.loops.len();
+        self.cur_mut()?.try_stack.push(TryCtx {
+            finally_body: try_stmt.finally_body.clone(),
+            loop_depth,
+        });
 
         for s in &try_stmt.block {
             self.compile_stmt(s)?;
         }
         self.cur_mut()?.emit(OpCode::PopTry);
         let j_after_try = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+
+        // Without `finally`, the VM pops the `PushTry` entry when entering `catch`.
+        if !has_finally {
+            self.cur_mut()?.try_stack.pop();
+        }
 
         let mut catch_target = u32::MAX;
         if let Some(catch_body) = &try_stmt.catch_body {
@@ -1498,7 +1523,7 @@ impl Compiler {
         }
 
         if has_finally {
-            self.cur_mut()?.finally_stack.pop();
+            self.cur_mut()?.try_stack.pop();
         }
 
         let after_catch = self.cur()?.code.len() as u32;

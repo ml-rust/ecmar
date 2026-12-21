@@ -155,6 +155,35 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.set_native_prop(nid, "escape", esc_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    if let Some(ctor_h) = ctor.as_handle() {
+        let attrs = crate::property::PropertyAttributes::new(false, false, true);
+        type StaticGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+        let getters: [(&str, StaticGetter); 19] = [
+            ("lastMatch", regexp_static_last_match),
+            ("$&", regexp_static_last_match),
+            ("leftContext", regexp_static_left_context),
+            ("$`", regexp_static_left_context),
+            ("rightContext", regexp_static_right_context),
+            ("$'", regexp_static_right_context),
+            ("input", regexp_static_input),
+            ("$_", regexp_static_input),
+            ("lastParen", regexp_static_last_paren),
+            ("$+", regexp_static_last_paren),
+            ("$1", regexp_static_group::<1>),
+            ("$2", regexp_static_group::<2>),
+            ("$3", regexp_static_group::<3>),
+            ("$4", regexp_static_group::<4>),
+            ("$5", regexp_static_group::<5>),
+            ("$6", regexp_static_group::<6>),
+            ("$7", regexp_static_group::<7>),
+            ("$8", regexp_static_group::<8>),
+            ("$9", regexp_static_group::<9>),
+        ];
+        for (name, getter_fn) in getters {
+            let getter = vm.alloc_builtin(getter_fn)?;
+            vm.define_accessor(ctor_h, name, Some(getter), None, attrs)?;
+        }
+    }
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
@@ -527,7 +556,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return match regex.try_captures(&input) {
             Ok(Some(caps)) => {
                 if let Some(m0) = caps.get(0) {
-                    update_regexp_statics(vm, &input, m0.start(), m0.end(), &caps)?;
+                    update_regexp_statics(vm, &input, m0.start(), m0.end(), 0, &caps);
                 }
                 Ok(JsValue::from_bool(true))
             }
@@ -556,7 +585,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
             let abs_start = start + m.start();
             let abs_end = start + m.end();
-            update_regexp_statics(vm, &input, abs_start, abs_end, &caps)?;
+            update_regexp_statics(vm, &input, abs_start, abs_end, start, &caps);
             let next = if abs_start == abs_end && global {
                 if abs_end == input.len() {
                     input.len().saturating_add(1)
@@ -636,7 +665,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
             let a_start = start + m0.start();
             let a_end = start + m0.end();
-            update_regexp_statics(vm, &input, a_start, a_end, &caps)?;
+            update_regexp_statics(vm, &input, a_start, a_end, start, &caps);
             a_start
         }
         None => start,
@@ -687,47 +716,99 @@ fn update_regexp_statics(
     input: &str,
     abs_start: usize,
     abs_end: usize,
+    match_offset: usize,
     caps: &regexr::Captures<'_>,
-) -> EcmaResult<()> {
-    let Some(ctor_nid) = vm
-        .globals
-        .get("RegExp")
-        .copied()
-        .and_then(|v| v.as_handle())
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => Some(id.0),
-            _ => None,
-        })
-    else {
-        return Ok(());
-    };
-    let last_match = vm.heap.alloc_string(&input[abs_start..abs_end])?;
-    let left_ctx = vm.heap.alloc_string(&input[..abs_start])?;
-    let right_ctx = vm.heap.alloc_string(&input[abs_end..])?;
-    let input_val = vm.heap.alloc_string(input)?;
-    let last_paren_str = if caps.len() > 1 {
-        caps.get(caps.len() - 1).map(|m| m.as_str()).unwrap_or("")
-    } else {
-        ""
-    };
-    let last_paren = vm.heap.alloc_string(last_paren_str)?;
-
-    vm.set_native_prop(ctor_nid, "lastMatch", last_match)?;
-    vm.set_native_prop(ctor_nid, "$&", last_match)?;
-    vm.set_native_prop(ctor_nid, "leftContext", left_ctx)?;
-    vm.set_native_prop(ctor_nid, "$`", left_ctx)?;
-    vm.set_native_prop(ctor_nid, "rightContext", right_ctx)?;
-    vm.set_native_prop(ctor_nid, "$'", right_ctx)?;
-    vm.set_native_prop(ctor_nid, "input", input_val)?;
-    vm.set_native_prop(ctor_nid, "$_", input_val)?;
-    vm.set_native_prop(ctor_nid, "lastParen", last_paren)?;
-    vm.set_native_prop(ctor_nid, "$+", last_paren)?;
-    for idx in 1..=9 {
-        let val = vm
-            .heap
-            .alloc_string(caps.get(idx).map(|m| m.as_str()).unwrap_or(""))?;
-        let key = format!("${idx}");
-        vm.set_native_prop(ctor_nid, &key, val)?;
+) {
+    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+    for idx in 1..caps.len() {
+        groups.push(
+            caps.get(idx)
+                .map(|m| (match_offset + m.start(), match_offset + m.end())),
+        );
     }
-    Ok(())
+    vm.record_regexp_match(input.to_owned(), abs_start, abs_end, groups);
+}
+
+fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .and_then(|m| m.input.get(m.start..m.end))
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
+}
+
+fn regexp_static_left_context(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .and_then(|m| m.input.get(..m.start))
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
+}
+
+fn regexp_static_right_context(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .and_then(|m| m.input.get(m.end..))
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
+}
+
+fn regexp_static_input(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .map(|m| m.input.as_str())
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
+}
+
+fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .and_then(|m| {
+            m.groups
+                .last()
+                .copied()
+                .flatten()
+                .and_then(|(a, b)| m.input.get(a..b))
+        })
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
+}
+
+fn regexp_static_group<const N: usize>(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let s = vm
+        .last_regexp_match
+        .as_ref()
+        .and_then(|m| {
+            m.groups
+                .get(N - 1)
+                .copied()
+                .flatten()
+                .and_then(|(a, b)| m.input.get(a..b))
+        })
+        .unwrap_or("")
+        .to_owned();
+    vm.heap.alloc_string(s)
 }

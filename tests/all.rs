@@ -2665,3 +2665,49 @@ fn named_fn_expr_catch_finally_object_assign_fn_and_array_str_index() -> EcmaRes
     assert_eq!(realm.format_value(out), "ok||false:true||42||function|fn1");
     Ok(())
 }
+
+#[test]
+fn derived_field_init_after_super_reflect_construct_new_target_and_nested_try_finally()
+-> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Derived class instance field runs AFTER super() (React-Redux)
+            class Component {
+                constructor(props) { this.props = props; }
+            }
+            class Input extends Component {
+                state = { text: this.props.text || "" };
+            }
+            const inp = new Input({ text: "hello" });
+
+            // 2. Reflect.construct with 3rd arg newTarget + array-like arguments (Babel _createSuper / React-Stockcharts)
+            function Base(a, b) { this.sum = a + b; }
+            function Sub() {}
+            Sub.prototype.render = function() { return "rendered:" + this.sum; };
+            function makeSub() {
+                return Reflect.construct(Base, arguments, Sub);
+            }
+            const subInst = makeSub(10, 32);
+
+            // 3. Nested try/catch inside outer try/finally preserves outer finally PopTry
+            let finallyRan = false;
+            function nestedTry() {
+                try {
+                    try {
+                        return 7;
+                    } catch (e) {
+                        return -1;
+                    }
+                } finally {
+                    finallyRan = true;
+                }
+            }
+            const nRet = nestedTry();
+
+            `${inp.state.text}||${subInst instanceof Sub}:${subInst.render()}||${nRet}:${finallyRan}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "hello||true:rendered:42||7:true");
+    Ok(())
+}

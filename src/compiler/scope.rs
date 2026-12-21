@@ -10,7 +10,7 @@ pub(super) fn next_super_name() -> String {
     format!("__ecmar_super_{id}")
 }
 
-use crate::ast::{Expr, Program, Stmt};
+use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
 use crate::bytecode::{Constant, FunctionProto, OpCode, Tier, UpvalueDesc};
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::PropertyIc;
@@ -34,10 +34,11 @@ pub(super) struct LoopCtx {
     pub(super) continue_jumps: Vec<usize>,
 }
 
-/// Active `finally` block context for abrupt exits (`return`, `break`, `continue`).
+/// Active `try` block context for abrupt exits (`return`, `break`, `continue`).
 #[derive(Debug, Clone)]
-pub(super) struct FinallyCtx {
-    pub(super) body: Vec<Stmt>,
+pub(super) struct TryCtx {
+    /// Optional `finally` body to inline on abrupt exit.
+    pub(super) finally_body: Option<Vec<Stmt>>,
     /// Number of enclosing loops active when this `try` was entered.
     pub(super) loop_depth: usize,
 }
@@ -63,10 +64,13 @@ pub(super) struct FuncState {
     pub(super) max_reg: u16,
     pub(super) boxed_reg_watermark: u16,
     pub(super) loops: Vec<LoopCtx>,
-    pub(super) finally_stack: Vec<FinallyCtx>,
+    pub(super) try_stack: Vec<TryCtx>,
     pub(super) pending_labels: Vec<String>,
     /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
     pub(super) super_ctx: Option<(String, bool)>,
+    /// Pending instance field and private method initializers for derived constructors,
+    /// emitted immediately after `super(...)` returns.
+    pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
 }
 
 impl FuncState {
@@ -96,9 +100,10 @@ impl FuncState {
             max_reg: 0,
             boxed_reg_watermark: 0,
             loops: Vec::new(),
-            finally_stack: Vec::new(),
+            try_stack: Vec::new(),
             pending_labels: Vec::new(),
             super_ctx: None,
+            pending_instance_inits: None,
         }
     }
 
