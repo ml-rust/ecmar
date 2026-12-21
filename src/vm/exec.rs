@@ -973,9 +973,16 @@ impl Vm {
                 let d = self.read_reg(frame_idx, dst);
                 let s = self.read_reg(frame_idx, src);
                 if let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) {
-                    for k in self.own_keys(s) {
-                        if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
+                    if sh.kind() == HeapKind::Proxy {
+                        for k in crate::builtins::proxy_enumerable_own_keys(self, sh)? {
+                            let v = self.get_property(s, &k)?;
                             let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                        }
+                    } else {
+                        for k in self.own_keys(s) {
+                            if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
+                                let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                            }
                         }
                     }
                 }
@@ -1008,12 +1015,22 @@ impl Vm {
                     };
                 let out_h = self.heap.alloc_object(self.object_proto)?;
                 if let Some(sh) = s.as_handle() {
-                    for k in self.own_keys(s) {
-                        if excluded.contains(&k) {
-                            continue;
-                        }
-                        if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
+                    if sh.kind() == HeapKind::Proxy {
+                        for k in crate::builtins::proxy_enumerable_own_keys(self, sh)? {
+                            if excluded.contains(&k) {
+                                continue;
+                            }
+                            let v = self.get_property(s, &k)?;
                             let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
+                        }
+                    } else {
+                        for k in self.own_keys(s) {
+                            if excluded.contains(&k) {
+                                continue;
+                            }
+                            if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
+                                let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
+                            }
                         }
                     }
                 }
@@ -1078,7 +1095,7 @@ impl Vm {
                 let keys = if let Some(h) = o.as_handle()
                     && h.kind() == HeapKind::Proxy
                 {
-                    crate::builtins::proxy_own_keys(self, h)?
+                    crate::builtins::proxy_enumerable_own_keys(self, h)?
                 } else {
                     self.own_keys(o)
                 };

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::error::{EcmaError, EcmaResult};
 
 /// Maximum number of hidden classes permitted in a single [`ShapeTable`].
-pub const MAX_SHAPES: usize = 8192;
+pub const MAX_SHAPES: usize = 65_536;
 
 /// Identifier of a hidden class inside a [`ShapeTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

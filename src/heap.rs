@@ -60,7 +60,86 @@ pub struct NativeFnId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UpvalueId(pub u32);
 
-/// Ordinary ECMAScript object backed by a hidden class and fixed slot storage.
+/// Maximum number of own properties in shape mode before converting to dictionary mode.
+pub const DICT_MODE_THRESHOLD: usize = 64;
+
+/// Insertion-ordered dictionary storage for objects with many or dynamic properties.
+#[derive(Debug, Default)]
+pub struct DictProperties {
+    /// Insertion-ordered `(key, value, optional_descriptor)` entries.
+    pub entries: Vec<(String, JsValue, Option<PropertyDescriptor>)>,
+    /// Index into `entries` keyed by property name for O(1) lookup.
+    pub index: HashMap<String, usize>,
+}
+
+impl DictProperties {
+    /// Returns the entry index for `key`, if present.
+    #[inline]
+    pub fn get_index(&self, key: &str) -> Option<usize> {
+        self.index.get(key).copied()
+    }
+
+    /// Returns `(value, optional_descriptor)` for `key`, if present.
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<(JsValue, Option<PropertyDescriptor>)> {
+        let idx = *self.index.get(key)?;
+        self.entries.get(idx).map(|(_, v, d)| (*v, *d))
+    }
+
+    /// Returns the value for `key`, if present.
+    #[inline]
+    pub fn get_value(&self, key: &str) -> Option<JsValue> {
+        let idx = *self.index.get(key)?;
+        self.entries.get(idx).map(|(_, v, _)| *v)
+    }
+
+    /// Inserts or updates `key`, returning `(entry_index, was_new)`.
+    pub fn insert(
+        &mut self,
+        key: String,
+        value: JsValue,
+        desc: Option<PropertyDescriptor>,
+    ) -> (usize, bool) {
+        if let Some(&idx) = self.index.get(&key) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                entry.1 = value;
+                entry.2 = desc;
+            }
+            return (idx, false);
+        }
+        let idx = self.entries.len();
+        self.index.insert(key.clone(), idx);
+        self.entries.push((key, value, desc));
+        (idx, true)
+    }
+
+    /// Removes `key` while preserving insertion order of remaining entries.
+    pub fn remove(&mut self, key: &str) -> Option<(JsValue, Option<PropertyDescriptor>)> {
+        let idx = self.index.remove(key)?;
+        let (_, val, desc) = self.entries.remove(idx);
+        for (k, _, _) in self.entries.iter().skip(idx) {
+            if let Some(slot) = self.index.get_mut(k) {
+                *slot = slot.saturating_sub(1);
+            }
+        }
+        Some((val, desc))
+    }
+
+    /// Returns the number of entries in this dictionary.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if this dictionary contains no entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Ordinary ECMAScript object backed by a hidden class and fixed slot storage,
+/// or dictionary storage after crossing [`DICT_MODE_THRESHOLD`] or hitting `MAX_SHAPES`.
 pub struct JsObject {
     /// Current hidden class describing property offsets.
     pub shape: ShapeId,
@@ -70,6 +149,8 @@ pub struct JsObject {
     pub proto: Option<Handle>,
     /// Lazily allocated descriptor metadata for non-default or accessor slots.
     pub descriptors: Option<Box<HashMap<u32, PropertyDescriptor>>>,
+    /// Lazily allocated dictionary storage when object leaves shape mode.
+    pub dict: Option<Box<DictProperties>>,
     /// Lazily allocated private field/method slot table (`#name`).
     pub private_fields: Option<Box<HashMap<String, JsValue>>>,
     /// Whether this object has been frozen via `Object.freeze`.
@@ -87,12 +168,40 @@ impl std::fmt::Debug for JsObject {
             .field("slots", &self.slots)
             .field("proto", &self.proto)
             .field("descriptors", &self.descriptors)
+            .field("dict_len", &self.dict.as_ref().map(|d| d.len()))
             .field("has_private_fields", &self.private_fields.is_some())
             .field("frozen", &self.frozen)
             .field("extensible", &self.extensible)
             .field("has_host_data", &self.host_data.is_some())
             .finish()
     }
+}
+
+fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
+    if o.dict.is_some() {
+        return;
+    }
+    let mut dict = Box::new(DictProperties::default());
+    if let Some(shape) = shapes.get(o.shape) {
+        let keys = shape.keys();
+        dict.entries.reserve(keys.len());
+        dict.index.reserve(keys.len());
+        for (idx, k) in keys.iter().enumerate() {
+            let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
+            let desc = o
+                .descriptors
+                .as_ref()
+                .and_then(|d| d.get(&(idx as u32)).copied());
+            let pos = dict.entries.len();
+            dict.index.insert(k.clone(), pos);
+            dict.entries.push((k.clone(), val, desc));
+        }
+    }
+    o.shape = ShapeId::ROOT;
+    o.slots.clear();
+    o.slots.shrink_to_fit();
+    o.descriptors = None;
+    o.dict = Some(dict);
 }
 
 /// ECMAScript closure referencing a compiled bytecode prototype and upvalue cells.
@@ -571,9 +680,11 @@ impl HeapObject {
             + match self {
                 Self::String(s) => s.len(),
                 Self::Object(o) => {
+                    let dict_len = o.dict.as_ref().map_or(0, |d| d.len());
                     let priv_len = o.private_fields.as_ref().map_or(0, |m| m.len());
                     o.slots
                         .len()
+                        .saturating_add(dict_len)
                         .saturating_add(priv_len)
                         .saturating_mul(VALUE_BYTES)
                 }
@@ -749,6 +860,7 @@ impl Heap {
             slots: Vec::new(),
             proto,
             descriptors: None,
+            dict: None,
             private_fields: None,
             frozen: false,
             extensible: true,
@@ -850,14 +962,32 @@ impl Heap {
         value: JsValue,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (shape, slot_count, frozen, extensible, existing_slot, writable) =
-            match self.get(handle) {
-                Some(HeapObject::Object(o)) => {
+        let (is_dict, shape, slot_count, frozen, extensible, existing_slot, writable) = match self
+            .get(handle)
+        {
+            Some(HeapObject::Object(o)) => {
+                if let Some(dict) = o.dict.as_ref() {
+                    let existing = dict.get_index(key).map(|i| i as u32);
+                    let writable = existing
+                        .and_then(|i| dict.entries.get(i as usize))
+                        .and_then(|e| e.2)
+                        .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
+                    (
+                        true,
+                        o.shape,
+                        dict.len(),
+                        o.frozen,
+                        o.extensible,
+                        existing,
+                        writable,
+                    )
+                } else {
                     let existing = shapes.lookup(o.shape, key);
                     let writable = existing
                         .and_then(|s| o.descriptors.as_ref()?.get(&s))
                         .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
                     (
+                        false,
                         o.shape,
                         o.slots.len(),
                         o.frozen,
@@ -866,22 +996,29 @@ impl Heap {
                         writable,
                     )
                 }
-                _ => {
-                    return Err(EcmaError::TypeError(
-                        "Cannot set property on non-object".into(),
-                    ));
-                }
-            };
+            }
+            _ => {
+                return Err(EcmaError::TypeError(
+                    "Cannot set property on non-object".into(),
+                ));
+            }
+        };
         if let Some(slot) = existing_slot {
             if !writable {
                 return Ok(slot);
             }
             if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-                if o.slots.len() <= slot as usize {
-                    o.slots.resize(slot as usize + 1, JsValue::undefined());
-                }
-                if let Some(s) = o.slots.get_mut(slot as usize) {
-                    *s = value;
+                if let Some(dict) = o.dict.as_mut() {
+                    if let Some(entry) = dict.entries.get_mut(slot as usize) {
+                        entry.1 = value;
+                    }
+                } else {
+                    if o.slots.len() <= slot as usize {
+                        o.slots.resize(slot as usize + 1, JsValue::undefined());
+                    }
+                    if let Some(s) = o.slots.get_mut(slot as usize) {
+                        *s = value;
+                    }
                 }
             }
             return Ok(slot);
@@ -889,7 +1026,42 @@ impl Heap {
         if frozen || !extensible {
             return Ok(0);
         }
-        let (new_shape, slot, added) = shapes.try_transition(shape, key)?;
+        if is_dict {
+            self.grow_accounting(VALUE_BYTES)?;
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
+                && let Some(dict) = o.dict.as_mut()
+            {
+                let (idx, _) = dict.insert(key.to_owned(), value, None);
+                return Ok(idx as u32);
+            }
+            return Ok(0);
+        }
+        if slot_count >= DICT_MODE_THRESHOLD {
+            self.grow_accounting(VALUE_BYTES)?;
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+                convert_object_to_dict(o, shapes);
+                if let Some(dict) = o.dict.as_mut() {
+                    let (idx, _) = dict.insert(key.to_owned(), value, None);
+                    return Ok(idx as u32);
+                }
+            }
+            return Ok(0);
+        }
+        let (new_shape, slot, added) = match shapes.try_transition(shape, key) {
+            Ok(res) => res,
+            Err(EcmaError::OutOfMemory) => {
+                self.grow_accounting(VALUE_BYTES)?;
+                if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+                    convert_object_to_dict(o, shapes);
+                    if let Some(dict) = o.dict.as_mut() {
+                        let (idx, _) = dict.insert(key.to_owned(), value, None);
+                        return Ok(idx as u32);
+                    }
+                }
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
@@ -914,30 +1086,47 @@ impl Heap {
         desc: PropertyDescriptor,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (shape, slot_count, frozen, existing_slot, existing_desc, existing_val) = match self
-            .get(handle)
-        {
-            Some(HeapObject::Object(o)) => {
-                let existing = shapes.lookup(o.shape, key);
-                let existing_desc = existing.and_then(|s| o.descriptors.as_ref()?.get(&s).copied());
-                let existing_val = existing
-                    .and_then(|s| o.slots.get(s as usize).copied())
-                    .unwrap_or_else(JsValue::undefined);
-                (
-                    o.shape,
-                    o.slots.len(),
-                    o.frozen,
-                    existing,
-                    existing_desc,
-                    existing_val,
-                )
-            }
-            _ => {
-                return Err(EcmaError::TypeError(
-                    "Cannot define property on non-object".into(),
-                ));
-            }
-        };
+        let (is_dict, shape, slot_count, frozen, existing_slot, existing_desc, existing_val) =
+            match self.get(handle) {
+                Some(HeapObject::Object(o)) => {
+                    if let Some(dict) = o.dict.as_ref() {
+                        let existing = dict.get_index(key).map(|i| i as u32);
+                        let (existing_val, existing_desc) = existing
+                            .and_then(|i| dict.entries.get(i as usize))
+                            .map_or((JsValue::undefined(), None), |(_, v, d)| (*v, *d));
+                        (
+                            true,
+                            o.shape,
+                            dict.len(),
+                            o.frozen,
+                            existing,
+                            existing_desc,
+                            existing_val,
+                        )
+                    } else {
+                        let existing = shapes.lookup(o.shape, key);
+                        let existing_desc =
+                            existing.and_then(|s| o.descriptors.as_ref()?.get(&s).copied());
+                        let existing_val = existing
+                            .and_then(|s| o.slots.get(s as usize).copied())
+                            .unwrap_or_else(JsValue::undefined);
+                        (
+                            false,
+                            o.shape,
+                            o.slots.len(),
+                            o.frozen,
+                            existing,
+                            existing_desc,
+                            existing_val,
+                        )
+                    }
+                }
+                _ => {
+                    return Err(EcmaError::TypeError(
+                        "Cannot define property on non-object".into(),
+                    ));
+                }
+            };
         if existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property '{key}': object is not extensible"
@@ -967,7 +1156,51 @@ impl Heap {
                 return Ok(existing_slot.unwrap_or(0));
             }
         }
-        let (new_shape, slot, added) = shapes.try_transition(shape, key)?;
+        let stored_val = match desc.kind {
+            PropertyKind::Data => value,
+            PropertyKind::Accessor { .. } => JsValue::undefined(),
+        };
+        let stored_desc = desc.is_non_default().then_some(desc);
+        if is_dict {
+            if existing_slot.is_none() {
+                self.grow_accounting(VALUE_BYTES)?;
+            }
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
+                && let Some(dict) = o.dict.as_mut()
+            {
+                let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
+                return Ok(idx as u32);
+            }
+            return Ok(0);
+        }
+        if existing_slot.is_none() && slot_count >= DICT_MODE_THRESHOLD {
+            self.grow_accounting(VALUE_BYTES)?;
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+                convert_object_to_dict(o, shapes);
+                if let Some(dict) = o.dict.as_mut() {
+                    let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
+                    return Ok(idx as u32);
+                }
+            }
+            return Ok(0);
+        }
+        let (new_shape, slot, added) = match shapes.try_transition(shape, key) {
+            Ok(res) => res,
+            Err(EcmaError::OutOfMemory) => {
+                if existing_slot.is_none() {
+                    self.grow_accounting(VALUE_BYTES)?;
+                }
+                if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+                    convert_object_to_dict(o, shapes);
+                    if let Some(dict) = o.dict.as_mut() {
+                        let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
+                        return Ok(idx as u32);
+                    }
+                }
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
@@ -977,15 +1210,12 @@ impl Heap {
                 o.slots.resize(slot as usize + 1, JsValue::undefined());
             }
             if let Some(s) = o.slots.get_mut(slot as usize) {
-                *s = match desc.kind {
-                    PropertyKind::Data => value,
-                    PropertyKind::Accessor { .. } => JsValue::undefined(),
-                };
+                *s = stored_val;
             }
-            if desc.is_non_default() {
+            if let Some(d) = stored_desc {
                 o.descriptors
                     .get_or_insert_with(|| Box::new(HashMap::new()))
-                    .insert(slot, desc);
+                    .insert(slot, d);
             } else if let Some(map) = o.descriptors.as_mut() {
                 map.remove(&slot);
             }
@@ -1003,6 +1233,10 @@ impl Heap {
         let HeapObject::Object(o) = self.get(handle)? else {
             return None;
         };
+        if let Some(dict) = o.dict.as_ref() {
+            let (val, desc) = dict.get(key)?;
+            return Some((val, desc.unwrap_or_else(PropertyDescriptor::data_default)));
+        }
         let slot = shapes.lookup(o.shape, key)?;
         let val = o
             .slots
@@ -1021,11 +1255,19 @@ impl Heap {
     #[inline]
     pub fn is_enumerable_slot(&self, handle: Handle, slot: u32) -> bool {
         match self.get(handle) {
-            Some(HeapObject::Object(o)) => o
-                .descriptors
-                .as_ref()
-                .and_then(|d| d.get(&slot))
-                .is_none_or(|desc| desc.attrs.enumerable),
+            Some(HeapObject::Object(o)) => {
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries
+                        .get(slot as usize)
+                        .and_then(|e| e.2)
+                        .is_none_or(|desc| desc.attrs.enumerable)
+                } else {
+                    o.descriptors
+                        .as_ref()
+                        .and_then(|d| d.get(&slot))
+                        .is_none_or(|desc| desc.attrs.enumerable)
+                }
+            }
             _ => true,
         }
     }
@@ -1058,6 +1300,23 @@ impl Heap {
         let Some(HeapObject::Object(o)) = self.get(handle) else {
             return Ok(true);
         };
+        if let Some(dict) = o.dict.as_ref() {
+            let Some((_, desc_opt)) = dict.get(key) else {
+                return Ok(true);
+            };
+            if let Some(desc) = desc_opt
+                && !desc.attrs.configurable
+            {
+                return Ok(false);
+            }
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
+                && let Some(dict) = o.dict.as_mut()
+            {
+                let _ = dict.remove(key);
+            }
+            self.shrink_accounting(VALUE_BYTES);
+            return Ok(true);
+        }
         let Some(target_slot) = shapes.lookup(o.shape, key) else {
             return Ok(true);
         };
@@ -1119,13 +1378,27 @@ impl Heap {
     /// non-writable).
     pub fn freeze_object(&mut self, handle: Handle, shapes: &ShapeTable) -> EcmaResult<()> {
         let slot_count = match self.get(handle) {
-            Some(HeapObject::Object(o)) => shapes.get(o.shape).map_or(0, |s| s.slot_count()),
+            Some(HeapObject::Object(o)) => {
+                if o.dict.is_some() {
+                    0
+                } else {
+                    shapes.get(o.shape).map_or(0, |s| s.slot_count())
+                }
+            }
             _ => return Ok(()),
         };
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
             o.frozen = true;
             o.extensible = false;
-            if slot_count > 0 {
+            if let Some(dict) = o.dict.as_mut() {
+                for (_, _, desc_opt) in &mut dict.entries {
+                    let entry = desc_opt.get_or_insert_with(PropertyDescriptor::data_default);
+                    entry.attrs.configurable = false;
+                    if matches!(entry.kind, PropertyKind::Data) {
+                        entry.attrs.writable = false;
+                    }
+                }
+            } else if slot_count > 0 {
                 let descs = o
                     .descriptors
                     .get_or_insert_with(|| Box::new(HashMap::new()));
@@ -1254,6 +1527,9 @@ impl Heap {
         let HeapObject::Object(o) = self.get(handle)? else {
             return None;
         };
+        if let Some(dict) = o.dict.as_ref() {
+            return dict.get_value(key);
+        }
         let slot = shapes.lookup(o.shape, key)?;
         o.slots.get(slot as usize).copied()
     }
@@ -1566,6 +1842,27 @@ impl Heap {
                 if let Some(descs) = &o.descriptors {
                     for desc in descs.values() {
                         if let PropertyKind::Accessor { getter, setter } = desc.kind {
+                            if let Some(g) = getter
+                                && let Some(h) = g.as_handle()
+                            {
+                                worklist.push_back(h);
+                            }
+                            if let Some(s) = setter
+                                && let Some(h) = s.as_handle()
+                            {
+                                worklist.push_back(h);
+                            }
+                        }
+                    }
+                }
+                if let Some(dict) = &o.dict {
+                    for (_, val, desc_opt) in &dict.entries {
+                        if let Some(h) = val.as_handle() {
+                            worklist.push_back(h);
+                        }
+                        if let Some(desc) = desc_opt
+                            && let PropertyKind::Accessor { getter, setter } = desc.kind
+                        {
                             if let Some(g) = getter
                                 && let Some(h) = g.as_handle()
                             {

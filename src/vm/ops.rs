@@ -135,33 +135,46 @@ impl Vm {
 
         match handle.kind() {
             HeapKind::Object => {
-                let shape = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => o.shape,
+                let (is_dict, shape, dict_slot) = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => (
+                        o.dict.is_some(),
+                        o.shape,
+                        o.dict
+                            .as_ref()
+                            .and_then(|d| d.get_index(name).map(|i| i as u32)),
+                    ),
                     _ => return Ok(JsValue::undefined()),
                 };
 
-                // Fast path: check inline cache for own property slot hit.
-                if let Some(slot) = self
-                    .protos
-                    .get_mut(proto_id as usize)
-                    .and_then(|p| p.ics.get_mut(ic_idx as usize))
-                    .and_then(|ic| ic.lookup(shape))
-                {
-                    self.stats.ic_hits += 1;
-                    return self.read_object_slot(handle, slot, obj);
-                }
-                self.stats.ic_misses += 1;
-
-                // Slow path: shape-table lookup, then populate IC on own-property hit.
-                if let Some(slot) = self.shapes.lookup(shape, name) {
-                    if let Some(ic) = self
+                if is_dict {
+                    self.stats.ic_misses += 1;
+                    if let Some(slot) = dict_slot {
+                        return self.read_object_slot(handle, slot, obj);
+                    }
+                } else {
+                    // Fast path: check inline cache for own property slot hit.
+                    if let Some(slot) = self
                         .protos
                         .get_mut(proto_id as usize)
                         .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .and_then(|ic| ic.lookup(shape))
                     {
-                        ic.record(shape, slot);
+                        self.stats.ic_hits += 1;
+                        return self.read_object_slot(handle, slot, obj);
                     }
-                    return self.read_object_slot(handle, slot, obj);
+                    self.stats.ic_misses += 1;
+
+                    // Slow path: shape-table lookup, then populate IC on own-property hit.
+                    if let Some(slot) = self.shapes.lookup(shape, name) {
+                        if let Some(ic) = self
+                            .protos
+                            .get_mut(proto_id as usize)
+                            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        {
+                            ic.record(shape, slot);
+                        }
+                        return self.read_object_slot(handle, slot, obj);
+                    }
                 }
 
                 // Prototype chain walk.
@@ -456,7 +469,13 @@ impl Vm {
         receiver: JsValue,
     ) -> EcmaResult<Option<JsValue>> {
         let slot = match self.heap.get(bag) {
-            Some(HeapObject::Object(o)) => self.shapes.lookup(o.shape, name),
+            Some(HeapObject::Object(o)) => {
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.get_index(name).map(|i| i as u32)
+                } else {
+                    self.shapes.lookup(o.shape, name)
+                }
+            }
             _ => None,
         };
         match slot {
@@ -474,7 +493,19 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let (val, getter) = match self.heap.get(handle) {
             Some(HeapObject::Object(o)) => {
-                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                if let Some(dict) = o.dict.as_ref() {
+                    if let Some((_, v, desc_opt)) = dict.entries.get(slot as usize) {
+                        if let Some(desc) = desc_opt
+                            && let PropertyKind::Accessor { getter, .. } = desc.kind
+                        {
+                            (None, Some(getter))
+                        } else {
+                            (Some(*v), None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
                     && let PropertyKind::Accessor { getter, .. } = desc.kind
                 {
                     (None, Some(getter))
@@ -509,7 +540,12 @@ impl Vm {
             guard += 1;
             match self.heap.get(h) {
                 Some(HeapObject::Object(o)) => {
-                    if let Some(slot) = self.shapes.lookup(o.shape, name) {
+                    let slot = if let Some(dict) = o.dict.as_ref() {
+                        dict.get_index(name).map(|i| i as u32)
+                    } else {
+                        self.shapes.lookup(o.shape, name)
+                    };
+                    if let Some(slot) = slot {
                         return self.read_object_slot(h, slot, receiver);
                     }
                     proto = o.proto;
@@ -587,7 +623,16 @@ impl Vm {
             guard += 1;
             match self.heap.get(h) {
                 Some(HeapObject::Object(o)) => {
-                    if let Some(slot) = self.shapes.lookup(o.shape, name) {
+                    if let Some(dict) = o.dict.as_ref() {
+                        if let Some((_, desc_opt)) = dict.get(name) {
+                            if let Some(desc) = desc_opt
+                                && let PropertyKind::Accessor { setter, .. } = desc.kind
+                            {
+                                return Some(setter);
+                            }
+                            return None;
+                        }
+                    } else if let Some(slot) = self.shapes.lookup(o.shape, name) {
                         if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
                             && let PropertyKind::Accessor { setter, .. } = desc.kind
                         {
@@ -620,11 +665,14 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
-                let (shape, has_descriptors, frozen) = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => (o.shape, o.descriptors.is_some(), o.frozen),
+                let (is_dict, shape, has_descriptors, frozen) = match self.heap.get(handle) {
+                    Some(HeapObject::Object(o)) => {
+                        (o.dict.is_some(), o.shape, o.descriptors.is_some(), o.frozen)
+                    }
                     _ => return Ok(()),
                 };
-                if !has_descriptors
+                if !is_dict
+                    && !has_descriptors
                     && !frozen
                     && let Some(slot) = self
                         .protos
@@ -651,7 +699,10 @@ impl Vm {
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
                 let (new_shape, cacheable) = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => (o.shape, o.descriptors.is_none() && !o.frozen),
+                    Some(HeapObject::Object(o)) => (
+                        o.shape,
+                        o.dict.is_none() && o.descriptors.is_none() && !o.frozen,
+                    ),
                     _ => (shape, false),
                 };
                 if cacheable
@@ -857,7 +908,14 @@ impl Vm {
             HeapKind::Object => {
                 let name = self.to_property_key(key);
                 let (own_slot, proto) = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => (self.shapes.lookup(o.shape, &name), o.proto),
+                    Some(HeapObject::Object(o)) => {
+                        let slot = if let Some(dict) = o.dict.as_ref() {
+                            dict.get_index(&name).map(|i| i as u32)
+                        } else {
+                            self.shapes.lookup(o.shape, &name)
+                        };
+                        (slot, o.proto)
+                    }
                     _ => (None, None),
                 };
                 if let Some(slot) = own_slot {
@@ -1017,24 +1075,36 @@ impl Vm {
             return Vec::new();
         };
         match self.heap.get(handle) {
-            Some(HeapObject::Object(o)) => self
-                .shapes
-                .get(o.shape)
-                .map(|s| {
-                    s.keys()
+            Some(HeapObject::Object(o)) => {
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries
                         .iter()
-                        .enumerate()
-                        .filter(|(idx, k)| {
+                        .filter(|(k, _, desc)| {
                             !k.starts_with(SYMBOL_KEY_PREFIX)
-                                && o.descriptors
-                                    .as_ref()
-                                    .and_then(|d| d.get(&(*idx as u32)))
-                                    .is_none_or(|desc| desc.attrs.enumerable)
+                                && desc.is_none_or(|d| d.attrs.enumerable)
                         })
-                        .map(|(_, k)| k.clone())
+                        .map(|(k, _, _)| k.clone())
                         .collect()
-                })
-                .unwrap_or_default(),
+                } else {
+                    self.shapes
+                        .get(o.shape)
+                        .map(|s| {
+                            s.keys()
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, k)| {
+                                    !k.starts_with(SYMBOL_KEY_PREFIX)
+                                        && o.descriptors
+                                            .as_ref()
+                                            .and_then(|d| d.get(&(*idx as u32)))
+                                            .is_none_or(|desc| desc.attrs.enumerable)
+                                })
+                                .map(|(_, k)| k.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+            }
             Some(HeapObject::Array(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
             Some(HeapObject::Function(f)) => f
                 .props

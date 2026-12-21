@@ -606,7 +606,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let keys = if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {
-        crate::builtins::proxy_own_keys(vm, h)?
+        crate::builtins::proxy_enumerable_own_keys(vm, h)?
     } else {
         vm.own_keys(target)
     };
@@ -620,15 +620,24 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let keys = vm.own_keys(target);
-    let mut vals = Vec::with_capacity(keys.len());
+    let mut vals = Vec::new();
     if let Some(h) = target.as_handle() {
-        for k in keys {
-            let v = vm
-                .heap
-                .get_own_property(h, &k, &vm.shapes)
-                .unwrap_or_else(JsValue::undefined);
-            vals.push(v);
+        if h.kind() == HeapKind::Proxy {
+            let keys = crate::builtins::proxy_enumerable_own_keys(vm, h)?;
+            vals.reserve(keys.len());
+            for k in keys {
+                vals.push(vm.get_property(target, &k)?);
+            }
+        } else {
+            let keys = vm.own_keys(target);
+            vals.reserve(keys.len());
+            for k in keys {
+                let v = vm
+                    .heap
+                    .get_own_property(h, &k, &vm.shapes)
+                    .unwrap_or_else(JsValue::undefined);
+                vals.push(v);
+            }
         }
     }
     let out = vm.heap.alloc_array(vals)?;
@@ -637,17 +646,29 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let keys = vm.own_keys(target);
-    let mut pairs = Vec::with_capacity(keys.len());
+    let mut pairs = Vec::new();
     if let Some(h) = target.as_handle() {
-        for k in keys {
-            let v = vm
-                .heap
-                .get_own_property(h, &k, &vm.shapes)
-                .unwrap_or_else(JsValue::undefined);
-            let kv = vm.heap.alloc_string(k)?;
-            let pair = vm.heap.alloc_array(vec![kv, v])?;
-            pairs.push(JsValue::from_handle(pair));
+        if h.kind() == HeapKind::Proxy {
+            let keys = crate::builtins::proxy_enumerable_own_keys(vm, h)?;
+            pairs.reserve(keys.len());
+            for k in keys {
+                let v = vm.get_property(target, &k)?;
+                let kv = vm.heap.alloc_string(k)?;
+                let pair = vm.heap.alloc_array(vec![kv, v])?;
+                pairs.push(JsValue::from_handle(pair));
+            }
+        } else {
+            let keys = vm.own_keys(target);
+            pairs.reserve(keys.len());
+            for k in keys {
+                let v = vm
+                    .heap
+                    .get_own_property(h, &k, &vm.shapes)
+                    .unwrap_or_else(JsValue::undefined);
+                let kv = vm.heap.alloc_string(k)?;
+                let pair = vm.heap.alloc_array(vec![kv, v])?;
+                pairs.push(JsValue::from_handle(pair));
+            }
         }
     }
     let out = vm.heap.alloc_array(pairs)?;
@@ -660,10 +681,14 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return Ok(target);
     }
     for src in args.iter().skip(1) {
-        if !src.as_handle().is_some_and(is_object_like_handle) {
+        let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
             continue;
-        }
-        let keys = vm.own_keys(*src);
+        };
+        let keys = if src_h.kind() == HeapKind::Proxy {
+            crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
+        } else {
+            vm.own_keys(*src)
+        };
         for k in keys {
             let v = vm.get_property(*src, &k)?;
             vm.set_property(target, &k, v)?;
@@ -907,17 +932,27 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
         return Vec::new();
     };
     match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => vm
-            .shapes
-            .get(o.shape)
-            .map(|s| {
-                s.keys()
+        Some(HeapObject::Object(o)) => {
+            if let Some(dict) = o.dict.as_ref() {
+                dict.entries
                     .iter()
+                    .map(|(k, _, _)| k)
                     .filter(|k| !Vm::is_symbol_key(k))
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default(),
+            } else {
+                vm.shapes
+                    .get(o.shape)
+                    .map(|s| {
+                        s.keys()
+                            .iter()
+                            .filter(|k| !Vm::is_symbol_key(k))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        }
         Some(HeapObject::Array(a)) => {
             let mut keys: Vec<String> = (0..a.len()).map(|i| i.to_string()).collect();
             keys.push("length".into());
@@ -934,13 +969,26 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             let mut keys = f
                 .props
                 .and_then(|p| match vm.heap.get(p) {
-                    Some(HeapObject::Object(o)) => vm.shapes.get(o.shape).map(|s| {
-                        s.keys()
-                            .iter()
-                            .filter(|k| !Vm::is_symbol_key(k))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    }),
+                    Some(HeapObject::Object(o)) => {
+                        if let Some(dict) = o.dict.as_ref() {
+                            Some(
+                                dict.entries
+                                    .iter()
+                                    .map(|(k, _, _)| k)
+                                    .filter(|k| !Vm::is_symbol_key(k))
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            vm.shapes.get(o.shape).map(|s| {
+                                s.keys()
+                                    .iter()
+                                    .filter(|k| !Vm::is_symbol_key(k))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                        }
+                    }
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -1126,7 +1174,20 @@ fn obj_get_own_property_descriptor(
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::undefined());
     };
-    let key = vm.to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let key_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if target_h.kind() == HeapKind::Proxy {
+        let key_arg = if key_val
+            .as_handle()
+            .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::Symbol))
+        {
+            key_val
+        } else {
+            let s = vm.to_property_key(key_val);
+            vm.heap.alloc_string(s)?
+        };
+        return crate::builtins::proxy_get_own_descriptor(vm, target_h, key_arg);
+    }
+    let key = vm.to_property_key(key_val);
     let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
@@ -1183,6 +1244,18 @@ fn obj_get_own_property_descriptors(
             let _ = vm
                 .heap
                 .set_property(out, "length", len_desc, &mut vm.shapes)?;
+        }
+        HeapKind::Proxy => {
+            for key in crate::builtins::proxy_own_keys(vm, target_h)? {
+                if Vm::is_symbol_key(&key) {
+                    continue;
+                }
+                let key_val = vm.heap.alloc_string(key.clone())?;
+                let desc_obj = crate::builtins::proxy_get_own_descriptor(vm, target_h, key_val)?;
+                if desc_obj.as_handle().is_some_and(is_object_like_handle) {
+                    let _ = vm.heap.set_property(out, &key, desc_obj, &mut vm.shapes)?;
+                }
+            }
         }
         _ => {}
     }
@@ -1352,13 +1425,23 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 let bag = vm.resolve_prop_target(th)?;
                 let slot_count = match vm.heap.get(bag) {
                     Some(HeapObject::Object(o)) => {
-                        vm.shapes.get(o.shape).map_or(0, |s| s.slot_count())
+                        if o.dict.is_some() {
+                            0
+                        } else {
+                            vm.shapes.get(o.shape).map_or(0, |s| s.slot_count())
+                        }
                     }
                     _ => 0,
                 };
                 if let Some(HeapObject::Object(o)) = vm.heap.get_mut(bag) {
                     o.extensible = false;
-                    if slot_count > 0 {
+                    if let Some(dict) = o.dict.as_mut() {
+                        for (_, _, desc_opt) in &mut dict.entries {
+                            let entry =
+                                desc_opt.get_or_insert_with(PropertyDescriptor::data_default);
+                            entry.attrs.configurable = false;
+                        }
+                    } else if slot_count > 0 {
                         let descs = o
                             .descriptors
                             .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
@@ -1427,6 +1510,10 @@ fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 true
             } else if o.extensible {
                 false
+            } else if let Some(dict) = o.dict.as_ref() {
+                dict.entries
+                    .iter()
+                    .all(|(_, _, desc_opt)| desc_opt.is_some_and(|desc| !desc.attrs.configurable))
             } else {
                 let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
                 (0..slot_count as u32).all(|slot| {
@@ -1464,6 +1551,13 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 true
             } else if o.extensible {
                 false
+            } else if let Some(dict) = o.dict.as_ref() {
+                dict.entries.iter().all(|(_, _, desc_opt)| {
+                    desc_opt.is_some_and(|desc| {
+                        !desc.attrs.configurable
+                            && (!matches!(desc.kind, PropertyKind::Data) || !desc.attrs.writable)
+                    })
+                })
             } else {
                 let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
                 (0..slot_count as u32).all(|slot| {
@@ -1699,7 +1793,11 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             _ => false,
         },
         HeapKind::Map | HeapKind::Set => key == "size",
-        HeapKind::Proxy => get_own_descriptor_for(vm, h, &key, 0)?.is_some(),
+        HeapKind::Proxy => {
+            let key_val = vm.heap.alloc_string(key)?;
+            let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
+            !desc.is_undefined()
+        }
         HeapKind::Promise
         | HeapKind::WeakMap
         | HeapKind::WeakSet
@@ -2048,6 +2146,116 @@ mod tests {
                     && Object.isFrozen(f) === true
                     && Object.isSealed(f) === true;
                 before && after && frozenOk;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn dict_mode_handles_many_dynamic_objects_and_descriptors() {
+        let mut realm = crate::Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                const objs = [];
+                for (let i = 0; i < 200; i++) {
+                    const o = {};
+                    for (let j = 0; j < 200; j++) {
+                        o["k_" + i + "_" + j] = { v: i * 1000 + j };
+                    }
+                    objs.push(o);
+                }
+                const sample = objs[42];
+                const keys = Object.keys(sample);
+                const orderOk =
+                    keys.length === 200
+                    && keys[0] === "k_42_0"
+                    && keys[199] === "k_42_199"
+                    && sample.k_42_150.v === 42150;
+
+                const deleted = delete sample.k_42_10;
+                const deleteOk =
+                    deleted === true
+                    && !("k_42_10" in sample)
+                    && Object.keys(sample).length === 199
+                    && Object.keys(sample)[9] === "k_42_9"
+                    && Object.keys(sample)[10] === "k_42_11";
+
+                const d0 = Object.getOwnPropertyDescriptor(sample, "k_42_0");
+                const descOk =
+                    d0.value.v === 42000
+                    && d0.writable === true
+                    && d0.enumerable === true
+                    && d0.configurable === true;
+
+                let backing = 7;
+                Object.defineProperty(sample, "dyn", {
+                    get() { return backing * 2; },
+                    set(v) { backing = v; },
+                    enumerable: true,
+                    configurable: true,
+                });
+                sample.dyn = 21;
+                const accOk = sample.dyn === 42;
+
+                Object.freeze(sample);
+                sample.k_42_0 = 999;
+                sample.extra = 1;
+                const freezeOk =
+                    Object.isFrozen(sample) === true
+                    && Object.isSealed(sample) === true
+                    && sample.k_42_0.v === 42000
+                    && !("extra" in sample);
+
+                orderOk && deleteOk && descOk && accOk && freezeOk;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+        let _ = realm.collect_garbage();
+        let after_gc = realm
+            .eval("objs[42].k_42_150.v === 42150 && objs[199].k_199_199.v === 199199")
+            .expect("eval after gc");
+        assert_eq!(after_gc.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn proxy_enumerable_own_properties_uses_get_own_property_descriptor_trap() {
+        let mut realm = crate::Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                const target = { a: 1, b: 2, c: 3 };
+                const p = new Proxy(target, {
+                    ownKeys() {
+                        return ["a", "b", "c"];
+                    },
+                    getOwnPropertyDescriptor(_, k) {
+                        if (k === "b") {
+                            return { enumerable: false, configurable: true, value: 2 };
+                        }
+                        return { enumerable: true, configurable: true, value: target[k] };
+                    },
+                });
+                const keys = Object.keys(p);
+                const entries = Object.entries(p);
+                const assigned = Object.assign({}, p);
+                const descB = Object.getOwnPropertyDescriptor(p, "b");
+                const forInKeys = [];
+                for (const k in p) forInKeys.push(k);
+                const spread = { ...p };
+
+                keys.length === 2
+                    && keys[0] === "a"
+                    && keys[1] === "c"
+                    && entries.length === 2
+                    && entries[0][0] === "a" && entries[0][1] === 1
+                    && entries[1][0] === "c" && entries[1][1] === 3
+                    && assigned.a === 1 && !("b" in assigned) && assigned.c === 3
+                    && descB.enumerable === false
+                    && forInKeys.length === 2 && forInKeys[0] === "a" && forInKeys[1] === "c"
+                    && spread.a === 1 && !("b" in spread) && spread.c === 3;
                 "#,
             )
             .expect("eval");

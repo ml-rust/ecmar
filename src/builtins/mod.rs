@@ -31,7 +31,8 @@ pub(crate) use iterator::collect_iterable;
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::is_extensible_value;
 pub(crate) use proxy::{
-    proxy_apply, proxy_construct, proxy_delete_property, proxy_get, proxy_has, proxy_is_extensible,
-    proxy_own_keys, proxy_prevent_extensions, proxy_set,
+    proxy_apply, proxy_construct, proxy_delete_property, proxy_enumerable_own_keys, proxy_get,
+    proxy_get_own_descriptor, proxy_has, proxy_is_extensible, proxy_own_keys,
+    proxy_prevent_extensions, proxy_set,
 };
 pub(crate) use typed_array::{typed_array_get, typed_array_get_mut, typed_array_set_num};

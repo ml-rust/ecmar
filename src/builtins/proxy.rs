@@ -307,6 +307,27 @@ pub(crate) fn proxy_get_own_descriptor(
     })
 }
 
+/// Returns own enumerable string keys of a `Proxy`, calling `ownKeys` and
+/// filtering each key through `getOwnPropertyDescriptor` (ECMA-262 §7.3.23).
+pub(crate) fn proxy_enumerable_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
+    let raw_keys = proxy_own_keys(vm, proxy_h)?;
+    let mut out = Vec::with_capacity(raw_keys.len());
+    for key in raw_keys {
+        if Vm::is_symbol_key(&key) {
+            continue;
+        }
+        let key_val = vm.heap.alloc_string(key.clone())?;
+        let desc = proxy_get_own_descriptor(vm, proxy_h, key_val)?;
+        if is_object_like(desc) {
+            let enumerable = vm.get_property(desc, "enumerable")?;
+            if vm.is_truthy(enumerable) {
+                out.push(key);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Dispatches `Proxy` `defineProperty` trap or forwards to `target`.
 pub(crate) fn proxy_define_property(
     vm: &mut Vm,
@@ -412,7 +433,16 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
         match vm.heap.get(h) {
             Some(HeapObject::Proxy(_)) => return PropLookup::Proxy(h),
             Some(HeapObject::Object(o)) => {
-                if let Some(slot) = vm.shapes.lookup(o.shape, name) {
+                if let Some(dict) = o.dict.as_ref() {
+                    if let Some((val, desc_opt)) = dict.get(name) {
+                        if let Some(desc) = desc_opt
+                            && let PropertyKind::Accessor { getter, setter } = desc.kind
+                        {
+                            return PropLookup::Accessor { getter, setter };
+                        }
+                        return PropLookup::Data(val);
+                    }
+                } else if let Some(slot) = vm.shapes.lookup(o.shape, name) {
                     if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
                         && let PropertyKind::Accessor { getter, setter } = desc.kind
                     {
