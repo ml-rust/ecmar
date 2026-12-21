@@ -682,7 +682,11 @@ impl Vm {
 
     /// Sets or overwrites a global binding by name.
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
-        self.globals.insert(name.into(), value);
+        let key = name.into();
+        if key == "globalThis" {
+            self.global_this = value;
+        }
+        self.globals.insert(key, value);
         self.bump_global_epoch();
     }
 
