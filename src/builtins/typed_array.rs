@@ -341,6 +341,8 @@ fn array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let h = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data,
         max_byte_length,
+        dirty: false,
+        on_before_read: None,
     }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -399,7 +401,7 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
         .map_err(|_| EcmaError::OutOfMemory)?;
-    if let Some(src) = vm.heap.buffer_bytes(h)
+    if let Some(src) = vm.heap.buffer_bytes_synced(h)
         && let Some(slice) = src.get(start..start + new_len)
     {
         data.extend_from_slice(slice);
@@ -409,6 +411,8 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     let out = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     Ok(JsValue::from_handle(out))
 }
@@ -441,6 +445,8 @@ fn alloc_backed_typed_array(
     let buf_handle = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind,
@@ -1366,7 +1372,7 @@ pub(crate) fn typed_array_get_mut(heap: &mut Heap, handle: Handle, idx: usize) -
     let start = ta.byte_offset.checked_add(idx.checked_mul(width)?)?;
     let mut tmp = [0u8; 8];
     {
-        let bytes = heap.buffer_bytes(ta.buffer)?;
+        let bytes = heap.buffer_bytes_synced(ta.buffer)?;
         let slice = bytes.get(start..start.checked_add(width)?)?;
         tmp[..width].copy_from_slice(slice);
     }
@@ -1491,32 +1497,28 @@ fn dv_get(
     let offset = parse_byte_length(vm, args.first().copied())?;
     let le = args.get(1).is_some_and(|v| vm.is_truthy(*v));
     let width = kind.byte_width();
-    let buf_len = vm
-        .heap
-        .buffer_bytes(dv.buffer)
-        .ok_or_else(|| EcmaError::TypeError("Detached DataView buffer".into()))?
-        .len();
-    if dv
-        .byte_offset
-        .checked_add(dv.byte_length)
-        .is_none_or(|e| e > buf_len)
-    {
-        return Err(EcmaError::TypeError(
-            "DataView buffer is out of bounds".into(),
-        ));
-    }
-    if offset.checked_add(width).is_none_or(|e| e > dv.byte_length) {
-        return Err(EcmaError::RangeError(
-            "Offset is outside DataView bounds".into(),
-        ));
-    }
-    let start = dv.byte_offset + offset;
     let mut tmp = [0u8; 8];
     {
         let bytes = vm
             .heap
-            .buffer_bytes(dv.buffer)
+            .buffer_bytes_synced(dv.buffer)
             .ok_or_else(|| EcmaError::TypeError("Detached DataView buffer".into()))?;
+        let buf_len = bytes.len();
+        if dv
+            .byte_offset
+            .checked_add(dv.byte_length)
+            .is_none_or(|e| e > buf_len)
+        {
+            return Err(EcmaError::TypeError(
+                "DataView buffer is out of bounds".into(),
+            ));
+        }
+        if offset.checked_add(width).is_none_or(|e| e > dv.byte_length) {
+            return Err(EcmaError::RangeError(
+                "Offset is outside DataView bounds".into(),
+            ));
+        }
+        let start = dv.byte_offset + offset;
         let slice = bytes
             .get(start..start + width)
             .ok_or_else(|| EcmaError::RangeError("Offset is outside DataView bounds".into()))?;
@@ -1793,5 +1795,43 @@ mod tests {
             arr.join(',') + '|' + calls;
         "#;
         assert_eq!(eval_str(script), "0,10,20|1");
+    }
+
+    #[test]
+    fn array_buffer_lazy_sync_and_dirty_flag() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut realm = Realm::new().expect("realm");
+        let buf_val = realm
+            .eval("var buf = new ArrayBuffer(4); var u8 = new Uint8Array(buf); buf;")
+            .expect("setup");
+        let buf_handle = buf_val.as_handle().expect("ArrayBuffer handle");
+
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        let hook_calls = Rc::new(Cell::new(0usize));
+        let hook_calls_clone = Rc::clone(&hook_calls);
+        realm.vm_mut().heap.set_buffer_read_hook(
+            buf_handle,
+            Some(Rc::new(move |data: &mut Vec<u8>| {
+                hook_calls_clone.set(hook_calls_clone.get() + 1);
+                if let Some(first) = data.get_mut(0) {
+                    *first = 77;
+                }
+            })),
+        );
+
+        let read_val = realm.eval("u8[0]").expect("read u8[0]");
+        assert_eq!(realm.format_value(read_val), "77");
+        assert!(hook_calls.get() >= 1);
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        realm.vm_mut().heap.set_buffer_read_hook(buf_handle, None);
+        realm.eval("u8[0] = 42").expect("write u8[0]");
+        assert!(realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        realm.vm_mut().heap.clear_buffer_dirty(buf_handle);
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
     }
 }

@@ -398,13 +398,31 @@ impl TypedArrayKind {
     }
 }
 
+/// Optional lazy-sync hook invoked before JS reads or writes an `ArrayBuffer`.
+pub type BufferReadHook = std::rc::Rc<dyn Fn(&mut Vec<u8>)>;
+
 /// Backing byte buffer for `ArrayBuffer` (optionally resizable).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JsArrayBuffer {
     /// Raw byte storage.
     pub data: Vec<u8>,
     /// Optional maximum byte length for resizable buffers.
     pub max_byte_length: Option<usize>,
+    /// Whether JS has written to this buffer since the last clear.
+    pub dirty: bool,
+    /// Optional lazy sync hook invoked before JS reads or writes `data`.
+    pub on_before_read: Option<BufferReadHook>,
+}
+
+impl std::fmt::Debug for JsArrayBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsArrayBuffer")
+            .field("len", &self.data.len())
+            .field("max_byte_length", &self.max_byte_length)
+            .field("dirty", &self.dirty)
+            .field("has_on_before_read", &self.on_before_read.is_some())
+            .finish()
+    }
 }
 
 /// View over an [`HeapObject::ArrayBuffer`] or [`HeapObject::SharedArrayBuffer`].
@@ -943,13 +961,64 @@ impl Heap {
         }
     }
 
+    /// Borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`,
+    /// running any registered `on_before_read` hook first.
+    #[inline]
+    pub fn buffer_bytes_synced(&mut self, handle: Handle) -> Option<&[u8]> {
+        match self.get_mut(handle)? {
+            HeapObject::ArrayBuffer(b) => {
+                if let Some(hook) = b.on_before_read.clone() {
+                    hook(&mut b.data);
+                }
+                Some(b.data.as_slice())
+            }
+            HeapObject::SharedArrayBuffer(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Mutably borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.
+    ///
+    /// Runs any registered `on_before_read` hook first and marks `ArrayBuffer` dirty.
     #[inline]
     pub fn buffer_bytes_mut(&mut self, handle: Handle) -> Option<&mut [u8]> {
         match self.get_mut(handle)? {
-            HeapObject::ArrayBuffer(b) => Some(b.data.as_mut_slice()),
+            HeapObject::ArrayBuffer(b) => {
+                if let Some(hook) = b.on_before_read.clone() {
+                    hook(&mut b.data);
+                }
+                b.dirty = true;
+                Some(b.data.as_mut_slice())
+            }
             HeapObject::SharedArrayBuffer(b) => Some(b.as_mut_slice()),
             _ => None,
+        }
+    }
+
+    /// Returns `true` if an `ArrayBuffer` was mutated by JS since the last clear,
+    /// `true` for `SharedArrayBuffer`, or `false` otherwise.
+    #[inline]
+    pub fn is_buffer_dirty(&self, handle: Handle) -> bool {
+        match self.get(handle) {
+            Some(HeapObject::ArrayBuffer(b)) => b.dirty,
+            Some(HeapObject::SharedArrayBuffer(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Clears the dirty flag on an `ArrayBuffer`.
+    #[inline]
+    pub fn clear_buffer_dirty(&mut self, handle: Handle) {
+        if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
+            b.dirty = false;
+        }
+    }
+
+    /// Installs or clears the lazy read-sync hook on an `ArrayBuffer`.
+    #[inline]
+    pub fn set_buffer_read_hook(&mut self, handle: Handle, hook: Option<BufferReadHook>) {
+        if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
+            b.on_before_read = hook;
         }
     }
 
