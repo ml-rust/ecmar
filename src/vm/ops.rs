@@ -382,10 +382,8 @@ impl Vm {
                     {
                         return Ok(JsValue::from_handle(*prototype));
                     }
-                    if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
-                    {
-                        return Ok(val);
+                    if let Some(bag) = self.native_props.get(&nid).copied() {
+                        return self.get_prop_ic(JsValue::from_handle(bag), name, u32::MAX, 0);
                     }
                 }
                 Ok(JsValue::undefined())
@@ -599,6 +597,21 @@ impl Vm {
                     .set_property(props_handle, name, val, &mut self.shapes)?;
                 Ok(())
             }
+            HeapKind::NativeFn => {
+                if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
+                    let nid = id.0;
+                    if name == "prototype"
+                        && let Some(ph) = val.as_handle()
+                        && let Some(NativeCallable::HostCtor { prototype, .. }) =
+                            self.natives.get_mut(nid as usize)
+                    {
+                        *prototype = ph;
+                        return Ok(());
+                    }
+                    self.set_native_prop(nid, name, val)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -764,6 +777,14 @@ impl Vm {
                 let _ = self
                     .heap
                     .set_property(handle, &name, val, &mut self.shapes)?;
+                Ok(())
+            }
+            HeapKind::NativeFn => {
+                let prop = self.format_value(key);
+                if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
+                    let nid = id.0;
+                    self.set_native_prop(nid, &prop, val)?;
+                }
                 Ok(())
             }
             _ => Ok(()),

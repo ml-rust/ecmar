@@ -556,7 +556,41 @@ impl Vm {
         Ok(JsValue::from_handle(handle))
     }
 
-    /// Attaches a `this`-receiving host method onto an object or prototype.
+    /// Resolves `obj` to its backing property bag (`native_props` for `NativeFn`,
+    /// `f.props` for JS `Function`, or `obj` itself for ordinary objects).
+    pub(crate) fn resolve_prop_target(&mut self, obj: Handle) -> EcmaResult<Handle> {
+        match obj.kind() {
+            crate::value::HeapKind::NativeFn => {
+                let Some(HeapObject::NativeFn(id)) = self.heap.get(obj) else {
+                    return Ok(obj);
+                };
+                let nid = id.0;
+                if let Some(bag) = self.native_props.get(&nid).copied() {
+                    return Ok(bag);
+                }
+                let bag = self.heap.alloc_object(self.object_proto)?;
+                self.native_props.insert(nid, bag);
+                Ok(bag)
+            }
+            crate::value::HeapKind::Function => {
+                let existing = match self.heap.get(obj) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => return Ok(obj),
+                };
+                if let Some(bag) = existing {
+                    return Ok(bag);
+                }
+                let bag = self.heap.alloc_object(self.object_proto)?;
+                if let Some(HeapObject::Function(f)) = self.heap.get_mut(obj) {
+                    f.props = Some(bag);
+                }
+                Ok(bag)
+            }
+            _ => Ok(obj),
+        }
+    }
+
+    /// Attaches a `this`-receiving host method onto an object, function, or prototype.
     pub fn register_host_method(
         &mut self,
         target: Handle,
@@ -564,9 +598,8 @@ impl Vm {
         f: HostMethodFn,
     ) -> EcmaResult<()> {
         let val = self.alloc_host_method(f)?;
-        let _ = self
-            .heap
-            .set_property(target, name, val, &mut self.shapes)?;
+        let bag = self.resolve_prop_target(target)?;
+        let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
         Ok(())
     }
 
@@ -591,7 +624,7 @@ impl Vm {
         Ok(prototype)
     }
 
-    /// Defines a data property with explicit attributes on `obj`.
+    /// Defines a data property with explicit attributes on `obj` (or its static bag if callable).
     pub fn define_property(
         &mut self,
         obj: Handle,
@@ -599,8 +632,9 @@ impl Vm {
         value: JsValue,
         attrs: PropertyAttributes,
     ) -> EcmaResult<()> {
+        let bag = self.resolve_prop_target(obj)?;
         let _ = self.heap.define_property(
-            obj,
+            bag,
             key,
             value,
             PropertyDescriptor::data(attrs),
@@ -609,7 +643,7 @@ impl Vm {
         Ok(())
     }
 
-    /// Defines an accessor property (getter and/or setter) on `obj`.
+    /// Defines an accessor property (getter and/or setter) on `obj` (or its static bag if callable).
     pub fn define_accessor(
         &mut self,
         obj: Handle,
@@ -618,8 +652,9 @@ impl Vm {
         setter: Option<JsValue>,
         attrs: PropertyAttributes,
     ) -> EcmaResult<()> {
+        let bag = self.resolve_prop_target(obj)?;
         let _ = self.heap.define_property(
-            obj,
+            bag,
             key,
             JsValue::undefined(),
             PropertyDescriptor::accessor(getter, setter, attrs),
