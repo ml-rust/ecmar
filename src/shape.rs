@@ -131,15 +131,15 @@ impl ShapeTable {
             return Err(EcmaError::OutOfMemory);
         }
 
-        let Some(parent_shape) = self.shapes.get(shape.0 as usize).cloned() else {
+        let Some(parent_shape) = self.shapes.get(shape.0 as usize) else {
             return Ok((ShapeId::ROOT, 0, false));
         };
 
         let next_id = ShapeId(self.shapes.len() as u32);
         let slot = parent_shape.keys.len() as u32;
-        let mut slots = parent_shape.slots;
+        let mut slots = parent_shape.slots.clone();
         slots.insert(key.to_owned(), slot);
-        let mut keys = parent_shape.keys;
+        let mut keys = parent_shape.keys.clone();
         keys.push(key.to_owned());
 
         let child = Shape {
