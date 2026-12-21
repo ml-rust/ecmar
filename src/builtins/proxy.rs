@@ -665,14 +665,8 @@ fn reflect_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
 
 fn reflect_is_extensible(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "isExtensible")?;
-    let Some(h) = target.as_handle() else {
-        return Ok(JsValue::from_bool(false));
-    };
-    if h.kind() == HeapKind::Proxy {
-        let ok = proxy_is_extensible(vm, h)?;
-        return Ok(JsValue::from_bool(ok));
-    }
-    Ok(JsValue::from_bool(vm.heap.is_extensible(h)))
+    let extensible = crate::builtins::is_extensible_value(vm, target)?;
+    Ok(JsValue::from_bool(extensible))
 }
 
 fn reflect_prevent_extensions(
@@ -682,11 +676,17 @@ fn reflect_prevent_extensions(
 ) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "preventExtensions")?;
     if let Some(h) = target.as_handle() {
-        if h.kind() == HeapKind::Proxy {
-            let ok = proxy_prevent_extensions(vm, h)?;
-            return Ok(JsValue::from_bool(ok));
+        match h.kind() {
+            HeapKind::Proxy => {
+                let ok = proxy_prevent_extensions(vm, h)?;
+                return Ok(JsValue::from_bool(ok));
+            }
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+                let bag = vm.resolve_prop_target(h)?;
+                vm.heap.prevent_extensions(bag);
+            }
+            _ => {}
         }
-        vm.heap.prevent_extensions(h);
     }
     Ok(JsValue::from_bool(true))
 }

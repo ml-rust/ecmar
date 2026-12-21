@@ -1293,26 +1293,85 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::from_handle(out))
 }
 
+fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
+    match h.kind() {
+        HeapKind::Object => Some(h),
+        HeapKind::Array => vm.array_props.get(&h).copied(),
+        HeapKind::Function => match vm.heap.get(h) {
+            Some(HeapObject::Function(f)) => f.props,
+            _ => None,
+        },
+        HeapKind::NativeFn => match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => vm.native_props.get(&id.0).copied(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Implements ECMA-262 §7.2.5 `IsExtensible(O)` for all JS value kinds.
+pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
+    let Some(h) = val.as_handle() else {
+        return Ok(false);
+    };
+    match h.kind() {
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt => Ok(false),
+        HeapKind::Proxy => crate::builtins::proxy_is_extensible(vm, h),
+        HeapKind::Object => Ok(vm.heap.is_extensible(h)),
+        HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+            Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
+        }
+        HeapKind::Promise
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::ArrayBuffer
+        | HeapKind::TypedArray
+        | HeapKind::RegExp
+        | HeapKind::Generator
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry
+        | HeapKind::DataView
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::Iterator => Ok(true),
+    }
+}
+
 fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if let Some(th) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) {
-        let slot_count = match vm.heap.get(th) {
-            Some(HeapObject::Object(o)) => vm.shapes.get(o.shape).map_or(0, |s| s.slot_count()),
-            _ => 0,
-        };
-        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(th) {
-            o.extensible = false;
-            if slot_count > 0 {
-                let descs = o
-                    .descriptors
-                    .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
-                for slot in 0..slot_count as u32 {
-                    let entry = descs
-                        .entry(slot)
-                        .or_insert_with(PropertyDescriptor::data_default);
-                    entry.attrs.configurable = false;
+    if let Some(th) = target.as_handle() {
+        match th.kind() {
+            HeapKind::Proxy => {
+                let ok = crate::builtins::proxy_prevent_extensions(vm, th)?;
+                if !ok {
+                    return Err(EcmaError::TypeError("Cannot seal proxy".into()));
                 }
             }
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+                let bag = vm.resolve_prop_target(th)?;
+                let slot_count = match vm.heap.get(bag) {
+                    Some(HeapObject::Object(o)) => {
+                        vm.shapes.get(o.shape).map_or(0, |s| s.slot_count())
+                    }
+                    _ => 0,
+                };
+                if let Some(HeapObject::Object(o)) = vm.heap.get_mut(bag) {
+                    o.extensible = false;
+                    if slot_count > 0 {
+                        let descs = o
+                            .descriptors
+                            .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
+                        for slot in 0..slot_count as u32 {
+                            let entry = descs
+                                .entry(slot)
+                                .or_insert_with(PropertyDescriptor::data_default);
+                            entry.attrs.configurable = false;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(target)
@@ -1320,18 +1379,29 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if let Some(th) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) {
-        vm.heap.prevent_extensions(th);
+    if let Some(th) = target.as_handle() {
+        match th.kind() {
+            HeapKind::Proxy => {
+                let ok = crate::builtins::proxy_prevent_extensions(vm, th)?;
+                if !ok {
+                    return Err(EcmaError::TypeError(
+                        "Cannot prevent extensions on proxy".into(),
+                    ));
+                }
+            }
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+                let bag = vm.resolve_prop_target(th)?;
+                vm.heap.prevent_extensions(bag);
+            }
+            _ => {}
+        }
     }
     Ok(target)
 }
 
 fn obj_is_extensible(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let extensible = target
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::Object)
-        .is_some_and(|th| vm.heap.is_extensible(th));
+    let extensible = is_extensible_value(vm, target)?;
     Ok(JsValue::from_bool(extensible))
 }
 
@@ -1340,7 +1410,18 @@ fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let Some(th) = target.as_handle() else {
         return Ok(JsValue::from_bool(true));
     };
-    let sealed = match vm.heap.get(th) {
+    if matches!(
+        th.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(JsValue::from_bool(true));
+    }
+    if th.kind() == HeapKind::Proxy {
+        return Ok(JsValue::from_bool(!crate::builtins::proxy_is_extensible(
+            vm, th,
+        )?));
+    }
+    let sealed = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
         Some(HeapObject::Object(o)) => {
             if o.frozen {
                 true
@@ -1366,7 +1447,18 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let Some(th) = target.as_handle() else {
         return Ok(JsValue::from_bool(true));
     };
-    let frozen = match vm.heap.get(th) {
+    if matches!(
+        th.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(JsValue::from_bool(true));
+    }
+    if th.kind() == HeapKind::Proxy {
+        return Ok(JsValue::from_bool(!crate::builtins::proxy_is_extensible(
+            vm, th,
+        )?));
+    }
+    let frozen = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
         Some(HeapObject::Object(o)) => {
             if o.frozen {
                 true
@@ -1515,8 +1607,20 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 
 fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if let Some(th) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) {
-        vm.heap.freeze_object(th, &vm.shapes)?;
+    if let Some(th) = target.as_handle() {
+        match th.kind() {
+            HeapKind::Proxy => {
+                let ok = crate::builtins::proxy_prevent_extensions(vm, th)?;
+                if !ok {
+                    return Err(EcmaError::TypeError("Cannot freeze proxy".into()));
+                }
+            }
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+                let bag = vm.resolve_prop_target(th)?;
+                vm.heap.freeze_object(bag, &vm.shapes)?;
+            }
+            _ => {}
+        }
     }
     Ok(target)
 }
@@ -1902,6 +2006,48 @@ mod tests {
                     && typeof Function.prototype.call === "function"
                     && typeof Promise.prototype.then === "function"
                     && typeof RegExp.prototype.test === "function";
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn is_extensible_and_prevent_extensions_all_object_kinds() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                const a = [];
+                const fnVal = () => {};
+                const pArr = new Proxy([], {});
+                const before =
+                    Object.isExtensible({}) === true
+                    && Object.isExtensible(a) === true
+                    && Object.isExtensible(new Map()) === true
+                    && Object.isExtensible(new Set()) === true
+                    && Object.isExtensible(fnVal) === true
+                    && Object.isExtensible(pArr) === true
+                    && Reflect.isExtensible(a) === true
+                    && Reflect.isExtensible(pArr) === true
+                    && Object.isExtensible(42) === false
+                    && Object.isExtensible("abc") === false
+                    && Object.isExtensible(null) === false
+                    && Object.isExtensible(undefined) === false;
+                Object.preventExtensions(a);
+                Object.preventExtensions(fnVal);
+                const after =
+                    Object.isExtensible(a) === false
+                    && Reflect.isExtensible(a) === false
+                    && Object.isExtensible(fnVal) === false
+                    && Object.isExtensible(new Proxy(a, {})) === false;
+                const f = [];
+                Object.freeze(f);
+                const frozenOk =
+                    Object.isExtensible(f) === false
+                    && Object.isFrozen(f) === true
+                    && Object.isSealed(f) === true;
+                before && after && frozenOk;
                 "#,
             )
             .expect("eval");
