@@ -696,7 +696,7 @@ impl Vm {
                             }
                             out
                         }
-                        _ => Vec::new(),
+                        _ => crate::builtins::collect_iterable(self, s)?,
                     },
                     None => Vec::new(),
                 };

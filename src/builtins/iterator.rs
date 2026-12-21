@@ -70,8 +70,23 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         HeapKind::Map => IteratorSource::Map { map: h, index: 0 },
         HeapKind::Set => IteratorSource::Set { set: h, index: 0 },
         HeapKind::Generator => IteratorSource::Wrapped(val),
-        HeapKind::Object => {
-            if vm.heap.get_own_property(h, "next", &vm.shapes).is_some() {
+        HeapKind::Object | HeapKind::Proxy => {
+            if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
+                let Some(ih) = iter.as_handle() else {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                };
+                if ih.kind() == HeapKind::Iterator {
+                    return Ok(ih);
+                }
+                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
+                    source: IteratorSource::Wrapped(iter),
+                }));
+            }
+            if h.kind() == HeapKind::Object
+                && vm.heap.get_own_property(h, "next", &vm.shapes).is_some()
+            {
                 IteratorSource::Wrapped(val)
             } else {
                 return Err(EcmaError::TypeError("Object is not iterable".into()));
@@ -204,7 +219,12 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
             let step = if wh.kind() == HeapKind::Generator {
                 vm.resume_generator(wh, JsValue::undefined(), None)?
             } else {
-                let next_fn = vm.get_proto_property(Some(wh), val, "next")?;
+                let next_fn = vm.get_prop_ic(val, "next", u32::MAX, 0)?;
+                if next_fn.is_undefined() {
+                    return Err(EcmaError::TypeError(
+                        "Iterator missing next() method".into(),
+                    ));
+                }
                 vm.call_value(next_fn, val, &[])?
             };
             let done = vm
@@ -573,4 +593,59 @@ fn iter_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         index += 1;
     }
     Ok(JsValue::undefined())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::runtime::Realm;
+
+    fn eval_str(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm");
+        let val = realm.eval(src).expect("eval");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn object_symbol_iterator_for_of_spread_and_array_from() {
+        let script = r#"
+            const o = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            return i < 3 ? { value: i++, done: false } : { done: true };
+                        }
+                    };
+                }
+            };
+            const forOf = [];
+            for (const x of o) {
+                forOf.push(x);
+            }
+            const spread = [...o];
+            const from = Array.from(o);
+            forOf.join(",") + "|" + spread.join(",") + "|" + from.join(",");
+        "#;
+        assert_eq!(eval_str(script), "0,1,2|0,1,2|0,1,2");
+    }
+
+    #[test]
+    fn class_generator_symbol_iterator_for_of_and_spread() {
+        let script = r#"
+            class C {
+                *[Symbol.iterator]() {
+                    yield 1;
+                    yield 2;
+                }
+            }
+            const forOf = [];
+            for (const x of new C()) {
+                forOf.push(x);
+            }
+            const spread = [...new C()];
+            forOf.join(",") + "|" + spread.join(",");
+        "#;
+        assert_eq!(eval_str(script), "1,2|1,2");
+    }
 }

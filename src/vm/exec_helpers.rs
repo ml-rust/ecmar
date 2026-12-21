@@ -1011,6 +1011,48 @@ impl Vm {
         }
     }
 
+    /// Looks up and invokes `[Symbol.asyncIterator]` (when `is_async`) or `[Symbol.iterator]`
+    /// on `val`, walking its prototype chain.
+    pub(crate) fn lookup_symbol_iterator(
+        &mut self,
+        val: JsValue,
+        is_async: bool,
+    ) -> EcmaResult<Option<JsValue>> {
+        let Some(sym_ctor) = self.globals.get("Symbol").copied() else {
+            return Ok(None);
+        };
+        let props: &[&str] = if is_async {
+            &["asyncIterator", "iterator"]
+        } else {
+            &["iterator"]
+        };
+        for prop in props {
+            let sym = self.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
+            if sym.is_undefined() {
+                continue;
+            }
+            let key = self.format_value(sym);
+            let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
+            if method.is_nullish() {
+                continue;
+            }
+            let is_callable = method.as_handle().is_some_and(|h| {
+                matches!(
+                    h.kind(),
+                    HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+                )
+            });
+            if !is_callable {
+                return Err(EcmaError::TypeError(format!(
+                    "Symbol.{prop} is not a function"
+                )));
+            }
+            let iter = self.call_value(method, val, &[])?;
+            return Ok(Some(iter));
+        }
+        Ok(None)
+    }
+
     /// Executes `OpCode::GetIterator` for `for..of`, `for await..of`, and `yield*`.
     #[inline(never)]
     pub(super) fn exec_get_iterator(
@@ -1018,7 +1060,7 @@ impl Vm {
         frame_idx: usize,
         dst: u16,
         src: u16,
-        _is_async: bool,
+        is_async: bool,
     ) -> EcmaResult<()> {
         let val = self.read_reg(frame_idx, src);
         let Some(h) = val.as_handle() else {
@@ -1041,11 +1083,16 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_handle(it));
                 Ok(())
             }
-            HeapKind::Object => {
-                if self
-                    .heap
-                    .get_own_property(h, "next", &self.shapes)
-                    .is_some()
+            HeapKind::Object | HeapKind::Proxy => {
+                if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
+                    self.write_reg(frame_idx, dst, iter);
+                    return Ok(());
+                }
+                if h.kind() == HeapKind::Object
+                    && self
+                        .heap
+                        .get_own_property(h, "next", &self.shapes)
+                        .is_some()
                 {
                     self.write_reg(frame_idx, dst, val);
                     return Ok(());
@@ -1148,10 +1195,12 @@ impl Vm {
             self.write_reg(frame_idx, dst, step);
             return Ok(());
         }
-        let next_fn = self
-            .heap
-            .get_own_property(ih, "next", &self.shapes)
-            .ok_or_else(|| EcmaError::TypeError("Iterator missing next() method".into()))?;
+        let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
+        if next_fn.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Iterator missing next() method".into(),
+            ));
+        }
         let step = self.call_value(next_fn, iter_v, &[input])?;
         self.write_reg(frame_idx, dst, step);
         Ok(())

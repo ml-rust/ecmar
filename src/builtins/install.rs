@@ -2,7 +2,7 @@
 
 use crate::builtins::{
     array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator, intl,
-    iterator, json, number, object_math, proxy, string, typed_array, weak,
+    iterator, json, number, object_math, proxy, string, typed_array, uri, weak,
 };
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
@@ -80,6 +80,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;
     intl::install_intl(vm, obj_proto)?;
+    uri::install(vm)?;
     eval_fn::install(vm)?;
 
     vm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));

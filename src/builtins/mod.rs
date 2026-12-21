@@ -17,6 +17,7 @@ mod object_math;
 mod proxy;
 mod string;
 mod typed_array;
+mod uri;
 mod weak;
 
 pub(crate) use date_symbol_regex::{
@@ -25,6 +26,7 @@ pub(crate) use date_symbol_regex::{
 pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
+pub(crate) use iterator::collect_iterable;
 pub(crate) use json::parse_json_str;
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_delete_property, proxy_get, proxy_has, proxy_own_keys,
