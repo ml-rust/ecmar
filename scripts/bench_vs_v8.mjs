@@ -284,6 +284,81 @@ function run() {
 run();
 `,
   },
+  {
+    id: "B13",
+    name: "rope_concat_slice",
+    source: `
+function run() {
+  var s = "";
+  for (var i = 0; i < 4000; i++) {
+    s += "abcd1234";
+  }
+  var acc = 0;
+  for (var j = 0; j < 1000; j++) {
+    var sub = s.slice(j * 16, j * 16 + 64);
+    acc = (acc + sub.length + sub.charCodeAt(0)) | 0;
+  }
+  return (acc + s.length) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B14",
+    name: "escape_alloc_heavy",
+    source: `
+function run() {
+  var acc = 0;
+  for (var i = 0; i < 100000; i++) {
+    var pt = { x: i, y: (i * 3) | 0, z: (i ^ 7) | 0 };
+    var pair = [pt.x, pt.y];
+    acc = (acc + pair[0] + pair[1] + pt.z) | 0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B15",
+    name: "nursery_churn",
+    source: `
+function run() {
+  var root = [];
+  for (var k = 0; k < 256; k++) {
+    root.push({ id: k, tag: k * 2 });
+  }
+  var acc = 0;
+  for (var i = 0; i < 30000; i++) {
+    root[i & 255] = { a: i, b: i + 1 };
+    var dead = { c: i, d: i + 2 };
+    acc = (acc + root[i & 255].a + root[i & 255].b) | 0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B16",
+    name: "math_string_intrinsics",
+    source: `
+function run() {
+  var str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01";
+  var stack = [];
+  var acc = 0;
+  for (var i = 0; i < 50000; i++) {
+    stack.push(i & 63);
+    var v = stack.pop();
+    var r = Math.floor(Math.sqrt(Math.abs(v * 17 + 1)));
+    var ch = str.charAt(v).charCodeAt(0);
+    acc = (acc + r + ch) | 0;
+  }
+  return acc;
+}
+run();
+`,
+  },
 ];
 
 function parseArgs(argv) {
