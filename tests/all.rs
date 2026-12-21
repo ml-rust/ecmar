@@ -2557,3 +2557,29 @@ fn string_rel_cmp_fn_length_fn_ctor_to_string_and_regexp_exec_sticky() -> EcmaRe
     );
     Ok(())
 }
+
+#[test]
+fn regexp_legacy_statics_literal_braces_and_surrogate_class() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Legacy RegExp statics (JetStream WSL Lexer)
+            /^([a-z]+)/.test("hello world");
+            const staticsOk = `${RegExp.lastMatch}|${RegExp.rightContext}|${RegExp.$1}|${RegExp["$&"]}`;
+
+            // 2. Unescaped `{` outside quantifier (CodeMirror)
+            const braceOk = /^\s*({|else\b)/.test("  {") && /^\s*({|else\b)/.test(" else ");
+
+            // 3. Surrogate range in character class (Backbone / lodash)
+            const surrRe = /[^\ud800-\udfff]|[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/;
+            const surrOk = surrRe.test("abc");
+
+            `${staticsOk}||${braceOk}||${surrOk}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "hello| world|hello|hello||true||true"
+    );
+    Ok(())
+}

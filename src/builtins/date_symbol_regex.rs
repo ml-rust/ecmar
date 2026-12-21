@@ -323,6 +323,42 @@ fn format_flags(
     out
 }
 
+fn is_valid_quantifier_brace(chars: &[char], start: usize) -> bool {
+    let mut j = start + 1;
+    let digits_start = j;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == digits_start || j >= chars.len() {
+        return false;
+    }
+    if chars[j] == '}' {
+        return true;
+    }
+    if chars[j] == ',' {
+        j += 1;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        return j < chars.len() && chars[j] == '}';
+    }
+    false
+}
+
+fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
+    if i + 5 >= chars.len() || chars[i] != '\\' || chars[i + 1] != 'u' {
+        return false;
+    }
+    let mut val = 0u32;
+    for &c in &chars[i + 2..i + 6] {
+        let Some(d) = c.to_digit(16) else {
+            return false;
+        };
+        val = (val << 4) | d;
+    }
+    (0xD800..=0xDFFF).contains(&val)
+}
+
 fn translate_js_pattern(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
@@ -334,6 +370,12 @@ fn translate_js_pattern(source: &str) -> String {
         let ch = chars[i];
         if in_class {
             match ch {
+                '\\' if try_surrogate_u_escape(&chars, i) => {
+                    out.push_str("\\u{FFFD}");
+                    at_class_start = false;
+                    after_shorthand = false;
+                    i += 6;
+                }
                 '\\' if i + 1 < chars.len() => {
                     let next = chars[i + 1];
                     if next == '/' {
@@ -381,6 +423,10 @@ fn translate_js_pattern(source: &str) -> String {
             }
         } else {
             match ch {
+                '\\' if try_surrogate_u_escape(&chars, i) => {
+                    out.push_str("\\u{FFFD}");
+                    i += 6;
+                }
                 '\\' if i + 1 < chars.len() => {
                     let next = chars[i + 1];
                     if next == '/' {
@@ -390,6 +436,10 @@ fn translate_js_pattern(source: &str) -> String {
                         out.push(next);
                     }
                     i += 2;
+                }
+                '{' if !is_valid_quantifier_brace(&chars, i) => {
+                    out.push_str("\\{");
+                    i += 1;
                 }
                 '[' => {
                     if i + 1 < chars.len() && chars[i + 1] == ']' {
@@ -474,10 +524,18 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
     let stateful = global || sticky;
     if !stateful {
-        let matched = regex
-            .try_is_match(&input)
-            .map_err(|_| EcmaError::RangeError("RegExp backtracking limit exceeded".into()))?;
-        return Ok(JsValue::from_bool(matched));
+        return match regex.try_captures(&input) {
+            Ok(Some(caps)) => {
+                if let Some(m0) = caps.get(0) {
+                    update_regexp_statics(vm, &input, m0.start(), m0.end(), &caps)?;
+                }
+                Ok(JsValue::from_bool(true))
+            }
+            Ok(None) => Ok(JsValue::from_bool(false)),
+            Err(_) => Err(EcmaError::RangeError(
+                "RegExp backtracking limit exceeded".into(),
+            )),
+        };
     }
 
     if last_index > input.len() {
@@ -486,14 +544,19 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     }
     let start = ceil_char_boundary(&input, last_index);
     let slice = &input[start..];
-    match regex.try_find(slice) {
-        Ok(Some(m)) => {
+    match regex.try_captures(slice) {
+        Ok(Some(caps)) => {
+            let Some(m) = caps.get(0) else {
+                set_last_index(vm, h, 0);
+                return Ok(JsValue::from_bool(false));
+            };
             if sticky && m.start() != 0 {
                 set_last_index(vm, h, 0);
                 return Ok(JsValue::from_bool(false));
             }
             let abs_start = start + m.start();
             let abs_end = start + m.end();
+            update_regexp_statics(vm, &input, abs_start, abs_end, &caps)?;
             let next = if abs_start == abs_end && global {
                 if abs_end == input.len() {
                     input.len().saturating_add(1)
@@ -571,7 +634,10 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 set_last_index(vm, h, 0);
                 return Ok(JsValue::null());
             }
-            start + m0.start()
+            let a_start = start + m0.start();
+            let a_end = start + m0.end();
+            update_regexp_statics(vm, &input, a_start, a_end, &caps)?;
+            a_start
         }
         None => start,
     };
@@ -614,4 +680,54 @@ fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {
     if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(handle) {
         re.last_index = next;
     }
+}
+
+fn update_regexp_statics(
+    vm: &mut Vm,
+    input: &str,
+    abs_start: usize,
+    abs_end: usize,
+    caps: &regexr::Captures<'_>,
+) -> EcmaResult<()> {
+    let Some(ctor_nid) = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .and_then(|v| v.as_handle())
+        .and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        })
+    else {
+        return Ok(());
+    };
+    let last_match = vm.heap.alloc_string(&input[abs_start..abs_end])?;
+    let left_ctx = vm.heap.alloc_string(&input[..abs_start])?;
+    let right_ctx = vm.heap.alloc_string(&input[abs_end..])?;
+    let input_val = vm.heap.alloc_string(input)?;
+    let last_paren_str = if caps.len() > 1 {
+        caps.get(caps.len() - 1).map(|m| m.as_str()).unwrap_or("")
+    } else {
+        ""
+    };
+    let last_paren = vm.heap.alloc_string(last_paren_str)?;
+
+    vm.set_native_prop(ctor_nid, "lastMatch", last_match)?;
+    vm.set_native_prop(ctor_nid, "$&", last_match)?;
+    vm.set_native_prop(ctor_nid, "leftContext", left_ctx)?;
+    vm.set_native_prop(ctor_nid, "$`", left_ctx)?;
+    vm.set_native_prop(ctor_nid, "rightContext", right_ctx)?;
+    vm.set_native_prop(ctor_nid, "$'", right_ctx)?;
+    vm.set_native_prop(ctor_nid, "input", input_val)?;
+    vm.set_native_prop(ctor_nid, "$_", input_val)?;
+    vm.set_native_prop(ctor_nid, "lastParen", last_paren)?;
+    vm.set_native_prop(ctor_nid, "$+", last_paren)?;
+    for idx in 1..=9 {
+        let val = vm
+            .heap
+            .alloc_string(caps.get(idx).map(|m| m.as_str()).unwrap_or(""))?;
+        let key = format!("${idx}");
+        vm.set_native_prop(ctor_nid, &key, val)?;
+    }
+    Ok(())
 }
