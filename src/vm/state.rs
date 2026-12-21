@@ -371,19 +371,19 @@ pub struct Vm {
     /// Cached `Date.prototype` handle.
     pub(crate) date_proto: Option<Handle>,
     /// Global `Symbol.for(key)` registry.
-    pub(crate) symbol_registry: HashMap<String, Handle>,
+    pub(crate) symbol_registry: FxHashMap<String, Handle>,
     /// Reverse map from `Symbol.id` to registry key for `Symbol.keyFor`.
-    pub(crate) symbol_reverse_registry: HashMap<u64, String>,
+    pub(crate) symbol_reverse_registry: FxHashMap<u64, String>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
-    pub(crate) error_protos: HashMap<String, Handle>,
+    pub(crate) error_protos: FxHashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
-    pub(crate) native_props: HashMap<u32, Handle>,
+    pub(crate) native_props: FxHashMap<u32, Handle>,
     /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
-    pub(crate) native_protos: HashMap<u32, Handle>,
+    pub(crate) native_protos: FxHashMap<u32, Handle>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
-    pub(crate) array_props: HashMap<Handle, Handle>,
+    pub(crate) array_props: FxHashMap<Handle, Handle>,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
-    pub(crate) template_cache: HashMap<u64, Handle>,
+    pub(crate) template_cache: FxHashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
@@ -391,13 +391,13 @@ pub struct Vm {
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
-    pub(crate) async_continuations: HashMap<u64, AsyncContinuation>,
+    pub(crate) async_continuations: FxHashMap<u64, AsyncContinuation>,
     /// Monotonic counter for allocating `async_continuations` identifiers.
     pub(crate) next_async_id: u64,
     /// Optional host-provided ES module loader.
     pub(crate) module_loader: Option<Box<dyn ModuleLoader>>,
     /// Cache mapping resolved module URLs to their live namespace objects.
-    pub(crate) modules: HashMap<String, Handle>,
+    pub(crate) modules: FxHashMap<String, Handle>,
     /// URL of the currently executing ES module (used by `import.meta` and dynamic `import()`).
     pub(crate) current_module_url: Option<String>,
     /// Unhandled promise rejections recorded when a promise rejects without a rejection handler.
@@ -510,20 +510,20 @@ impl Vm {
             shared_array_buffer_proto: None,
             iterator_proto: None,
             date_proto: None,
-            symbol_registry: HashMap::new(),
-            symbol_reverse_registry: HashMap::new(),
-            error_protos: HashMap::new(),
-            native_props: HashMap::new(),
-            native_protos: HashMap::new(),
-            array_props: HashMap::new(),
-            template_cache: HashMap::new(),
+            symbol_registry: FxHashMap::default(),
+            symbol_reverse_registry: FxHashMap::default(),
+            error_protos: FxHashMap::default(),
+            native_props: FxHashMap::default(),
+            native_protos: FxHashMap::default(),
+            array_props: FxHashMap::default(),
+            template_cache: FxHashMap::default(),
             last_regexp_match: None,
             regex_cache: FxHashMap::default(),
             pending_exception: None,
-            async_continuations: HashMap::new(),
+            async_continuations: FxHashMap::default(),
             next_async_id: 1,
             module_loader: None,
-            modules: HashMap::new(),
+            modules: FxHashMap::default(),
             current_module_url: None,
             unhandled_rejections: Vec::new(),
             #[cfg(feature = "jit")]

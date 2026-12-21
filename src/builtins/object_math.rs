@@ -1558,7 +1558,7 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                     } else if slot_count > 0 {
                         let descs = o
                             .descriptors
-                            .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
+                            .get_or_insert_with(|| Box::new(crate::fxhash::FxHashMap::default()));
                         for slot in 0..slot_count as u32 {
                             let entry = descs
                                 .entry(slot)

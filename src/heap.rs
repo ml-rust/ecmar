@@ -36,7 +36,7 @@
 //!   slot count bounds pause duration without requiring a concurrent write
 //!   barrier.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -155,11 +155,11 @@ pub struct JsObject {
     /// Optional prototype object handle.
     pub proto: Option<Handle>,
     /// Lazily allocated descriptor metadata for non-default or accessor slots.
-    pub descriptors: Option<Box<HashMap<u32, PropertyDescriptor>>>,
+    pub descriptors: Option<Box<FxHashMap<u32, PropertyDescriptor>>>,
     /// Lazily allocated dictionary storage when object leaves shape mode.
     pub dict: Option<Box<DictProperties>>,
     /// Lazily allocated private field/method slot table (`#name`).
-    pub private_fields: Option<Box<HashMap<String, JsValue>>>,
+    pub private_fields: Option<Box<FxHashMap<String, JsValue>>>,
     /// Whether this object has been frozen via `Object.freeze`.
     pub frozen: bool,
     /// Whether new properties may be added to this object.
@@ -1859,7 +1859,7 @@ impl Heap {
             }
             if let Some(d) = stored_desc {
                 o.descriptors
-                    .get_or_insert_with(|| Box::new(HashMap::new()))
+                    .get_or_insert_with(|| Box::new(FxHashMap::default()))
                     .insert(slot, d);
             } else if let Some(map) = o.descriptors.as_mut() {
                 map.remove(&slot);
@@ -1992,7 +1992,7 @@ impl Heap {
 
         let mut new_shape = ShapeId::ROOT;
         let mut new_slots = Vec::with_capacity(entries.len());
-        let mut new_descs = HashMap::new();
+        let mut new_descs = FxHashMap::default();
         for (k, v, desc) in entries {
             let (next, slot, _) = shapes.try_transition(new_shape, &k)?;
             new_shape = next;
@@ -2048,7 +2048,7 @@ impl Heap {
             } else if slot_count > 0 {
                 let descs = o
                     .descriptors
-                    .get_or_insert_with(|| Box::new(HashMap::new()));
+                    .get_or_insert_with(|| Box::new(FxHashMap::default()));
                 for slot in 0..slot_count as u32 {
                     let entry = descs
                         .entry(slot)
@@ -2118,7 +2118,7 @@ impl Heap {
         }
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
             o.private_fields
-                .get_or_insert_with(|| Box::new(HashMap::new()))
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
                 .insert(key.to_owned(), value);
         }
         Ok(())
