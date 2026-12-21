@@ -2625,3 +2625,43 @@ fn fn_getters_array_instanceof_to_string_and_boxed_super_reg() -> EcmaResult<()>
     );
     Ok(())
 }
+
+#[test]
+fn named_fn_expr_catch_finally_object_assign_fn_and_array_str_index() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Named function expression self-binding shadowing outer param (React-Redux hoist-non-react-statics)
+            var outer = { exports: {} };
+            (function(e) {
+                e.exports = function e(d) {
+                    if (d === 0) return "ok";
+                    return e(d - 1);
+                };
+            })(outer);
+            const namedFnOk = outer.exports(3);
+
+            // 2. try/catch/finally runs finally when catch returns (JetStream WSL Lexer.testScope)
+            let restored = false;
+            function testScope() {
+                try { throw new Error("boom"); }
+                catch (e) { return false; }
+                finally { restored = true; }
+            }
+            const catchRet = testScope();
+
+            // 3. Object.assign on Function target (NewsSite-Next)
+            const fnTarget = () => 1;
+            Object.assign(fnTarget, { foo: 42 });
+            const assignOk = fnTarget.foo;
+
+            // 4. String-keyed array indexing (React-Stockcharts Webpack chunk copy)
+            const arr = [function() { return "fn0"; }, function() { return "fn1"; }];
+            const strIdxOk = `${typeof arr["0"]}|${arr["1"]()}`;
+
+            `${namedFnOk}||${catchRet}:${restored}||${assignOk}||${strIdxOk}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "ok||false:true||42||function|fn1");
+    Ok(())
+}

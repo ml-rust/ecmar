@@ -777,7 +777,22 @@ impl Vm {
                         Some(HeapObject::Array(a)) => a.len(),
                         _ => 0,
                     };
-                    return Ok(JsValue::from_int(len as i32));
+                    return Ok(Self::number_to_value(len as f64));
+                }
+                if let Ok(idx) = name.parse::<usize>()
+                    && idx.to_string() == name
+                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                {
+                    return Ok(a
+                        .get(idx)
+                        .copied()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(JsValue::undefined));
+                }
+                if let Some(bag) = self.array_props.get(&handle).copied()
+                    && let Some(val) = self.read_bag_property(bag, &name, obj)?
+                {
+                    return Ok(val);
                 }
                 self.get_proto_property(self.array_proto, obj, &name)
             }
@@ -865,12 +880,25 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Array => {
-                let idx = self.to_number(key);
-                if idx.is_finite() && idx >= 0.0 {
-                    self.set_array_index(handle, idx as usize, val)
-                } else {
-                    Ok(())
+                if let Some(num) = key.as_number()
+                    && num.is_finite()
+                    && num >= 0.0
+                    && num.fract() == 0.0
+                    && num <= usize::MAX as f64
+                {
+                    return self.set_array_index(handle, num as usize, val);
                 }
+                let name = self.format_value(key);
+                if let Ok(idx) = name.parse::<usize>()
+                    && idx.to_string() == name
+                {
+                    return self.set_array_index(handle, idx, val);
+                }
+                if name != "length" {
+                    let bag = self.resolve_prop_target(handle)?;
+                    let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
+                }
+                Ok(())
             }
             HeapKind::Proxy => {
                 let _ = crate::builtins::proxy_set(self, handle, key, val, obj)?;

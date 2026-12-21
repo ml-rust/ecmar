@@ -34,6 +34,14 @@ pub(super) struct LoopCtx {
     pub(super) continue_jumps: Vec<usize>,
 }
 
+/// Active `finally` block context for abrupt exits (`return`, `break`, `continue`).
+#[derive(Debug, Clone)]
+pub(super) struct FinallyCtx {
+    pub(super) body: Vec<Stmt>,
+    /// Number of enclosing loops active when this `try` was entered.
+    pub(super) loop_depth: usize,
+}
+
 /// Per-function compilation state.
 #[derive(Debug)]
 pub(super) struct FuncState {
@@ -55,6 +63,7 @@ pub(super) struct FuncState {
     pub(super) max_reg: u16,
     pub(super) boxed_reg_watermark: u16,
     pub(super) loops: Vec<LoopCtx>,
+    pub(super) finally_stack: Vec<FinallyCtx>,
     pub(super) pending_labels: Vec<String>,
     /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
     pub(super) super_ctx: Option<(String, bool)>,
@@ -87,6 +96,7 @@ impl FuncState {
             max_reg: 0,
             boxed_reg_watermark: 0,
             loops: Vec::new(),
+            finally_stack: Vec::new(),
             pending_labels: Vec::new(),
             super_ctx: None,
         }
@@ -330,10 +340,10 @@ impl Compiler {
 
     pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
         let state = self.funcs.get(frame_idx)?;
-        if state.is_script {
-            return None;
-        }
         for local in state.locals.iter().rev() {
+            if state.is_script && local.depth == 0 {
+                continue;
+            }
             if local.name == name {
                 return Some((local.reg, local.is_const));
             }

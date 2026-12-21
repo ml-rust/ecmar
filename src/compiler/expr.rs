@@ -79,7 +79,20 @@ impl Compiler {
             Expr::Array(elems) => self.compile_array(elems, dst),
             Expr::Object(props) => self.compile_object(props, dst),
             Expr::Template { parts, exprs } => self.compile_template(parts, exprs, dst),
-            Expr::Function(func) => self.compile_func_value(func, dst),
+            Expr::Function(func) => {
+                if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
+                    self.push_scope()?;
+                    let sreg = self.declare_local(name, true)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: sreg });
+                    self.compile_func_value(func, sreg)?;
+                    if sreg != dst {
+                        self.cur_mut()?.emit(OpCode::Move { dst, src: sreg });
+                    }
+                    self.pop_scope()
+                } else {
+                    self.compile_func_value(func, dst)
+                }
+            }
             Expr::Class(class) => self.compile_class_value(class, dst),
             Expr::Unary { op, arg } => self.compile_unary(*op, arg, dst),
             Expr::Update {

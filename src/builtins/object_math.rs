@@ -647,18 +647,17 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let Some(th) = target.as_handle() else {
+    if !target.as_handle().is_some_and(is_object_like_handle) {
         return Ok(target);
-    };
+    }
     for src in args.iter().skip(1) {
-        let Some(sh) = src.as_handle() else {
+        if !src.as_handle().is_some_and(is_object_like_handle) {
             continue;
-        };
+        }
         let keys = vm.own_keys(*src);
         for k in keys {
-            if let Some(v) = vm.heap.get_own_property(sh, &k, &vm.shapes) {
-                let _ = vm.heap.set_property(th, &k, v, &mut vm.shapes)?;
-            }
+            let v = vm.get_property(*src, &k)?;
+            vm.set_property(target, &k, v)?;
         }
     }
     Ok(target)

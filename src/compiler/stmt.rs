@@ -6,7 +6,8 @@ use crate::ast::{
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
-    Compiler, FuncState, LoopCtx, next_super_name, pattern_binds_name, stmts_mention_ident,
+    Compiler, FinallyCtx, FuncState, LoopCtx, next_super_name, pattern_binds_name,
+    stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -46,6 +47,7 @@ impl Compiler {
                 } else {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
+                c.emit_finally_unwind(0)?;
                 c.cur_mut()?.emit(OpCode::Return { src: reg });
                 Ok(())
             }),
@@ -56,37 +58,45 @@ impl Compiler {
                 Ok(())
             }),
             Stmt::Break(label) => {
-                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                let state = self.cur_mut()?;
-                let target_ctx = match label {
-                    Some(lbl) => state
-                        .loops
-                        .iter_mut()
-                        .rev()
-                        .find(|ctx| ctx.labels.iter().any(|l| l == lbl)),
-                    None => state.loops.last_mut(),
+                let target_idx = {
+                    let state = self.cur()?;
+                    match label {
+                        Some(lbl) => state
+                            .loops
+                            .iter()
+                            .rposition(|ctx| ctx.labels.iter().any(|l| l == lbl)),
+                        None => state.loops.len().checked_sub(1),
+                    }
                 };
-                let Some(loop_ctx) = target_ctx else {
+                let Some(target_idx) = target_idx else {
                     return Err(EcmaError::SyntaxError("Illegal break statement".into()));
                 };
-                loop_ctx.break_jumps.push(j);
+                self.emit_finally_unwind(target_idx + 1)?;
+                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
+                    loop_ctx.break_jumps.push(j);
+                }
                 Ok(())
             }
             Stmt::Continue(label) => {
-                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                let state = self.cur_mut()?;
-                let target_ctx = match label {
-                    Some(lbl) => state
-                        .loops
-                        .iter_mut()
-                        .rev()
-                        .find(|ctx| !ctx.is_switch && ctx.labels.iter().any(|l| l == lbl)),
-                    None => state.loops.iter_mut().rev().find(|ctx| !ctx.is_switch),
+                let target_idx = {
+                    let state = self.cur()?;
+                    match label {
+                        Some(lbl) => state
+                            .loops
+                            .iter()
+                            .rposition(|ctx| !ctx.is_switch && ctx.labels.iter().any(|l| l == lbl)),
+                        None => state.loops.iter().rposition(|ctx| !ctx.is_switch),
+                    }
                 };
-                let Some(loop_ctx) = target_ctx else {
+                let Some(target_idx) = target_idx else {
                     return Err(EcmaError::SyntaxError("Illegal continue statement".into()));
                 };
-                loop_ctx.continue_jumps.push(j);
+                self.emit_finally_unwind(target_idx + 1)?;
+                let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
+                    loop_ctx.continue_jumps.push(j);
+                }
                 Ok(())
             }
             Stmt::Labeled { label, body } => self.compile_labeled(label, body),
@@ -1407,6 +1417,35 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_finally_unwind(&mut self, min_loop_depth: usize) -> EcmaResult<()> {
+        let mut popped: Vec<FinallyCtx> = Vec::new();
+        while self
+            .cur()?
+            .finally_stack
+            .last()
+            .is_some_and(|ctx| ctx.loop_depth >= min_loop_depth)
+        {
+            let Some(ctx) = self.cur_mut()?.finally_stack.pop() else {
+                break;
+            };
+            self.cur_mut()?.emit(OpCode::PopTry);
+            let res = (|| -> EcmaResult<()> {
+                for s in &ctx.body {
+                    self.compile_stmt(s)?;
+                }
+                Ok(())
+            })();
+            popped.push(ctx);
+            res?;
+        }
+        if let Ok(state) = self.cur_mut() {
+            while let Some(ctx) = popped.pop() {
+                state.finally_stack.push(ctx);
+            }
+        }
+        Ok(())
+    }
+
     fn compile_try(&mut self, try_stmt: &TryStmt) -> EcmaResult<()> {
         let has_finally = try_stmt.finally_body.is_some();
         let catch_reg = self.alloc_temp()?;
@@ -1415,6 +1454,14 @@ impl Compiler {
             catch_reg,
             finally_target: u32::MAX,
         });
+
+        if let Some(finally_body) = &try_stmt.finally_body {
+            let loop_depth = self.cur()?.loops.len();
+            self.cur_mut()?.finally_stack.push(FinallyCtx {
+                body: finally_body.clone(),
+                loop_depth,
+            });
+        }
 
         for s in &try_stmt.block {
             self.compile_stmt(s)?;
@@ -1448,6 +1495,10 @@ impl Compiler {
             if has_finally {
                 self.cur_mut()?.emit(OpCode::PopTry);
             }
+        }
+
+        if has_finally {
+            self.cur_mut()?.finally_stack.pop();
         }
 
         let after_catch = self.cur()?.code.len() as u32;
