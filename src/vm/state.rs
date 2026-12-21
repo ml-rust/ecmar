@@ -326,6 +326,8 @@ pub struct Vm {
     pub(crate) typeof_strings: [Option<Handle>; 8],
     /// Lazily-populated GC-rooted 1-character ASCII string handle cache.
     pub(crate) ascii_chars: [Option<Handle>; 128],
+    /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
+    pub(crate) builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
     /// GC-rooted `Constant::String` handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
@@ -527,6 +529,7 @@ impl Vm {
             reg_top: 0,
             typeof_strings: [None; 8],
             ascii_chars: [None; 128],
+            builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             proto_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
@@ -705,6 +708,7 @@ impl Vm {
             && let Some(NativeCallable::Builtin(_, slot)) = self.natives.get_mut(id.0 as usize)
         {
             *slot = Some(tag);
+            self.builtin_fn_bits[tag.index()] = fn_val.to_bits();
         }
     }
 

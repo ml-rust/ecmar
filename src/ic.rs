@@ -221,6 +221,17 @@ pub enum BuiltinId {
     ObjectAssign,
 }
 
+/// Number of variants in [`BuiltinId`].
+pub const BUILTIN_ID_COUNT: usize = 10;
+
+impl BuiltinId {
+    /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Monomorphic/polymorphic callee target tracked by a [`CallIc`] site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CallTarget {

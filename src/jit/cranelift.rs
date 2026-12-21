@@ -148,6 +148,7 @@ pub struct JitCompiler {
     isa: Arc<dyn TargetIsa>,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
+    has_native_floor: bool,
 }
 
 impl std::fmt::Debug for JitCompiler {
@@ -162,8 +163,33 @@ impl JitCompiler {
     /// Creates a Cranelift compiler configured for the host target triple.
     pub fn new() -> Result<Self, String> {
         let triple = Triple::host();
-        let isa_builder = isa::lookup(triple.clone())
+        let mut isa_builder = isa::lookup(triple.clone())
             .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            for (enabled, flag) in [
+                (std::is_x86_feature_detected!("sse4.1"), "has_sse41"),
+                (std::is_x86_feature_detected!("sse4.2"), "has_sse42"),
+                (std::is_x86_feature_detected!("popcnt"), "has_popcnt"),
+                (std::is_x86_feature_detected!("avx"), "has_avx"),
+                (std::is_x86_feature_detected!("avx2"), "has_avx2"),
+                (std::is_x86_feature_detected!("fma"), "has_fma"),
+                (std::is_x86_feature_detected!("bmi1"), "has_bmi1"),
+                (std::is_x86_feature_detected!("bmi2"), "has_bmi2"),
+                (std::is_x86_feature_detected!("lzcnt"), "has_lzcnt"),
+                (std::is_x86_feature_detected!("bmi1"), "has_tzcnt"),
+            ] {
+                if enabled {
+                    let _ = isa_builder.enable(flag);
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        let has_native_floor = true;
+        #[cfg(target_arch = "x86_64")]
+        let has_native_floor = std::is_x86_feature_detected!("sse4.1");
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let has_native_floor = false;
         let mut flag_builder = settings::builder();
         flag_builder
             .set("opt_level", "speed")
@@ -176,6 +202,7 @@ impl JitCompiler {
             isa,
             ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
+            has_native_floor,
         })
     }
 
@@ -254,6 +281,7 @@ impl JitCompiler {
                 boxed_regs,
                 ptr_ty,
                 call_conv,
+                self.has_native_floor,
             )
             .is_some();
             if built {
@@ -546,6 +574,7 @@ fn max_call_argc(code: &[OpCode]) -> usize {
 
 struct HelperSigs {
     float_mod: SigRef,
+    math_floor: SigRef,
     get_global: SigRef,
     set_global: SigRef,
     get_prop: SigRef,
@@ -569,6 +598,10 @@ struct HelperSigs {
     to_int32: SigRef,
     resume_child: SigRef,
     direct_fn: SigRef,
+    array_push_one: SigRef,
+    array_pop: SigRef,
+    string_char_at: SigRef,
+    string_slice: SigRef,
 }
 
 impl HelperSigs {
@@ -587,6 +620,7 @@ impl HelperSigs {
         };
         Self {
             float_mod: builder.import_signature(mk(&[types::F64, types::F64], types::F64)),
+            math_floor: builder.import_signature(mk(&[types::F64], types::F64)),
             get_global: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             set_global: builder.import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
             get_prop: builder.import_signature(mk(
@@ -630,6 +664,15 @@ impl HelperSigs {
             to_int32: builder.import_signature(mk(&[types::F64], types::I32)),
             resume_child: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             direct_fn: builder.import_signature(mk(&[ptr_ty], types::I32)),
+            array_push_one: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            array_pop: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            string_char_at: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
+            string_slice: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I32, types::I32],
+                types::I64,
+            )),
         }
     }
 }
@@ -643,6 +686,7 @@ struct IrState<'a> {
     boxed_mask: Vec<bool>,
     live_at: Vec<u64>,
     sigs: HelperSigs,
+    has_native_floor: bool,
     args_slot: Option<StackSlot>,
     child_ctx_slot: Option<StackSlot>,
     resume_pc_var: Variable,
@@ -1411,6 +1455,7 @@ fn build_ir(
     boxed_regs: &[u16],
     ptr_ty: types::Type,
     call_conv: CallConv,
+    has_native_floor: bool,
 ) -> Option<()> {
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -1582,6 +1627,15 @@ fn build_ir(
             child_ctx_ptr,
             offset_of!(JitContext, global_this_bits) as i32,
         );
+        for idx in 0..crate::ic::BUILTIN_ID_COUNT {
+            let off = (offset_of!(JitContext, builtin_fn_bits) + idx * 8) as i32;
+            let b_bits = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), ctx_ptr, off);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), b_bits, child_ctx_ptr, off);
+        }
         let vm_frames_depth_init = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -1644,6 +1698,7 @@ fn build_ir(
         boxed_mask,
         live_at,
         sigs,
+        has_native_floor,
         args_slot,
         child_ctx_slot,
         resume_pc_var,
@@ -2929,6 +2984,291 @@ fn emit_call(
         arg_vals.push(state.read_reg(builder, base + i, pc)?);
     }
 
+    let expected_builtin_id = if this_reg.is_some() {
+        state
+            .proto
+            .call_ics
+            .get(call_ic_idx as usize)
+            .and_then(|ic| match ic.target {
+                crate::ic::CallTarget::NativeBuiltin { id } => Some(id),
+                _ => None,
+            })
+    } else {
+        None
+    };
+
+    if let Some(builtin_id) = expected_builtin_id {
+        let supported = matches!(
+            (builtin_id, argc),
+            (crate::ic::BuiltinId::ArrayPush, 1)
+                | (crate::ic::BuiltinId::ArrayPop, 0)
+                | (crate::ic::BuiltinId::StringCharAt, 1)
+                | (crate::ic::BuiltinId::StringSlice, 2)
+                | (crate::ic::BuiltinId::MathFloor, 1)
+                | (crate::ic::BuiltinId::MathAbs, 1)
+                | (crate::ic::BuiltinId::MathSqrt, 1)
+        );
+        if supported {
+            let slow_blk = builder.create_block();
+            let check_blk = builder.create_block();
+            let done_blk = builder.create_block();
+
+            // 1-instruction callee guard: `callee_v == ctx.builtin_fn_bits[id.index()] && != 0`.
+            let b_off = (offset_of!(JitContext, builtin_fn_bits) + builtin_id.index() * 8) as i32;
+            let expected_bits =
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), state.ctx_ptr, b_off);
+            let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_bits, 0);
+            let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_bits);
+            let callee_ok = builder.ins().band(nonzero, eq);
+            builder.ins().brif(callee_ok, check_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(check_blk);
+            let emit_ret_or_slow = |builder: &mut FunctionBuilder<'_>, ret: Value| {
+                let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, ret, TAG_EMPTY);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(is_empty, slow_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                builder.def_var(state.tmp_i64, ret);
+                builder.ins().jump(done_blk, &[]);
+            };
+            match (builtin_id, argc) {
+                (crate::ic::BuiltinId::ArrayPush, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_arr =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+                    let ap_ptr = builder.ins().load(
+                        state.ptr_ty,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, array_props_len_ptr) as i32,
+                    );
+                    let ap_len = builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+                    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+                    let ok = builder.ins().band(is_arr, no_props);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, array_push_one));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.array_push_one,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, arg0_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::ArrayPop, 0) => {
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_arr =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+                    let ap_ptr = builder.ins().load(
+                        state.ptr_ty,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, array_props_len_ptr) as i32,
+                    );
+                    let ap_len = builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+                    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+                    let ok = builder.ins().band(is_arr, no_props);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, array_pop));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.array_pop,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::StringCharAt, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_str =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let ok = builder.ins().band(is_str, is_smi);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let idx_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, string_char_at));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.string_char_at,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, idx_i32],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::StringSlice, 2) => {
+                    let arg0_v = arg_vals[0];
+                    let arg1_v = arg_vals[1];
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_str =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                    let s0 = state.is_int(builder, arg0_v);
+                    let s1 = state.is_int(builder, arg1_v);
+                    let smis_ok = builder.ins().band(s0, s1);
+                    let ok = builder.ins().band(is_str, smis_ok);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    state.emit_flush_regs(builder, state.live_mask(pc));
+                    let start_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let end_i32 = builder.ins().ireduce(types::I32, arg1_v);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, string_slice));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.string_slice,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, start_i32, end_i32],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    state.reload_fast_meta(builder);
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::MathFloor, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let smi_blk = builder.create_block();
+                    let f64_check_blk = builder.create_block();
+                    builder.ins().brif(is_smi, smi_blk, &[], f64_check_blk, &[]);
+                    builder.switch_to_block(smi_blk);
+                    builder.def_var(state.tmp_i64, arg0_v);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(f64_check_blk);
+                    let is_f64 = state.is_f64(builder, arg0_v);
+                    let f64_blk = builder.create_block();
+                    builder.ins().brif(is_f64, f64_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(f64_blk);
+                    let x = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), arg0_v);
+                    let y = if state.has_native_floor {
+                        builder.ins().floor(x)
+                    } else {
+                        let fn_ptr =
+                            state.load_helper_fn(builder, offset_of!(JitHelpers, math_floor));
+                        let call = builder
+                            .ins()
+                            .call_indirect(state.sigs.math_floor, fn_ptr, &[x]);
+                        builder.inst_results(call)[0]
+                    };
+                    let boxed = state.box_f64(builder, y);
+                    builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                (crate::ic::BuiltinId::MathAbs, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let smi_blk = builder.create_block();
+                    let f64_check_blk = builder.create_block();
+                    builder.ins().brif(is_smi, smi_blk, &[], f64_check_blk, &[]);
+                    builder.switch_to_block(smi_blk);
+                    let x_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let x_f64 = builder.ins().fcvt_from_sint(types::F64, x_i32);
+                    let y_f64 = builder.ins().fabs(x_f64);
+                    let y_i64 = state.box_f64(builder, y_f64);
+                    builder.def_var(state.tmp_i64, y_i64);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(f64_check_blk);
+                    let is_f64 = state.is_f64(builder, arg0_v);
+                    let f64_blk = builder.create_block();
+                    builder.ins().brif(is_f64, f64_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(f64_blk);
+                    let x = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), arg0_v);
+                    let y = builder.ins().fabs(x);
+                    let boxed = state.box_f64(builder, y);
+                    builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                (crate::ic::BuiltinId::MathSqrt, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let smi_blk = builder.create_block();
+                    let f64_check_blk = builder.create_block();
+                    builder.ins().brif(is_smi, smi_blk, &[], f64_check_blk, &[]);
+                    builder.switch_to_block(smi_blk);
+                    let x_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let x_f64 = builder.ins().fcvt_from_sint(types::F64, x_i32);
+                    let y_f64 = builder.ins().sqrt(x_f64);
+                    let y_i64 = state.box_f64(builder, y_f64);
+                    builder.def_var(state.tmp_i64, y_i64);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(f64_check_blk);
+                    let is_f64 = state.is_f64(builder, arg0_v);
+                    let f64_blk = builder.create_block();
+                    builder.ins().brif(is_f64, f64_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(f64_blk);
+                    let x = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), arg0_v);
+                    let y = builder.ins().sqrt(x);
+                    let boxed = state.box_f64(builder, y);
+                    builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                _ => {}
+            }
+
+            // Slow path: fall back to `jit_call`.
+            builder.switch_to_block(slow_blk);
+            let args_ptr = if argc > 0 {
+                let slot = state.args_slot?;
+                let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+                for (i, &arg_v) in arg_vals.iter().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+                }
+                ptr
+            } else {
+                builder.ins().iconst(state.ptr_ty, 0)
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error(builder, pc + 1);
+            builder.def_var(state.tmp_i64, slow_ret);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            let final_ret = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, final_ret, pc + 1)?;
+            return Some(false);
+        }
+    }
     let expected_proto_id = state
         .proto
         .call_ics
@@ -4303,6 +4643,7 @@ mod tests {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             direct_targets_ptr,
             direct_targets_len,
             jit_frames_ptr,
@@ -4669,6 +5010,7 @@ mod tests {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             direct_targets_ptr,
             direct_targets_len,
             jit_frames_ptr,

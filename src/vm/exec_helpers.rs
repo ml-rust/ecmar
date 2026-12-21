@@ -1795,6 +1795,7 @@ impl Vm {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            builtin_fn_bits: self.builtin_fn_bits,
             direct_targets_ptr,
             direct_targets_len,
             jit_frames_ptr,
@@ -2069,6 +2070,7 @@ impl Vm {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            builtin_fn_bits: self.builtin_fn_bits,
             direct_targets_ptr,
             direct_targets_len,
             jit_frames_ptr,
@@ -2621,6 +2623,108 @@ mod jit_deopt_tests {
             "#,
         )?;
         assert_eq!(bail_res.as_number(), Some(2000.0));
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_builtin_intrinsics_array_string_math_and_guards() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            r#"
+                function testArr(arr) {
+                    let s = 0;
+                    for (let i = 0; i < 200; i++) {
+                        arr.push(i);
+                        s += arr.pop();
+                    }
+                    return s;
+                }
+                const a = [];
+                const arrSum = testArr(a);
+
+                const patched = [1, 2];
+                patched.push = function(x) { return 999; };
+                const patchedRes = patched.push(3);
+
+                const frozen = Object.freeze([10, 20]);
+                let frozenThrew = false;
+                try {
+                    frozen.push(30);
+                } catch (e) {
+                    frozenThrew = true;
+                }
+
+                function testStr(s) {
+                    let out = "";
+                    for (let i = 0; i < 150; i++) {
+                        out = s.charAt(i % 4) + s.slice(1, 3) + s.slice(-2, -1);
+                    }
+                    return out;
+                }
+                const strAscii = testStr("abcd");
+                const strNonAsciiChar = "héllo".charAt(1);
+                const strNonAsciiSlice = "héllo".slice(1, 3);
+
+                function testMath(x) {
+                    let acc = 0;
+                    for (let i = 0; i < 200; i++) {
+                        acc = Math.floor(x) + Math.abs(-3.5) + Math.sqrt(9);
+                    }
+                    return acc;
+                }
+                const mathFloat = testMath(2.7);
+                const mathNegZero = Object.is(Math.abs(-0.0), 0.0);
+                const mathNaN = Number.isNaN(Math.sqrt(-1));
+                const mathSmi = Math.floor(7);
+
+                const ne = [1, 2];
+                Object.preventExtensions(ne);
+                const nePopOk = ne.pop() === 2 && ne.length === 1;
+
+                [arrSum, patchedRes, frozenThrew, strAscii, strNonAsciiSlice, mathFloat, mathNegZero, mathNaN, mathSmi, strNonAsciiChar, nePopOk];
+            "#,
+        )?;
+        let Some(arr) = res.as_handle() else {
+            return Err(EcmaError::TypeError("expected array result".into()));
+        };
+        let get_idx = |i: usize| -> JsValue {
+            realm
+                .vm()
+                .heap
+                .get(arr)
+                .and_then(|o| match o {
+                    crate::heap::HeapObject::Array(v) => v.get(i).copied(),
+                    _ => None,
+                })
+                .unwrap_or_else(JsValue::undefined)
+        };
+        assert_eq!(get_idx(0).as_number(), Some(19_900.0));
+        assert_eq!(get_idx(1).as_number(), Some(999.0));
+        assert_eq!(get_idx(2).as_bool(), Some(true));
+        assert_eq!(
+            get_idx(3)
+                .as_handle()
+                .and_then(|h| realm.vm().heap.get_string(h)),
+            Some("bbcc")
+        );
+        assert_eq!(
+            get_idx(4)
+                .as_handle()
+                .and_then(|h| realm.vm().heap.get_string(h)),
+            Some("él")
+        );
+        assert_eq!(get_idx(5).as_number(), Some(8.5));
+        assert_eq!(get_idx(6).as_bool(), Some(true));
+        assert_eq!(get_idx(7).as_bool(), Some(true));
+        assert_eq!(get_idx(8).as_number(), Some(7.0));
+        assert_eq!(
+            get_idx(9)
+                .as_handle()
+                .and_then(|h| realm.vm().heap.get_string(h)),
+            Some("é")
+        );
+        assert_eq!(get_idx(10).as_bool(), Some(true));
         Ok(())
     }
 }

@@ -104,6 +104,8 @@ pub struct JitContext {
     pub ic_hits: u64,
     /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
     pub typeof_bits: [u64; 8],
+    /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
+    pub builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
     /// Base pointer to `Vm::jit_direct_targets`.
     pub direct_targets_ptr: *const DirectCallTarget,
     /// Number of entries in `direct_targets_ptr`.
@@ -134,6 +136,8 @@ pub struct JitContext {
 pub struct JitHelpers {
     /// IEEE-754 floating-point remainder (`a % b`).
     pub float_mod: extern "C" fn(f64, f64) -> f64,
+    /// IEEE-754 `floor(x)` fallback when native floor instruction is unavailable.
+    pub math_floor: extern "C" fn(f64) -> f64,
     /// Reads a global variable by constant-pool name index.
     pub get_global: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Writes a global variable by constant-pool name index.
@@ -180,11 +184,20 @@ pub struct JitHelpers {
     pub to_int32: extern "C" fn(f64) -> i32,
     /// Resumes or propagates status when a direct native-to-native child returns non-OK.
     pub resume_child: extern "C" fn(*mut JitContext, *mut JitContext, i32) -> u64,
+    /// Pushes one value onto a plain dense array without allocating a `CallFrame`.
+    pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Pops one value from a plain dense array without allocating a `CallFrame`.
+    pub array_pop: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Returns a cached single-ASCII-char string handle for `s.charAt(idx)`.
+    pub string_char_at: extern "C" fn(*mut JitContext, u64, i32) -> u64,
+    /// Allocates and returns `s.slice(start, end)` for an ASCII string.
+    pub string_slice: extern "C" fn(*mut JitContext, u64, i32, i32) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
 pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     float_mod: jit_float_mod,
+    math_floor: jit_math_floor,
     get_global: jit_get_global,
     set_global: jit_set_global,
     get_prop: jit_get_prop,
@@ -208,6 +221,10 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
     resume_child: jit_resume_child,
+    array_push_one: jit_array_push_one,
+    array_pop: jit_array_pop,
+    string_char_at: jit_string_char_at,
+    string_slice: jit_string_slice,
 };
 
 #[inline]
@@ -328,6 +345,11 @@ fn with_ctx_vm_gc_retry<R>(
 /// Computes IEEE-754 floating-point remainder `a % b`.
 pub extern "C" fn jit_float_mod(a: f64, b: f64) -> f64 {
     a % b
+}
+
+/// Computes IEEE-754 `floor(x)`.
+pub extern "C" fn jit_math_floor(x: f64) -> f64 {
+    x.floor()
 }
 
 /// Reads a global binding by constant-pool index `name_idx`, populating `proto_global_ic`.
@@ -988,6 +1010,203 @@ pub extern "C" fn jit_resume_child(
         }
     }
 }
+/// Fast path for `Array.prototype.push(value)` on a plain mutable array.
+///
+/// Returns the new array length as a NaN-boxed Smi, or `TAG_EMPTY` on any guard miss
+/// so the caller falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bits: u64) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let arr = JsValue::from_bits(arr_bits);
+    let Some(h) = arr.as_handle() else {
+        return fallback;
+    };
+    if h.kind() != crate::value::HeapKind::Array || vm.array_props.contains_key(&h) {
+        return fallback;
+    }
+    let can_push = matches!(
+        vm.heap.get(h),
+        Some(crate::heap::HeapObject::Array(elems)) if elems.len() < i32::MAX as usize
+    );
+    if !can_push || vm.heap.grow_accounting(8).is_err() {
+        return fallback;
+    }
+    let Some(crate::heap::HeapObject::Array(elems)) = vm.heap.get_mut(h) else {
+        return fallback;
+    };
+    elems.push(JsValue::from_bits(val_bits));
+    let new_len = elems.len();
+    vm.heap.refresh_fast_meta(h);
+    JsValue::from_int(new_len as i32).to_bits()
+}
+
+/// Fast path for `Array.prototype.pop()` on a plain mutable array.
+///
+/// Returns the popped value bits (or `undefined` when empty), or `TAG_EMPTY` on any
+/// guard miss (including sparse holes) so the caller falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_array_pop(ctx: *mut JitContext, arr_bits: u64) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let arr = JsValue::from_bits(arr_bits);
+    let Some(h) = arr.as_handle() else {
+        return fallback;
+    };
+    if h.kind() != crate::value::HeapKind::Array || vm.array_props.contains_key(&h) {
+        return fallback;
+    }
+    let Some(crate::heap::HeapObject::Array(elems)) = vm.heap.get_mut(h) else {
+        return fallback;
+    };
+    let Some(last) = elems.last().copied() else {
+        return JsValue::undefined().to_bits();
+    };
+    if last.is_empty() {
+        return fallback;
+    }
+    let popped = elems.pop().unwrap_or_else(JsValue::undefined);
+    vm.heap.shrink_accounting(8);
+    vm.heap.refresh_fast_meta(h);
+    popped.to_bits()
+}
+
+/// Fast path for `String.prototype.charAt(idx)` on an ASCII string.
+///
+/// Returns a cached single-character string handle bits without allocating, or `TAG_EMPTY`
+/// when non-ASCII, out of bounds, or the ASCII cache slot is not yet populated.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_string_char_at(ctx: *mut JitContext, str_bits: u64, idx: i32) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let s_val = JsValue::from_bits(str_bits);
+    let Some(h) = s_val.as_handle() else {
+        return fallback;
+    };
+    if h.kind() != crate::value::HeapKind::String {
+        return fallback;
+    }
+    let Some((s, is_ascii)) = vm.heap.get_string_info(h) else {
+        return fallback;
+    };
+    if !is_ascii {
+        return fallback;
+    }
+    if idx < 0 || (idx as usize) >= s.len() {
+        return fallback;
+    }
+    let byte = s.as_bytes()[idx as usize];
+    let Some(char_h) = vm.ascii_chars.get(byte as usize).copied().flatten() else {
+        return fallback;
+    };
+    JsValue::from_handle(char_h).to_bits()
+}
+
+/// Fast path for `String.prototype.slice(start, end)` on an ASCII string.
+///
+/// May trigger GC before allocating; refreshes `ctx.fast_meta_ptr`/`fast_meta_len` and
+/// `regs_ptr` when it collects. Returns `TAG_EMPTY` on non-ASCII or OOM so the caller
+/// falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_string_slice(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    start: i32,
+    end: i32,
+) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let s_val = JsValue::from_bits(str_bits);
+    let Some(h) = s_val.as_handle() else {
+        return fallback;
+    };
+    if h.kind() != crate::value::HeapKind::String {
+        return fallback;
+    }
+    let Some((_, is_ascii)) = vm.heap.get_string_info(h) else {
+        return fallback;
+    };
+    if !is_ascii {
+        return fallback;
+    }
+    let do_slice = |vm: &mut crate::vm::Vm| -> Option<u64> {
+        let (s, true) = vm.heap.get_string_info(h)? else {
+            return None;
+        };
+        let len = s.len() as i64;
+        let s_idx = if start < 0 {
+            (len + i64::from(start)).max(0) as usize
+        } else {
+            i64::from(start).min(len) as usize
+        };
+        let e_idx = if end < 0 {
+            (len + i64::from(end)).max(0) as usize
+        } else {
+            i64::from(end).min(len) as usize
+        };
+        let slice = if e_idx > s_idx {
+            s[s_idx..e_idx].to_owned()
+        } else {
+            String::new()
+        };
+        vm.heap
+            .alloc_string(slice)
+            .ok()
+            .map(|new_h| new_h.to_bits())
+    };
+    let res = if vm.heap.should_collect() {
+        let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {
+            vm.collect_garbage();
+            Ok(do_slice(vm))
+        });
+        out.ok().flatten()
+    } else {
+        do_slice(vm)
+    };
+    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+    let rs_cap = vm.reg_stack.len();
+    unsafe {
+        (*ctx).fast_meta_ptr = fm_ptr;
+        (*ctx).fast_meta_len = fm_len;
+        (*ctx).reg_stack_base_ptr = rs_base;
+        (*ctx).reg_stack_cap = rs_cap;
+        let base = (*ctx).reg_base;
+        if base <= rs_cap {
+            (*ctx).regs_ptr = rs_base.add(base);
+        }
+    }
+    res.unwrap_or(fallback)
+}
+
 /// Exact ECMAScript `ToInt32` conversion with wraparound modulo `2^32`.
 pub extern "C" fn jit_to_int32(x: f64) -> i32 {
     crate::vm::f64_to_i32(x)
