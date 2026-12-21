@@ -2,6 +2,7 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, JsProxy};
+use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -374,14 +375,68 @@ fn require_object_arg(args: &[JsValue], fn_name: &str) -> EcmaResult<JsValue> {
     Ok(target)
 }
 
+const MAX_PROTO_DEPTH: usize = 64;
+
+enum PropLookup {
+    Data(JsValue),
+    Accessor {
+        getter: Option<JsValue>,
+        setter: Option<JsValue>,
+    },
+    Proxy(Handle),
+    NotFound,
+}
+
+fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
+    let mut cur = Some(start);
+    let mut depth = 0usize;
+    while let Some(h) = cur {
+        if depth > MAX_PROTO_DEPTH {
+            break;
+        }
+        depth += 1;
+        match vm.heap.get(h) {
+            Some(HeapObject::Proxy(_)) => return PropLookup::Proxy(h),
+            Some(HeapObject::Object(o)) => {
+                if let Some(slot) = vm.shapes.lookup(o.shape, name) {
+                    if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let val = o
+                        .slots
+                        .get(slot as usize)
+                        .copied()
+                        .unwrap_or_else(JsValue::undefined);
+                    return PropLookup::Data(val);
+                }
+                cur = o.proto;
+            }
+            _ => break,
+        }
+    }
+    PropLookup::NotFound
+}
+
 fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "get")?;
     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let receiver = args.get(2).copied().unwrap_or(target);
-    if let Some(h) = target.as_handle()
-        && h.kind() == HeapKind::Proxy
-    {
-        return proxy_get(vm, h, key, receiver);
+    if let Some(h) = target.as_handle() {
+        if h.kind() == HeapKind::Proxy {
+            return proxy_get(vm, h, key, receiver);
+        }
+        let name = vm.to_property_key(key);
+        match find_ordinary_property(vm, h, &name) {
+            PropLookup::Accessor {
+                getter: Some(g), ..
+            } => return vm.call_value(g, receiver, &[]),
+            PropLookup::Accessor { getter: None, .. } => return Ok(JsValue::undefined()),
+            PropLookup::Data(val) => return Ok(val),
+            PropLookup::Proxy(proto_h) => return proxy_get(vm, proto_h, key, receiver),
+            PropLookup::NotFound => {}
+        }
     }
     vm.get_index(target, key)
 }
@@ -391,11 +446,28 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let value = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     let receiver = args.get(3).copied().unwrap_or(target);
-    if let Some(h) = target.as_handle()
-        && h.kind() == HeapKind::Proxy
-    {
-        let ok = proxy_set(vm, h, key, value, receiver)?;
-        return Ok(JsValue::from_bool(ok));
+    if let Some(h) = target.as_handle() {
+        if h.kind() == HeapKind::Proxy {
+            let ok = proxy_set(vm, h, key, value, receiver)?;
+            return Ok(JsValue::from_bool(ok));
+        }
+        let name = vm.to_property_key(key);
+        match find_ordinary_property(vm, h, &name) {
+            PropLookup::Accessor {
+                setter: Some(s), ..
+            } => {
+                vm.call_value(s, receiver, &[value])?;
+                return Ok(JsValue::from_bool(true));
+            }
+            PropLookup::Accessor { setter: None, .. } => {
+                return Ok(JsValue::from_bool(false));
+            }
+            PropLookup::Proxy(proto_h) => {
+                let ok = proxy_set(vm, proto_h, key, value, receiver)?;
+                return Ok(JsValue::from_bool(ok));
+            }
+            PropLookup::Data(_) | PropLookup::NotFound => {}
+        }
     }
     let ok = vm.set_index(target, key, value).is_ok();
     Ok(JsValue::from_bool(ok))

@@ -3242,3 +3242,100 @@ fn await_and_promise_resolve_custom_thenable() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn reflect_get_and_set_forward_receiver_to_accessors() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        const log = [];
+        const base = {
+            get inherited() {
+                log.push('base-get:' + (this === proxy));
+                return this.value * 2;
+            },
+            set inherited(v) {
+                log.push('base-set:' + (this === proxy));
+                this._inherited = v;
+            }
+        };
+        const target = Object.create(base);
+        target.value = 10;
+        Object.defineProperty(target, 'own', {
+            get() {
+                log.push('own-get:' + (this === proxy));
+                return this.value + 1;
+            },
+            set(v) {
+                log.push('own-set:' + (this === proxy));
+                this._own = v;
+            }
+        });
+        Object.defineProperty(target, 'readonly', {
+            get() { return 7; }
+        });
+
+        // Direct Reflect.get / Reflect.set with explicit receiver.
+        const custom = { value: 100 };
+        const directOwn = Reflect.get(target, 'own', custom);
+        const directInh = Reflect.get(target, 'inherited', custom);
+        const directReadonly = Reflect.set(target, 'readonly', 99, custom);
+
+        // Vue 3-style Proxy forwarding via Reflect.get / Reflect.set.
+        const proxy = new Proxy(target, {
+            get(t, k, r) {
+                return Reflect.get(t, k, r);
+            },
+            set(t, k, v, r) {
+                return Reflect.set(t, k, v, r);
+            }
+        });
+
+        const proxyOwn = proxy.own;
+        const proxyInh = proxy.inherited;
+        proxy.own = 42;
+        proxy.inherited = 99;
+
+        [
+            directOwn,
+            directInh,
+            directReadonly,
+            proxyOwn,
+            proxyInh,
+            target._own,
+            target._inherited,
+            log.join(',')
+        ].join('|');
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "101|200|false|11|20|42|99|own-get:false,base-get:false,own-get:true,base-get:true,own-set:true,base-set:true"
+    );
+    Ok(())
+}
+
+#[test]
+fn not_a_function_error_stops_at_overwritten_register() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let res = realm.eval(
+        r#"
+            function trigger() {
+                const x = Math;
+                const fn = undefined;
+                return fn();
+            }
+            trigger();
+            "#,
+    );
+    assert!(res.is_err(), "calling undefined must throw TypeError");
+    if let Err(err) = res {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("(global 'Math')"),
+            "stale global hint leaked into error: {msg}"
+        );
+        assert!(msg.contains("is not a function"), "unexpected error: {msg}");
+    }
+    Ok(())
+}

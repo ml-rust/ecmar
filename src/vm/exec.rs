@@ -7,6 +7,108 @@ use crate::tier1::optimize_proto;
 use crate::value::{HeapKind, JsValue};
 use crate::vm::state::{CallFrame, FrameExit, NativeCallable, TryHandler, Vm};
 
+fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
+    match *op {
+        OpCode::LoadConst { dst, .. }
+        | OpCode::LoadSmi { dst, .. }
+        | OpCode::LoadUndef { dst }
+        | OpCode::LoadNull { dst }
+        | OpCode::LoadBool { dst, .. }
+        | OpCode::LoadThis { dst }
+        | OpCode::Move { dst, .. }
+        | OpCode::GetGlobal { dst, .. }
+        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::MakeClosure { dst, .. }
+        | OpCode::GetPropIc { dst, .. }
+        | OpCode::GetIndex { dst, .. }
+        | OpCode::NewObject { dst }
+        | OpCode::NewArray { dst, .. }
+        | OpCode::ArraySlice { dst, .. }
+        | OpCode::ObjectRest { dst, .. }
+        | OpCode::NewRegExp { dst, .. }
+        | OpCode::GetPrivate { dst, .. }
+        | OpCode::HasPrivate { dst, .. }
+        | OpCode::ObjectKeys { dst, .. }
+        | OpCode::Add { dst, .. }
+        | OpCode::AddInt { dst, .. }
+        | OpCode::IncLocal { dst }
+        | OpCode::Sub { dst, .. }
+        | OpCode::Mul { dst, .. }
+        | OpCode::Div { dst, .. }
+        | OpCode::Mod { dst, .. }
+        | OpCode::Pow { dst, .. }
+        | OpCode::BitAnd { dst, .. }
+        | OpCode::BitOr { dst, .. }
+        | OpCode::BitXor { dst, .. }
+        | OpCode::Shl { dst, .. }
+        | OpCode::Shr { dst, .. }
+        | OpCode::UShr { dst, .. }
+        | OpCode::EqEq { dst, .. }
+        | OpCode::BangEq { dst, .. }
+        | OpCode::StrictEq { dst, .. }
+        | OpCode::StrictNe { dst, .. }
+        | OpCode::Lt { dst, .. }
+        | OpCode::LessInt { dst, .. }
+        | OpCode::LtEq { dst, .. }
+        | OpCode::Gt { dst, .. }
+        | OpCode::GtEq { dst, .. }
+        | OpCode::In { dst, .. }
+        | OpCode::Instanceof { dst, .. }
+        | OpCode::Neg { dst, .. }
+        | OpCode::Pos { dst, .. }
+        | OpCode::Not { dst, .. }
+        | OpCode::BitNot { dst, .. }
+        | OpCode::Typeof { dst, .. }
+        | OpCode::Call { dst, .. }
+        | OpCode::CallMethod { dst, .. }
+        | OpCode::New { dst, .. }
+        | OpCode::CallSpread { dst, .. }
+        | OpCode::CallMethodSpread { dst, .. }
+        | OpCode::NewSpread { dst, .. }
+        | OpCode::Await { dst, .. }
+        | OpCode::Yield { dst, .. }
+        | OpCode::GetIterator { dst, .. }
+        | OpCode::IteratorNext { dst, .. }
+        | OpCode::ImportMeta { dst }
+        | OpCode::DynamicImport { dst, .. }
+        | OpCode::DeleteProp { dst, .. } => dst == reg,
+        OpCode::HasWithProp { dst, out_obj, .. } => dst == reg || out_obj == reg,
+        OpCode::BindSuperThis { .. }
+        | OpCode::SetGlobal { .. }
+        | OpCode::SetUpvalue { .. }
+        | OpCode::BoxLocal { .. }
+        | OpCode::SetPropIc { .. }
+        | OpCode::SetIndex { .. }
+        | OpCode::ArrayPush { .. }
+        | OpCode::ArraySpread { .. }
+        | OpCode::ObjectSpread { .. }
+        | OpCode::SetPrivate { .. }
+        | OpCode::InitPrivate { .. }
+        | OpCode::AttachAccessor { .. }
+        | OpCode::AttachAccessorKey { .. }
+        | OpCode::AttachMethod { .. }
+        | OpCode::AttachMethodKey { .. }
+        | OpCode::InheritClass { .. }
+        | OpCode::Jump { .. }
+        | OpCode::LoopBack { .. }
+        | OpCode::JumpIfFalse { .. }
+        | OpCode::JumpIfTrue { .. }
+        | OpCode::JumpIfNullish { .. }
+        | OpCode::JumpIfUndef { .. }
+        | OpCode::Return { .. }
+        | OpCode::Throw { .. }
+        | OpCode::ThrowTypeError { .. }
+        | OpCode::PushTry { .. }
+        | OpCode::PopTry
+        | OpCode::PushWith { .. }
+        | OpCode::PopWith
+        | OpCode::EndFinally { .. }
+        | OpCode::DefineObjectProto { .. }
+        | OpCode::DefineObjectAccessor { .. }
+        | OpCode::Nop => false,
+    }
+}
+
 impl Vm {
     /// Executes a compiled top-level script prototype.
     pub(crate) fn run_script(&mut self, entry_id: u32) -> EcmaResult<JsValue> {
@@ -181,6 +283,7 @@ impl Vm {
                             hint = format!(" (global '{key}')");
                             break;
                         }
+                        _ if opcode_writes_reg(op, reg) => break,
                         _ => {}
                     }
                 }
