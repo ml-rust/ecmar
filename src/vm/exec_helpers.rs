@@ -1550,6 +1550,7 @@ impl Vm {
             ),
             None => return OsrOutcome::Skip,
         };
+        self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
@@ -1645,6 +1646,7 @@ impl Vm {
             .compile_with_boxed(proto, &extra_boxed)
             .map(std::sync::Arc::new);
         if compiled.is_some() {
+            self.heap.enable_fast_meta();
             self.stats.native_jit_compilations += 1;
         }
         if self.jit_table.len() <= idx {
@@ -1704,6 +1706,7 @@ impl Vm {
             Some(f) => f.regs.as_mut_ptr().cast::<u64>(),
             None => std::ptr::null_mut(),
         };
+        self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);

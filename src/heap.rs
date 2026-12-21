@@ -1112,6 +1112,7 @@ impl Default for FastSlotMeta {
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
     fast_meta: Vec<FastSlotMeta>,
+    fast_meta_enabled: bool,
     marks: Vec<bool>,
     string_is_ascii: Vec<bool>,
     free_list: Vec<u32>,
@@ -1135,6 +1136,7 @@ impl Heap {
         Self {
             slots: Vec::new(),
             fast_meta: Vec::new(),
+            fast_meta_enabled: false,
             marks: Vec::new(),
             string_is_ascii: Vec::new(),
             free_list: Vec::new(),
@@ -1180,9 +1182,30 @@ impl Heap {
         }
     }
 
+    /// Enables and populates the parallel `fast_meta` side-table if not yet active.
+    #[cfg(any(feature = "jit", test))]
+    pub(crate) fn enable_fast_meta(&mut self) {
+        if self.fast_meta_enabled {
+            return;
+        }
+        self.fast_meta.clear();
+        self.fast_meta.reserve(self.slots.len());
+        for slot in &mut self.slots {
+            let meta = slot
+                .as_mut()
+                .map(Self::compute_fast_meta)
+                .unwrap_or_default();
+            self.fast_meta.push(meta);
+        }
+        self.fast_meta_enabled = true;
+    }
+
     /// Recomputes `fast_meta` for `handle` from its current slot contents.
     #[inline]
     pub(crate) fn refresh_fast_meta(&mut self, handle: Handle) {
+        if !self.fast_meta_enabled {
+            return;
+        }
         let idx = handle.index() as usize;
         if let Some(Some(obj)) = self.slots.get_mut(idx) {
             let meta = Self::compute_fast_meta(obj);
@@ -1192,7 +1215,43 @@ impl Heap {
         }
     }
 
+    /// Recomputes `fast_meta` for `handle` only if enabled and currently marked slow.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn refresh_fast_meta_if_slow(&mut self, handle: Handle) {
+        if !self.fast_meta_enabled {
+            return;
+        }
+        let idx = handle.index() as usize;
+        if self
+            .fast_meta
+            .get(idx)
+            .is_some_and(|fm| fm.shape_or_tag == FAST_META_SLOW)
+        {
+            self.refresh_fast_meta(handle);
+        }
+    }
+
+    /// Overwrites an existing plain object slot in place without invalidating `fast_meta`.
+    #[inline]
+    pub(crate) fn set_object_slot_in_place(
+        &mut self,
+        handle: Handle,
+        slot: usize,
+        val: JsValue,
+    ) -> bool {
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(handle.index() as usize)
+            && let Some(cell) = o.slots.get_mut(slot)
+        {
+            *cell = val;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the raw pointer and length of the parallel `fast_meta` side-table.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn fast_meta_raw(&self) -> (*const FastSlotMeta, usize) {
         (self.fast_meta.as_ptr(), self.fast_meta.len())
@@ -1242,12 +1301,14 @@ impl Heap {
         let index = if let Some(idx) = self.free_list.pop() {
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
-                let meta = slot
-                    .as_mut()
-                    .map(Self::compute_fast_meta)
-                    .unwrap_or_default();
-                if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
-                    *fm = meta;
+                if self.fast_meta_enabled {
+                    let meta = slot
+                        .as_mut()
+                        .map(Self::compute_fast_meta)
+                        .unwrap_or_default();
+                    if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
+                        *fm = meta;
+                    }
                 }
             }
             if let Some(mark) = self.marks.get_mut(idx as usize) {
@@ -1260,13 +1321,15 @@ impl Heap {
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
             self.slots.push(Some(obj));
-            let meta = self
-                .slots
-                .last_mut()
-                .and_then(Option::as_mut)
-                .map(Self::compute_fast_meta)
-                .unwrap_or_default();
-            self.fast_meta.push(meta);
+            if self.fast_meta_enabled {
+                let meta = self
+                    .slots
+                    .last_mut()
+                    .and_then(Option::as_mut)
+                    .map(Self::compute_fast_meta)
+                    .unwrap_or_default();
+                self.fast_meta.push(meta);
+            }
             self.marks.push(false);
             self.string_is_ascii.push(is_ascii);
             idx
@@ -1366,7 +1429,9 @@ impl Heap {
     #[inline]
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
         let idx = handle.index() as usize;
-        if let Some(fm) = self.fast_meta.get_mut(idx) {
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
             *fm = FastSlotMeta::default();
         }
         self.slots.get_mut(idx)?.as_mut()
@@ -2250,7 +2315,9 @@ impl Heap {
         for idx in 0..self.slots.len() {
             let is_marked = self.marks.get(idx).copied().unwrap_or(false);
             if !is_marked && let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
-                if let Some(fm) = self.fast_meta.get_mut(idx) {
+                if self.fast_meta_enabled
+                    && let Some(fm) = self.fast_meta.get_mut(idx)
+                {
                     *fm = FastSlotMeta::default();
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
@@ -2581,6 +2648,7 @@ mod tests {
     #[test]
     fn fast_slot_meta_lifecycle_and_invalidation() {
         let mut heap = Heap::default();
+        heap.enable_fast_meta();
         let mut shapes = ShapeTable::new();
 
         // Plain object starts fast with ROOT shape and len 0.
@@ -2657,5 +2725,41 @@ mod tests {
             heap.fast_meta[obj.index() as usize].shape_or_tag,
             FAST_META_SLOW
         );
+    }
+
+    #[test]
+    fn fast_meta_lazy_enable_populates_existing_slots() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+
+        let obj = heap.alloc_object(None).expect("alloc_object");
+        let _ = heap
+            .set_property(obj, "a", JsValue::from_int(1), &mut shapes)
+            .expect("set_property");
+        let arr = heap
+            .alloc_array(vec![JsValue::from_int(10), JsValue::from_int(20)])
+            .expect("alloc_array");
+
+        assert!(!heap.fast_meta_enabled);
+        assert!(heap.fast_meta.is_empty());
+
+        heap.enable_fast_meta();
+        assert!(heap.fast_meta_enabled);
+        assert_eq!(heap.fast_meta.len(), heap.slots.len());
+
+        let obj_meta = heap.fast_meta[obj.index() as usize];
+        assert_ne!(obj_meta.shape_or_tag, FAST_META_SLOW);
+        assert_ne!(obj_meta.shape_or_tag, FAST_META_ARRAY);
+        assert_eq!(obj_meta.len, 1);
+        assert!(!obj_meta.data_ptr.is_null());
+
+        let arr_meta = heap.fast_meta[arr.index() as usize];
+        assert_eq!(arr_meta.shape_or_tag, FAST_META_ARRAY);
+        assert_eq!(arr_meta.len, 2);
+        assert!(!arr_meta.data_ptr.is_null());
+
+        // Calling enable_fast_meta again is a no-op.
+        heap.enable_fast_meta();
+        assert_eq!(heap.fast_meta.len(), heap.slots.len());
     }
 }

@@ -286,7 +286,7 @@ pub extern "C" fn jit_get_prop(
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
-                vm.heap.refresh_fast_meta(h);
+                vm.heap.refresh_fast_meta_if_slow(h);
             }
             Ok(val.to_bits())
         },
@@ -331,7 +331,7 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
-                vm.heap.refresh_fast_meta(h);
+                vm.heap.refresh_fast_meta_if_slow(h);
             }
             Ok(val.to_bits())
         },

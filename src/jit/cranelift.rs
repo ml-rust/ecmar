@@ -2677,6 +2677,7 @@ mod tests {
             vm.frames[frame_idx].regs[i] = *arg;
         }
         let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
+        vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
@@ -3005,6 +3006,7 @@ mod tests {
             vm.frames[frame_idx].regs[i] = *arg;
         }
         let regs_ptr = vm.frames[frame_idx].regs.as_mut_ptr().cast::<u64>();
+        vm.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = vm.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
@@ -3046,7 +3048,8 @@ mod tests {
             Some(HeapObject::Object(o)) => (o.shape, 0_u32),
             other => panic!("expected object, got {other:?}"),
         };
-        // Populate fast meta directly via refresh_fast_meta.
+        // Enable and populate fast meta directly via refresh_fast_meta.
+        vm.heap.enable_fast_meta();
         vm.heap.refresh_fast_meta(o1_h);
 
         let mut ic = PropertyIc::new();
@@ -3147,6 +3150,7 @@ mod tests {
                 JsValue::from_int(30),
             ])
             .expect("alloc array");
+        vm.heap.enable_fast_meta();
         vm.heap.refresh_fast_meta(arr_h);
         let arr = JsValue::from_handle(arr_h);
 

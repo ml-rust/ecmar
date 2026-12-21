@@ -186,16 +186,10 @@ impl Vm {
         else {
             return false;
         };
-        let updated = if let Some(HeapObject::Object(o)) = self.heap.get_mut(handle)
-            && let Some(cell) = o.slots.get_mut(slot as usize)
+        if self
+            .heap
+            .set_object_slot_in_place(handle, slot as usize, val)
         {
-            *cell = val;
-            true
-        } else {
-            false
-        };
-        if updated {
-            self.heap.refresh_fast_meta(handle);
             self.stats.ic_hits += 1;
             return true;
         }
