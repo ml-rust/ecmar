@@ -238,7 +238,7 @@ fn stringify_value(
         match h.kind() {
             HeapKind::String => {
                 if let Some(s) = vm.heap.as_str(val) {
-                    stringify_string(s, out);
+                    stringify_string(&s, out);
                 }
             }
             HeapKind::BigInt => {

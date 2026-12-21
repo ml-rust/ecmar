@@ -6887,7 +6887,10 @@ mod tests {
         let JitOutcome::Value(bits) = outcome else {
             panic!("expected value outcome, got {outcome:?}");
         };
-        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("hello"));
+        assert_eq!(
+            vm.heap.as_str(JsValue::from_bits(bits)).as_deref(),
+            Some("hello")
+        );
     }
 
     #[test]
@@ -7078,13 +7081,19 @@ mod tests {
         let JitOutcome::Value(bits) = outcome else {
             panic!("expected value outcome, got {outcome:?}");
         };
-        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("number"));
+        assert_eq!(
+            vm.heap.as_str(JsValue::from_bits(bits)).as_deref(),
+            Some("number")
+        );
 
         let (vm, outcome) = run_proto(typeof_proto, &[JsValue::null()], JsValue::undefined());
         let JitOutcome::Value(bits) = outcome else {
             panic!("expected value outcome, got {outcome:?}");
         };
-        assert_eq!(vm.heap.as_str(JsValue::from_bits(bits)), Some("object"));
+        assert_eq!(
+            vm.heap.as_str(JsValue::from_bits(bits)).as_deref(),
+            Some("object")
+        );
 
         let obj_proto = make_proto(
             0,
@@ -7534,7 +7543,7 @@ mod tests {
         match vm.heap.get(keys_h) {
             Some(HeapObject::Array(k)) => {
                 assert_eq!(k.len(), 1);
-                assert_eq!(vm.heap.as_str(k[0]), Some("x"));
+                assert_eq!(vm.heap.as_str(k[0]).as_deref(), Some("x"));
             }
             other => panic!("expected keys array, got {other:?}"),
         }
@@ -7543,7 +7552,7 @@ mod tests {
             Some(HeapObject::Array(a)) => assert_eq!(a.len(), 3),
             other => panic!("expected Array(3), got {other:?}"),
         }
-        assert_eq!(vm.heap.as_str(elems[4]), Some("a1")); // "a" + 1
+        assert_eq!(vm.heap.as_str(elems[4]).as_deref(), Some("a1")); // "a" + 1
         let closure_val = elems[5];
         let closure_res = vm
             .call_value(closure_val, JsValue::undefined(), &[])

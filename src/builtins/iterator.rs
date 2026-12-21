@@ -61,10 +61,11 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         HeapKind::Array => IteratorSource::Array { array: h, index: 0 },
         HeapKind::TypedArray => IteratorSource::TypedArray { array: h, index: 0 },
         HeapKind::String => {
-            let text = match vm.heap.get(h) {
-                Some(HeapObject::String(s)) => s.clone(),
-                _ => String::new(),
-            };
+            let text = vm
+                .heap
+                .get_string(h)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default();
             IteratorSource::String { text, index: 0 }
         }
         HeapKind::Map => IteratorSource::Map { map: h, index: 0 },

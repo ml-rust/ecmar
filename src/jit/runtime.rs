@@ -847,24 +847,18 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                         other => other?,
                     }
                 } else if va.is_string() || vb.is_string() {
-                    if let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb)) {
-                        let mut joined = String::with_capacity(sa.len() + sb.len());
-                        joined.push_str(sa);
-                        joined.push_str(sb);
-                        match vm.heap.alloc_string(joined) {
+                    if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
+                        && ha.kind() == crate::value::HeapKind::String
+                        && hb.kind() == crate::value::HeapKind::String
+                    {
+                        let h = match vm.heap.alloc_cons_string(ha, hb) {
                             Err(EcmaError::OutOfMemory) => {
                                 vm.collect_garbage();
-                                let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb))
-                                else {
-                                    return Err(EcmaError::OutOfMemory);
-                                };
-                                let mut retry = String::with_capacity(sa.len() + sb.len());
-                                retry.push_str(sa);
-                                retry.push_str(sb);
-                                vm.heap.alloc_string(retry)?
+                                vm.heap.alloc_cons_string(ha, hb)?
                             }
                             other => other?,
-                        }
+                        };
+                        JsValue::from_handle(h)
                     } else {
                         let sa = vm.to_js_string(va)?;
                         let sb = vm.to_js_string(vb)?;
@@ -1139,7 +1133,7 @@ pub extern "C" fn jit_string_char_at(ctx: *mut JitContext, str_bits: u64, idx: i
     if h.kind() != crate::value::HeapKind::String {
         return fallback;
     }
-    let Some((s, is_ascii)) = vm.heap.get_string_info(h) else {
+    let Some((s, is_ascii)) = vm.heap.flatten_string_info(h) else {
         return fallback;
     };
     if !is_ascii {
@@ -1183,14 +1177,14 @@ pub extern "C" fn jit_string_slice(
     if h.kind() != crate::value::HeapKind::String {
         return fallback;
     }
-    let Some((_, is_ascii)) = vm.heap.get_string_info(h) else {
+    let Some((_, is_ascii)) = vm.heap.flatten_string_info(h) else {
         return fallback;
     };
     if !is_ascii {
         return fallback;
     }
     let do_slice = |vm: &mut crate::vm::Vm| -> Option<u64> {
-        let (s, true) = vm.heap.get_string_info(h)? else {
+        let (s, true) = vm.heap.flatten_string_info(h)? else {
             return None;
         };
         let len = s.len() as i64;
@@ -1204,15 +1198,10 @@ pub extern "C" fn jit_string_slice(
         } else {
             i64::from(end).min(len) as usize
         };
-        let slice = if e_idx > s_idx {
-            s[s_idx..e_idx].to_owned()
-        } else {
-            String::new()
-        };
         vm.heap
-            .alloc_string(slice)
+            .alloc_sliced_string(h, s_idx, e_idx)
             .ok()
-            .map(|new_h| new_h.to_bits())
+            .map(|new_h| JsValue::from_handle(new_h).to_bits())
     };
     let res = if vm.heap.should_collect() {
         let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {

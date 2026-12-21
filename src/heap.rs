@@ -36,11 +36,139 @@
 //!   slot count bounds pause duration without requiring a concurrent write
 //!   barrier.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
+
+/// Minimum combined byte length before concatenation allocates a lazy [`JsString::Cons`] rope node.
+pub const CONS_MIN_BYTES: usize = 32;
+
+/// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
+pub const SLICE_MIN_BYTES: usize = 32;
+
+/// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
+#[derive(Debug)]
+pub enum JsString {
+    /// Contiguous UTF-8 string owned directly as a `String` (zero extra allocation and no atomic refcount).
+    Flat {
+        /// Contiguous UTF-8 text.
+        text: String,
+        /// Cached UTF-16 code unit length.
+        utf16_len: u32,
+        /// `true` when every byte is ASCII (< 0x80).
+        is_ascii: bool,
+    },
+    /// Contiguous UTF-8 string stored in an `Arc<str>`, promoted lazily when sliced.
+    Shared {
+        /// Contiguous UTF-8 text.
+        text: Arc<str>,
+        /// Cached UTF-16 code unit length.
+        utf16_len: u32,
+        /// `true` when every byte is ASCII (< 0x80).
+        is_ascii: bool,
+    },
+    /// Zero-copy substring view into a flat `Arc<str>` (never holds a GC handle).
+    Sliced {
+        /// Backing contiguous UTF-8 buffer.
+        parent: Arc<str>,
+        /// Starting byte offset into `parent`.
+        byte_start: u32,
+        /// Byte length of the slice.
+        byte_len: u32,
+        /// Cached UTF-16 code unit length.
+        utf16_len: u32,
+        /// `true` when every byte in the slice is ASCII (< 0x80).
+        is_ascii: bool,
+    },
+    /// Lazy concatenation rope node referencing two heap string handles.
+    Cons {
+        /// Left operand heap string handle.
+        left: Handle,
+        /// Right operand heap string handle.
+        right: Handle,
+        /// Combined byte length of `left` and `right`.
+        byte_len: u32,
+        /// Combined UTF-16 code unit length of `left` and `right`.
+        utf16_len: u32,
+        /// `true` when both operands are ASCII (< 0x80).
+        is_ascii: bool,
+    },
+}
+
+impl JsString {
+    /// Constructs a [`JsString::Flat`] from a `String`, caching `is_ascii` and `utf16_len`.
+    #[inline]
+    pub fn from_flat(text: String) -> Self {
+        let is_ascii = text.is_ascii();
+        let utf16_len = if is_ascii {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        } as u32;
+        Self::Flat {
+            text,
+            utf16_len,
+            is_ascii,
+        }
+    }
+
+    /// Returns the UTF-8 byte length of this string.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Flat { text, .. } => text.len(),
+            Self::Shared { text, .. } => text.len(),
+            Self::Sliced { byte_len, .. } | Self::Cons { byte_len, .. } => *byte_len as usize,
+        }
+    }
+
+    /// Returns the cached UTF-16 code unit length in O(1).
+    #[inline]
+    pub const fn utf16_len(&self) -> usize {
+        match self {
+            Self::Flat { utf16_len, .. }
+            | Self::Shared { utf16_len, .. }
+            | Self::Sliced { utf16_len, .. }
+            | Self::Cons { utf16_len, .. } => *utf16_len as usize,
+        }
+    }
+
+    /// Returns `true` when every byte in this string is ASCII (< 0x80).
+    #[inline]
+    pub const fn is_ascii(&self) -> bool {
+        match self {
+            Self::Flat { is_ascii, .. }
+            | Self::Shared { is_ascii, .. }
+            | Self::Sliced { is_ascii, .. }
+            | Self::Cons { is_ascii, .. } => *is_ascii,
+        }
+    }
+
+    /// Returns a borrowed `&str` if this string is already flat, shared, or sliced, or `None` for a rope.
+    #[inline]
+    pub fn as_flat_str(&self) -> Option<&str> {
+        match self {
+            Self::Flat { text, .. } => Some(text.as_str()),
+            Self::Shared { text, .. } => Some(text),
+            Self::Sliced {
+                parent,
+                byte_start,
+                byte_len,
+                ..
+            } => {
+                let start = *byte_start as usize;
+                let end = start + *byte_len as usize;
+                parent.get(start..end)
+            }
+            Self::Cons { .. } => None,
+        }
+    }
+}
 
 /// Default maximum heap size (16 MiB).
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
@@ -391,12 +519,12 @@ fn canonical_number_bits(n: f64) -> u64 {
 }
 
 /// Borrowed canonical `SameValueZero` lookup key (zero heap allocation).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum CollectionKeyRef<'a> {
     /// Canonical IEEE-754 number bits (`-0.0` -> `+0.0`, all `NaN` -> canonical `NaN`).
     Number(u64),
-    /// Borrowed UTF-8 string slice compared by content, never handle identity.
-    String(&'a str),
+    /// UTF-8 string content compared by value, never handle identity.
+    String(Cow<'a, str>),
     /// `BigInt` value compared by numeric value.
     BigInt(i128),
     /// Raw [`JsValue::to_bits`] for booleans, `null`, `undefined`, and heap handle identities.
@@ -404,7 +532,7 @@ pub(crate) enum CollectionKeyRef<'a> {
 }
 
 impl<'a> CollectionKeyRef<'a> {
-    /// Extracts a borrowed canonical `SameValueZero` key from `val` using `heap`.
+    /// Extracts a canonical `SameValueZero` key from `val` using `heap`.
     #[inline]
     pub(crate) fn from_value(heap: &'a Heap, val: JsValue) -> Self {
         if let Some(n) = val.as_number() {
@@ -418,12 +546,13 @@ impl<'a> CollectionKeyRef<'a> {
         }
     }
 
-    /// Converts this borrowed key into an owned key for insertion or removal.
+    /// Converts this key into an owned key for insertion or removal.
     #[inline]
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_owned_key(self) -> OwnedCollectionKey {
         match self {
             Self::Number(bits) => OwnedCollectionKey::Number(bits),
-            Self::String(s) => OwnedCollectionKey::String(s.to_owned()),
+            Self::String(s) => OwnedCollectionKey::String(s.into_owned()),
             Self::BigInt(b) => OwnedCollectionKey::BigInt(b),
             Self::Bits(bits) => OwnedCollectionKey::Bits(bits),
         }
@@ -456,12 +585,12 @@ struct CollectionIndex {
 
 impl CollectionIndex {
     #[inline]
-    fn get(&self, key: CollectionKeyRef<'_>) -> Option<usize> {
+    fn get(&self, key: &CollectionKeyRef<'_>) -> Option<usize> {
         match key {
-            CollectionKeyRef::String(s) => self.strings.get(s).copied(),
-            CollectionKeyRef::Number(bits) => self.numbers.get(&bits).copied(),
-            CollectionKeyRef::BigInt(b) => self.bigints.get(&b).copied(),
-            CollectionKeyRef::Bits(bits) => self.bits.get(&bits).copied(),
+            CollectionKeyRef::String(s) => self.strings.get(s.as_ref()).copied(),
+            CollectionKeyRef::Number(bits) => self.numbers.get(bits).copied(),
+            CollectionKeyRef::BigInt(b) => self.bigints.get(b).copied(),
+            CollectionKeyRef::Bits(bits) => self.bits.get(bits).copied(),
         }
     }
 
@@ -617,20 +746,20 @@ pub struct JsMap {
 impl JsMap {
     /// Returns the backing slot index for `key` if present.
     #[inline]
-    pub(crate) fn get_slot(&self, key: CollectionKeyRef<'_>) -> Option<usize> {
+    pub(crate) fn get_slot(&self, key: &CollectionKeyRef<'_>) -> Option<usize> {
         self.index.get(key)
     }
 
     /// Looks up the value associated with `key` in O(1).
     #[inline]
-    pub(crate) fn get_by_key(&self, key: CollectionKeyRef<'_>) -> Option<JsValue> {
+    pub(crate) fn get_by_key(&self, key: &CollectionKeyRef<'_>) -> Option<JsValue> {
         let slot = self.index.get(key)?;
         self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
     }
 
     /// Returns `true` if `key` is present in the map.
     #[inline]
-    pub(crate) fn has_key(&self, key: CollectionKeyRef<'_>) -> bool {
+    pub(crate) fn has_key(&self, key: &CollectionKeyRef<'_>) -> bool {
         self.index.get(key).is_some()
     }
 
@@ -692,7 +821,7 @@ pub struct JsSet {
 impl JsSet {
     /// Returns `true` if `key` is present in the set.
     #[inline]
-    pub(crate) fn has_key(&self, key: CollectionKeyRef<'_>) -> bool {
+    pub(crate) fn has_key(&self, key: &CollectionKeyRef<'_>) -> bool {
         self.index.get(key).is_some()
     }
 
@@ -1028,7 +1157,7 @@ pub struct JsRegExp {
 #[derive(Debug)]
 pub enum HeapObject {
     /// UTF-8 string value.
-    String(String),
+    String(JsString),
     /// Property-bearing object.
     Object(JsObject),
     /// Dense array.
@@ -1106,7 +1235,11 @@ impl HeapObject {
     pub fn byte_size(&self) -> usize {
         HEADER_BYTES
             + match self {
-                Self::String(s) => s.len(),
+                Self::String(s) => match s {
+                    JsString::Flat { text, .. } => text.len(),
+                    JsString::Shared { text, .. } => text.len(),
+                    JsString::Sliced { .. } | JsString::Cons { .. } => 0,
+                },
                 Self::Object(o) => {
                     let dict_len = o.dict.as_ref().map_or(0, |d| d.len());
                     let priv_len = o.private_fields.as_ref().map_or(0, |m| m.len());
@@ -1626,10 +1759,218 @@ impl Heap {
         }
     }
 
-    /// Allocates a string object.
+    /// Allocates a flat string object.
     pub fn alloc_string(&mut self, s: impl Into<String>) -> EcmaResult<JsValue> {
-        let handle = self.alloc(HeapObject::String(s.into()))?;
+        let handle = self.alloc(HeapObject::String(JsString::from_flat(s.into())))?;
         Ok(JsValue::from_handle(handle))
+    }
+
+    /// Concatenates two heap string handles, allocating a lazy [`JsString::Cons`] node when
+    /// the combined byte length meets [`CONS_MIN_BYTES`].
+    pub fn alloc_cons_string(&mut self, left: Handle, right: Handle) -> EcmaResult<Handle> {
+        let (l_bytes, l_u16, l_ascii) = match self.get(left) {
+            Some(HeapObject::String(s)) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
+            _ => return Err(EcmaError::TypeError("Expected string operand".into())),
+        };
+        let (r_bytes, r_u16, r_ascii) = match self.get(right) {
+            Some(HeapObject::String(s)) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
+            _ => return Err(EcmaError::TypeError("Expected string operand".into())),
+        };
+        if l_bytes == 0 {
+            return Ok(right);
+        }
+        if r_bytes == 0 {
+            return Ok(left);
+        }
+        let total_bytes = l_bytes.saturating_add(r_bytes);
+        let total_u16 = l_u16.saturating_add(r_u16);
+        let (Ok(byte_len), Ok(utf16_len)) = (u32::try_from(total_bytes), u32::try_from(total_u16))
+        else {
+            let mut buf = String::with_capacity(total_bytes);
+            self.append_string_to(left, &mut buf);
+            self.append_string_to(right, &mut buf);
+            return self.alloc(HeapObject::String(JsString::from_flat(buf)));
+        };
+        if total_bytes < CONS_MIN_BYTES {
+            let mut buf = String::with_capacity(total_bytes);
+            self.append_string_to(left, &mut buf);
+            self.append_string_to(right, &mut buf);
+            return self.alloc(HeapObject::String(JsString::from_flat(buf)));
+        }
+        self.alloc(HeapObject::String(JsString::Cons {
+            left,
+            right,
+            byte_len,
+            utf16_len,
+            is_ascii: l_ascii && r_ascii,
+        }))
+    }
+
+    /// Allocates a substring of `handle` over `[byte_start..byte_end]`, creating a zero-copy
+    /// [`JsString::Sliced`] view when the slice length meets [`SLICE_MIN_BYTES`].
+    pub fn alloc_sliced_string(
+        &mut self,
+        handle: Handle,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> EcmaResult<Handle> {
+        if byte_end <= byte_start {
+            return self.alloc(HeapObject::String(JsString::from_flat(String::new())));
+        }
+        let slice_len = byte_end - byte_start;
+        if slice_len < SLICE_MIN_BYTES {
+            let s = self
+                .flatten_string(handle)
+                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            let sub = s
+                .get(byte_start..byte_end)
+                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
+                .to_owned();
+            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+        }
+        let _ = self
+            .flatten_string(handle)
+            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+        let idx = handle.index() as usize;
+        let (parent, abs_start, is_ascii) = match self.slots.get_mut(idx).and_then(Option::as_mut) {
+            Some(HeapObject::String(s)) => match s {
+                JsString::Flat {
+                    text,
+                    utf16_len,
+                    is_ascii,
+                } => {
+                    let shared: Arc<str> = Arc::from(text.as_str());
+                    let is_ascii = *is_ascii;
+                    let utf16_len = *utf16_len;
+                    *s = JsString::Shared {
+                        text: Arc::clone(&shared),
+                        utf16_len,
+                        is_ascii,
+                    };
+                    (shared, byte_start, is_ascii)
+                }
+                JsString::Shared { text, is_ascii, .. } => {
+                    (Arc::clone(text), byte_start, *is_ascii)
+                }
+                JsString::Sliced {
+                    parent,
+                    byte_start: base,
+                    byte_len,
+                    is_ascii,
+                    ..
+                } => {
+                    if byte_end > *byte_len as usize {
+                        return Err(EcmaError::RangeError("slice end out of bounds".into()));
+                    }
+                    (Arc::clone(parent), (*base as usize) + byte_start, *is_ascii)
+                }
+                JsString::Cons { .. } => {
+                    return Err(EcmaError::TypeError("Expected string receiver".into()));
+                }
+            },
+            _ => return Err(EcmaError::TypeError("Expected string receiver".into())),
+        };
+        let abs_end = abs_start.saturating_add(slice_len);
+        let sub_str = parent
+            .get(abs_start..abs_end)
+            .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+        let utf16_len = if is_ascii {
+            slice_len
+        } else {
+            sub_str.encode_utf16().count()
+        };
+        let (Ok(byte_start_u32), Ok(byte_len_u32), Ok(utf16_len_u32)) = (
+            u32::try_from(abs_start),
+            u32::try_from(slice_len),
+            u32::try_from(utf16_len),
+        ) else {
+            return self.alloc(HeapObject::String(JsString::from_flat(sub_str.to_owned())));
+        };
+        self.alloc(HeapObject::String(JsString::Sliced {
+            parent,
+            byte_start: byte_start_u32,
+            byte_len: byte_len_u32,
+            utf16_len: utf16_len_u32,
+            is_ascii,
+        }))
+    }
+
+    fn append_string_to(&self, handle: Handle, out: &mut String) {
+        let mut stack = vec![handle];
+        while let Some(cur) = stack.pop() {
+            match self.get(cur) {
+                Some(HeapObject::String(JsString::Cons { left, right, .. })) => {
+                    stack.push(*right);
+                    stack.push(*left);
+                }
+                Some(HeapObject::String(s)) => {
+                    if let Some(flat) = s.as_flat_str() {
+                        out.push_str(flat);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Iteratively materializes a [`JsString::Cons`] rope (or flat/sliced string) without recursion.
+    pub fn collect_cons_string(&self, handle: Handle) -> String {
+        let cap = match self.get(handle) {
+            Some(HeapObject::String(s)) => s.byte_len(),
+            _ => return String::new(),
+        };
+        let mut out = String::with_capacity(cap);
+        self.append_string_to(handle, &mut out);
+        out
+    }
+
+    /// Returns the cached UTF-16 code unit length of a string handle in O(1).
+    #[inline]
+    pub fn str_utf16_len(&self, handle: Handle) -> Option<usize> {
+        if handle.kind() != HeapKind::String {
+            return None;
+        }
+        match self.get(handle)? {
+            HeapObject::String(s) => Some(s.utf16_len()),
+            _ => None,
+        }
+    }
+
+    /// Flattens a [`JsString::Cons`] rope in place and returns its contiguous `&str`.
+    pub fn flatten_string(&mut self, handle: Handle) -> Option<&str> {
+        self.flatten_string_info(handle).map(|(s, _)| s)
+    }
+
+    /// Flattens a [`JsString::Cons`] rope in place if needed and returns `(text, is_ascii)`.
+    pub fn flatten_string_info(&mut self, handle: Handle) -> Option<(&str, bool)> {
+        if handle.kind() != HeapKind::String {
+            return None;
+        }
+        let idx = handle.index() as usize;
+        let is_cons = matches!(
+            self.slots.get(idx)?.as_ref()?,
+            HeapObject::String(JsString::Cons { .. })
+        );
+        if is_cons {
+            let flat = self.collect_cons_string(handle);
+            let added_bytes = flat.len();
+            let js_str = JsString::from_flat(flat);
+            let is_ascii = js_str.is_ascii();
+            self.live_bytes = self.live_bytes.saturating_add(added_bytes);
+            if let Some(flag) = self.string_is_ascii.get_mut(idx) {
+                *flag = is_ascii;
+            }
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = Some(HeapObject::String(js_str));
+            }
+        }
+        match self.slots.get(idx)?.as_ref()? {
+            HeapObject::String(s) => {
+                let is_ascii = self.string_is_ascii.get(idx).copied().unwrap_or(false);
+                Some((s.as_flat_str()?, is_ascii))
+            }
+            _ => None,
+        }
     }
 
     /// Allocates a `BigInt` object.
@@ -1700,19 +2041,22 @@ impl Heap {
 
     /// Returns the string contents if `handle` references a string object.
     #[inline]
-    pub fn get_string(&self, handle: Handle) -> Option<&str> {
+    pub fn get_string(&self, handle: Handle) -> Option<Cow<'_, str>> {
         if handle.kind() != HeapKind::String {
             return None;
         }
         match self.get(handle)? {
-            HeapObject::String(s) => Some(s.as_str()),
+            HeapObject::String(s) => match s.as_flat_str() {
+                Some(flat) => Some(Cow::Borrowed(flat)),
+                None => Some(Cow::Owned(self.collect_cons_string(handle))),
+            },
             _ => None,
         }
     }
 
     /// Returns `(text, is_ascii)` if `handle` references a string object.
     #[inline]
-    pub fn get_string_info(&self, handle: Handle) -> Option<(&str, bool)> {
+    pub fn get_string_info(&self, handle: Handle) -> Option<(Cow<'_, str>, bool)> {
         if handle.kind() != HeapKind::String {
             return None;
         }
@@ -1720,7 +2064,10 @@ impl Heap {
         match self.slots.get(idx)?.as_ref()? {
             HeapObject::String(s) => {
                 let is_ascii = self.string_is_ascii.get(idx).copied().unwrap_or(false);
-                Some((s.as_str(), is_ascii))
+                match s.as_flat_str() {
+                    Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
+                    None => Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii)),
+                }
             }
             _ => None,
         }
@@ -1728,13 +2075,13 @@ impl Heap {
 
     /// Returns the string contents if `value` is a string handle.
     #[inline]
-    pub fn as_str(&self, value: JsValue) -> Option<&str> {
+    pub fn as_str(&self, value: JsValue) -> Option<Cow<'_, str>> {
         self.get_string(value.as_handle()?)
     }
 
     /// Returns `(text, is_ascii)` if `value` is a string handle.
     #[inline]
-    pub fn as_str_info(&self, value: JsValue) -> Option<(&str, bool)> {
+    pub fn as_str_info(&self, value: JsValue) -> Option<(Cow<'_, str>, bool)> {
         self.get_string_info(value.as_handle()?)
     }
 
@@ -2902,7 +3249,13 @@ impl Heap {
         worklist: &mut Vec<Handle>,
     ) {
         match obj {
-            HeapObject::String(_)
+            HeapObject::String(JsString::Cons { left, right, .. }) => {
+                worklist.push(*left);
+                worklist.push(*right);
+            }
+            HeapObject::String(
+                JsString::Flat { .. } | JsString::Shared { .. } | JsString::Sliced { .. },
+            )
             | HeapObject::NativeFn(_)
             | HeapObject::Symbol(_)
             | HeapObject::ArrayBuffer(_)
@@ -3336,7 +3689,7 @@ mod tests {
         let _ = heap.collect_garbage(&[JsValue::from_handle(obj)]);
         assert_eq!(heap.get_own_property(obj, "a", &shapes), Some(kept_inline));
         if let Some(h) = kept_inline.as_handle() {
-            assert_eq!(heap.get_string(h), Some("inline-kept"));
+            assert_eq!(heap.get_string(h).as_deref(), Some("inline-kept"));
         }
 
         // Grow from 4 -> 5+ properties, transitioning cleanly to overflow.
@@ -3396,11 +3749,83 @@ mod tests {
         assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_OLD);
         let kept_h = kept_young.as_handle().expect("kept handle");
         assert_eq!(heap.slot_gen[kept_h.index() as usize], GEN_OLD);
-        assert_eq!(heap.get_string(kept_h), Some("survivor"));
+        assert_eq!(heap.get_string(kept_h).as_deref(), Some("survivor"));
         assert!(heap.get(dead_h).is_none());
         assert_eq!(
             heap.get_own_property(old_obj, "child", &shapes),
             Some(kept_young)
         );
+    }
+
+    #[test]
+    fn rope_concat_and_zero_copy_slice_survive_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new().expect("realm");
+        let res = realm
+            .eval(
+                r#"
+                var s = "";
+                for (var i = 0; i < 20000; i++) {
+                    s += "abcd";
+                }
+                var sliced = s.slice(100, 1100);
+                var __rope_test_res = [s.length, sliced.length, s, sliced];
+                __rope_test_res;
+                "#,
+            )
+            .expect("eval");
+        realm.vm_mut().collect_garbage_auto();
+        realm.vm_mut().collect_garbage();
+        let arr_h = res.as_handle().expect("result array handle");
+        let (len_v, slice_len_v, s_v, sliced_v) = match realm.vm().heap.get(arr_h) {
+            Some(HeapObject::Array(elems)) => (elems[0], elems[1], elems[2], elems[3]),
+            other => {
+                return Err(EcmaError::TypeError(format!(
+                    "expected array, got {other:?}"
+                )));
+            }
+        };
+        assert_eq!(len_v.as_number(), Some(80_000.0));
+        assert_eq!(slice_len_v.as_number(), Some(1_000.0));
+        let s_h = s_v.as_handle().expect("rope string handle");
+        let sliced_h = sliced_v.as_handle().expect("sliced string handle");
+        assert_eq!(realm.vm().heap.str_utf16_len(s_h), Some(80_000));
+        let expected_full = "abcd".repeat(20_000);
+        assert_eq!(
+            realm.vm().heap.get_string(s_h).as_deref(),
+            Some(expected_full.as_str())
+        );
+        assert_eq!(
+            realm.vm().heap.get_string(sliced_h).as_deref(),
+            Some(&expected_full[100..1100])
+        );
+        let parent_arc = match realm.vm().heap.get(s_h) {
+            Some(HeapObject::String(JsString::Shared { text, .. })) => Arc::clone(text),
+            other => {
+                return Err(EcmaError::TypeError(format!(
+                    "expected promoted JsString::Shared, got {other:?}"
+                )));
+            }
+        };
+        match realm.vm().heap.get(sliced_h) {
+            Some(HeapObject::String(JsString::Sliced {
+                parent,
+                byte_start,
+                byte_len,
+                utf16_len,
+                is_ascii,
+            })) => {
+                assert!(Arc::ptr_eq(parent, &parent_arc));
+                assert_eq!(*byte_start, 100);
+                assert_eq!(*byte_len, 1000);
+                assert_eq!(*utf16_len, 1000);
+                assert!(*is_ascii);
+            }
+            other => {
+                return Err(EcmaError::TypeError(format!(
+                    "expected JsString::Sliced, got {other:?}"
+                )));
+            }
+        }
+        Ok(())
     }
 }

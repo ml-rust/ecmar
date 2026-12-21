@@ -480,7 +480,7 @@ fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let (existing_idx, new_key) = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
         match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => match m.get_slot(lookup) {
+            Some(HeapObject::Map(m)) => match m.get_slot(&lookup) {
                 Some(idx) => (Some(idx), None),
                 None => (None, Some(lookup.to_owned_key())),
             },
@@ -507,7 +507,7 @@ fn map_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
     let found = match vm.heap.get(h) {
-        Some(HeapObject::Map(m)) => m.get_by_key(lookup),
+        Some(HeapObject::Map(m)) => m.get_by_key(&lookup),
         _ => None,
     };
     Ok(found.unwrap_or_else(JsValue::undefined))
@@ -520,7 +520,7 @@ fn map_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
     let has = match vm.heap.get(h) {
-        Some(HeapObject::Map(m)) => m.has_key(lookup),
+        Some(HeapObject::Map(m)) => m.has_key(&lookup),
         _ => false,
     };
     Ok(JsValue::from_bool(has))
@@ -534,7 +534,9 @@ fn map_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let owned_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
         match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) if m.get_slot(lookup).is_some() => Some(lookup.to_owned_key()),
+            Some(HeapObject::Map(m)) if m.get_slot(&lookup).is_some() => {
+                Some(lookup.to_owned_key())
+            }
             _ => None,
         }
     };
@@ -674,7 +676,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             let items = collect_iterable(vm, iter)?;
             for item in items {
                 let lookup = CollectionKeyRef::from_value(&vm.heap, item);
-                if !set.has_key(lookup) {
+                if !set.has_key(&lookup) {
                     set.insert_new_with_key(lookup.to_owned_key(), item);
                 }
             }
@@ -712,7 +714,7 @@ fn build_set_from_items(vm: &Vm, items: &[JsValue]) -> JsSet {
     let mut set = JsSet::default();
     for &item in items {
         let lookup = CollectionKeyRef::from_value(&vm.heap, item);
-        if !set.has_key(lookup) {
+        if !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), item);
         }
     }
@@ -740,7 +742,7 @@ fn set_union(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let other = other_set_from_arg(vm, args.first())?;
     for &v in other.entries.iter() {
         let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-        if !set.has_key(lookup) {
+        if !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
@@ -754,7 +756,7 @@ fn set_intersection(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let mut set = JsSet::default();
     for v in a {
         let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-        if b.has_key(lookup) && !set.has_key(lookup) {
+        if b.has_key(&lookup) && !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
@@ -768,7 +770,7 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let mut set = JsSet::default();
     for v in a {
         let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-        if !b.has_key(lookup) && !set.has_key(lookup) {
+        if !b.has_key(&lookup) && !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
@@ -785,13 +787,13 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     let mut set = JsSet::default();
     for &v in a.entries.iter() {
         let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-        if !b.has_key(lookup) && !set.has_key(lookup) {
+        if !b.has_key(&lookup) && !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
     for &v in b.entries.iter() {
         let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-        if !a.has_key(lookup) && !set.has_key(lookup) {
+        if !a.has_key(&lookup) && !set.has_key(&lookup) {
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
@@ -804,7 +806,7 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let b = other_set_from_arg(vm, args.first())?;
     let ok = a
         .iter()
-        .all(|&e| b.has_key(CollectionKeyRef::from_value(&vm.heap, e)));
+        .all(|&e| b.has_key(&CollectionKeyRef::from_value(&vm.heap, e)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -817,7 +819,7 @@ fn set_is_superset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let ok = b
         .entries
         .iter()
-        .all(|&e| a.has_key(CollectionKeyRef::from_value(&vm.heap, e)));
+        .all(|&e| a.has_key(&CollectionKeyRef::from_value(&vm.heap, e)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -826,7 +828,7 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let b = other_set_from_arg(vm, args.first())?;
     let ok = !a
         .iter()
-        .any(|&e| b.has_key(CollectionKeyRef::from_value(&vm.heap, e)));
+        .any(|&e| b.has_key(&CollectionKeyRef::from_value(&vm.heap, e)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -839,7 +841,7 @@ fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         let lookup = CollectionKeyRef::from_value(&vm.heap, val);
         match vm.heap.get(h) {
             Some(HeapObject::Set(s)) => {
-                if s.has_key(lookup) {
+                if s.has_key(&lookup) {
                     None
                 } else {
                     Some(lookup.to_owned_key())
@@ -864,7 +866,7 @@ fn set_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, val);
     let has = match vm.heap.get(h) {
-        Some(HeapObject::Set(s)) => s.has_key(lookup),
+        Some(HeapObject::Set(s)) => s.has_key(&lookup),
         _ => false,
     };
     Ok(JsValue::from_bool(has))
@@ -878,7 +880,7 @@ fn set_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let owned_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, val);
         match vm.heap.get(h) {
-            Some(HeapObject::Set(s)) if s.has_key(lookup) => Some(lookup.to_owned_key()),
+            Some(HeapObject::Set(s)) if s.has_key(&lookup) => Some(lookup.to_owned_key()),
             _ => None,
         }
     };

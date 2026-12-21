@@ -160,7 +160,7 @@ pub(crate) fn parse_requested_locales(vm: &Vm, arg: JsValue) -> EcmaResult<Vec<S
         return Ok(Vec::new());
     }
     if let Some(s) = vm.heap.as_str(arg) {
-        return Ok(vec![canonicalize_tag(s)?]);
+        return Ok(vec![canonicalize_tag(&s)?]);
     }
     if let Some(h) = arg.as_handle() {
         if let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h) {
@@ -176,7 +176,7 @@ pub(crate) fn parse_requested_locales(vm: &Vm, arg: JsValue) -> EcmaResult<Vec<S
                 {
                     loc.0.to_tag()
                 } else if let Some(s) = vm.heap.as_str(elem) {
-                    canonicalize_tag(s)?
+                    canonicalize_tag(&s)?
                 } else {
                     canonicalize_tag(&vm.format_value(elem))?
                 };

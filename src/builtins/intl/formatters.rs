@@ -744,7 +744,7 @@ fn extract_date_ms(vm: &Vm, val: JsValue) -> f64 {
         return d.0;
     }
     if let Some(s) = vm.heap.as_str(val) {
-        return parse_date_str(s);
+        return parse_date_str(&s);
     }
     vm.to_number(val)
 }

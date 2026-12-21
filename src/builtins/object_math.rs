@@ -149,7 +149,7 @@ fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> Option<String> {
     }
     let key = vm.to_property_key(sym).into_owned();
     let tag_val = vm.get_property(target, &key).ok()?;
-    vm.heap.as_str(tag_val).map(str::to_owned)
+    vm.heap.as_str(tag_val).map(std::borrow::Cow::into_owned)
 }
 
 fn obj_proto_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -279,10 +279,7 @@ fn obj_proto_property_is_enumerable(
         HeapKind::String => key
             .parse::<usize>()
             .ok()
-            .zip(match vm.heap.get(h) {
-                Some(HeapObject::String(s)) => Some(s.chars().count()),
-                _ => None,
-            })
+            .zip(vm.heap.get_string(h).map(|s| s.chars().count()))
             .is_some_and(|(idx, len)| idx < len),
         HeapKind::TypedArray => key
             .parse::<usize>()
@@ -1071,8 +1068,12 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             keys.push("length".into());
             keys
         }
-        Some(HeapObject::String(s)) => {
-            let mut keys: Vec<String> = (0..s.chars().count()).map(|i| i.to_string()).collect();
+        Some(HeapObject::String(_)) => {
+            let count = target
+                .as_handle()
+                .and_then(|h| vm.heap.get_string(h))
+                .map_or(0, |s| s.chars().count());
+            let mut keys: Vec<String> = (0..count).map(|i| i.to_string()).collect();
             keys.push("length".into());
             keys
         }
@@ -1243,9 +1244,12 @@ fn get_own_descriptor_for(
             }
         }
         HeapKind::String => {
-            let s = match vm.heap.get(target_h) {
-                Some(HeapObject::String(s)) => s.clone(),
-                _ => return Ok(None),
+            let Some(s) = vm
+                .heap
+                .get_string(target_h)
+                .map(std::borrow::Cow::into_owned)
+            else {
+                return Ok(None);
             };
             if key == "length" {
                 let len = s.chars().count();

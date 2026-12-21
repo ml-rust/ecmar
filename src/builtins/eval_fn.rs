@@ -39,7 +39,7 @@ fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let Some(first) = args.first().copied() else {
         return Ok(JsValue::undefined());
     };
-    let Some(source) = vm.heap.as_str(first).map(str::to_owned) else {
+    let Some(source) = vm.heap.as_str(first).map(std::borrow::Cow::into_owned) else {
         return Ok(first);
     };
     vm.eval_source(&source)

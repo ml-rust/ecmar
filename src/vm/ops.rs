@@ -502,11 +502,7 @@ impl Vm {
             }
             HeapKind::String => {
                 if name == "length" {
-                    let len = match self.heap.get_string_info(handle) {
-                        Some((s, true)) => s.len(),
-                        Some((s, false)) => s.encode_utf16().count(),
-                        None => 0,
-                    };
+                    let len = self.heap.str_utf16_len(handle).unwrap_or(0);
                     return Ok(JsValue::from_int(len as i32));
                 }
                 if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
@@ -1196,7 +1192,7 @@ impl Vm {
                     && num <= usize::MAX as f64
                 {
                     let idx = num as usize;
-                    let ch = match self.heap.get_string_info(handle) {
+                    let ch = match self.heap.flatten_string_info(handle) {
                         Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
                         Some((s, false)) => s.chars().nth(idx).map(|c| Err(c.to_string())),
                         None => None,

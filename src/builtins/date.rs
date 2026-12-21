@@ -303,7 +303,7 @@ fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         1 => {
             let v = args[0];
             if let Some(s) = vm.heap.as_str(v) {
-                parse_date_str(s)
+                parse_date_str(&s)
             } else {
                 vm.to_number(v).trunc()
             }

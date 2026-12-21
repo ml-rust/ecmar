@@ -738,10 +738,12 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
     let stateful = global || sticky;
     let outcome = {
-        let input: &str = match owned_input.as_deref() {
-            Some(s) => s,
-            None => vm.heap.as_str(arg0).unwrap_or(""),
+        let input_str = if owned_input.is_some() {
+            None
+        } else {
+            arg0.as_handle().and_then(|ah| vm.heap.flatten_string(ah))
         };
+        let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
         let is_ascii = input.is_ascii();
         let input_u16_len = if is_ascii {
             input.len()
@@ -937,10 +939,12 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
     let stateful = global || sticky;
     let outcome = {
-        let input: &str = match owned_input.as_deref() {
-            Some(s) => s,
-            None => vm.heap.as_str(arg0).unwrap_or(""),
+        let input_str = if owned_input.is_some() {
+            None
+        } else {
+            arg0.as_handle().and_then(|ah| vm.heap.flatten_string(ah))
         };
+        let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
         let is_ascii = input.is_ascii();
         let input_u16_len = if is_ascii {
             input.len()
@@ -1072,7 +1076,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let val = match g {
             Some((s, e)) => {
                 let slice_owned = if is_str_handle {
-                    vm.heap.as_str(input_val).unwrap_or("")[*s..*e].to_owned()
+                    vm.heap.as_str(input_val).as_deref().unwrap_or("")[*s..*e].to_owned()
                 } else {
                     owned_input.as_deref().unwrap_or("")[*s..*e].to_owned()
                 };
@@ -1111,10 +1115,9 @@ fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
         .and_then(|m| {
             vm.heap
                 .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(m.start..m.end))
+                .and_then(|input| input.get(m.start..m.end).map(str::to_owned))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     vm.heap.alloc_string(s)
 }
 
@@ -1129,10 +1132,9 @@ fn regexp_static_left_context(
         .and_then(|m| {
             vm.heap
                 .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(..m.start))
+                .and_then(|input| input.get(..m.start).map(str::to_owned))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     vm.heap.alloc_string(s)
 }
 
@@ -1147,10 +1149,9 @@ fn regexp_static_right_context(
         .and_then(|m| {
             vm.heap
                 .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(m.end..))
+                .and_then(|input| input.get(m.end..).map(str::to_owned))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     vm.heap.alloc_string(s)
 }
 
@@ -1169,10 +1170,9 @@ fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
             let (a, b) = m.last_paren?;
             vm.heap
                 .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(a..b))
+                .and_then(|input| input.get(a..b).map(str::to_owned))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     vm.heap.alloc_string(s)
 }
 
@@ -1188,10 +1188,9 @@ fn regexp_static_group<const N: usize>(
             let (a, b) = m.groups.get(N - 1).copied().flatten()?;
             vm.heap
                 .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(a..b))
+                .and_then(|input| input.get(a..b).map(str::to_owned))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or_default();
     vm.heap.alloc_string(s)
 }
 
@@ -1332,7 +1331,7 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(
-            realm.vm().heap.as_str(res),
+            realm.vm().heap.as_str(res).as_deref(),
             Some("1,2,3,4,true,1,3,4,6,true")
         );
     }

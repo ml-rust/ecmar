@@ -1643,7 +1643,7 @@ impl Vm {
     /// distinct symbols with identical descriptions never collide with each other or strings.
     pub(crate) fn to_property_key(&self, key: JsValue) -> Cow<'_, str> {
         if let Some(s) = self.heap.as_str(key) {
-            return Cow::Borrowed(s);
+            return s;
         }
         if let Some(h) = key.as_handle()
             && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
@@ -1691,7 +1691,11 @@ impl Vm {
         }
         if let Some(h) = val.as_handle() {
             return match self.heap.get(h) {
-                Some(HeapObject::String(s)) => s.clone(),
+                Some(HeapObject::String(_)) => self
+                    .heap
+                    .get_string(h)
+                    .map(Cow::into_owned)
+                    .unwrap_or_default(),
                 Some(HeapObject::Array(elems)) => elems
                     .iter()
                     .map(|e| self.format_value(*e))

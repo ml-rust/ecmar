@@ -74,11 +74,12 @@ impl Vm {
         } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
             self.heap.alloc_bigint(ba.wrapping_add(bb))?
         } else if va.is_string() || vb.is_string() {
-            if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
-                let mut out = String::with_capacity(sa.len() + sb.len());
-                out.push_str(sa);
-                out.push_str(sb);
-                self.heap.alloc_string(out)?
+            if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
+                && ha.kind() == HeapKind::String
+                && hb.kind() == HeapKind::String
+            {
+                let h = self.heap.alloc_cons_string(ha, hb)?;
+                JsValue::from_handle(h)
             } else {
                 let sa = self.to_js_string(va)?;
                 let sb = self.to_js_string(vb)?;
@@ -452,7 +453,7 @@ impl Vm {
             let has = if let Some(h) = obj.as_handle()
                 && h.kind() == HeapKind::Proxy
             {
-                let key = self.heap.alloc_string(name.to_owned())?;
+                let key = self.heap.alloc_string(name)?;
                 crate::builtins::proxy_has(self, h, key)?
             } else {
                 self.has_property_str(obj, name)
@@ -1456,8 +1457,9 @@ impl Vm {
                             (JsValue::undefined(), true)
                         }
                     }
-                    Some(HeapObject::String(s)) => {
-                        if let Some(ch) = s.chars().nth(idx) {
+                    Some(HeapObject::String(_)) => {
+                        let ch_opt = self.heap.get_string(src_h).and_then(|s| s.chars().nth(idx));
+                        if let Some(ch) = ch_opt {
                             let ch_s = self.heap.alloc_string(ch.to_string())?;
                             (ch_s, false)
                         } else {
@@ -2679,7 +2681,7 @@ mod jit_deopt_tests {
         let stack_str = stack_res
             .as_handle()
             .and_then(|h| realm.vm().heap.as_str(JsValue::from_handle(h)))
-            .unwrap_or("");
+            .unwrap_or_default();
         assert!(
             stack_str.contains("deepLeaf"),
             "expected stack trace to contain direct-called callee frame 'deepLeaf', got: {stack_str}"
@@ -2794,13 +2796,15 @@ mod jit_deopt_tests {
         assert_eq!(
             get_idx(3)
                 .as_handle()
-                .and_then(|h| realm.vm().heap.get_string(h)),
+                .and_then(|h| realm.vm().heap.get_string(h))
+                .as_deref(),
             Some("bbcc")
         );
         assert_eq!(
             get_idx(4)
                 .as_handle()
-                .and_then(|h| realm.vm().heap.get_string(h)),
+                .and_then(|h| realm.vm().heap.get_string(h))
+                .as_deref(),
             Some("él")
         );
         assert_eq!(get_idx(5).as_number(), Some(8.5));
@@ -2810,7 +2814,8 @@ mod jit_deopt_tests {
         assert_eq!(
             get_idx(9)
                 .as_handle()
-                .and_then(|h| realm.vm().heap.get_string(h)),
+                .and_then(|h| realm.vm().heap.get_string(h))
+                .as_deref(),
             Some("é")
         );
         assert_eq!(get_idx(10).as_bool(), Some(true));
@@ -2965,7 +2970,7 @@ mod jit_deopt_tests {
         assert_eq!(get_idx(1).as_number(), Some(18.0));
         assert_eq!(get_idx(2).as_number(), Some(expected_float));
         assert_eq!(get_idx(3).as_bool(), Some(true));
-        assert_eq!(realm.vm().heap.as_str(get_idx(4)), Some("ok000"));
+        assert_eq!(realm.vm().heap.as_str(get_idx(4)).as_deref(), Some("ok000"));
         assert!(
             realm.stats().native_jit_compilations > 0,
             "expected JIT compilation for typed loops"

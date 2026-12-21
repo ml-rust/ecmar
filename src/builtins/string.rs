@@ -117,12 +117,12 @@ fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
 fn receiver_str(vm: &Vm, this: JsValue) -> EcmaResult<String> {
     vm.heap
         .as_str(this)
-        .map(str::to_owned)
+        .map(Cow::into_owned)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
 }
 
 #[inline]
-fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(&str, bool)> {
+fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)> {
     vm.heap
         .as_str_info(this)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
@@ -140,7 +140,7 @@ fn ensure_string_receiver(vm: &Vm, this: JsValue) -> EcmaResult<()> {
 #[inline]
 fn value_as_cow<'a>(vm: &'a Vm, val: JsValue) -> Cow<'a, str> {
     if let Some(s) = vm.heap.as_str(val) {
-        Cow::Borrowed(s)
+        s
     } else {
         Cow::Owned(vm.format_value(val))
     }
@@ -219,9 +219,12 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         .get(1)
         .filter(|v| !v.is_undefined())
         .map(|v| vm.to_number(*v));
-    let out = {
+    let range = {
+        if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
+            let _ = vm.heap.flatten_string_info(h);
+        }
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(s, is_ascii);
+        let len = utf16_len(&s, is_ascii);
         let len_i = len as isize;
         let resolve = |val: Option<f64>, default: isize| -> usize {
             let Some(n) = val else {
@@ -244,16 +247,27 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             let (b_start, b_end) = if is_ascii {
                 (start, end)
             } else {
-                (utf16_offset_to_byte(s, start), utf16_offset_to_byte(s, end))
+                (
+                    utf16_offset_to_byte(&s, start),
+                    utf16_offset_to_byte(&s, end),
+                )
             };
-            if b_start < b_end {
-                String::from(&s[b_start..b_end])
-            } else {
-                String::new()
-            }
+            (b_start, b_end)
         } else {
-            String::new()
+            (0, 0)
         }
+    };
+    if let Some(h) = this.as_handle()
+        && h.kind() == HeapKind::String
+    {
+        let sliced = vm.heap.alloc_sliced_string(h, range.0, range.1)?;
+        return Ok(JsValue::from_handle(sliced));
+    }
+    let out = if range.0 < range.1 {
+        let (s, _) = receiver_str_info(vm, this)?;
+        String::from(&s[range.0..range.1])
+    } else {
+        String::new()
     };
     vm.heap.alloc_string(out)
 }
@@ -281,7 +295,7 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 if let Some((regex, _, _, _)) = extract_regexp(vm, *sep_val) {
                     let mut out = Vec::new();
                     let mut last_end = 0usize;
-                    for caps in regex.captures_iter(s) {
+                    for caps in regex.captures_iter(&s) {
                         let Some(m0) = caps.get(0) else {
                             break;
                         };
@@ -330,7 +344,7 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         if start == end {
             vals.push(vm.heap.alloc_string(String::new())?);
         } else if is_str_this {
-            let owned = vm.heap.as_str(this).unwrap_or("")[start..end].to_owned();
+            let owned = vm.heap.as_str(this).as_deref().unwrap_or("")[start..end].to_owned();
             vals.push(vm.heap.alloc_string(owned)?);
         } else {
             let owned = receiver_str_info(vm, this)?.0[start..end].to_owned();
@@ -374,7 +388,7 @@ fn trim_range(s: &str, is_ascii: bool, start: bool, end: bool) -> (usize, usize)
 fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(s, is_ascii, true, true);
+        let (lo, hi) = trim_range(&s, is_ascii, true, true);
         (lo, hi, lo == 0 && hi == s.len())
     };
     if unchanged {
@@ -661,14 +675,14 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if is_callable(rep_arg) {
             let (s, is_ascii) = {
                 let (s, a) = receiver_str_info(vm, this)?;
-                (s.to_owned(), a)
+                (s.into_owned(), a)
             };
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
         let rep_cow = value_as_cow(vm, rep_arg);
         let out = {
             let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(s, &regex, global, rep_cow.as_ref())?
+            replace_with_regex_plain(&s, &regex, global, rep_cow.as_ref())?
         };
         return match out {
             Some(s) => vm.heap.alloc_string(s),
@@ -679,7 +693,7 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
-            (s.to_owned(), a)
+            (s.into_owned(), a)
         };
         if let Some(pos) = s.find(needle.as_ref()) {
             let needle_len = needle.len();
@@ -716,7 +730,7 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     &mut buf,
                     replacement.as_ref(),
                     needle.as_ref(),
-                    s,
+                    &s,
                     pos,
                     pos + needle.len(),
                     None,
@@ -746,14 +760,14 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         if is_callable(rep_arg) {
             let (s, is_ascii) = {
                 let (s, a) = receiver_str_info(vm, this)?;
-                (s.to_owned(), a)
+                (s.into_owned(), a)
             };
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, true, rep_arg);
         }
         let rep_str = vm.format_value(rep_arg);
         let out = {
             let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(s, &regex, true, &rep_str)?
+            replace_with_regex_plain(&s, &regex, true, &rep_str)?
         };
         return match out {
             Some(s) => vm.heap.alloc_string(s),
@@ -764,7 +778,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
-            (s.to_owned(), a)
+            (s.into_owned(), a)
         };
         let mut out = String::with_capacity(s.len());
         let src_val = vm.heap.alloc_string(&s)?;
@@ -843,7 +857,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                                 if abs_end >= s.len() {
                                     break;
                                 }
-                                pos = ceil_char_boundary(s, abs_end.saturating_add(1));
+                                pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
                             } else {
                                 pos = abs_end;
                             }
@@ -870,7 +884,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         }
         let matched = {
             let (s, _) = receiver_str_info(vm, this)?;
-            match regex.try_captures(s) {
+            match regex.try_captures(&s) {
                 Ok(Some(caps)) => {
                     let mut items = Vec::with_capacity(caps.len());
                     for i in 0..caps.len() {
@@ -960,7 +974,7 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                 if abs_end >= s.len() {
                     break;
                 }
-                pos = ceil_char_boundary(s, abs_end.saturating_add(1));
+                pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
             } else {
                 pos = abs_end;
             }
@@ -988,7 +1002,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some((regex, _, _, _)) = extract_regexp(vm, arg) {
-        return match regex.try_find(s) {
+        return match regex.try_find(&s) {
             Ok(Some(m)) => {
                 let char_idx = if is_ascii {
                     m.start()
@@ -1023,7 +1037,7 @@ fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .first()
         .map(|v| value_as_cow(vm, *v))
         .unwrap_or_default();
-    let s_len = utf16_len(s, is_ascii);
+    let s_len = utf16_len(&s, is_ascii);
     let start_pos = match args.get(1) {
         None => 0usize,
         Some(v) if v.is_undefined() => 0usize,
@@ -1044,11 +1058,11 @@ fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let b_start = if is_ascii {
         start_pos
     } else {
-        utf16_offset_to_byte_ceil(s, start_pos)
+        utf16_offset_to_byte_ceil(&s, start_pos)
     };
     let idx = s[b_start..]
         .find(needle.as_ref())
-        .map(|rel| byte_to_utf16_offset(s, is_ascii, b_start + rel) as i32)
+        .map(|rel| byte_to_utf16_offset(&s, is_ascii, b_start + rel) as i32)
         .unwrap_or(-1);
     Ok(JsValue::from_int(idx))
 }
@@ -1086,7 +1100,7 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if is_ascii {
             s.as_bytes().get(idx).copied().map(Ok)
         } else {
-            non_ascii_char_at_utf16(s, idx).map(|c| Err(c.to_string()))
+            non_ascii_char_at_utf16(&s, idx).map(|c| Err(c.to_string()))
         }
     };
     match ch {
@@ -1099,7 +1113,7 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(s, is_ascii, true, false);
+        let (lo, hi) = trim_range(&s, is_ascii, true, false);
         (lo, hi, lo == 0 && hi == s.len())
     };
     if unchanged {
@@ -1112,7 +1126,7 @@ fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
 fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(s, is_ascii, false, true);
+        let (lo, hi) = trim_range(&s, is_ascii, false, true);
         (lo, hi, lo == 0 && hi == s.len())
     };
     if unchanged {
@@ -1202,9 +1216,12 @@ fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         .get(1)
         .filter(|v| !v.is_undefined())
         .map(|v| vm.to_number(*v));
-    let out = {
+    let range = {
+        if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
+            let _ = vm.heap.flatten_string_info(h);
+        }
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(s, is_ascii);
+        let len = utf16_len(&s, is_ascii);
         let clamp = |val: Option<f64>, default: usize| -> usize {
             let Some(n) = val else {
                 return default;
@@ -1226,16 +1243,27 @@ fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             let (b_start, b_end) = if is_ascii {
                 (start, end)
             } else {
-                (utf16_offset_to_byte(s, start), utf16_offset_to_byte(s, end))
+                (
+                    utf16_offset_to_byte(&s, start),
+                    utf16_offset_to_byte(&s, end),
+                )
             };
-            if b_start < b_end {
-                String::from(&s[b_start..b_end])
-            } else {
-                String::new()
-            }
+            (b_start, b_end)
         } else {
-            String::new()
+            (0, 0)
         }
+    };
+    if let Some(h) = this.as_handle()
+        && h.kind() == HeapKind::String
+    {
+        let sliced = vm.heap.alloc_sliced_string(h, range.0, range.1)?;
+        return Ok(JsValue::from_handle(sliced));
+    }
+    let out = if range.0 < range.1 {
+        let (s, _) = receiver_str_info(vm, this)?;
+        String::from(&s[range.0..range.1])
+    } else {
+        String::new()
     };
     vm.heap.alloc_string(out)
 }
@@ -1252,7 +1280,7 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         .map(|v| vm.to_number(*v));
     let out = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(s, is_ascii);
+        let len = utf16_len(&s, is_ascii);
         let len_i = len as isize;
         let raw_start = match a0 {
             None => 0isize,
@@ -1288,7 +1316,10 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             let (b_start, b_end) = if is_ascii {
                 (start, end)
             } else {
-                (utf16_offset_to_byte(s, start), utf16_offset_to_byte(s, end))
+                (
+                    utf16_offset_to_byte(&s, start),
+                    utf16_offset_to_byte(&s, end),
+                )
             };
             if b_start < b_end {
                 String::from(&s[b_start..b_end])
@@ -1362,7 +1393,7 @@ fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         .first()
         .map(|v| value_as_cow(vm, *v))
         .unwrap_or_default();
-    let s_len = utf16_len(s, is_ascii);
+    let s_len = utf16_len(&s, is_ascii);
     let max_pos = match args.get(1) {
         None => s_len,
         Some(v) if v.is_undefined() => s_len,
@@ -1395,11 +1426,11 @@ fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     if utf16_len(needle.as_ref(), needle_is_ascii) > s_len {
         return Ok(JsValue::from_int(-1));
     }
-    let max_start_byte = utf16_offset_to_byte(s, max_pos);
-    let mut end = ceil_char_boundary(s, max_start_byte.saturating_add(needle.len()).min(s.len()));
+    let max_start_byte = utf16_offset_to_byte(&s, max_pos);
+    let mut end = ceil_char_boundary(&s, max_start_byte.saturating_add(needle.len()).min(s.len()));
     while let Some(pos) = s[..end].rfind(needle.as_ref()) {
         if pos <= max_start_byte {
-            let u16_idx = byte_to_utf16_offset(s, false, pos);
+            let u16_idx = byte_to_utf16_offset(&s, false, pos);
             return Ok(JsValue::from_int(u16_idx as i32));
         }
         if pos == 0 {
@@ -1425,7 +1456,7 @@ fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     };
     let out = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(s, is_ascii) as isize;
+        let len = utf16_len(&s, is_ascii) as isize;
         let k = if rel >= 0 { rel } else { len + rel };
         if k < 0 || k >= len {
             return Ok(JsValue::undefined());
@@ -1436,7 +1467,7 @@ fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
                 .and_then(|end| s.get(idx..end))
                 .map(str::to_owned)
         } else {
-            non_ascii_char_at_utf16(s, idx).map(|c| c.to_string())
+            non_ascii_char_at_utf16(&s, idx).map(|c| c.to_string())
         }
     };
     match out {
