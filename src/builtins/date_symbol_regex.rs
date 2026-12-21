@@ -388,6 +388,29 @@ fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
     (0xD800..=0xDFFF).contains(&val)
 }
 
+fn try_octal_class_escape(chars: &[char], i: usize) -> Option<(u8, usize)> {
+    if i + 1 >= chars.len() || chars[i] != '\\' || !('0'..='7').contains(&chars[i + 1]) {
+        return None;
+    }
+    let mut val = (chars[i + 1] as u32) - ('0' as u32);
+    let mut len = 2usize;
+    if i + 2 < chars.len() && ('0'..='7').contains(&chars[i + 2]) {
+        let next = val * 8 + ((chars[i + 2] as u32) - ('0' as u32));
+        if next <= 255 {
+            val = next;
+            len = 3;
+            if i + 3 < chars.len() && ('0'..='7').contains(&chars[i + 3]) {
+                let next3 = val * 8 + ((chars[i + 3] as u32) - ('0' as u32));
+                if next3 <= 255 {
+                    val = next3;
+                    len = 4;
+                }
+            }
+        }
+    }
+    Some((val as u8, len))
+}
+
 fn translate_js_pattern(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
@@ -404,6 +427,14 @@ fn translate_js_pattern(source: &str) -> String {
                     at_class_start = false;
                     after_shorthand = false;
                     i += 6;
+                }
+                '\\' if try_octal_class_escape(&chars, i).is_some() => {
+                    if let Some((byte, len)) = try_octal_class_escape(&chars, i) {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                        i += len;
+                    }
+                    at_class_start = false;
+                    after_shorthand = false;
                 }
                 '\\' if i + 1 < chars.len() => {
                     let next = chars[i + 1];
