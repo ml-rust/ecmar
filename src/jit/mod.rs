@@ -2,6 +2,8 @@
 
 pub mod cranelift;
 pub mod exec_mem;
+#[cfg(feature = "jit")]
+mod ir;
 pub mod runtime;
 
 pub use cranelift::{

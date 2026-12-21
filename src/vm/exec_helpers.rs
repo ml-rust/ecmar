@@ -2154,7 +2154,7 @@ mod jit_deopt_tests {
             &mut vm,
             "let s = 0; for (let i = 0; i < 5000; i++) { s = s + i; } s;",
         )?;
-        assert_eq!(val.as_int(), Some(12_497_500));
+        assert_eq!(val.as_number(), Some(12_497_500.0));
         assert!(!vm.osr_unboxed_cache.is_empty());
         assert!(vm.osr_boxed_cache.is_empty());
         for entry in vm.osr_unboxed_cache.values() {
@@ -2790,6 +2790,99 @@ mod jit_deopt_tests {
         assert_eq!(get_idx(2).as_number(), Some(1195.0));
         // r4: sum_{i=0..10} ((i+3)*2 + i + 7) = 3 * 45 + 10 * 13 = 265
         assert_eq!(get_idx(3).as_number(), Some(265.0));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_typed_loop_wrapping_add_and_f64_unboxing() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let src = r#"
+            // (a) Wrapping (sum + i) | 0 crossing i32::MAX (B01 pattern).
+            function wrapAdd(n) {
+                let sum = 2147483000;
+                for (let i = 0; i < n; i++) {
+                    sum = (sum + i) | 0;
+                }
+                return sum;
+            }
+            // (b) Multi-use sum must NOT fuse (s | 0) + s: exact f64 preserved.
+            function multiUseSum(a, b, n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    let s = a + b;
+                    acc = (s | 0) + s;
+                }
+                return acc;
+            }
+            // (c) Float64 loop-phi unboxing (B02 pattern).
+            function floatLoop(n) {
+                let x = 1.5;
+                for (let i = 0; i < n; i++) {
+                    x = x * 1.000001 + 0.5 - (x * 0.0000005);
+                    if ((i & 15) === 0) x = (x | 0) + 0.25;
+                }
+                return x;
+            }
+            // (d) -0.0 preservation inside typed float loop & pre-header guard deopt on string.
+            function negZeroLoop(init, n) {
+                let x = init;
+                for (let i = 0; i < n; i++) {
+                    x = x + (-0.0);
+                }
+                return x;
+            }
+            let rWrap = wrapAdd(500);
+            let rMulti = multiUseSum(2147483647, 10, 200);
+            let rFloat = floatLoop(2000);
+            let rNegZero = negZeroLoop(-0.0, 200);
+            let rStr = negZeroLoop("ok", 3);
+            [rWrap, rMulti, rFloat, Object.is(rNegZero, -0.0), rStr];
+        "#;
+        let result = realm.eval(src)?;
+        let handle = result
+            .as_handle()
+            .ok_or_else(|| EcmaError::TypeError("expected array result".into()))?;
+        let expected_wrap = {
+            let mut sum: i32 = 2_147_483_000;
+            for i in 0..500_i32 {
+                sum = sum.wrapping_add(i);
+            }
+            f64::from(sum)
+        };
+        let expected_float = {
+            let mut x = 1.5_f64;
+            for i in 0..2000_i32 {
+                x = x * 1.000001 + 0.5 - (x * 0.0000005);
+                if (i & 15) == 0 {
+                    x = (x as i32) as f64 + 0.25;
+                }
+            }
+            x
+        };
+        let get_idx = |i: usize| -> JsValue {
+            realm
+                .vm()
+                .heap
+                .get(handle)
+                .and_then(|o| match o {
+                    HeapObject::Array(a) => a.get(i).copied(),
+                    _ => None,
+                })
+                .unwrap_or_else(JsValue::undefined)
+        };
+        assert_eq!(get_idx(0).as_number(), Some(expected_wrap));
+        // (2147483647 + 10) | 0 = -2147483639; + 2147483657.0 = 18.0
+        assert_eq!(get_idx(1).as_number(), Some(18.0));
+        assert_eq!(get_idx(2).as_number(), Some(expected_float));
+        assert_eq!(get_idx(3).as_bool(), Some(true));
+        assert_eq!(realm.vm().heap.as_str(get_idx(4)), Some("ok000"));
+        assert!(
+            realm.stats().native_jit_compilations > 0,
+            "expected JIT compilation for typed loops"
+        );
         Ok(())
     }
 }

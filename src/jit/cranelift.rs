@@ -4,6 +4,7 @@
 //! bit pattern (`types::I64`), allowing exact zero-conversion interop with the VM frame
 //! and seamless deoptimization back to the interpreter at any bytecode PC.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use target_lexicon::Triple;
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{FAST_META_ARRAY, FastSlotMeta};
 use crate::jit::exec_mem::ExecMem;
+use crate::jit::ir::{self, WrappingFusion, WrappingOp};
 use crate::jit::runtime::{JitContext, JitHelpers};
 use crate::value::JsValue;
 use crate::vm::GlobalIcEntry;
@@ -691,6 +693,15 @@ struct IrState<'a> {
     ctx_ptr: Value,
     helpers_ptr: Value,
     val_vars: Vec<Variable>,
+    i32_vars: Vec<Option<Variable>>,
+    f64_vars: Vec<Option<Variable>>,
+    active_i32_mask: Cell<u64>,
+    active_f64_mask: Cell<u64>,
+    active_mod_i32_mask: Cell<u64>,
+    active_mod_f64_mask: Cell<u64>,
+    active_loop_range: Cell<Option<(usize, usize)>>,
+    preheader_by_header: Vec<Option<Block>>,
+    wrapping_i32_ops: Vec<Option<WrappingFusion>>,
     boxed_mask: Vec<bool>,
     live_at: Vec<u64>,
     sigs: HelperSigs,
@@ -812,6 +823,53 @@ impl<'a> IrState<'a> {
         builder.switch_to_block(ok);
     }
 
+    fn active_i32_var(&self, reg: u16) -> Option<Variable> {
+        let idx = reg as usize;
+        if idx < 64 && (self.active_i32_mask.get() & (1u64 << idx)) != 0 {
+            self.i32_vars.get(idx).copied().flatten()
+        } else {
+            None
+        }
+    }
+
+    fn active_f64_var(&self, reg: u16) -> Option<Variable> {
+        let idx = reg as usize;
+        if idx < 64 && (self.active_f64_mask.get() & (1u64 << idx)) != 0 {
+            self.f64_vars.get(idx).copied().flatten()
+        } else {
+            None
+        }
+    }
+
+    fn box_active_modified_to_val_vars(&self, builder: &mut FunctionBuilder<'_>) {
+        let mut mi = self.active_mod_i32_mask.get();
+        while mi != 0 {
+            let r = mi.trailing_zeros() as usize;
+            mi &= mi - 1;
+            if let (Some(i32_var), Some(&val_var)) = (
+                self.i32_vars.get(r).copied().flatten(),
+                self.val_vars.get(r),
+            ) {
+                let iv = builder.use_var(i32_var);
+                let boxed = self.box_i32(builder, iv);
+                builder.def_var(val_var, boxed);
+            }
+        }
+        let mut mf = self.active_mod_f64_mask.get();
+        while mf != 0 {
+            let r = mf.trailing_zeros() as usize;
+            mf &= mf - 1;
+            if let (Some(f64_var), Some(&val_var)) = (
+                self.f64_vars.get(r).copied().flatten(),
+                self.val_vars.get(r),
+            ) {
+                let fv = builder.use_var(f64_var);
+                let boxed = self.box_f64_or_smi(builder, fv);
+                builder.def_var(val_var, boxed);
+            }
+        }
+    }
+
     fn read_reg(&self, builder: &mut FunctionBuilder<'_>, reg: u16, pc: u32) -> Option<Value> {
         let idx = reg as usize;
         if *self.boxed_mask.get(idx)? {
@@ -824,6 +882,12 @@ impl<'a> IrState<'a> {
             let val = *builder.inst_results(inst).first()?;
             self.check_helper_error(builder, pc);
             Some(val)
+        } else if let Some(i32_var) = self.active_i32_var(reg) {
+            let iv = builder.use_var(i32_var);
+            Some(self.box_i32(builder, iv))
+        } else if let Some(f64_var) = self.active_f64_var(reg) {
+            let fv = builder.use_var(f64_var);
+            Some(self.box_f64_or_smi(builder, fv))
         } else {
             Some(builder.use_var(*self.val_vars.get(idx)?))
         }
@@ -846,6 +910,18 @@ impl<'a> IrState<'a> {
                 &[self.ctx_ptr, reg_v, val],
             );
             self.check_helper_error(builder, pc);
+        } else if let Some(i32_var) = self.active_i32_var(reg) {
+            let is_i = self.is_int(builder, val);
+            let ok_blk = builder.create_block();
+            let deopt_here = builder.create_block();
+            builder.ins().brif(is_i, ok_blk, &[], deopt_here, &[]);
+            builder.switch_to_block(deopt_here);
+            self.jump_deopt(builder, pc);
+            builder.switch_to_block(ok_blk);
+            let iv = builder.ins().ireduce(types::I32, val);
+            builder.def_var(i32_var, iv);
+        } else if let Some(f64_var) = self.active_f64_var(reg) {
+            self.unbox_number_to_var(builder, val, f64_var, pc);
         } else {
             builder.def_var(*self.val_vars.get(idx)?, val);
         }
@@ -862,12 +938,26 @@ impl<'a> IrState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, regs_ptr) as i32,
         );
+        let active_i32 = self.active_i32_mask.get();
+        let active_f64 = self.active_f64_mask.get();
         for (r, &var) in self.val_vars.iter().enumerate() {
             if r < 64
                 && (mask & (1u64 << r)) != 0
                 && !self.boxed_mask.get(r).copied().unwrap_or(false)
             {
-                let val = builder.use_var(var);
+                let val = if (active_i32 & (1u64 << r)) != 0
+                    && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
+                {
+                    let iv = builder.use_var(i32_var);
+                    self.box_i32(builder, iv)
+                } else if (active_f64 & (1u64 << r)) != 0
+                    && let Some(f64_var) = self.f64_vars.get(r).copied().flatten()
+                {
+                    let fv = builder.use_var(f64_var);
+                    self.box_f64_or_smi(builder, fv)
+                } else {
+                    builder.use_var(var)
+                };
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), val, regs_ptr, (r * 8) as i32);
@@ -960,6 +1050,52 @@ impl<'a> IrState<'a> {
         builder.ins().select(is_nan, canon, raw_bits)
     }
 
+    fn box_f64_or_smi(&self, builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
+        let min_v = builder.ins().f64const(-2_147_483_648.0);
+        let max_v = builder.ins().f64const(2_147_483_647.0);
+        let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, min_v);
+        let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, f, max_v);
+        let in_range = builder.ins().band(ge_min, le_max);
+        let raw_bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), f);
+        let neg_zero_bits = builder
+            .ins()
+            .iconst(types::I64, (-0.0_f64).to_bits() as i64);
+        let not_neg_zero = builder.ins().icmp(IntCC::NotEqual, raw_bits, neg_zero_bits);
+        let candidate = builder.ins().band(in_range, not_neg_zero);
+
+        let check_exact = builder.create_block();
+        let smi_blk = builder.create_block();
+        let f64_blk = builder.create_block();
+        let join_blk = builder.create_block();
+        let join_val = builder.append_block_param(join_blk, types::I64);
+
+        builder
+            .ins()
+            .brif(candidate, check_exact, &[], f64_blk, &[]);
+
+        builder.switch_to_block(check_exact);
+        let iv = builder.ins().fcvt_to_sint(types::I32, f);
+        let back = builder.ins().fcvt_from_sint(types::F64, iv);
+        let is_exact = builder.ins().fcmp(FloatCC::Equal, back, f);
+        builder.ins().brif(is_exact, smi_blk, &[], f64_blk, &[]);
+
+        builder.switch_to_block(smi_blk);
+        let smi = self.box_i32(builder, iv);
+        builder
+            .ins()
+            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(smi)]);
+
+        builder.switch_to_block(f64_blk);
+        let boxed_f64 = self.box_f64(builder, f);
+        builder.ins().jump(
+            join_blk,
+            &[cranelift_codegen::ir::BlockArg::Value(boxed_f64)],
+        );
+
+        builder.switch_to_block(join_blk);
+        join_val
+    }
+
     fn is_handle(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
         let mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
         let tag = builder.ins().band(val, mask);
@@ -1025,6 +1161,52 @@ impl<'a> IrState<'a> {
 
         builder.switch_to_block(done);
         out_param
+    }
+
+    fn f64_to_i32_untagged(&self, builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
+        let f64_fast = builder.create_block();
+        let f64_slow = builder.create_block();
+        let done = builder.create_block();
+        let out_param = builder.append_block_param(done, types::I32);
+
+        let min_f = builder.ins().f64const(-2_147_483_648.0);
+        let max_f = builder.ins().f64const(2_147_483_647.0);
+        let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, min_f);
+        let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, f, max_f);
+        let in_range = builder.ins().band(ge_min, le_max);
+        builder.ins().brif(in_range, f64_fast, &[], f64_slow, &[]);
+
+        builder.switch_to_block(f64_fast);
+        let conv = builder.ins().fcvt_to_sint(types::I32, f);
+        builder.ins().jump(done, &[conv.into()]);
+
+        builder.switch_to_block(f64_slow);
+        let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, to_int32));
+        let inst = builder
+            .ins()
+            .call_indirect(self.sigs.to_int32, fn_ptr, &[f]);
+        let wrapped = builder.inst_results(inst)[0];
+        builder.ins().jump(done, &[wrapped.into()]);
+
+        builder.switch_to_block(done);
+        out_param
+    }
+
+    fn unbox_active_to_i32(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        reg: u16,
+        pc: u32,
+    ) -> Option<Value> {
+        if let Some(i32_var) = self.active_i32_var(reg) {
+            Some(builder.use_var(i32_var))
+        } else if let Some(f64_var) = self.active_f64_var(reg) {
+            let f = builder.use_var(f64_var);
+            Some(self.f64_to_i32_untagged(builder, f))
+        } else {
+            let val = self.read_reg(builder, reg, pc)?;
+            Some(self.unbox_to_i32_or_deopt(builder, val, pc))
+        }
     }
 
     fn eval_truthy_to_var(&self, builder: &mut FunctionBuilder<'_>, val: Value, pc: u32) {
@@ -1495,6 +1677,23 @@ fn build_ir<'a>(
         val_vars.push(builder.declare_var(types::I64));
     }
     let live_at = compute_liveness(&proto.code, reg_count);
+    let ir_analysis = ir::analyze(proto, &live_at, &boxed_mask, osr_entry);
+    let mut i32_vars: Vec<Option<Variable>> = vec![None; reg_count];
+    let mut f64_vars: Vec<Option<Variable>> = vec![None; reg_count];
+    for r in 0..reg_count.min(64) {
+        if (ir_analysis.any_i32_mask & (1u64 << r)) != 0 {
+            i32_vars[r] = Some(builder.declare_var(types::I32));
+        }
+        if (ir_analysis.any_f64_mask & (1u64 << r)) != 0 {
+            f64_vars[r] = Some(builder.declare_var(types::F64));
+        }
+    }
+    let mut preheader_by_header: Vec<Option<Block>> = vec![None; proto.code.len()];
+    for tloop in &ir_analysis.typed_loops {
+        if let Some(slot) = preheader_by_header.get_mut(tloop.header) {
+            *slot = Some(builder.create_block());
+        }
+    }
     let resume_pc_var = builder.declare_var(types::I32);
     let fuel_var = builder.declare_var(types::I64);
     let ic_hits_var = builder.declare_var(types::I64);
@@ -1698,7 +1897,11 @@ fn build_ir<'a>(
     }
 
     let start_pc = osr_entry.unwrap_or(0);
-    let start_block = blocks.get(start_pc).copied().flatten()?;
+    let start_block = preheader_by_header
+        .get(start_pc)
+        .copied()
+        .flatten()
+        .or_else(|| blocks.get(start_pc).copied().flatten())?;
     builder.ins().jump(start_block, &[]);
 
     let state = IrState {
@@ -1708,6 +1911,15 @@ fn build_ir<'a>(
         ctx_ptr,
         helpers_ptr,
         val_vars,
+        i32_vars,
+        f64_vars,
+        active_i32_mask: Cell::new(0),
+        active_f64_mask: Cell::new(0),
+        active_mod_i32_mask: Cell::new(0),
+        active_mod_f64_mask: Cell::new(0),
+        active_loop_range: Cell::new(None),
+        preheader_by_header,
+        wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
         boxed_mask,
         live_at,
         sigs,
@@ -1727,6 +1939,61 @@ fn build_ir<'a>(
         bailout_block,
         error_block,
     };
+
+    // Emit single pre-header type guard block per typed loop.
+    for tloop in &ir_analysis.typed_loops {
+        let Some(pre_blk) = state
+            .preheader_by_header
+            .get(tloop.header)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        let Some(hdr_blk) = blocks.get(tloop.header).copied().flatten() else {
+            continue;
+        };
+        builder.switch_to_block(pre_blk);
+        let mut mi = tloop.i32_mask;
+        while mi != 0 {
+            let r = mi.trailing_zeros() as usize;
+            mi &= mi - 1;
+            let Some(i32_var) = state.i32_vars.get(r).copied().flatten() else {
+                continue;
+            };
+            if (tloop.guard_i32_mask & (1u64 << r)) != 0 {
+                let val = builder.use_var(state.val_vars[r]);
+                let is_i = state.is_int(builder, val);
+                let ok_blk = builder.create_block();
+                let deopt_blk = builder.create_block();
+                builder.ins().brif(is_i, ok_blk, &[], deopt_blk, &[]);
+                builder.switch_to_block(deopt_blk);
+                state.jump_deopt(builder, tloop.header as u32);
+                builder.switch_to_block(ok_blk);
+                let iv = builder.ins().ireduce(types::I32, val);
+                builder.def_var(i32_var, iv);
+            } else {
+                let zero_i = builder.ins().iconst(types::I32, 0);
+                builder.def_var(i32_var, zero_i);
+            }
+        }
+        let mut mf = tloop.f64_mask;
+        while mf != 0 {
+            let r = mf.trailing_zeros() as usize;
+            mf &= mf - 1;
+            let Some(f64_var) = state.f64_vars.get(r).copied().flatten() else {
+                continue;
+            };
+            if (tloop.guard_f64_mask & (1u64 << r)) != 0 {
+                let val = builder.use_var(state.val_vars[r]);
+                state.unbox_number_to_var(builder, val, f64_var, tloop.header as u32);
+            } else {
+                let zero_f = builder.ins().f64const(0.0);
+                builder.def_var(f64_var, zero_f);
+            }
+        }
+        builder.ins().jump(hdr_blk, &[]);
+    }
 
     builder.switch_to_block(fuel_exhausted_block);
     state.flush_exit_state(builder);
@@ -1753,17 +2020,61 @@ fn build_ir<'a>(
     builder.ins().return_(&[err_code]);
 
     let mut block_terminated = true;
-    for (idx, op) in proto.code.iter().copied().enumerate() {
+    let mut active_loop_idx: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < proto.code.len() {
+        let next_loop_idx = ir_analysis
+            .typed_loops
+            .iter()
+            .position(|tl| idx >= tl.header && idx <= tl.back_pc);
         if let Some(blk) = blocks.get(idx).copied().flatten() {
             if !block_terminated {
-                builder.ins().jump(blk, &[]);
+                if active_loop_idx.is_some() && active_loop_idx != next_loop_idx {
+                    state.box_active_modified_to_val_vars(builder);
+                }
+                let fall_target = if next_loop_idx != active_loop_idx {
+                    state
+                        .preheader_by_header
+                        .get(idx)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(blk)
+                } else {
+                    blk
+                };
+                builder.ins().jump(fall_target, &[]);
             }
             builder.switch_to_block(blk);
         } else if block_terminated {
+            idx += 1;
             continue;
         }
+        if next_loop_idx != active_loop_idx {
+            active_loop_idx = next_loop_idx;
+            if let Some(li) = active_loop_idx {
+                let tl = &ir_analysis.typed_loops[li];
+                state.active_i32_mask.set(tl.i32_mask);
+                state.active_f64_mask.set(tl.f64_mask);
+                state.active_mod_i32_mask.set(tl.modified_i32_mask);
+                state.active_mod_f64_mask.set(tl.modified_f64_mask);
+                state.active_loop_range.set(Some((tl.header, tl.back_pc)));
+            } else {
+                state.active_i32_mask.set(0);
+                state.active_f64_mask.set(0);
+                state.active_mod_i32_mask.set(0);
+                state.active_mod_f64_mask.set(0);
+                state.active_loop_range.set(None);
+            }
+        }
+        if let Some(fusion) = state.wrapping_i32_ops.get(idx).copied().flatten() {
+            block_terminated = emit_wrapping_fusion(builder, &state, idx as u32, fusion)?;
+            idx = fusion.end_pc;
+            continue;
+        }
+        let op = proto.code[idx];
         let next_block = blocks.get(idx + 1).copied().flatten();
         block_terminated = emit_op(builder, &state, idx as u32, op, &blocks, next_block)?;
+        idx += 1;
     }
 
     if !block_terminated {
@@ -1784,10 +2095,15 @@ fn emit_op(
         OpCode::Nop => Some(false),
         OpCode::LoadConst { dst, idx } => emit_load_const(builder, state, pc, dst, idx),
         OpCode::LoadSmi { dst, val } => {
-            let bits = builder
-                .ins()
-                .iconst(types::I64, JsValue::from_int(val).to_bits() as i64);
-            state.write_reg(builder, dst, bits, pc)?;
+            if let Some(i32_var) = state.active_i32_var(dst) {
+                let iv = builder.ins().iconst(types::I32, i64::from(val));
+                builder.def_var(i32_var, iv);
+            } else {
+                let bits = builder
+                    .ins()
+                    .iconst(types::I64, JsValue::from_int(val).to_bits() as i64);
+                state.write_reg(builder, dst, bits, pc)?;
+            }
             Some(false)
         }
         OpCode::LoadBool { dst, val } => {
@@ -1935,7 +2251,22 @@ fn emit_op(
         OpCode::EqEq { dst, a, b } => emit_eq(builder, state, pc, dst, a, b, false, false),
         OpCode::BangEq { dst, a, b } => emit_eq(builder, state, pc, dst, a, b, true, false),
         OpCode::Jump { target } => {
-            let blk = blocks.get(target as usize).copied().flatten()?;
+            let target_usize = target as usize;
+            let active = state.active_loop_range.get();
+            let exits_loop = active.is_some_and(|(h, b)| target_usize < h || target_usize > b);
+            if exits_loop {
+                state.box_active_modified_to_val_vars(builder);
+            }
+            let blk = if exits_loop || active.is_none() {
+                state
+                    .preheader_by_header
+                    .get(target_usize)
+                    .copied()
+                    .flatten()
+                    .or_else(|| blocks.get(target_usize).copied().flatten())?
+            } else {
+                blocks.get(target_usize).copied().flatten()?
+            };
             builder.ins().jump(blk, &[]);
             Some(true)
         }
@@ -2036,8 +2367,7 @@ fn emit_single_op_fallback(
             regs_ptr,
             (usize::from(dst) * 8) as i32,
         );
-        let var = *state.val_vars.get(dst as usize)?;
-        builder.def_var(var, val);
+        state.write_reg(builder, dst, val, pc + 1)?;
     }
     Some(false)
 }
@@ -2051,10 +2381,15 @@ fn emit_load_const(
 ) -> Option<bool> {
     match state.proto.constants.get(idx as usize)? {
         Constant::Number(n) => {
-            let bits = builder
-                .ins()
-                .iconst(types::I64, JsValue::from_f64(*n).to_bits() as i64);
-            state.write_reg(builder, dst, bits, pc)?;
+            if let Some(f64_var) = state.active_f64_var(dst) {
+                let f = builder.ins().f64const(*n);
+                builder.def_var(f64_var, f);
+            } else {
+                let bits = builder
+                    .ins()
+                    .iconst(types::I64, JsValue::from_f64(*n).to_bits() as i64);
+                state.write_reg(builder, dst, bits, pc)?;
+            }
         }
         Constant::String(_) => {
             state.emit_flush_regs(builder, state.live_mask(pc));
@@ -5249,6 +5584,47 @@ enum ArithKind {
     Mod,
 }
 
+fn emit_wrapping_fusion(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    fusion: WrappingFusion,
+) -> Option<bool> {
+    let (ai, bi) = if let (Some(av), Some(bv)) = (
+        state.active_i32_var(fusion.a),
+        state.active_i32_var(fusion.b),
+    ) {
+        (builder.use_var(av), builder.use_var(bv))
+    } else {
+        let a = state.read_reg(builder, fusion.a, pc)?;
+        let b = state.read_reg(builder, fusion.b, pc)?;
+        let ia = state.is_int(builder, a);
+        let ib = state.is_int(builder, b);
+        let both_int = builder.ins().band(ia, ib);
+        let fast_blk = builder.create_block();
+        let deopt_blk = builder.create_block();
+        builder.ins().brif(both_int, fast_blk, &[], deopt_blk, &[]);
+        builder.switch_to_block(deopt_blk);
+        state.jump_deopt(builder, pc);
+        builder.switch_to_block(fast_blk);
+        (
+            builder.ins().ireduce(types::I32, a),
+            builder.ins().ireduce(types::I32, b),
+        )
+    };
+    let res_i = match fusion.op {
+        WrappingOp::Add => builder.ins().iadd(ai, bi),
+        WrappingOp::Sub => builder.ins().isub(ai, bi),
+    };
+    if let Some(dst_var) = state.active_i32_var(fusion.dst) {
+        builder.def_var(dst_var, res_i);
+    } else {
+        let boxed = state.box_i32(builder, res_i);
+        state.write_reg(builder, fusion.dst, boxed, fusion.end_pc as u32)?;
+    }
+    Some(false)
+}
+
 fn emit_arith(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -5258,6 +5634,50 @@ fn emit_arith(
     b_reg: u16,
     kind: ArithKind,
 ) -> Option<bool> {
+    if matches!(
+        kind,
+        ArithKind::Add | ArithKind::Sub | ArithKind::Mul | ArithKind::Div
+    ) {
+        let a_f64 = state.active_f64_var(a_reg);
+        let b_f64 = state.active_f64_var(b_reg);
+        let a_i32 = state.active_i32_var(a_reg);
+        let b_i32 = state.active_i32_var(b_reg);
+        let dst_f64 = state.active_f64_var(dst);
+        if (a_f64.is_some() || b_f64.is_some() || dst_f64.is_some())
+            && (a_f64.is_some() || a_i32.is_some())
+            && (b_f64.is_some() || b_i32.is_some())
+        {
+            let fa = if let Some(v) = a_f64 {
+                builder.use_var(v)
+            } else {
+                let v = a_i32?;
+                let iv = builder.use_var(v);
+                builder.ins().fcvt_from_sint(types::F64, iv)
+            };
+            let fb = if let Some(v) = b_f64 {
+                builder.use_var(v)
+            } else {
+                let v = b_i32?;
+                let iv = builder.use_var(v);
+                builder.ins().fcvt_from_sint(types::F64, iv)
+            };
+            let fres = match kind {
+                ArithKind::Add => builder.ins().fadd(fa, fb),
+                ArithKind::Sub => builder.ins().fsub(fa, fb),
+                ArithKind::Mul => builder.ins().fmul(fa, fb),
+                ArithKind::Div => builder.ins().fdiv(fa, fb),
+                ArithKind::Mod => return None,
+            };
+            if let Some(dv) = dst_f64 {
+                builder.def_var(dv, fres);
+            } else {
+                let boxed = state.box_f64(builder, fres);
+                state.write_reg(builder, dst, boxed, pc + 1)?;
+            }
+            return Some(false);
+        }
+    }
+
     let a = state.read_reg(builder, a_reg, pc)?;
     let b = state.read_reg(builder, b_reg, pc)?;
 
@@ -5355,6 +5775,19 @@ fn emit_arith(
             *builder.inst_results(inst).first()?
         }
     };
+    if let Some(dv) = state.active_f64_var(dst) {
+        builder.def_var(dv, fres);
+        let after_blk = builder.create_block();
+        builder.ins().jump(after_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let out = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, out, pc + 1)?;
+        builder.ins().jump(after_blk, &[]);
+
+        builder.switch_to_block(after_blk);
+        return Some(false);
+    }
     let boxed_f = state.box_f64(builder, fres);
     builder.def_var(state.tmp_i64, boxed_f);
     builder.ins().jump(done_blk, &[]);
@@ -5371,6 +5804,20 @@ fn emit_inc_local(
     pc: u32,
     dst: u16,
 ) -> Option<bool> {
+    if let Some(dst_var) = state.active_i32_var(dst) {
+        let ai = builder.use_var(dst_var);
+        let one_i = builder.ins().iconst(types::I32, 1);
+        let (res_i, overflow) = builder.ins().sadd_overflow(ai, one_i);
+        let ok_blk = builder.create_block();
+        let ovf_blk = builder.create_block();
+        builder.ins().brif(overflow, ovf_blk, &[], ok_blk, &[]);
+        builder.switch_to_block(ovf_blk);
+        state.jump_deopt(builder, pc);
+        builder.switch_to_block(ok_blk);
+        builder.def_var(dst_var, res_i);
+        return Some(false);
+    }
+
     let a = state.read_reg(builder, dst, pc)?;
     let is_i = state.is_int(builder, a);
     let int_blk = builder.create_block();
@@ -5427,65 +5874,53 @@ fn emit_bitwise(
     b_reg: u16,
     op: BitOp,
 ) -> Option<bool> {
-    let a = state.read_reg(builder, a_reg, pc)?;
-    let b = state.read_reg(builder, b_reg, pc)?;
-
-    let done_blk = builder.create_block();
-    let ai = state.unbox_to_i32_or_deopt(builder, a, pc);
-    let bi = state.unbox_to_i32_or_deopt(builder, b, pc);
-    let boxed = match op {
-        BitOp::And => {
-            let res = builder.ins().band(ai, bi);
-            state.box_i32(builder, res)
-        }
-        BitOp::Or => {
-            let res = builder.ins().bor(ai, bi);
-            state.box_i32(builder, res)
-        }
-        BitOp::Xor => {
-            let res = builder.ins().bxor(ai, bi);
-            state.box_i32(builder, res)
-        }
+    let ai = state.unbox_active_to_i32(builder, a_reg, pc)?;
+    let bi = state.unbox_active_to_i32(builder, b_reg, pc)?;
+    let res_i = match op {
+        BitOp::And => Some(builder.ins().band(ai, bi)),
+        BitOp::Or => Some(builder.ins().bor(ai, bi)),
+        BitOp::Xor => Some(builder.ins().bxor(ai, bi)),
         BitOp::Shl => {
             let mask = builder.ins().iconst(types::I32, 31);
             let sh = builder.ins().band(bi, mask);
-            let res = builder.ins().ishl(ai, sh);
-            state.box_i32(builder, res)
+            Some(builder.ins().ishl(ai, sh))
         }
         BitOp::Shr => {
             let mask = builder.ins().iconst(types::I32, 31);
             let sh = builder.ins().band(bi, mask);
-            let res = builder.ins().sshr(ai, sh);
-            state.box_i32(builder, res)
+            Some(builder.ins().sshr(ai, sh))
         }
-        BitOp::UShr => {
-            let mask = builder.ins().iconst(types::I32, 31);
-            let sh = builder.ins().band(bi, mask);
-            let res = builder.ins().ushr(ai, sh);
-            // Values >= 2^31 have the sign bit set as i32; box them as f64 per ECMA-262.
-            let is_high = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
-            let f64_blk = builder.create_block();
-            let smi_blk = builder.create_block();
-            builder.ins().brif(is_high, f64_blk, &[], smi_blk, &[]);
-
-            builder.switch_to_block(f64_blk);
-            let f = builder.ins().fcvt_from_uint(types::F64, res);
-            let boxed_f = state.box_f64(builder, f);
-            builder.def_var(state.tmp_i64, boxed_f);
-            builder.ins().jump(done_blk, &[]);
-
-            builder.switch_to_block(smi_blk);
-            let boxed_i = state.box_i32(builder, res);
-            builder.def_var(state.tmp_i64, boxed_i);
-            builder.ins().jump(done_blk, &[]);
-
-            builder.switch_to_block(done_blk);
-            let out = builder.use_var(state.tmp_i64);
-            state.write_reg(builder, dst, out, pc + 1)?;
-            return Some(false);
-        }
+        BitOp::UShr => None,
     };
-    builder.def_var(state.tmp_i64, boxed);
+    if let Some(res) = res_i {
+        if let Some(dst_var) = state.active_i32_var(dst) {
+            builder.def_var(dst_var, res);
+        } else {
+            let boxed = state.box_i32(builder, res);
+            state.write_reg(builder, dst, boxed, pc + 1)?;
+        }
+        return Some(false);
+    }
+
+    let done_blk = builder.create_block();
+    let mask = builder.ins().iconst(types::I32, 31);
+    let sh = builder.ins().band(bi, mask);
+    let res = builder.ins().ushr(ai, sh);
+    // Values >= 2^31 have the sign bit set as i32; box them as f64 per ECMA-262.
+    let is_high = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+    let f64_blk = builder.create_block();
+    let smi_blk = builder.create_block();
+    builder.ins().brif(is_high, f64_blk, &[], smi_blk, &[]);
+
+    builder.switch_to_block(f64_blk);
+    let f = builder.ins().fcvt_from_uint(types::F64, res);
+    let boxed_f = state.box_f64(builder, f);
+    builder.def_var(state.tmp_i64, boxed_f);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(smi_blk);
+    let boxed_i = state.box_i32(builder, res);
+    builder.def_var(state.tmp_i64, boxed_i);
     builder.ins().jump(done_blk, &[]);
 
     builder.switch_to_block(done_blk);
@@ -5501,7 +5936,24 @@ fn emit_pos(
     dst: u16,
     src: u16,
 ) -> Option<bool> {
+    if let Some(dst_f64) = state.active_f64_var(dst) {
+        if let Some(src_f64) = state.active_f64_var(src) {
+            let f = builder.use_var(src_f64);
+            builder.def_var(dst_f64, f);
+            return Some(false);
+        }
+        if let Some(src_i32) = state.active_i32_var(src) {
+            let iv = builder.use_var(src_i32);
+            let f = builder.ins().fcvt_from_sint(types::F64, iv);
+            builder.def_var(dst_f64, f);
+            return Some(false);
+        }
+    }
     let a = state.read_reg(builder, src, pc)?;
+    if let Some(dv) = state.active_f64_var(dst) {
+        state.unbox_number_to_var(builder, a, dv, pc);
+        return Some(false);
+    }
     let is_num = state.is_number(builder, a);
     let ok_blk = builder.create_block();
     let deopt_here = builder.create_block();
@@ -5522,11 +5974,14 @@ fn emit_bit_not(
     dst: u16,
     src: u16,
 ) -> Option<bool> {
-    let a = state.read_reg(builder, src, pc)?;
-    let ai = state.unbox_to_i32_or_deopt(builder, a, pc);
+    let ai = state.unbox_active_to_i32(builder, src, pc)?;
     let res = builder.ins().bnot(ai);
-    let boxed = state.box_i32(builder, res);
-    state.write_reg(builder, dst, boxed, pc + 1)?;
+    if let Some(dst_var) = state.active_i32_var(dst) {
+        builder.def_var(dst_var, res);
+    } else {
+        let boxed = state.box_i32(builder, res);
+        state.write_reg(builder, dst, boxed, pc + 1)?;
+    }
     Some(false)
 }
 
@@ -5537,12 +5992,27 @@ fn emit_neg(
     dst: u16,
     src: u16,
 ) -> Option<bool> {
+    if let Some(src_f64) = state.active_f64_var(src) {
+        let fa = builder.use_var(src_f64);
+        let neg_f = builder.ins().fneg(fa);
+        if let Some(dst_f64) = state.active_f64_var(dst) {
+            builder.def_var(dst_f64, neg_f);
+        } else {
+            let boxed = state.box_f64(builder, neg_f);
+            state.write_reg(builder, dst, boxed, pc + 1)?;
+        }
+        return Some(false);
+    }
     let a = state.read_reg(builder, src, pc)?;
     state.unbox_number_to_var(builder, a, state.tmp_f64_a, pc);
     let fa = builder.use_var(state.tmp_f64_a);
     let neg_f = builder.ins().fneg(fa);
-    let boxed = state.box_f64(builder, neg_f);
-    state.write_reg(builder, dst, boxed, pc + 1)?;
+    if let Some(dv) = state.active_f64_var(dst) {
+        builder.def_var(dv, neg_f);
+    } else {
+        let boxed = state.box_f64(builder, neg_f);
+        state.write_reg(builder, dst, boxed, pc + 1)?;
+    }
     Some(false)
 }
 
@@ -5573,6 +6043,42 @@ fn emit_num_cmp(
     icc: IntCC,
     fcc: FloatCC,
 ) -> Option<bool> {
+    if let (Some(av), Some(bv)) = (state.active_i32_var(a_reg), state.active_i32_var(b_reg)) {
+        let ai = builder.use_var(av);
+        let bi = builder.use_var(bv);
+        let flag = builder.ins().icmp(icc, ai, bi);
+        let boxed = state.box_bool(builder, flag);
+        state.write_reg(builder, dst, boxed, pc + 1)?;
+        return Some(false);
+    }
+    let a_f64 = state.active_f64_var(a_reg);
+    let b_f64 = state.active_f64_var(b_reg);
+    let a_i32 = state.active_i32_var(a_reg);
+    let b_i32 = state.active_i32_var(b_reg);
+    if (a_f64.is_some() || b_f64.is_some())
+        && (a_f64.is_some() || a_i32.is_some())
+        && (b_f64.is_some() || b_i32.is_some())
+    {
+        let fa = if let Some(v) = a_f64 {
+            builder.use_var(v)
+        } else {
+            let v = a_i32?;
+            let iv = builder.use_var(v);
+            builder.ins().fcvt_from_sint(types::F64, iv)
+        };
+        let fb = if let Some(v) = b_f64 {
+            builder.use_var(v)
+        } else {
+            let v = b_i32?;
+            let iv = builder.use_var(v);
+            builder.ins().fcvt_from_sint(types::F64, iv)
+        };
+        let flag = builder.ins().fcmp(fcc, fa, fb);
+        let boxed = state.box_bool(builder, flag);
+        state.write_reg(builder, dst, boxed, pc + 1)?;
+        return Some(false);
+    }
+
     let a = state.read_reg(builder, a_reg, pc)?;
     let b = state.read_reg(builder, b_reg, pc)?;
     let both_int = {
@@ -5801,6 +6307,71 @@ fn emit_loop_back(
     Some(true)
 }
 
+fn emit_cond_branch_with_loop_edges(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    next_block: Option<Block>,
+    cond: Value,
+    target: u32,
+) -> Option<bool> {
+    let target_usize = target as usize;
+    let fall_usize = (pc as usize) + 1;
+    let active = state.active_loop_range.get();
+    let target_exits = active.is_some_and(|(h, b)| target_usize < h || target_usize > b);
+    let fall_exits = active.is_some_and(|(h, b)| fall_usize < h || fall_usize > b);
+
+    let target_dest = if target_exits || active.is_none() {
+        state
+            .preheader_by_header
+            .get(target_usize)
+            .copied()
+            .flatten()
+            .or_else(|| blocks.get(target_usize).copied().flatten())?
+    } else {
+        blocks.get(target_usize).copied().flatten()?
+    };
+    let fall_dest = if fall_exits || active.is_none() {
+        state
+            .preheader_by_header
+            .get(fall_usize)
+            .copied()
+            .flatten()
+            .or(next_block)?
+    } else {
+        next_block?
+    };
+
+    if !target_exits && !fall_exits {
+        builder.ins().brif(cond, target_dest, &[], fall_dest, &[]);
+        return Some(true);
+    }
+
+    let t_blk = if target_exits {
+        builder.create_block()
+    } else {
+        target_dest
+    };
+    let f_blk = if fall_exits {
+        builder.create_block()
+    } else {
+        fall_dest
+    };
+    builder.ins().brif(cond, t_blk, &[], f_blk, &[]);
+    if target_exits {
+        builder.switch_to_block(t_blk);
+        state.box_active_modified_to_val_vars(builder);
+        builder.ins().jump(target_dest, &[]);
+    }
+    if fall_exits {
+        builder.switch_to_block(f_blk);
+        state.box_active_modified_to_val_vars(builder);
+        builder.ins().jump(fall_dest, &[]);
+    }
+    Some(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_branch(
     builder: &mut FunctionBuilder<'_>,
@@ -5812,8 +6383,6 @@ fn emit_branch(
     target: u32,
     on_true: bool,
 ) -> Option<bool> {
-    let target_blk = blocks.get(target as usize).copied().flatten()?;
-    let fall_blk = next_block?;
     let val = state.read_reg(builder, cond, pc)?;
     state.eval_truthy_to_var(builder, val, pc);
     let truthy = builder.use_var(state.tmp_bool);
@@ -5822,8 +6391,7 @@ fn emit_branch(
     } else {
         builder.ins().bxor_imm_u(truthy, 1)
     };
-    builder.ins().brif(take, target_blk, &[], fall_blk, &[]);
-    Some(true)
+    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, take, target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5836,14 +6404,9 @@ fn emit_branch_nullish(
     val: u16,
     target: u32,
 ) -> Option<bool> {
-    let target_blk = blocks.get(target as usize).copied().flatten()?;
-    let fall_blk = next_block?;
     let v = state.read_reg(builder, val, pc)?;
     let is_nullish = state.is_nullish(builder, v);
-    builder
-        .ins()
-        .brif(is_nullish, target_blk, &[], fall_blk, &[]);
-    Some(true)
+    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, is_nullish, target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5856,12 +6419,9 @@ fn emit_branch_undef(
     val: u16,
     target: u32,
 ) -> Option<bool> {
-    let target_blk = blocks.get(target as usize).copied().flatten()?;
-    let fall_blk = next_block?;
     let v = state.read_reg(builder, val, pc)?;
     let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
-    builder.ins().brif(is_undef, target_blk, &[], fall_blk, &[]);
-    Some(true)
+    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, is_undef, target)
 }
 
 #[cfg(test)]
