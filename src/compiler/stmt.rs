@@ -1111,6 +1111,7 @@ impl Compiler {
         if has_cl {
             let state = self.cur_mut()?;
             state.next_reg = state.max_reg;
+            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
         let body_res = self.compile_stmt(body);
@@ -1149,6 +1150,7 @@ impl Compiler {
         if has_cl {
             let state = self.cur_mut()?;
             state.next_reg = state.max_reg;
+            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
         let body_res = self.compile_stmt(body);
@@ -1242,6 +1244,7 @@ impl Compiler {
         if has_cl {
             let state = self.cur_mut()?;
             state.next_reg = state.max_reg;
+            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
         let body_res = self.compile_stmt(body);
@@ -1386,6 +1389,7 @@ impl Compiler {
         if has_cl {
             let state = self.cur_mut()?;
             state.next_reg = state.max_reg;
+            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
         let body_res = self.compile_stmt(body);
@@ -1514,6 +1518,7 @@ impl Compiler {
         if has_cl {
             let state = self.cur_mut()?;
             state.next_reg = state.max_reg;
+            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
         let body_res = self.compile_stmt(body);

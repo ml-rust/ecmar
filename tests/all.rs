@@ -3378,14 +3378,22 @@ fn loop_body_let_const_closures_capture_per_iteration() -> EcmaResult<()> {
             }
             const forOfRes = forOfFns.map(f => f()).join(',');
 
-            return [forInRes, forRes, whileRes, forOfRes].join('||');
+            const multiFns = [];
+            function collect3(a, b, fn) { multiFns.push(() => `${a}:${b}:${fn()}`); }
+            for (let i = 0; i < 3; i++) {
+                let k = i * 10;
+                collect3(i + 1, k + 2, () => k);
+            }
+            const multiRes = multiFns.map(f => f()).join('|');
+
+            return [forInRes, forRes, whileRes, forOfRes, multiRes].join('||');
         }
         run();
         "#,
     )?;
     assert_eq!(
         realm.format_value(out),
-        "alpha:1:10|beta:2:20|gamma:3:30||w,x,y,z||0,1,2||2,4,6,8"
+        "alpha:1:10|beta:2:20|gamma:3:30||w,x,y,z||0,1,2||2,4,6,8||1:2:0|2:12:10|3:22:20"
     );
     Ok(())
 }

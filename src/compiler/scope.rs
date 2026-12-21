@@ -130,9 +130,6 @@ impl FuncState {
     }
 
     pub(super) fn restore_regs(&mut self, saved: u16) {
-        if self.closure_loop_depth > 0 {
-            return;
-        }
         self.next_reg = saved.max(self.boxed_reg_watermark);
     }
 
