@@ -61,6 +61,7 @@ pub(super) struct FuncState {
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
     pub(super) ics: Vec<PropertyIc>,
+    pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
     pub(super) upvalues: Vec<UpvalueDesc>,
@@ -100,6 +101,7 @@ impl FuncState {
             code: Vec::new(),
             constants: Vec::new(),
             ics: Vec::new(),
+            call_ics: Vec::new(),
             template_sites: Vec::new(),
             locals: Vec::new(),
             upvalues: Vec::new(),
@@ -158,6 +160,17 @@ impl FuncState {
         Ok(idx)
     }
 
+    pub(super) fn alloc_call_ic(&mut self) -> u16 {
+        let Ok(idx) = u16::try_from(self.call_ics.len()) else {
+            return u16::MAX;
+        };
+        if idx == u16::MAX {
+            return u16::MAX;
+        }
+        self.call_ics.push(crate::ic::CallIc::default());
+        idx
+    }
+
     pub(super) fn add_template_site(&mut self, site: TemplateSite) -> EcmaResult<u16> {
         if let Some(idx) = self
             .template_sites
@@ -207,6 +220,7 @@ impl FuncState {
             constants: self.constants,
             upvalues: self.upvalues,
             ics: self.ics,
+            call_ics: self.call_ics,
             template_sites: self.template_sites,
             tier: Tier::Tier0,
             hotness: 0,

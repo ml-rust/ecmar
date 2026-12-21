@@ -42,6 +42,9 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }) {
         for (name, f) in methods {
             let val = vm.alloc_builtin(f)?;
+            if name == "assign" {
+                vm.tag_builtin(val, crate::ic::BuiltinId::ObjectAssign);
+            }
             vm.set_native_prop(nid, name, val)?;
         }
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
@@ -534,6 +537,14 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
+        match name {
+            "floor" => vm.tag_builtin(val, crate::ic::BuiltinId::MathFloor),
+            "abs" => vm.tag_builtin(val, crate::ic::BuiltinId::MathAbs),
+            "min" => vm.tag_builtin(val, crate::ic::BuiltinId::MathMin),
+            "max" => vm.tag_builtin(val, crate::ic::BuiltinId::MathMax),
+            "sqrt" => vm.tag_builtin(val, crate::ic::BuiltinId::MathSqrt),
+            _ => {}
+        }
         let _ = vm.heap.set_property(math, name, val, &mut vm.shapes)?;
     }
     let asinh_fn = vm.alloc_builtin(|vm, _, a| {

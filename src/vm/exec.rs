@@ -203,7 +203,7 @@ impl Vm {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
                 }
                 // Fast path: stateless builtin function pointers are Copy and re-entrancy safe.
-                if let Some(NativeCallable::Builtin(f)) = self.natives.get(id) {
+                if let Some(NativeCallable::Builtin(f, _)) = self.natives.get(id) {
                     let f = *f;
                     return f(self, this_val, args);
                 }
@@ -211,14 +211,17 @@ impl Vm {
                 let Some(slot) = self.natives.get_mut(id) else {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
                 };
-                let dummy = NativeCallable::Builtin(|_, _, _| {
-                    Err(EcmaError::TypeError(
-                        "Re-entrant call to native host function".into(),
-                    ))
-                });
+                let dummy = NativeCallable::Builtin(
+                    |_, _, _| {
+                        Err(EcmaError::TypeError(
+                            "Re-entrant call to native host function".into(),
+                        ))
+                    },
+                    None,
+                );
                 let mut callable = std::mem::replace(slot, dummy);
                 let res = match &mut callable {
-                    NativeCallable::Builtin(f) => f(self, this_val, args),
+                    NativeCallable::Builtin(f, _) => f(self, this_val, args),
                     NativeCallable::Host(f) => f(self, args),
                     NativeCallable::HostMethod(f) => f(self, this_val, args),
                     NativeCallable::HostCtor { ctor, prototype } => {
@@ -1617,8 +1620,10 @@ impl Vm {
                 callee,
                 base,
                 argc,
+                call_ic_idx,
             } => {
                 let f = self.read_reg(frame_idx, callee);
+                self.record_call_ic(self.frames[frame_idx].proto_id, call_ic_idx, f);
                 let n = argc as usize;
                 let out = if n <= INLINE_ARGS_CAP {
                     let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
@@ -1641,9 +1646,11 @@ impl Vm {
                 callee,
                 base,
                 argc,
+                call_ic_idx,
             } => {
                 let this_val = self.read_reg(frame_idx, this_reg);
                 let f = self.read_reg(frame_idx, callee);
+                self.record_call_ic(self.frames[frame_idx].proto_id, call_ic_idx, f);
                 let n = argc as usize;
                 let out = if n <= INLINE_ARGS_CAP {
                     let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];

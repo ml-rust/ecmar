@@ -1364,12 +1364,14 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::CallMethod {
                         dst,
                         this_reg,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1401,11 +1403,13 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::Call {
                         dst,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1486,11 +1490,13 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::Call {
                         dst,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1528,11 +1534,13 @@ impl Compiler {
                                 self.compile_expr(expr, r)?;
                             }
                         }
+                        let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                         self.cur_mut()?.emit(OpCode::Call {
                             dst,
                             callee: fn_reg,
                             base,
                             argc: args.len() as u16,
+                            call_ic_idx,
                         });
                         self.cur_mut()?.restore_regs(base);
                     }
@@ -1583,12 +1591,14 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::CallMethod {
                         dst,
                         this_reg,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1650,12 +1660,14 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::CallMethod {
                         dst,
                         this_reg: obj_reg,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1741,12 +1753,14 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::CallMethod {
                         dst,
                         this_reg,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }
@@ -1792,11 +1806,13 @@ impl Compiler {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
                     self.cur_mut()?.emit(OpCode::Call {
                         dst,
                         callee: fn_reg,
                         base,
                         argc: args.len() as u16,
+                        call_ic_idx,
                     });
                     self.cur_mut()?.restore_regs(base);
                 }

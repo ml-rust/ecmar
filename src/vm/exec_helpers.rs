@@ -683,7 +683,7 @@ impl Vm {
             Some(HeapObject::Function(f)) => f.prototype,
             Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
                 Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
-                Some(NativeCallable::Builtin(_)) => self
+                Some(NativeCallable::Builtin(_, _)) => self
                     .native_props
                     .get(&id.0)
                     .and_then(|bag| self.heap.get_own_property(*bag, "prototype", &self.shapes))

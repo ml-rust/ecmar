@@ -77,7 +77,7 @@ pub struct JitHelpers {
     /// Writes a computed property via `Vm::set_index`.
     pub set_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
     /// Invokes a JS or native callable via `Vm::call_value`.
-    pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32) -> u64,
+    pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32, u32) -> u64,
     /// Reads a local register (dereferencing any boxed upvalue cell).
     pub get_boxed: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Writes a local register (updating any boxed upvalue cell and frame slot).
@@ -431,6 +431,7 @@ pub(crate) extern "C" fn jit_call(
     this_bits: u64,
     args_ptr: *const u64,
     argc: u32,
+    call_ic_idx: u32,
 ) -> u64 {
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
@@ -449,9 +450,12 @@ pub(crate) extern "C" fn jit_call(
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, _frame_idx, _proto_id| {
+        |vm, _frame_idx, proto_id| {
             vm.fuel = saved_fuel;
             let callee = JsValue::from_bits(callee_bits);
+            if call_ic_idx < u32::from(u16::MAX) {
+                vm.record_call_ic(proto_id, call_ic_idx as u16, callee);
+            }
             let this_val = JsValue::from_bits(this_bits);
             let saved_roots = vm.save_roots();
             vm.push_root(callee);

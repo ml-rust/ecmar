@@ -120,7 +120,7 @@ pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsVal
 
 /// Stored native callable variant.
 pub(crate) enum NativeCallable {
-    Builtin(BuiltinFn),
+    Builtin(BuiltinFn, Option<crate::ic::BuiltinId>),
     Host(HostFn),
     HostMethod(HostMethodFn),
     HostCtor {
@@ -661,9 +661,57 @@ impl Vm {
     /// Registers a builtin native function and returns its callable [`JsValue`].
     pub(crate) fn alloc_builtin(&mut self, f: BuiltinFn) -> EcmaResult<JsValue> {
         let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives.push(NativeCallable::Builtin(f));
+        self.natives.push(NativeCallable::Builtin(f, None));
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
+    }
+
+    /// Tags an already-allocated builtin callable with a [`crate::ic::BuiltinId`].
+    pub(crate) fn tag_builtin(&mut self, fn_val: JsValue, tag: crate::ic::BuiltinId) {
+        if let Some(handle) = fn_val.as_handle()
+            && let Some(HeapObject::NativeFn(id)) = self.heap.get(handle)
+            && let Some(NativeCallable::Builtin(_, slot)) = self.natives.get_mut(id.0 as usize)
+        {
+            *slot = Some(tag);
+        }
+    }
+
+    /// Records the observed callee for a call-site inline cache on `proto_id`.
+    pub(crate) fn record_call_ic(&mut self, proto_id: u32, call_ic_idx: u16, callee: JsValue) {
+        if call_ic_idx == u16::MAX {
+            return;
+        }
+        let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+            return;
+        };
+        let Some(ic) = proto.call_ics.get_mut(call_ic_idx as usize) else {
+            return;
+        };
+        if ic.target == crate::ic::CallTarget::Polymorphic {
+            ic.call_count = ic.call_count.saturating_add(1);
+            return;
+        }
+        let transitioned = match callee.as_handle() {
+            Some(handle) if handle.kind() == HeapKind::Function => {
+                let Some(HeapObject::Function(f)) = self.heap.get(handle) else {
+                    return;
+                };
+                ic.record_js_proto(f.proto_id)
+            }
+            Some(handle) if handle.kind() == HeapKind::NativeFn => {
+                let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) else {
+                    return;
+                };
+                match self.natives.get(id.0 as usize) {
+                    Some(NativeCallable::Builtin(_, Some(bid))) => ic.record_builtin(*bid),
+                    _ => ic.record_other(),
+                }
+            }
+            _ => ic.record_other(),
+        };
+        if transitioned {
+            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+        }
     }
 
     /// Allocates a host function callable and returns its [`JsValue`].
@@ -1162,7 +1210,7 @@ impl Vm {
                     roots.push(*this_arg);
                     roots.extend(bound_args.iter().copied());
                 }
-                NativeCallable::Builtin(_)
+                NativeCallable::Builtin(_, _)
                 | NativeCallable::Host(_)
                 | NativeCallable::HostMethod(_) => {}
             }
@@ -1753,6 +1801,84 @@ mod tests {
         assert_eq!(realm.vm().format_value(gen_val), "36:55:12358:true:true");
         assert_eq!(realm.eval("asyncResult")?.as_number(), Some(13_485.0));
         assert!(realm.vm().reg_stack.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn call_ic_records_js_proto_closures_builtins_and_polymorphic() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.eval(
+            r#"
+            function makeAdder(k) {
+                return function(x) { return x + k; };
+            }
+            var add1 = makeAdder(1);
+            var add2 = makeAdder(2);
+            function callClosure(fn, x) { return fn(x); }
+            callClosure(add1, 10);
+            callClosure(add2, 20);
+
+            function callBuiltins(arr, s, x) {
+                arr.push(x);
+                s.slice(0, 1);
+                return Math.floor(x);
+            }
+            callBuiltins([1], "ab", 3.7);
+
+            function other(x) { return x * 2; }
+            function callPoly(fn, x) { return fn(x); }
+            callPoly(add1, 5);
+            callPoly(other, 5);
+            "#,
+        )?;
+
+        let vm = realm.vm();
+        let find_proto = |name: &str| vm.protos.iter().find(|p| p.name.as_deref() == Some(name));
+
+        let call_closure = find_proto("callClosure").ok_or_else(|| {
+            crate::error::EcmaError::TypeError("missing callClosure proto".into())
+        })?;
+        assert_eq!(call_closure.call_ics.len(), 1);
+        assert!(matches!(
+            call_closure.call_ics[0].target,
+            crate::ic::CallTarget::JsProto { .. }
+        ));
+        assert_eq!(call_closure.call_ics[0].call_count, 2);
+        assert!(call_closure.ic_epoch >= 1);
+
+        let call_builtins = find_proto("callBuiltins").ok_or_else(|| {
+            crate::error::EcmaError::TypeError("missing callBuiltins proto".into())
+        })?;
+        assert_eq!(call_builtins.call_ics.len(), 3);
+        assert_eq!(
+            call_builtins.call_ics[0].target,
+            crate::ic::CallTarget::NativeBuiltin {
+                id: crate::ic::BuiltinId::ArrayPush,
+            }
+        );
+        assert_eq!(
+            call_builtins.call_ics[1].target,
+            crate::ic::CallTarget::NativeBuiltin {
+                id: crate::ic::BuiltinId::StringSlice,
+            }
+        );
+        assert_eq!(
+            call_builtins.call_ics[2].target,
+            crate::ic::CallTarget::NativeBuiltin {
+                id: crate::ic::BuiltinId::MathFloor,
+            }
+        );
+        assert!(call_builtins.ic_epoch >= 3);
+
+        let call_poly = find_proto("callPoly")
+            .ok_or_else(|| crate::error::EcmaError::TypeError("missing callPoly proto".into()))?;
+        assert_eq!(call_poly.call_ics.len(), 1);
+        assert_eq!(
+            call_poly.call_ics[0].target,
+            crate::ic::CallTarget::Polymorphic
+        );
+        assert_eq!(call_poly.call_ics[0].call_count, 2);
+        assert!(call_poly.ic_epoch >= 2);
         Ok(())
     }
 }

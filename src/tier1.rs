@@ -200,6 +200,7 @@ mod tests {
             constants: Vec::new(),
             upvalues: Vec::new(),
             ics: Vec::new(),
+            call_ics: Vec::new(),
             template_sites: Vec::new(),
             tier: Tier::Tier0,
             hotness: 0,

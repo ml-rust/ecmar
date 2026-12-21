@@ -382,6 +382,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             callee,
             base,
             argc,
+            ..
         } => {
             valid_reg(dst)
                 && valid_reg(callee)
@@ -393,6 +394,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             callee,
             base,
             argc,
+            ..
         } => {
             valid_reg(dst)
                 && valid_reg(this_reg)
@@ -592,7 +594,14 @@ impl HelperSigs {
                 types::I32,
             )),
             call: builder.import_signature(mk(
-                &[ptr_ty, types::I64, types::I64, ptr_ty, types::I32],
+                &[
+                    ptr_ty,
+                    types::I64,
+                    types::I64,
+                    ptr_ty,
+                    types::I32,
+                    types::I32,
+                ],
                 types::I64,
             )),
             get_boxed: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
@@ -1245,6 +1254,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             callee,
             base,
             argc,
+            ..
         }
         | OpCode::New {
             dst,
@@ -1259,6 +1269,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             callee,
             base,
             argc,
+            ..
         }
         | OpCode::SuperCall {
             dst,
@@ -1639,14 +1650,36 @@ fn emit_op(
             callee,
             base,
             argc,
-        } => emit_call(builder, state, pc, dst, None, callee, base, argc),
+            call_ic_idx,
+        } => emit_call(
+            builder,
+            state,
+            pc,
+            dst,
+            None,
+            callee,
+            base,
+            argc,
+            call_ic_idx,
+        ),
         OpCode::CallMethod {
             dst,
             this_reg,
             callee,
             base,
             argc,
-        } => emit_call(builder, state, pc, dst, Some(this_reg), callee, base, argc),
+            call_ic_idx,
+        } => emit_call(
+            builder,
+            state,
+            pc,
+            dst,
+            Some(this_reg),
+            callee,
+            base,
+            argc,
+            call_ic_idx,
+        ),
         OpCode::IncLocal { dst } => emit_inc_local(builder, state, pc, dst),
         OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
             emit_arith(builder, state, pc, dst, a, b, ArithKind::Add)
@@ -2761,6 +2794,7 @@ fn emit_call(
     callee: u16,
     base: u16,
     argc: u16,
+    call_ic_idx: u16,
 ) -> Option<bool> {
     let callee_v = state.read_reg(builder, callee, pc)?;
     let this_v = match this_reg {
@@ -2783,11 +2817,19 @@ fn emit_call(
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
     let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+    let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
     let inst = builder.ins().call_indirect(
         state.sigs.call,
         fn_ptr,
-        &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v],
+        &[
+            state.ctx_ptr,
+            callee_v,
+            this_v,
+            args_ptr,
+            argc_v,
+            call_ic_idx_v,
+        ],
     );
     let ret = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
@@ -3449,6 +3491,7 @@ mod tests {
             constants,
             upvalues: Vec::new(),
             ics: Vec::new(),
+            call_ics: Vec::new(),
             template_sites: Vec::new(),
             tier: Tier::Tier0,
             hotness: 0,
@@ -4188,6 +4231,7 @@ mod tests {
                     callee: 1,
                     base: 1,
                     argc: 0,
+                    call_ic_idx: 0,
                 },
                 OpCode::Return { src: 0 },
             ],
@@ -4207,6 +4251,7 @@ mod tests {
                     callee: 1,
                     base: 1,
                     argc: 0,
+                    call_ic_idx: 0,
                 },
                 OpCode::LoopBack { target: 0 },
                 OpCode::Return { src: 0 },

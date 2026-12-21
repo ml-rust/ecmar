@@ -47,6 +47,11 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
+        match name {
+            "push" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPush),
+            "pop" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPop),
+            _ => {}
+        }
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
     let values_fn = vm.alloc_builtin(arr_values)?;

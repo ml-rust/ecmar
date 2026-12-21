@@ -1113,12 +1113,14 @@ impl Compiler {
                     static_super_ctx.clone(),
                 )?;
                 let ignore_dst = c.alloc_temp()?;
+                let call_ic_idx = c.cur_mut()?.alloc_call_ic();
                 c.cur_mut()?.emit(OpCode::CallMethod {
                     dst: ignore_dst,
                     this_reg: dst,
                     callee: init_fn_reg,
                     base: 0,
                     argc: 0,
+                    call_ic_idx,
                 });
                 Ok(())
             })?;

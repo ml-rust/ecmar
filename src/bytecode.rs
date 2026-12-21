@@ -659,6 +659,8 @@ pub enum OpCode {
         base: u16,
         /// Number of arguments.
         argc: u16,
+        /// Call-site inline cache index in `FunctionProto::call_ics`.
+        call_ic_idx: u16,
     },
     /// Calls method `callee` with explicit `this` register.
     CallMethod {
@@ -672,6 +674,8 @@ pub enum OpCode {
         base: u16,
         /// Number of arguments.
         argc: u16,
+        /// Call-site inline cache index in `FunctionProto::call_ics`.
+        call_ic_idx: u16,
     },
     /// Calls `super(...)` forwarding the current frame's `new.target`.
     SuperCall {
@@ -889,6 +893,8 @@ pub struct FunctionProto {
     pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.
     pub ics: Vec<PropertyIc>,
+    /// Call-site feedback inline caches indexed by `call_ic_idx`.
+    pub call_ics: Vec<crate::ic::CallIc>,
     /// Tagged template site descriptors indexed by `OpCode::GetTemplateObject::idx`.
     pub template_sites: Vec<TemplateSite>,
     /// Current execution tier.

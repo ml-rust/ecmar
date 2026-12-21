@@ -195,3 +195,108 @@ impl PropertyIc {
         }
     }
 }
+
+/// Identifies hot intrinsic builtins eligible for call-site specialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinId {
+    /// `Array.prototype.push`
+    ArrayPush,
+    /// `Array.prototype.pop`
+    ArrayPop,
+    /// `String.prototype.slice`
+    StringSlice,
+    /// `String.prototype.charAt`
+    StringCharAt,
+    /// `Math.abs`
+    MathAbs,
+    /// `Math.floor`
+    MathFloor,
+    /// `Math.min`
+    MathMin,
+    /// `Math.max`
+    MathMax,
+    /// `Math.sqrt`
+    MathSqrt,
+    /// `Object.assign`
+    ObjectAssign,
+}
+
+/// Monomorphic/polymorphic callee target tracked by a [`CallIc`] site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallTarget {
+    /// No callee has been observed at this site yet.
+    #[default]
+    Uninitialized,
+    /// Exactly one JS [`crate::bytecode::FunctionProto`] has been observed.
+    JsProto {
+        /// Observed prototype identifier.
+        proto_id: u32,
+    },
+    /// Exactly one tagged native intrinsic has been observed.
+    NativeBuiltin {
+        /// Observed intrinsic identifier.
+        id: BuiltinId,
+    },
+    /// Multiple distinct targets or an untagged callable were observed.
+    Polymorphic,
+}
+
+/// Inline call-site feedback tracking the observed callee target and invocation count.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallIc {
+    /// Observed target classification at this call site.
+    pub target: CallTarget,
+    /// Total number of calls recorded at this site (saturating).
+    pub call_count: u32,
+}
+
+impl CallIc {
+    /// Records a call to a JS function with the given `proto_id`.
+    ///
+    /// Returns `true` when `target` transitioned (caller should bump `ic_epoch`).
+    pub fn record_js_proto(&mut self, proto_id: u32) -> bool {
+        self.call_count = self.call_count.saturating_add(1);
+        match self.target {
+            CallTarget::Uninitialized => {
+                self.target = CallTarget::JsProto { proto_id };
+                true
+            }
+            CallTarget::JsProto { proto_id: prev } if prev == proto_id => false,
+            CallTarget::Polymorphic => false,
+            _ => {
+                self.target = CallTarget::Polymorphic;
+                true
+            }
+        }
+    }
+
+    /// Records a call to a tagged native intrinsic.
+    ///
+    /// Returns `true` when `target` transitioned (caller should bump `ic_epoch`).
+    pub fn record_builtin(&mut self, id: BuiltinId) -> bool {
+        self.call_count = self.call_count.saturating_add(1);
+        match self.target {
+            CallTarget::Uninitialized => {
+                self.target = CallTarget::NativeBuiltin { id };
+                true
+            }
+            CallTarget::NativeBuiltin { id: prev } if prev == id => false,
+            CallTarget::Polymorphic => false,
+            _ => {
+                self.target = CallTarget::Polymorphic;
+                true
+            }
+        }
+    }
+
+    /// Records a call to an untagged native or non-function callable.
+    pub fn record_other(&mut self) -> bool {
+        self.call_count = self.call_count.saturating_add(1);
+        if self.target == CallTarget::Polymorphic {
+            false
+        } else {
+            self.target = CallTarget::Polymorphic;
+            true
+        }
+    }
+}
