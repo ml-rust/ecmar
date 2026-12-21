@@ -20,6 +20,7 @@ mod typed_array;
 mod uri;
 mod weak;
 
+pub(crate) use array::unwrap_array_handle;
 pub(crate) use date_symbol_regex::{
     alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index,
 };

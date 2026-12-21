@@ -1,11 +1,15 @@
 //! Expression parser implementing ECMAScript precedence, arrow functions, and literals.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::ast::{
     ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ObjectProp, Param, Pattern, Stmt, UnaryOp,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::TokenKind;
 use crate::parser::Parser;
+
+static NEXT_TEMPLATE_SITE_ID: AtomicU64 = AtomicU64::new(0);
 
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> EcmaResult<Expr> {
@@ -675,46 +679,11 @@ impl Parser {
         raw_parts: Vec<String>,
         exprs: Vec<Expr>,
     ) -> Vec<CallArg> {
-        let cooked_arr = Expr::Array(
-            parts
-                .into_iter()
-                .map(|s| ArrayElem::Value(Expr::String(s)))
-                .collect(),
-        );
-        let raw_arr = Expr::Array(
-            raw_parts
-                .into_iter()
-                .map(|s| ArrayElem::Value(Expr::String(s)))
-                .collect(),
-        );
-        let param_name = "__tpl".to_string();
-        let helper = Expr::Function(FuncDecl {
-            name: None,
-            params: vec![Param {
-                pattern: Pattern::Ident(param_name.clone()),
-                default: None,
-                is_rest: false,
-            }],
-            body: vec![
-                Stmt::Expr(Expr::Assign {
-                    op: AssignOp::Assign,
-                    target: Box::new(Expr::Member {
-                        object: Box::new(Expr::Ident(param_name.clone())),
-                        property: "raw".into(),
-                        optional: false,
-                    }),
-                    value: Box::new(raw_arr),
-                }),
-                Stmt::Return(Some(Expr::Ident(param_name))),
-            ],
-            is_async: false,
-            is_generator: false,
-            is_arrow: true,
-        });
-        let template_obj = Expr::Call {
-            callee: Box::new(helper),
-            args: vec![CallArg::Value(cooked_arr)],
-            optional: false,
+        let site_id = NEXT_TEMPLATE_SITE_ID.fetch_add(1, Ordering::Relaxed);
+        let template_obj = Expr::TemplateObject {
+            site_id,
+            cooked: parts,
+            raw: raw_parts,
         };
         let mut args = Vec::with_capacity(1 + exprs.len());
         args.push(CallArg::Value(template_obj));

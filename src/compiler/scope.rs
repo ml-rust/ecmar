@@ -11,7 +11,7 @@ pub(super) fn next_super_name() -> String {
 }
 
 use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
-use crate::bytecode::{Constant, FunctionProto, OpCode, Tier, UpvalueDesc};
+use crate::bytecode::{Constant, FunctionProto, OpCode, TemplateSite, Tier, UpvalueDesc};
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::PropertyIc;
 
@@ -61,6 +61,7 @@ pub(super) struct FuncState {
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
     pub(super) ics: Vec<PropertyIc>,
+    pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
     pub(super) upvalues: Vec<UpvalueDesc>,
     pub(super) scope_depth: u32,
@@ -99,6 +100,7 @@ impl FuncState {
             code: Vec::new(),
             constants: Vec::new(),
             ics: Vec::new(),
+            template_sites: Vec::new(),
             locals: Vec::new(),
             upvalues: Vec::new(),
             scope_depth: 0,
@@ -156,6 +158,20 @@ impl FuncState {
         Ok(idx)
     }
 
+    pub(super) fn add_template_site(&mut self, site: TemplateSite) -> EcmaResult<u16> {
+        if let Some(idx) = self
+            .template_sites
+            .iter()
+            .position(|existing| existing.site_id == site.site_id)
+        {
+            return Ok(idx as u16);
+        }
+        let idx = u16::try_from(self.template_sites.len())
+            .map_err(|_| EcmaError::RangeError("Template site table overflow".into()))?;
+        self.template_sites.push(site);
+        Ok(idx)
+    }
+
     pub(super) fn emit(&mut self, op: OpCode) -> usize {
         let idx = self.code.len();
         self.code.push(op);
@@ -191,6 +207,7 @@ impl FuncState {
             constants: self.constants,
             upvalues: self.upvalues,
             ics: self.ics,
+            template_sites: self.template_sites,
             tier: Tier::Tier0,
             hotness: 0,
         }
@@ -550,6 +567,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         | Expr::This
         | Expr::Super
         | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_await(x),
@@ -703,6 +721,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         | Expr::Null
         | Expr::This
         | Expr::Super
+        | Expr::TemplateObject { .. }
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
@@ -846,6 +865,7 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
         | Expr::This
         | Expr::Super
         | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {

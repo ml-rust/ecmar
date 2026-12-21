@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use crate::builtins::unwrap_array_handle;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::value::{Handle, HeapKind, JsValue};
@@ -78,6 +79,23 @@ fn revive_value(vm: &mut Vm, reviver: JsValue, holder: JsValue, name: &str) -> E
                         && let Some(slot) = a.get_mut(i)
                     {
                         *slot = new_elem;
+                    }
+                }
+            }
+            HeapKind::Proxy => {
+                if let Some(arr_h) = unwrap_array_handle(vm, val)? {
+                    let len = match vm.heap.get(arr_h) {
+                        Some(HeapObject::Array(a)) => a.len(),
+                        _ => 0,
+                    };
+                    for i in 0..len {
+                        let key = i.to_string();
+                        let new_elem = revive_value(vm, reviver, val, &key)?;
+                        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
+                            && let Some(slot) = a.get_mut(i)
+                        {
+                            *slot = new_elem;
+                        }
                     }
                 }
             }
@@ -229,48 +247,14 @@ fn stringify_value(
                 ));
             }
             HeapKind::Array => {
-                if depth >= MAX_JSON_DEPTH {
-                    return Err(EcmaError::RangeError(
-                        "Maximum JSON stringify depth exceeded".into(),
-                    ));
+                stringify_array(vm, val, h, depth, visited, replacer, indent, out)?;
+            }
+            HeapKind::Proxy => {
+                if let Some(arr_h) = unwrap_array_handle(vm, val)? {
+                    stringify_array(vm, val, arr_h, depth, visited, replacer, indent, out)?;
+                } else {
+                    out.push_str("{}");
                 }
-                if visited.contains(&h) {
-                    return Err(EcmaError::TypeError(
-                        "Converting circular structure to JSON".into(),
-                    ));
-                }
-                let elems = match vm.heap.get(h) {
-                    Some(HeapObject::Array(a)) => a.clone(),
-                    _ => Vec::new(),
-                };
-                visited.push(h);
-                out.push('[');
-                if !elems.is_empty() {
-                    let child_indent = indent.repeat(depth + 1);
-                    let cur_indent = indent.repeat(depth);
-                    for (i, e) in elems.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        if !indent.is_empty() {
-                            out.push('\n');
-                            out.push_str(&child_indent);
-                        }
-                        let key = i.to_string();
-                        let eff = apply_replacer(vm, replacer, val, &key, *e)?;
-                        if eff.is_undefined() || is_callable(eff) {
-                            out.push_str("null");
-                        } else {
-                            stringify_value(vm, eff, depth + 1, visited, replacer, indent, out)?;
-                        }
-                    }
-                    if !indent.is_empty() {
-                        out.push('\n');
-                        out.push_str(&cur_indent);
-                    }
-                }
-                out.push(']');
-                visited.pop();
             }
             HeapKind::Object => {
                 if depth >= MAX_JSON_DEPTH {
@@ -326,6 +310,62 @@ fn stringify_value(
     } else {
         out.push_str("null");
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stringify_array(
+    vm: &mut Vm,
+    holder: JsValue,
+    h: Handle,
+    depth: usize,
+    visited: &mut Vec<Handle>,
+    replacer: &Replacer,
+    indent: &str,
+    out: &mut String,
+) -> EcmaResult<()> {
+    if depth >= MAX_JSON_DEPTH {
+        return Err(EcmaError::RangeError(
+            "Maximum JSON stringify depth exceeded".into(),
+        ));
+    }
+    if visited.contains(&h) {
+        return Err(EcmaError::TypeError(
+            "Converting circular structure to JSON".into(),
+        ));
+    }
+    let elems = match vm.heap.get(h) {
+        Some(HeapObject::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    visited.push(h);
+    out.push('[');
+    if !elems.is_empty() {
+        let child_indent = indent.repeat(depth + 1);
+        let cur_indent = indent.repeat(depth);
+        for (i, e) in elems.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if !indent.is_empty() {
+                out.push('\n');
+                out.push_str(&child_indent);
+            }
+            let key = i.to_string();
+            let eff = apply_replacer(vm, replacer, holder, &key, *e)?;
+            if eff.is_undefined() || is_callable(eff) {
+                out.push_str("null");
+            } else {
+                stringify_value(vm, eff, depth + 1, visited, replacer, indent, out)?;
+            }
+        }
+        if !indent.is_empty() {
+            out.push('\n');
+            out.push_str(&cur_indent);
+        }
+    }
+    out.push(']');
+    visited.pop();
     Ok(())
 }
 

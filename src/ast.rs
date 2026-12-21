@@ -549,6 +549,15 @@ pub enum Expr {
         /// Interpolated expressions.
         exprs: Vec<Expr>,
     },
+    /// Tagged template object literal cached per source site (ECMA-262 §13.2.8.4).
+    TemplateObject {
+        /// Globally unique monotonic site identifier.
+        site_id: u64,
+        /// Cooked string segments.
+        cooked: Vec<String>,
+        /// Raw string segments.
+        raw: Vec<String>,
+    },
     /// Function expression or arrow function.
     Function(FuncDecl),
     /// Class expression.

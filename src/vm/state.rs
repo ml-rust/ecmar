@@ -351,6 +351,8 @@ pub struct Vm {
     pub(crate) native_protos: HashMap<u32, Handle>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
     pub(crate) array_props: HashMap<Handle, Handle>,
+    /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
+    pub(crate) template_cache: HashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
@@ -441,6 +443,7 @@ impl Vm {
             native_props: HashMap::new(),
             native_protos: HashMap::new(),
             array_props: HashMap::new(),
+            template_cache: HashMap::new(),
             last_regexp_match: None,
             pending_exception: None,
             async_continuations: HashMap::new(),
@@ -972,6 +975,9 @@ impl Vm {
         }
         for bag in self.array_props.values() {
             roots.push(JsValue::from_handle(*bag));
+        }
+        for tpl in self.template_cache.values() {
+            roots.push(JsValue::from_handle(*tpl));
         }
         if let Some(exc) = self.pending_exception {
             roots.push(exc);

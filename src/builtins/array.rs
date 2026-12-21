@@ -89,12 +89,42 @@ fn array_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(h))
 }
 
-fn array_is_array(_vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ok = args
-        .first()
-        .and_then(|v| v.as_handle())
-        .is_some_and(|h| h.kind() == HeapKind::Array);
-    Ok(JsValue::from_bool(ok))
+const MAX_PROXY_UNWRAP_DEPTH: usize = 64;
+
+/// Unwraps nested `Proxy` targets to an underlying `Array` handle (ECMA-262 §7.2.2).
+///
+/// Returns `TypeError` if any proxy along the chain is revoked, or `RangeError` if
+/// proxy nesting exceeds [`MAX_PROXY_UNWRAP_DEPTH`].
+pub(crate) fn unwrap_array_handle(vm: &Vm, mut val: JsValue) -> EcmaResult<Option<Handle>> {
+    for _ in 0..MAX_PROXY_UNWRAP_DEPTH {
+        let Some(h) = val.as_handle() else {
+            return Ok(None);
+        };
+        match h.kind() {
+            HeapKind::Array => return Ok(Some(h)),
+            HeapKind::Proxy => match vm.heap.get(h) {
+                Some(HeapObject::Proxy(px)) if !px.revoked => val = px.target,
+                Some(HeapObject::Proxy(_)) => {
+                    return Err(EcmaError::TypeError(
+                        "Cannot perform 'IsArray' on a proxy that has been revoked".into(),
+                    ));
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        }
+    }
+    Err(EcmaError::RangeError("Proxy nesting depth exceeded".into()))
+}
+
+/// ECMA-262 §7.2.2 `IsArray(argument)` with `Proxy` target unwrapping.
+pub(crate) fn is_array_value(vm: &Vm, val: JsValue) -> EcmaResult<bool> {
+    unwrap_array_handle(vm, val).map(|h| h.is_some())
+}
+
+fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    Ok(JsValue::from_bool(is_array_value(vm, arg)?))
 }
 
 fn array_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1266,5 +1296,64 @@ mod tests {
             eval_str("[1, 2, 3].reduceRight((acc, x) => acc + x, 10)"),
             "16"
         );
+    }
+
+    #[test]
+    fn array_is_array_unwraps_proxies() {
+        assert_eq!(eval_str("Array.isArray(new Proxy([], {}))"), "true");
+        assert_eq!(
+            eval_str("Array.isArray(new Proxy(new Proxy([], {}), {}))"),
+            "true"
+        );
+        assert_eq!(eval_str("Array.isArray(new Proxy({}, {}))"), "false");
+        assert_eq!(
+            eval_str(
+                r#"
+                let res = "no-error";
+                const r = Proxy.revocable([], {});
+                r.revoke();
+                try {
+                    Array.isArray(r.proxy);
+                } catch (e) {
+                    res = e.name;
+                }
+                res;
+                "#
+            ),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn tagged_template_object_caching_and_gc() {
+        let mut realm = crate::Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                r#"
+                function f(x) { return ((s) => s)`a${x}b`; }
+                function g1() { return ((s) => s)`hello`; }
+                function g2() { return ((s) => s)`hello`; }
+                const t1 = f(1);
+                const t2 = f(2);
+                globalThis.__t1 = t1;
+                t1 === t2
+                    && t1.raw === t2.raw
+                    && t1.hasOwnProperty("raw")
+                    && g1() !== g2()
+                    && g1() === g1();
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+        let _ = realm.collect_garbage();
+        let after_gc = realm
+            .eval(
+                r#"
+                for (let i = 0; i < 50; i++) { const tmp = { a: i, b: [i, i + 1] }; }
+                globalThis.__t1 === f(3) && globalThis.__t1.raw === f(4).raw;
+                "#,
+            )
+            .expect("eval after gc");
+        assert_eq!(after_gc.as_bool(), Some(true));
     }
 }

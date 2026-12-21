@@ -22,6 +22,17 @@ pub enum Constant {
     String(String),
 }
 
+/// Cached tagged template site descriptor stored on [`FunctionProto`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSite {
+    /// Globally unique monotonic site identifier.
+    pub site_id: u64,
+    /// Cooked string segments.
+    pub cooked: Vec<String>,
+    /// Raw string segments.
+    pub raw: Vec<String>,
+}
+
 /// Describes how a closure captures a variable from an enclosing scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpvalueDesc {
@@ -183,6 +194,13 @@ pub enum OpCode {
         start: u16,
         /// Element count.
         count: u16,
+    },
+    /// Loads (or allocates, caches, and returns) the tagged template object for `template_sites[idx]`.
+    GetTemplateObject {
+        /// Destination register receiving the template object array.
+        dst: u16,
+        /// Index into `FunctionProto::template_sites`.
+        idx: u16,
     },
     /// Pushes `val` onto array `arr`.
     ArrayPush {
@@ -840,6 +858,8 @@ pub struct FunctionProto {
     pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.
     pub ics: Vec<PropertyIc>,
+    /// Tagged template site descriptors indexed by `OpCode::GetTemplateObject::idx`.
+    pub template_sites: Vec<TemplateSite>,
     /// Current execution tier.
     pub tier: Tier,
     /// Hotness counter incremented on calls and loop back-edges.

@@ -23,6 +23,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::GetIndex { dst, .. }
         | OpCode::NewObject { dst }
         | OpCode::NewArray { dst, .. }
+        | OpCode::GetTemplateObject { dst, .. }
         | OpCode::ArraySlice { dst, .. }
         | OpCode::ObjectRest { dst, .. }
         | OpCode::NewRegExp { dst, .. }
@@ -531,6 +532,53 @@ impl Vm {
         }
     }
 
+    fn get_template_object(&mut self, proto_id: u32, idx: u16) -> EcmaResult<JsValue> {
+        let Some(site) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.template_sites.get(idx as usize))
+            .cloned()
+        else {
+            return Err(EcmaError::TypeError("Invalid template site index".into()));
+        };
+        if let Some(&cached) = self.template_cache.get(&site.site_id) {
+            return Ok(JsValue::from_handle(cached));
+        }
+        let mark = self.save_roots();
+        let res = (|| -> EcmaResult<JsValue> {
+            let mut cooked_elems = Vec::with_capacity(site.cooked.len());
+            for s in site.cooked {
+                let v = self.heap.alloc_string(s)?;
+                self.push_root(v);
+                cooked_elems.push(v);
+            }
+            let cooked_h = self.heap.alloc_array(cooked_elems)?;
+            self.push_root(JsValue::from_handle(cooked_h));
+
+            let mut raw_elems = Vec::with_capacity(site.raw.len());
+            for s in site.raw {
+                let v = self.heap.alloc_string(s)?;
+                self.push_root(v);
+                raw_elems.push(v);
+            }
+            let raw_h = self.heap.alloc_array(raw_elems)?;
+            self.push_root(JsValue::from_handle(raw_h));
+
+            let bag = self.resolve_prop_target(cooked_h)?;
+            let _ = self.heap.set_property(
+                bag,
+                "raw",
+                JsValue::from_handle(raw_h),
+                &mut self.shapes,
+            )?;
+            self.heap.freeze_object(bag, &self.shapes)?;
+            self.template_cache.insert(site.site_id, cooked_h);
+            Ok(JsValue::from_handle(cooked_h))
+        })();
+        self.restore_roots(mark);
+        res
+    }
+
     pub(super) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
         match err {
             EcmaError::Thrown(m) => {
@@ -870,6 +918,10 @@ impl Vm {
                 }
                 let h = self.heap.alloc_array(elems)?;
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
+            }
+            OpCode::GetTemplateObject { dst, idx } => {
+                let val = self.get_template_object(proto_id, idx)?;
+                self.write_reg(frame_idx, dst, val);
             }
             OpCode::ArrayPush { arr, val } => {
                 let a = self.read_reg(frame_idx, arr);

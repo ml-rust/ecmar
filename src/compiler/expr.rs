@@ -79,6 +79,21 @@ impl Compiler {
             Expr::Array(elems) => self.compile_array(elems, dst),
             Expr::Object(props) => self.compile_object(props, dst),
             Expr::Template { parts, exprs } => self.compile_template(parts, exprs, dst),
+            Expr::TemplateObject {
+                site_id,
+                cooked,
+                raw,
+            } => {
+                let idx = self
+                    .cur_mut()?
+                    .add_template_site(crate::bytecode::TemplateSite {
+                        site_id: *site_id,
+                        cooked: cooked.clone(),
+                        raw: raw.clone(),
+                    })?;
+                self.cur_mut()?.emit(OpCode::GetTemplateObject { dst, idx });
+                Ok(())
+            }
             Expr::Function(func) => {
                 if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
                     self.push_scope()?;
