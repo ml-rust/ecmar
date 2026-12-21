@@ -66,6 +66,10 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadThis { dst });
                 Ok(())
             }
+            Expr::NewTarget => {
+                self.cur_mut()?.emit(OpCode::LoadNewTarget { dst });
+                Ok(())
+            }
             Expr::Super => {
                 if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
                     return self.emit_read_ident(&super_ctx.0, dst);
@@ -1433,7 +1437,7 @@ impl Compiler {
                     if has_spread {
                         let args_arr = self.alloc_temp()?;
                         self.compile_call_args_array(args, args_arr)?;
-                        self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                        self.cur_mut()?.emit(OpCode::SuperCallSpread {
                             dst,
                             this_reg,
                             callee: fn_reg,
@@ -1447,7 +1451,7 @@ impl Compiler {
                                 self.compile_expr(expr, r)?;
                             }
                         }
-                        self.cur_mut()?.emit(OpCode::CallMethod {
+                        self.cur_mut()?.emit(OpCode::SuperCall {
                             dst,
                             this_reg,
                             callee: fn_reg,

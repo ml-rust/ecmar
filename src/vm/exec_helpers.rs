@@ -762,6 +762,11 @@ impl Vm {
         } else {
             None
         };
+        let bound_new_target = if is_arrow {
+            self.frames.get(frame_idx).map(|f| f.new_target)
+        } else {
+            None
+        };
         let proto_obj = if is_arrow {
             None
         } else {
@@ -777,6 +782,7 @@ impl Vm {
             super_ctor: None,
             proto: None,
             bound_this,
+            bound_new_target,
         }))?;
         if let Some(po) = proto_obj {
             let desc = crate::property::PropertyDescriptor {
@@ -870,11 +876,13 @@ impl Vm {
         } else {
             ctor_proto.or(self.object_proto)
         };
+        let nt = new_target.unwrap_or(ctor);
         let instance = self.heap.alloc_object(proto)?;
         let inst_val = JsValue::from_handle(instance);
         let root_mark = self.save_roots();
         self.push_root(inst_val);
-        let result = self.call_value(ctor, inst_val, args);
+        self.push_root(nt);
+        let result = self.call_value_with_new_target(ctor, inst_val, args, nt);
         self.restore_roots(root_mark);
         let result = result?;
         if is_constructor_object_override(result) {

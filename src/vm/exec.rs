@@ -15,6 +15,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::LoadNull { dst }
         | OpCode::LoadBool { dst, .. }
         | OpCode::LoadThis { dst }
+        | OpCode::LoadNewTarget { dst }
         | OpCode::Move { dst, .. }
         | OpCode::GetGlobal { dst, .. }
         | OpCode::GetUpvalue { dst, .. }
@@ -62,9 +63,11 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::Typeof { dst, .. }
         | OpCode::Call { dst, .. }
         | OpCode::CallMethod { dst, .. }
+        | OpCode::SuperCall { dst, .. }
         | OpCode::New { dst, .. }
         | OpCode::CallSpread { dst, .. }
         | OpCode::CallMethodSpread { dst, .. }
+        | OpCode::SuperCallSpread { dst, .. }
         | OpCode::NewSpread { dst, .. }
         | OpCode::Await { dst, .. }
         | OpCode::Yield { dst, .. }
@@ -168,6 +171,17 @@ impl Vm {
         this_val: JsValue,
         args: &[JsValue],
     ) -> EcmaResult<JsValue> {
+        self.call_value_with_new_target(callee, this_val, args, JsValue::undefined())
+    }
+
+    /// Invokes a JS closure or native callable synchronously with an explicit `new.target`.
+    pub(crate) fn call_value_with_new_target(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
         self.consume_fuel()?;
         if self.frames.len() >= self.max_call_depth {
             return Err(EcmaError::RangeError(format!(
@@ -234,7 +248,7 @@ impl Vm {
                 }
                 res
             }
-            HeapKind::Function => self.call_js_function(handle, this_val, args),
+            HeapKind::Function => self.call_js_function(handle, this_val, args, new_target),
             HeapKind::Proxy => crate::builtins::proxy_apply(self, handle, this_val, args),
             _ => Err(EcmaError::TypeError(self.format_not_a_function(callee))),
         }
@@ -266,8 +280,10 @@ impl Vm {
                 Some(
                     OpCode::Call { callee, .. }
                     | OpCode::CallMethod { callee, .. }
+                    | OpCode::SuperCall { callee, .. }
                     | OpCode::CallSpread { callee, .. }
                     | OpCode::CallMethodSpread { callee, .. }
+                    | OpCode::SuperCallSpread { callee, .. }
                     | OpCode::New { callee, .. },
                 ) => Some(*callee),
                 _ => None,
@@ -304,17 +320,20 @@ impl Vm {
         handle: crate::value::Handle,
         this_val: JsValue,
         args: &[JsValue],
+        new_target: JsValue,
     ) -> EcmaResult<JsValue> {
-        let (proto_id, upvalues, is_async, is_generator, bound_this) = match self.heap.get(handle) {
-            Some(HeapObject::Function(f)) => (
-                f.proto_id,
-                f.upvalues.clone(),
-                f.is_async,
-                f.is_generator,
-                f.bound_this,
-            ),
-            _ => return Err(EcmaError::TypeError("Invalid function".into())),
-        };
+        let (proto_id, upvalues, is_async, is_generator, bound_this, bound_new_target) =
+            match self.heap.get(handle) {
+                Some(HeapObject::Function(f)) => (
+                    f.proto_id,
+                    f.upvalues.clone(),
+                    f.is_async,
+                    f.is_generator,
+                    f.bound_this,
+                    f.bound_new_target,
+                ),
+                _ => return Err(EcmaError::TypeError("Invalid function".into())),
+            };
         let (reg_count, param_count, has_rest, arguments_reg, is_arrow) =
             match self.protos.get(proto_id as usize) {
                 Some(p) => (
@@ -333,10 +352,12 @@ impl Vm {
         {
             effective_this = global_this;
         }
+        let effective_new_target = bound_new_target.unwrap_or(new_target);
         if !is_generator {
             self.maybe_promote_tier1(proto_id);
             #[cfg(feature = "jit")]
             if !is_async
+                && effective_new_target.is_undefined()
                 && let Some(res) =
                     self.try_exec_native_jit(proto_id, args, effective_this, &upvalues)
             {
@@ -344,6 +365,7 @@ impl Vm {
             }
         }
         let mut frame = CallFrame::new(proto_id, reg_count, upvalues.clone(), effective_this);
+        frame.new_target = effective_new_target;
         for i in 0..param_count {
             if let Some(slot) = frame.regs.get_mut(i) {
                 *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
@@ -500,9 +522,11 @@ impl Vm {
             let step = match op {
                 OpCode::Call { .. }
                 | OpCode::CallMethod { .. }
+                | OpCode::SuperCall { .. }
                 | OpCode::New { .. }
                 | OpCode::CallSpread { .. }
                 | OpCode::CallMethodSpread { .. }
+                | OpCode::SuperCallSpread { .. }
                 | OpCode::NewSpread { .. } => self.exec_call_op(frame_idx, op).map(|()| None),
                 _ => self.exec_one(frame_idx, proto_id, op),
             };
@@ -689,6 +713,27 @@ impl Vm {
                 let out = self.call_value(f, this_val, &args)?;
                 self.write_reg(frame_idx, dst, out);
             }
+            OpCode::SuperCall {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc,
+            } => {
+                let this_val = self.read_reg(frame_idx, this_reg);
+                let f = self.read_reg(frame_idx, callee);
+                let nt = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|fr| fr.new_target)
+                    .unwrap_or_else(JsValue::undefined);
+                let mut args = Vec::with_capacity(argc as usize);
+                for i in 0..argc {
+                    args.push(self.read_reg(frame_idx, base + i));
+                }
+                let out = self.call_value_with_new_target(f, this_val, &args, nt)?;
+                self.write_reg(frame_idx, dst, out);
+            }
             OpCode::New {
                 dst,
                 callee,
@@ -731,6 +776,27 @@ impl Vm {
                     _ => Vec::new(),
                 };
                 let out = self.call_value(f, this_val, &args)?;
+                self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::SuperCallSpread {
+                dst,
+                this_reg,
+                callee,
+                args_arr,
+            } => {
+                let this_val = self.read_reg(frame_idx, this_reg);
+                let f = self.read_reg(frame_idx, callee);
+                let nt = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|fr| fr.new_target)
+                    .unwrap_or_else(JsValue::undefined);
+                let arr_v = self.read_reg(frame_idx, args_arr);
+                let args = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) => vec.clone(),
+                    _ => Vec::new(),
+                };
+                let out = self.call_value_with_new_target(f, this_val, &args, nt)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::NewSpread {
@@ -788,6 +854,14 @@ impl Vm {
                     .map(|f| f.this_val)
                     .unwrap_or_else(JsValue::undefined);
                 self.write_reg(frame_idx, dst, t);
+            }
+            OpCode::LoadNewTarget { dst } => {
+                let nt = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|f| f.new_target)
+                    .unwrap_or_else(JsValue::undefined);
+                self.write_reg(frame_idx, dst, nt);
             }
             OpCode::BindSuperThis { src } => {
                 let val = self.read_reg(frame_idx, src);
@@ -1542,9 +1616,11 @@ impl Vm {
             }
             OpCode::Call { .. }
             | OpCode::CallMethod { .. }
+            | OpCode::SuperCall { .. }
             | OpCode::New { .. }
             | OpCode::CallSpread { .. }
             | OpCode::CallMethodSpread { .. }
+            | OpCode::SuperCallSpread { .. }
             | OpCode::NewSpread { .. } => {
                 self.exec_call_op(frame_idx, op)?;
             }

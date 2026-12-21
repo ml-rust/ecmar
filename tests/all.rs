@@ -3526,3 +3526,39 @@ fn es_module_lexical_top_level_class_does_not_clobber_global() -> EcmaResult<()>
     assert_eq!(count_val.as_int(), Some(2));
     Ok(())
 }
+
+#[test]
+fn new_target_direct_super_reflect_and_arrow() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            let seen;
+            function Foo() { seen = new.target; return new.target === Foo; }
+            new Foo();
+            const directNew = seen === Foo;
+            const plainCall = Foo() === false && seen === undefined;
+
+            class Base {
+                constructor() {
+                    this.nt = new.target;
+                }
+            }
+            class Mid extends Base {}
+            class Sub extends Mid {}
+            const derivedOk = new Sub().nt === Sub;
+
+            const reflectOk = Reflect.construct(Base, [], Sub).nt === Sub;
+
+            class A {
+                constructor() {
+                    this.f = () => new.target;
+                }
+            }
+            const arrowOk = new A().f() === A;
+
+            `${directNew}|${plainCall}|${derivedOk}|${reflectOk}|${arrowOk}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true|true|true|true|true");
+    Ok(())
+}

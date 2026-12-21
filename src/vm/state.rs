@@ -212,6 +212,7 @@ pub(crate) struct CallFrame {
     pub(crate) has_boxed: bool,
     pub(crate) upvalues: Vec<UpvalueId>,
     pub(crate) this_val: JsValue,
+    pub(crate) new_target: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
     pub(crate) with_stack: Vec<JsValue>,
     pub(crate) pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
@@ -236,6 +237,7 @@ impl CallFrame {
             has_boxed: false,
             upvalues,
             this_val,
+            new_target: JsValue::undefined(),
             try_stack: Vec::new(),
             with_stack: Vec::new(),
             pending_throws: Vec::new(),
@@ -834,6 +836,7 @@ impl Vm {
             roots.extend(frame.regs.iter().copied());
             roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);
+            roots.push(frame.new_target);
             for uv in frame.boxed.iter().flatten() {
                 root_upvalues.push(*uv);
                 roots.push(self.heap.get_upvalue(*uv));
@@ -889,6 +892,7 @@ impl Vm {
             roots.extend(cont.frame.regs.iter().copied());
             roots.extend(cont.frame.with_stack.iter().copied());
             roots.push(cont.frame.this_val);
+            roots.push(cont.frame.new_target);
             for uv in cont
                 .frame
                 .boxed

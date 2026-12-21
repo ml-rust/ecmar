@@ -565,6 +565,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
+        | Expr::NewTarget
         | Expr::Super
         | Expr::Ident(_)
         | Expr::TemplateObject { .. }
@@ -720,6 +721,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
+        | Expr::NewTarget
         | Expr::Super
         | Expr::TemplateObject { .. }
         | Expr::ImportMeta => false,
@@ -863,6 +865,7 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
+        | Expr::NewTarget
         | Expr::Super
         | Expr::Ident(_)
         | Expr::TemplateObject { .. }

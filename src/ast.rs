@@ -534,6 +534,8 @@ pub enum Expr {
     Null,
     /// `this`
     This,
+    /// `new.target`
+    NewTarget,
     /// `super`
     Super,
     /// Identifier reference.

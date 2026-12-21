@@ -81,6 +81,11 @@ pub enum OpCode {
         /// Destination register.
         dst: u16,
     },
+    /// Loads the current call frame's `new.target` binding into `dst`.
+    LoadNewTarget {
+        /// Destination register.
+        dst: u16,
+    },
     /// Updates the current frame's `this` binding if `src` holds an object-like value.
     BindSuperThis {
         /// Source register holding the `super(...)` return value.
@@ -665,6 +670,30 @@ pub enum OpCode {
         base: u16,
         /// Number of arguments.
         argc: u16,
+    },
+    /// Calls `super(...)` forwarding the current frame's `new.target`.
+    SuperCall {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Receiver `this` register.
+        this_reg: u16,
+        /// Superclass constructor register.
+        callee: u16,
+        /// First argument register.
+        base: u16,
+        /// Number of arguments.
+        argc: u16,
+    },
+    /// Calls `super(...args_arr)` forwarding the current frame's `new.target`.
+    SuperCallSpread {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Receiver `this` register.
+        this_reg: u16,
+        /// Superclass constructor register.
+        callee: u16,
+        /// Array register holding call arguments.
+        args_arr: u16,
     },
     /// Constructs a new instance with `new callee(args...)`.
     New {

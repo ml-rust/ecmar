@@ -323,7 +323,7 @@ impl Parser {
                         "Expected 'target' after 'new.', got '{prop}'"
                     )));
                 }
-                Expr::Ident("undefined".into())
+                Expr::NewTarget
             } else {
                 let callee = self.parse_member_base()?;
                 let args = if matches!(self.peek(), TokenKind::LParen) {

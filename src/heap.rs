@@ -225,6 +225,8 @@ pub struct JsClosure {
     pub proto: Option<Handle>,
     /// Bound `this` value (used by arrow functions).
     pub bound_this: Option<JsValue>,
+    /// Bound `new.target` value (used by arrow functions).
+    pub bound_new_target: Option<JsValue>,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
@@ -1913,6 +1915,11 @@ impl Heap {
                 }
                 if let Some(this_val) = f.bound_this
                     && let Some(h) = this_val.as_handle()
+                {
+                    worklist.push_back(h);
+                }
+                if let Some(nt_val) = f.bound_new_target
+                    && let Some(h) = nt_val.as_handle()
                 {
                     worklist.push_back(h);
                 }
