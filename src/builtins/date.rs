@@ -18,7 +18,7 @@ const MS_PER_MINUTE: i64 = 60_000;
 const MS_PER_SECOND: i64 = 1_000;
 
 /// Internal timestamp slot attached to `Date` instances via [`HostData`].
-struct DateData(f64);
+pub(crate) struct DateData(pub(crate) f64);
 
 impl HostData for DateData {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -60,10 +60,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64, i64) {
 }
 
 /// Decomposed UTC date/time fields `(year, month0, day, weekday, hour, min, sec, ms)`.
-type UtcParts = (i64, i64, i64, i64, i64, i64, i64, i64);
+pub(crate) type UtcParts = (i64, i64, i64, i64, i64, i64, i64, i64);
 
 /// Decomposes a finite UTC timestamp in ms into `(year, month0, day, weekday, hour, min, sec, ms)`.
-fn decompose_utc(ms: f64) -> Option<UtcParts> {
+pub(crate) fn decompose_utc(ms: f64) -> Option<UtcParts> {
     if !ms.is_finite() {
         return None;
     }
@@ -115,7 +115,7 @@ fn format_iso(ms: f64) -> Option<String> {
 }
 
 /// Parses an ISO-8601 date/time string into UTC epoch milliseconds (or `NaN` on invalid input).
-fn parse_date_str(raw: &str) -> f64 {
+pub(crate) fn parse_date_str(raw: &str) -> f64 {
     let s = raw.trim();
     if s.is_empty() {
         return f64::NAN;
@@ -204,7 +204,7 @@ fn parse_date_str(raw: &str) -> f64 {
     make_utc_ms(year, month1 - 1, day, hour, min, sec, ms) - offset_ms as f64
 }
 
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_secs_f64() * 1000.0).trunc())

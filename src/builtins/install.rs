@@ -1,7 +1,7 @@
 //! Installs all built-in prototypes, constructors, and globals onto a [`Vm`].
 
 use crate::builtins::{
-    array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator,
+    array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator, intl,
     iterator, json, object_math, proxy, string, typed_array, weak,
 };
 use crate::error::EcmaResult;
@@ -74,6 +74,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     object_math::install_math(vm, obj_proto)?;
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;
+    intl::install_intl(vm, obj_proto)?;
     eval_fn::install(vm)?;
 
     vm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));

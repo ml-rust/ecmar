@@ -2038,3 +2038,93 @@ fn review_regression_guards() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "true|true|true|true");
     Ok(())
 }
+
+#[test]
+fn intl_ecma402_suite() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const canon = Intl.getCanonicalLocales(["en-us", "DE-de", "zh-hans-cn"]).join(",");
+            const hasMyr = Intl.supportedValuesOf("currency").includes("MYR");
+            const hasUtc = Intl.supportedValuesOf("timeZone").includes("UTC");
+
+            const loc = new Intl.Locale("en-US-u-ca-gregory-hc-h23-kn-true");
+            const locSummary = [
+                loc.language,
+                loc.region,
+                loc.baseName,
+                loc.calendar,
+                loc.hourCycle,
+                loc.numeric,
+                new Intl.Locale("ja").maximize().toString(),
+                new Intl.Locale("en-Latn-US").minimize().toString()
+            ].join(",");
+
+            const nf = [
+                new Intl.NumberFormat("en-US").format(1234567.89),
+                new Intl.NumberFormat("de-DE").format(1234.5),
+                new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(99.5),
+                new Intl.NumberFormat("en-US", { style: "currency", currency: "JPY" }).format(1000),
+                new Intl.NumberFormat("en-US", { style: "currency", currency: "MYR" }).format(12),
+                new Intl.NumberFormat("en-US", { style: "percent" }).format(0.42),
+                new Intl.NumberFormat("en-US", { style: "unit", unit: "kilometer" }).format(5),
+                new Intl.NumberFormat("en-US", { notation: "compact" }).format(1500),
+                new Intl.NumberFormat("en-US", { signDisplay: "always" }).format(5)
+            ].join(";");
+
+            const dt = new Date("2025-06-15T12:30:45Z");
+            const dtf = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).format(dt);
+            const dtfTz = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "+08:00" }).format(dt);
+
+            const col = [
+                new Intl.Collator("en-US", { numeric: true }).compare("item2", "item10"),
+                new Intl.Collator("en-US", { sensitivity: "base" }).compare("café", "CAFE"),
+                new Intl.Collator("en-US", { ignorePunctuation: true }).compare("a-b", "ab")
+            ].join(",");
+
+            const pr = [
+                new Intl.PluralRules("en-US").select(1),
+                new Intl.PluralRules("en-US", { type: "ordinal" }).select(3),
+                new Intl.PluralRules("ms-MY").select(2),
+                new Intl.PluralRules("ar").select(2),
+                new Intl.PluralRules("ru").select(24)
+            ].join(",");
+
+            const rtf = [
+                new Intl.RelativeTimeFormat("en-US", { numeric: "always" }).format(-2, "day"),
+                new Intl.RelativeTimeFormat("en-US", { numeric: "auto" }).format(-1, "day")
+            ].join(",");
+
+            const seg = new Intl.Segmenter("en-US", { granularity: "word" });
+            const words = [];
+            for (const s of seg.segment("Hello world!")) {
+                if (s.isWordLike) words.push(s.segment);
+            }
+            const segHit = seg.segment("Hello world").containing(6).segment;
+
+            const lf = [
+                new Intl.ListFormat("en-US", { type: "conjunction" }).format(["a", "b", "c"]),
+                new Intl.ListFormat("en-US", { type: "disjunction" }).format(["x", "y"])
+            ].join(";");
+
+            const dn = [
+                new Intl.DisplayNames("en-US", { type: "language" }).of("ms"),
+                new Intl.DisplayNames("en-US", { type: "region" }).of("MY"),
+                new Intl.DisplayNames("en-US", { type: "script" }).of("Latn"),
+                new Intl.DisplayNames("en-US", { type: "currency" }).of("MYR")
+            ].join(",");
+
+            const df = [
+                new Intl.DurationFormat("en-US", { style: "long" }).format({ hours: 1, minutes: 30, seconds: 5 }),
+                new Intl.DurationFormat("en-US", { style: "digital" }).format({ hours: 2, minutes: 5, seconds: 9 })
+            ].join(";");
+
+            [canon, hasMyr, hasUtc, locSummary, nf, dtf, dtfTz, col, pr, rtf, words.join("/"), segHit, lf, dn, df].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "en-US,de-DE,zh-Hans-CN|true|true|en,US,en-US,gregory,h23,true,ja-Jpan-JP,en|1,234,567.89;1.234,5;$99.50;¥1,000;RM12.00;42%;5 km;1.5K;+5|Jun 15, 2025|20:30|-1,0,0|one,few,other,two,few|2 days ago,yesterday|Hello/world|world|a, b, and c;x or y|Malay,Malaysia,Latin,Malaysian Ringgit|1 hour, 30 minutes, 5 seconds;2:05:09"
+    );
+    Ok(())
+}

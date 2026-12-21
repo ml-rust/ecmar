@@ -188,13 +188,13 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                 vm.call_value(next_fn, val, &[])?
             };
             let done = vm
-                .get_prop_ic(step, "done", 0, 0)
+                .get_prop_ic(step, "done", u32::MAX, 0)
                 .map(|v| vm.is_truthy(v))
                 .unwrap_or(true);
             if done {
                 Ok(None)
             } else {
-                Ok(Some(vm.get_prop_ic(step, "value", 0, 0)?))
+                Ok(Some(vm.get_prop_ic(step, "value", u32::MAX, 0)?))
             }
         }
         IteratorSource::MapOp {

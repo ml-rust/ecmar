@@ -1,4 +1,40 @@
 //! Bounded heap storage with tracing mark-sweep garbage collection.
+//!
+//! # Garbage Collection Strategy
+//!
+//! `ecmar` uses a stop-the-world, tracing mark-sweep collector paired with an
+//! ephemeron fixed-point pass and bounded heap accounting:
+//!
+//! - **Cycle collection via reachability tracing:** Every heap allocation
+//!   (ordinary objects, arrays, closures, generators, promises, collections,
+//!   typed arrays, proxies, and mutable upvalue cells) is stored in a flat
+//!   slot vector with an accompanying mark bit. Tracing begins from the VM's
+//!   root set (globals, active register frames, saved root stack, microtask
+//!   queue, and cached prototype handles). Unreachable reference cycles are
+//!   reclaimed in full with zero reference-counting overhead.
+//! - **Ephemeron fixed-point pass (`WeakMap`):** During the initial mark
+//!   phase, reachable `WeakMap`, `WeakSet`, `WeakRef`, and
+//!   `FinalizationRegistry` instances are recorded on side lists without
+//!   strongly tracing their weak key/target slots. The collector then loops
+//!   until convergence: whenever a key inside a reachable `WeakMap` is marked,
+//!   its associated value is pushed onto the mark worklist and traced.
+//! - **Weak reference clearing:** Once marking reaches a fixed point, every
+//!   `WeakRef` pointing at an unmarked target is cleared to `None`, dead
+//!   entries are pruned from reachable `WeakMap` and `WeakSet` tables, and
+//!   their estimated byte footprints are returned to the heap accounting.
+//! - **`FinalizationRegistry` microtask queuing:** Entries in reachable
+//!   `FinalizationRegistry` instances whose targets remain unmarked are
+//!   removed and returned as `(callback, held_value)` jobs to the VM. The VM
+//!   enqueues those jobs onto its microtask queue so cleanup callbacks run
+//!   after the collector releases its borrows, never re-entrantly during a
+//!   sweep.
+//! - **Bounded stop-the-world pause design:** Heap growth is strictly capped
+//!   by `max_heap_bytes` (default [`DEFAULT_MAX_HEAP_BYTES`], 16 MiB). Each
+//!   allocation and container resize checks the budget before mutating storage
+//!   and fails closed with [`EcmaError::OutOfMemory`] when capped. Keeping
+//!   live heaps bounded, slot arrays contiguous, and mark/sweep linear in
+//!   slot count bounds pause duration without requiring a concurrent write
+//!   barrier.
 
 use std::collections::{HashMap, VecDeque};
 

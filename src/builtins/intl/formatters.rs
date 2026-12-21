@@ -1,0 +1,1477 @@
+//! ECMA-402 formatting and collation built-ins:
+//! `Intl.NumberFormat`, `Intl.DateTimeFormat`, `Intl.Collator`,
+//! `Intl.PluralRules`, and `Intl.RelativeTimeFormat`.
+
+use std::cmp::Ordering;
+
+use crate::builtins::date::{DateData, decompose_utc, now_ms, parse_date_str};
+use crate::error::{EcmaError, EcmaResult};
+use crate::property::HostData;
+use crate::value::{Handle, JsValue};
+use crate::vm::Vm;
+
+use super::{
+    attach_methods, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
+    make_part, resolve_locale,
+};
+
+/// Installs `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, and `RelativeTimeFormat`.
+pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    install_number_format(vm, intl, object_proto)?;
+    install_date_time_format(vm, intl, object_proto)?;
+    install_collator(vm, intl, object_proto)?;
+    install_plural_rules(vm, intl, object_proto)?;
+    install_relative_time_format(vm, intl, object_proto)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Intl.NumberFormat
+// ---------------------------------------------------------------------------
+
+struct NumberFormatData {
+    locale: String,
+    lang: String,
+    region: Option<String>,
+    style: String,
+    currency: Option<String>,
+    currency_display: String,
+    unit: Option<String>,
+    min_int: usize,
+    min_frac: usize,
+    max_frac: usize,
+    use_grouping: bool,
+    notation: String,
+    sign_display: String,
+}
+
+impl HostData for NumberFormatData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn number_separators(lang: &str, region: Option<&str>) -> (&'static str, &'static str) {
+    match lang {
+        "de" | "es" | "it" | "nl" | "pt" | "tr" | "id" => (".", ","),
+        "fr" | "ru" | "sv" | "pl" | "uk" | "cs" => ("\u{00a0}", ","),
+        "ms" => (",", "."),
+        "en" if matches!(region, Some("DE")) => (".", ","),
+        _ => (",", "."),
+    }
+}
+
+fn currency_info(code: &str) -> (&'static str, &'static str, usize) {
+    match code {
+        "USD" => ("$", "US dollars", 2),
+        "EUR" => ("\u{20ac}", "euros", 2),
+        "GBP" => ("\u{00a3}", "British pounds", 2),
+        "JPY" => ("\u{00a5}", "Japanese yen", 0),
+        "CNY" => ("CN\u{00a5}", "Chinese yuan", 2),
+        "MYR" => ("RM", "Malaysian ringgits", 2),
+        "SGD" => ("S$", "Singapore dollars", 2),
+        "KRW" => ("\u{20a9}", "South Korean won", 0),
+        "INR" => ("\u{20b9}", "Indian rupees", 2),
+        "AUD" => ("A$", "Australian dollars", 2),
+        "CAD" => ("CA$", "Canadian dollars", 2),
+        "CHF" => ("CHF", "Swiss francs", 2),
+        _ => ("", "", 2),
+    }
+}
+
+fn group_int_digits(digits: &str, sep: &str) -> String {
+    if digits.len() <= 3 {
+        return digits.to_owned();
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 * sep.len());
+    let first = digits.len() % 3;
+    if first > 0 {
+        out.push_str(&digits[..first]);
+    }
+    let mut i = first;
+    while i < digits.len() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&digits[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, String)> {
+    let mut parts = Vec::new();
+    if raw.is_nan() {
+        parts.push(("nan", "NaN".to_owned()));
+        return parts;
+    }
+    let negative = raw.is_sign_negative();
+    let abs = raw.abs();
+
+    let show_plus = match cfg.sign_display.as_str() {
+        "always" => !negative,
+        "exceptZero" => !negative && abs != 0.0,
+        _ => false,
+    };
+    let show_minus = negative && cfg.sign_display != "never";
+
+    if show_minus {
+        parts.push(("minusSign", "-".to_owned()));
+    } else if show_plus {
+        parts.push(("plusSign", "+".to_owned()));
+    }
+
+    if abs.is_infinite() {
+        parts.push(("infinity", "\u{221e}".to_owned()));
+        return parts;
+    }
+
+    let (group_sep, dec_sep) = number_separators(&cfg.lang, cfg.region.as_deref());
+    let mut scaled = if cfg.style == "percent" {
+        abs * 100.0
+    } else {
+        abs
+    };
+
+    let mut suffix_unit: Option<&'static str> = None;
+    let mut exp_val: Option<i32> = None;
+
+    match cfg.notation.as_str() {
+        "scientific" if scaled != 0.0 => {
+            let e = scaled.log10().floor() as i32;
+            scaled /= 10f64.powi(e);
+            exp_val = Some(e);
+        }
+        "engineering" if scaled != 0.0 => {
+            let raw_e = scaled.log10().floor() as i32;
+            let e = raw_e.div_euclid(3) * 3;
+            scaled /= 10f64.powi(e);
+            exp_val = Some(e);
+        }
+        "compact" => {
+            if scaled >= 1_000_000_000_000.0 {
+                scaled /= 1_000_000_000_000.0;
+                suffix_unit = Some("T");
+            } else if scaled >= 1_000_000_000.0 {
+                scaled /= 1_000_000_000.0;
+                suffix_unit = Some("B");
+            } else if scaled >= 1_000_000.0 {
+                scaled /= 1_000_000.0;
+                suffix_unit = Some("M");
+            } else if scaled >= 1_000.0 {
+                scaled /= 1_000.0;
+                suffix_unit = Some("K");
+            }
+        }
+        _ => {}
+    }
+
+    // Currency prefix (for symbol/code).
+    let mut currency_suffix: Option<String> = None;
+    if cfg.style == "currency"
+        && let Some(code) = &cfg.currency
+    {
+        let (sym, name, _) = currency_info(code);
+        match cfg.currency_display.as_str() {
+            "code" => {
+                parts.push(("currency", code.clone()));
+                parts.push(("literal", "\u{00a0}".to_owned()));
+            }
+            "name" => {
+                let label = if name.is_empty() { code.as_str() } else { name };
+                currency_suffix = Some(label.to_owned());
+            }
+            _ => {
+                let label = if sym.is_empty() { code.as_str() } else { sym };
+                if matches!(cfg.lang.as_str(), "de" | "fr" | "es") {
+                    currency_suffix = Some(label.to_owned());
+                } else {
+                    parts.push(("currency", label.to_owned()));
+                }
+            }
+        }
+    }
+
+    // Format mantissa with rounding to max_frac.
+    let fixed = format!("{scaled:.*}", cfg.max_frac);
+    let (mut int_part, mut frac_part) = match fixed.split_once('.') {
+        Some((i, f)) => (i.to_owned(), f.to_owned()),
+        None => (fixed, String::new()),
+    };
+    while frac_part.len() > cfg.min_frac && frac_part.ends_with('0') {
+        frac_part.pop();
+    }
+    while int_part.len() < cfg.min_int {
+        int_part.insert(0, '0');
+    }
+
+    if cfg.use_grouping && cfg.notation == "standard" {
+        let grouped = group_int_digits(&int_part, group_sep);
+        let chunks: Vec<&str> = grouped.split(group_sep).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx > 0 {
+                parts.push(("group", group_sep.to_owned()));
+            }
+            parts.push(("integer", (*chunk).to_owned()));
+        }
+    } else {
+        parts.push(("integer", int_part));
+    }
+
+    if !frac_part.is_empty() {
+        parts.push(("decimal", dec_sep.to_owned()));
+        parts.push(("fraction", frac_part));
+    }
+
+    if let Some(u) = suffix_unit {
+        parts.push(("compact", u.to_owned()));
+    }
+    if let Some(e) = exp_val {
+        parts.push(("exponentSeparator", "E".to_owned()));
+        parts.push(("exponentInteger", e.to_string()));
+    }
+    if cfg.style == "percent" {
+        parts.push(("percentSign", "%".to_owned()));
+    } else if cfg.style == "unit"
+        && let Some(unit) = &cfg.unit
+    {
+        parts.push(("literal", " ".to_owned()));
+        parts.push(("unit", unit_short_label(unit).to_owned()));
+    }
+    if let Some(sfx) = currency_suffix {
+        parts.push(("literal", "\u{00a0}".to_owned()));
+        parts.push(("currency", sfx));
+    }
+    parts
+}
+
+fn unit_short_label(unit: &str) -> &str {
+    match unit {
+        "kilometer" => "km",
+        "meter" => "m",
+        "centimeter" => "cm",
+        "millimeter" => "mm",
+        "kilogram" => "kg",
+        "gram" => "g",
+        "celsius" => "\u{00b0}C",
+        "fahrenheit" => "\u{00b0}F",
+        "second" => "sec",
+        "minute" => "min",
+        "hour" => "hr",
+        "day" => "day",
+        "liter" => "L",
+        "milliliter" => "mL",
+        "percent" => "%",
+        other => other,
+    }
+}
+
+fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(vm, intl, "NumberFormat", proto, move |vm, this, args| {
+        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
+        let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
+        if style == "currency" && currency.is_none() {
+            return Err(EcmaError::TypeError(
+                "Currency code is required with currency style".into(),
+            ));
+        }
+        let unit = get_opt_str(vm, opts, "unit")?;
+        if style == "unit" && unit.is_none() {
+            return Err(EcmaError::TypeError(
+                "Unit is required with unit style".into(),
+            ));
+        }
+        let currency_display =
+            get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
+        let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
+        let sign_display =
+            get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
+        let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
+        if !(1..=21).contains(&min_int) {
+            return Err(EcmaError::RangeError(
+                "minimumIntegerDigits is out of range".into(),
+            ));
+        }
+
+        let default_frac = if style == "currency" {
+            currency.as_deref().map_or(2, |c| currency_info(c).2)
+        } else {
+            0
+        };
+        let default_max = if style == "currency" {
+            default_frac
+        } else if style == "percent" {
+            0
+        } else {
+            3
+        };
+        let min_frac = get_opt_usize(vm, opts, "minimumFractionDigits")?.unwrap_or(default_frac);
+        if min_frac > 100 {
+            return Err(EcmaError::RangeError(
+                "minimumFractionDigits is out of range".into(),
+            ));
+        }
+        let max_frac = get_opt_usize(vm, opts, "maximumFractionDigits")?
+            .unwrap_or_else(|| default_max.max(min_frac));
+        if max_frac > 100 {
+            return Err(EcmaError::RangeError(
+                "maximumFractionDigits is out of range".into(),
+            ));
+        }
+        if min_frac > max_frac {
+            return Err(EcmaError::RangeError(
+                "minimumFractionDigits is out of range".into(),
+            ));
+        }
+        let use_grouping = match get_opt_bool(vm, opts, "useGrouping")? {
+            Some(b) => b,
+            None => notation == "standard",
+        };
+
+        let obj = ctor_instance(vm, this, proto)?;
+        vm.heap.set_host_data(
+            obj,
+            Box::new(NumberFormatData {
+                locale: loc.to_tag(),
+                lang: loc.language,
+                region: loc.region,
+                style,
+                currency,
+                currency_display,
+                unit,
+                min_int,
+                min_frac,
+                max_frac,
+                use_grouping,
+                notation,
+                sign_display,
+            }),
+        )?;
+        Ok(JsValue::from_handle(obj))
+    })?;
+
+    attach_methods(
+        vm,
+        proto,
+        &[
+            ("format", nf_format),
+            ("formatToParts", nf_format_to_parts),
+            ("resolvedOptions", nf_resolved_options),
+        ],
+    )?;
+    Ok(())
+}
+
+fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.NumberFormat receiver".into(),
+        ));
+    };
+    vm.heap
+        .host_data::<NumberFormatData>(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected Intl.NumberFormat receiver".into()))
+}
+
+fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let parts = format_number_parts(nf_data(vm, this)?, n);
+    let mut out = String::new();
+    for (_, v) in parts {
+        out.push_str(&v);
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let parts = format_number_parts(nf_data(vm, this)?, n);
+    let mut arr = Vec::with_capacity(parts.len());
+    for (k, v) in parts {
+        arr.push(make_part(vm, k, &v)?);
+    }
+    let h = vm.heap.alloc_array(arr)?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let d = nf_data(vm, this)?;
+    let (
+        locale,
+        style,
+        currency,
+        currency_display,
+        unit,
+        min_int,
+        min_frac,
+        max_frac,
+        use_grouping,
+        notation,
+        sign_display,
+    ) = (
+        d.locale.clone(),
+        d.style.clone(),
+        d.currency.clone(),
+        d.currency_display.clone(),
+        d.unit.clone(),
+        d.min_int,
+        d.min_frac,
+        d.max_frac,
+        d.use_grouping,
+        d.notation.clone(),
+        d.sign_display.clone(),
+    );
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    for (k, v) in [
+        ("locale", locale),
+        ("style", style),
+        ("notation", notation),
+        ("signDisplay", sign_display),
+        ("currencyDisplay", currency_display),
+    ] {
+        let s = vm.heap.alloc_string(v)?;
+        let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
+    }
+    if let Some(c) = currency {
+        let s = vm.heap.alloc_string(c)?;
+        let _ = vm.heap.set_property(obj, "currency", s, &mut vm.shapes)?;
+    }
+    if let Some(u) = unit {
+        let s = vm.heap.alloc_string(u)?;
+        let _ = vm.heap.set_property(obj, "unit", s, &mut vm.shapes)?;
+    }
+    let _ = vm.heap.set_property(
+        obj,
+        "minimumIntegerDigits",
+        JsValue::from_int(min_int as i32),
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.set_property(
+        obj,
+        "minimumFractionDigits",
+        JsValue::from_int(min_frac as i32),
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.set_property(
+        obj,
+        "maximumFractionDigits",
+        JsValue::from_int(max_frac as i32),
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.set_property(
+        obj,
+        "useGrouping",
+        JsValue::from_bool(use_grouping),
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(obj))
+}
+
+// ---------------------------------------------------------------------------
+// Intl.DateTimeFormat
+// ---------------------------------------------------------------------------
+
+struct DateTimeFormatData {
+    locale: String,
+    time_zone: String,
+    tz_offset_min: i64,
+    date_style: Option<String>,
+    time_style: Option<String>,
+    year: Option<String>,
+    month: Option<String>,
+    day: Option<String>,
+    weekday: Option<String>,
+    hour: Option<String>,
+    minute: Option<String>,
+    second: Option<String>,
+    hour12: bool,
+}
+
+impl HostData for DateTimeFormatData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn parse_tz_offset_minutes(tz: &str) -> i64 {
+    match tz {
+        "UTC" | "Etc/UTC" | "GMT" | "Europe/London" => 0,
+        "Asia/Kuala_Lumpur" | "Asia/Singapore" | "Asia/Shanghai" => 8 * 60,
+        "Asia/Tokyo" => 9 * 60,
+        "Europe/Berlin" | "Europe/Paris" => 60,
+        "America/New_York" => -5 * 60,
+        "America/Los_Angeles" => -8 * 60,
+        _ => {
+            if let Some(rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
+                let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
+                let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
+                let hh = h.parse::<i64>().unwrap_or(0);
+                let mm = m.parse::<i64>().unwrap_or(0);
+                sign * (hh * 60 + mm)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+const MONTHS_LONG: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS_LONG: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+fn format_datetime_parts(
+    cfg: &DateTimeFormatData,
+    ms: f64,
+) -> EcmaResult<Vec<(&'static str, String)>> {
+    let adjusted = ms + (cfg.tz_offset_min * 60_000) as f64;
+    let Some((y, m0, d, wd, h, min, s, _)) = decompose_utc(adjusted) else {
+        return Err(EcmaError::RangeError("Invalid time value".into()));
+    };
+    let mut parts = Vec::new();
+    let has_date = cfg.date_style.is_some()
+        || cfg.year.is_some()
+        || cfg.month.is_some()
+        || cfg.day.is_some()
+        || cfg.weekday.is_some();
+    let has_time = cfg.time_style.is_some()
+        || cfg.hour.is_some()
+        || cfg.minute.is_some()
+        || cfg.second.is_some();
+
+    let (eff_wd, eff_month, eff_day, eff_year) = match cfg.date_style.as_deref() {
+        Some("full") => (Some("long"), Some("long"), Some("numeric"), Some("numeric")),
+        Some("long") => (None, Some("long"), Some("numeric"), Some("numeric")),
+        Some("medium") => (None, Some("short"), Some("numeric"), Some("numeric")),
+        Some("short") => (None, Some("numeric"), Some("numeric"), Some("2-digit")),
+        _ => (
+            cfg.weekday.as_deref(),
+            cfg.month.as_deref(),
+            cfg.day.as_deref(),
+            cfg.year.as_deref(),
+        ),
+    };
+
+    let (eff_hour, eff_min, eff_sec) = match cfg.time_style.as_deref() {
+        Some("full") | Some("long") | Some("medium") => {
+            (Some("numeric"), Some("2-digit"), Some("2-digit"))
+        }
+        Some("short") => (Some("numeric"), Some("2-digit"), None),
+        _ => (
+            cfg.hour.as_deref(),
+            cfg.minute.as_deref(),
+            cfg.second.as_deref(),
+        ),
+    };
+
+    if has_date || !has_time {
+        let wd_style = eff_wd;
+        let m_style = eff_month.or(if !has_date && !has_time {
+            Some("numeric")
+        } else {
+            None
+        });
+        let d_style = eff_day.or(if !has_date && !has_time {
+            Some("numeric")
+        } else {
+            None
+        });
+        let y_style = eff_year.or(if !has_date && !has_time {
+            Some("numeric")
+        } else {
+            None
+        });
+
+        if let Some(ws) = wd_style {
+            let label = match ws {
+                "long" => WEEKDAYS_LONG[wd as usize % 7],
+                "narrow" => &WEEKDAYS_SHORT[wd as usize % 7][..1],
+                _ => WEEKDAYS_SHORT[wd as usize % 7],
+            };
+            parts.push(("weekday", label.to_owned()));
+            parts.push(("literal", ", ".to_owned()));
+        }
+        let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
+        if long_month {
+            if let Some(ms_style) = m_style {
+                let mname = match ms_style {
+                    "long" => MONTHS_LONG[m0 as usize % 12],
+                    "narrow" => &MONTHS_SHORT[m0 as usize % 12][..1],
+                    _ => MONTHS_SHORT[m0 as usize % 12],
+                };
+                parts.push(("month", mname.to_owned()));
+            }
+            if let Some(ds) = d_style {
+                parts.push(("literal", " ".to_owned()));
+                let dv = if ds == "2-digit" {
+                    format!("{d:02}")
+                } else {
+                    d.to_string()
+                };
+                parts.push(("day", dv));
+            }
+            if let Some(ys) = y_style {
+                parts.push(("literal", ", ".to_owned()));
+                let yv = if ys == "2-digit" {
+                    format!("{:02}", y.rem_euclid(100))
+                } else {
+                    format!("{y:04}")
+                };
+                parts.push(("year", yv));
+            }
+        } else {
+            let mut need_sep = false;
+            if let Some(ms_style) = m_style {
+                let mv = if ms_style == "2-digit" {
+                    format!("{:02}", m0 + 1)
+                } else {
+                    (m0 + 1).to_string()
+                };
+                parts.push(("month", mv));
+                need_sep = true;
+            }
+            if let Some(ds) = d_style {
+                if need_sep {
+                    parts.push(("literal", "/".to_owned()));
+                }
+                let dv = if ds == "2-digit" {
+                    format!("{d:02}")
+                } else {
+                    d.to_string()
+                };
+                parts.push(("day", dv));
+                need_sep = true;
+            }
+            if let Some(ys) = y_style {
+                if need_sep {
+                    parts.push(("literal", "/".to_owned()));
+                }
+                let yv = if ys == "2-digit" {
+                    format!("{:02}", y.rem_euclid(100))
+                } else {
+                    format!("{y:04}")
+                };
+                parts.push(("year", yv));
+            }
+        }
+    }
+
+    if has_time {
+        if !parts.is_empty() {
+            parts.push(("literal", ", ".to_owned()));
+        }
+        let is_pm = h >= 12;
+        let display_h = if cfg.hour12 {
+            let rem = h % 12;
+            if rem == 0 { 12 } else { rem }
+        } else {
+            h
+        };
+        if let Some(hs) = eff_hour {
+            let hv = if hs == "2-digit" {
+                format!("{display_h:02}")
+            } else {
+                display_h.to_string()
+            };
+            parts.push(("hour", hv));
+        }
+        if let Some(mins) = eff_min {
+            parts.push(("literal", ":".to_owned()));
+            let mv = if mins == "2-digit" {
+                format!("{min:02}")
+            } else {
+                min.to_string()
+            };
+            parts.push(("minute", mv));
+        }
+        if let Some(ss) = eff_sec {
+            parts.push(("literal", ":".to_owned()));
+            let sv = if ss == "2-digit" {
+                format!("{s:02}")
+            } else {
+                s.to_string()
+            };
+            parts.push(("second", sv));
+        }
+        if cfg.hour12 {
+            parts.push(("literal", " ".to_owned()));
+            parts.push(("dayPeriod", if is_pm { "PM" } else { "AM" }.to_owned()));
+        }
+    }
+
+    Ok(parts)
+}
+
+fn extract_date_ms(vm: &Vm, val: JsValue) -> f64 {
+    if val.is_undefined() {
+        return now_ms();
+    }
+    if let Some(h) = val.as_handle()
+        && let Some(d) = vm.heap.host_data::<DateData>(h)
+    {
+        return d.0;
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        return parse_date_str(s);
+    }
+    vm.to_number(val)
+}
+
+fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(vm, intl, "DateTimeFormat", proto, move |vm, this, args| {
+        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        let time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
+        let tz_offset_min = parse_tz_offset_minutes(&time_zone);
+        let hour12 = get_opt_bool(vm, opts, "hour12")?.unwrap_or(true);
+        let data = DateTimeFormatData {
+            locale: loc.to_tag(),
+            time_zone,
+            tz_offset_min,
+            date_style: get_opt_str(vm, opts, "dateStyle")?,
+            time_style: get_opt_str(vm, opts, "timeStyle")?,
+            year: get_opt_str(vm, opts, "year")?,
+            month: get_opt_str(vm, opts, "month")?,
+            day: get_opt_str(vm, opts, "day")?,
+            weekday: get_opt_str(vm, opts, "weekday")?,
+            hour: get_opt_str(vm, opts, "hour")?,
+            minute: get_opt_str(vm, opts, "minute")?,
+            second: get_opt_str(vm, opts, "second")?,
+            hour12,
+        };
+        let obj = ctor_instance(vm, this, proto)?;
+        vm.heap.set_host_data(obj, Box::new(data))?;
+        Ok(JsValue::from_handle(obj))
+    })?;
+
+    attach_methods(
+        vm,
+        proto,
+        &[
+            ("format", dtf_format),
+            ("formatToParts", dtf_format_to_parts),
+            ("resolvedOptions", dtf_resolved_options),
+        ],
+    )?;
+    Ok(())
+}
+
+fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.DateTimeFormat receiver".into(),
+        ));
+    };
+    vm.heap
+        .host_data::<DateTimeFormatData>(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected Intl.DateTimeFormat receiver".into()))
+}
+
+fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ms = extract_date_ms(vm, args.first().copied().unwrap_or_else(JsValue::undefined));
+    let parts = format_datetime_parts(dtf_data(vm, this)?, ms)?;
+    let mut out = String::new();
+    for (_, v) in parts {
+        out.push_str(&v);
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ms = extract_date_ms(vm, args.first().copied().unwrap_or_else(JsValue::undefined));
+    let parts = format_datetime_parts(dtf_data(vm, this)?, ms)?;
+    let mut arr = Vec::with_capacity(parts.len());
+    for (k, v) in parts {
+        arr.push(make_part(vm, k, &v)?);
+    }
+    let h = vm.heap.alloc_array(arr)?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let d = dtf_data(vm, this)?;
+    let (locale, time_zone, date_style, time_style, hour12) = (
+        d.locale.clone(),
+        d.time_zone.clone(),
+        d.date_style.clone(),
+        d.time_style.clone(),
+        d.hour12,
+    );
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let loc_s = vm.heap.alloc_string(locale)?;
+    let tz_s = vm.heap.alloc_string(time_zone)?;
+    let _ = vm.heap.set_property(obj, "locale", loc_s, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "timeZone", tz_s, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "hour12", JsValue::from_bool(hour12), &mut vm.shapes)?;
+    if let Some(ds) = date_style {
+        let s = vm.heap.alloc_string(ds)?;
+        let _ = vm.heap.set_property(obj, "dateStyle", s, &mut vm.shapes)?;
+    }
+    if let Some(ts) = time_style {
+        let s = vm.heap.alloc_string(ts)?;
+        let _ = vm.heap.set_property(obj, "timeStyle", s, &mut vm.shapes)?;
+    }
+    Ok(JsValue::from_handle(obj))
+}
+
+// ---------------------------------------------------------------------------
+// Intl.Collator
+// ---------------------------------------------------------------------------
+
+struct CollatorData {
+    locale: String,
+    sensitivity: String,
+    numeric: bool,
+    ignore_punctuation: bool,
+    case_first: String,
+}
+
+impl HostData for CollatorData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn strip_accent(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'È' | 'É' | 'Ê' | 'Ë' => 'E',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'O',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ç' => 'c',
+        'Ç' => 'C',
+        other => other,
+    }
+}
+
+fn is_punct_or_ws(c: char) -> bool {
+    c.is_ascii_punctuation() || c.is_whitespace()
+}
+
+fn normalize_for_collation(s: &str, sensitivity: &str, ignore_punct: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if ignore_punct && is_punct_or_ws(c) {
+            continue;
+        }
+        match sensitivity {
+            "base" => {
+                for lc in strip_accent(c).to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            "accent" => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            "case" => out.push(strip_accent(c)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn compare_numeric(a: &str, b: &str) -> Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = ia.peek().copied() {
+                    if c.is_ascii_digit() {
+                        na.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(c) = ib.peek().copied() {
+                    if c.is_ascii_digit() {
+                        nb.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let va = na.trim_start_matches('0');
+                let vb = nb.trim_start_matches('0');
+                let cmp = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb));
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                ia.next();
+                ib.next();
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+        }
+    }
+}
+
+fn compare_strings(cfg: &CollatorData, a: &str, b: &str) -> i32 {
+    let na = normalize_for_collation(a, &cfg.sensitivity, cfg.ignore_punctuation);
+    let nb = normalize_for_collation(b, &cfg.sensitivity, cfg.ignore_punctuation);
+    let mut ord = if cfg.numeric {
+        compare_numeric(&na, &nb)
+    } else {
+        na.cmp(&nb)
+    };
+    if ord == Ordering::Equal && matches!(cfg.case_first.as_str(), "upper" | "lower") {
+        for (ca, cb) in a.chars().zip(b.chars()) {
+            if ca != cb && ca.eq_ignore_ascii_case(&cb) {
+                let a_upper = ca.is_uppercase();
+                let b_upper = cb.is_uppercase();
+                if a_upper != b_upper {
+                    ord = if cfg.case_first == "upper" {
+                        if a_upper {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    } else if a_upper {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    };
+                    break;
+                }
+            }
+        }
+    }
+    match ord {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(vm, intl, "Collator", proto, move |vm, this, args| {
+        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        let sensitivity =
+            get_opt_str(vm, opts, "sensitivity")?.unwrap_or_else(|| "variant".to_owned());
+        let numeric = get_opt_bool(vm, opts, "numeric")?
+            .or(loc.numeric)
+            .unwrap_or(false);
+        let ignore_punctuation = get_opt_bool(vm, opts, "ignorePunctuation")?.unwrap_or(false);
+        let case_first = get_opt_str(vm, opts, "caseFirst")?
+            .or_else(|| loc.case_first.clone())
+            .unwrap_or_else(|| "false".to_owned());
+        let obj = ctor_instance(vm, this, proto)?;
+        vm.heap.set_host_data(
+            obj,
+            Box::new(CollatorData {
+                locale: loc.to_tag(),
+                sensitivity,
+                numeric,
+                ignore_punctuation,
+                case_first,
+            }),
+        )?;
+        Ok(JsValue::from_handle(obj))
+    })?;
+
+    attach_methods(
+        vm,
+        proto,
+        &[
+            ("compare", collator_compare),
+            ("resolvedOptions", collator_resolved_options),
+        ],
+    )?;
+    Ok(())
+}
+
+fn collator_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    };
+    let a = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let b = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let Some(cfg) = vm.heap.host_data::<CollatorData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    };
+    Ok(JsValue::from_int(compare_strings(cfg, &a, &b)))
+}
+
+fn collator_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    };
+    let Some(d) = vm.heap.host_data::<CollatorData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    };
+    let (locale, sensitivity, numeric, ignore_punct, case_first) = (
+        d.locale.clone(),
+        d.sensitivity.clone(),
+        d.numeric,
+        d.ignore_punctuation,
+        d.case_first.clone(),
+    );
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    for (k, v) in [
+        ("locale", locale),
+        ("sensitivity", sensitivity),
+        ("caseFirst", case_first),
+    ] {
+        let s = vm.heap.alloc_string(v)?;
+        let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
+    }
+    let _ = vm
+        .heap
+        .set_property(obj, "numeric", JsValue::from_bool(numeric), &mut vm.shapes)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "ignorePunctuation",
+        JsValue::from_bool(ignore_punct),
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(obj))
+}
+
+// ---------------------------------------------------------------------------
+// Intl.PluralRules
+// ---------------------------------------------------------------------------
+
+struct PluralRulesData {
+    locale: String,
+    lang: String,
+    kind: String,
+}
+
+impl HostData for PluralRulesData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn select_plural(lang: &str, kind: &str, raw: f64) -> &'static str {
+    let n = raw.abs();
+    let is_int = n.fract() == 0.0;
+    let i = n as u64;
+    if kind == "ordinal" {
+        if lang == "en" && is_int {
+            let m10 = i % 10;
+            let m100 = i % 100;
+            if m10 == 1 && m100 != 11 {
+                return "one";
+            }
+            if m10 == 2 && m100 != 12 {
+                return "two";
+            }
+            if m10 == 3 && m100 != 13 {
+                return "few";
+            }
+        }
+        return "other";
+    }
+    match lang {
+        "ms" | "id" | "ja" | "zh" | "ko" | "th" | "vi" => "other",
+        "ar" if is_int => {
+            if i == 0 {
+                "zero"
+            } else if i == 1 {
+                "one"
+            } else if i == 2 {
+                "two"
+            } else if (3..=10).contains(&(i % 100)) {
+                "few"
+            } else if (11..=99).contains(&(i % 100)) {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        "ru" | "uk" | "pl" | "cs" if is_int => {
+            let m10 = i % 10;
+            let m100 = i % 100;
+            if m10 == 1 && m100 != 11 {
+                "one"
+            } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        "fr" => {
+            if n == 0.0 || n == 1.0 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        _ => {
+            if n == 1.0 && is_int {
+                "one"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(vm, intl, "PluralRules", proto, move |vm, this, args| {
+        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        let kind = get_opt_str(vm, opts, "type")?.unwrap_or_else(|| "cardinal".to_owned());
+        let obj = ctor_instance(vm, this, proto)?;
+        vm.heap.set_host_data(
+            obj,
+            Box::new(PluralRulesData {
+                locale: loc.to_tag(),
+                lang: loc.language,
+                kind,
+            }),
+        )?;
+        Ok(JsValue::from_handle(obj))
+    })?;
+
+    attach_methods(
+        vm,
+        proto,
+        &[
+            ("select", pr_select),
+            ("resolvedOptions", pr_resolved_options),
+        ],
+    )?;
+    Ok(())
+}
+
+fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let cat = select_plural(&d.lang, &d.kind, n);
+    vm.heap.alloc_string(cat)
+}
+
+fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let (locale, kind) = (d.locale.clone(), d.kind.clone());
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let ls = vm.heap.alloc_string(locale)?;
+    let ts = vm.heap.alloc_string(kind)?;
+    let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(obj, "type", ts, &mut vm.shapes)?;
+    Ok(JsValue::from_handle(obj))
+}
+
+// ---------------------------------------------------------------------------
+// Intl.RelativeTimeFormat
+// ---------------------------------------------------------------------------
+
+struct RelativeTimeFormatData {
+    locale: String,
+    numeric: String,
+    style: String,
+}
+
+impl HostData for RelativeTimeFormatData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn normalize_time_unit(unit: &str) -> Option<&'static str> {
+    match unit {
+        "year" | "years" => Some("year"),
+        "quarter" | "quarters" => Some("quarter"),
+        "month" | "months" => Some("month"),
+        "week" | "weeks" => Some("week"),
+        "day" | "days" => Some("day"),
+        "hour" | "hours" => Some("hour"),
+        "minute" | "minutes" => Some("minute"),
+        "second" | "seconds" => Some("second"),
+        _ => None,
+    }
+}
+
+fn rtf_auto_phrase(unit: &str, value: i64) -> Option<&'static str> {
+    match (unit, value) {
+        ("year", -1) => Some("last year"),
+        ("year", 0) => Some("this year"),
+        ("year", 1) => Some("next year"),
+        ("quarter", -1) => Some("last quarter"),
+        ("quarter", 0) => Some("this quarter"),
+        ("quarter", 1) => Some("next quarter"),
+        ("month", -1) => Some("last month"),
+        ("month", 0) => Some("this month"),
+        ("month", 1) => Some("next month"),
+        ("week", -1) => Some("last week"),
+        ("week", 0) => Some("this week"),
+        ("week", 1) => Some("next week"),
+        ("day", -1) => Some("yesterday"),
+        ("day", 0) => Some("today"),
+        ("day", 1) => Some("tomorrow"),
+        ("hour", 0) => Some("this hour"),
+        ("minute", 0) => Some("this minute"),
+        ("second", 0) => Some("now"),
+        _ => None,
+    }
+}
+
+fn rtf_unit_label(unit: &str, style: &str, singular: bool) -> &'static str {
+    match (style, unit, singular) {
+        ("short", "year", _) => "yr.",
+        ("narrow", "year", _) => "y",
+        ("short", "quarter", _) => "qtr.",
+        ("narrow", "quarter", _) => "q",
+        ("short", "month", _) => "mo.",
+        ("narrow", "month", _) => "m",
+        ("short", "week", _) => "wk.",
+        ("narrow", "week", _) => "w",
+        ("short", "day", true) => "day",
+        ("short", "day", false) => "days",
+        ("narrow", "day", _) => "d",
+        ("short", "hour", _) => "hr.",
+        ("narrow", "hour", _) => "h",
+        ("short", "minute", _) => "min.",
+        ("narrow", "minute", _) => "m",
+        ("short", "second", _) => "sec.",
+        ("narrow", "second", _) => "s",
+        (_, "year", true) => "year",
+        (_, "year", false) => "years",
+        (_, "quarter", true) => "quarter",
+        (_, "quarter", false) => "quarters",
+        (_, "month", true) => "month",
+        (_, "month", false) => "months",
+        (_, "week", true) => "week",
+        (_, "week", false) => "weeks",
+        (_, "day", true) => "day",
+        (_, "day", false) => "days",
+        (_, "hour", true) => "hour",
+        (_, "hour", false) => "hours",
+        (_, "minute", true) => "minute",
+        (_, "minute", false) => "minutes",
+        (_, "second", true) => "second",
+        _ => "seconds",
+    }
+}
+
+fn format_rtf_parts(
+    cfg: &RelativeTimeFormatData,
+    value: f64,
+    unit_raw: &str,
+) -> EcmaResult<Vec<(&'static str, String)>> {
+    let unit = normalize_time_unit(unit_raw).ok_or_else(|| {
+        EcmaError::RangeError(format!(
+            "Invalid unit argument '{unit_raw}' for RelativeTimeFormat"
+        ))
+    })?;
+    if cfg.numeric == "auto"
+        && value.fract() == 0.0
+        && let Some(phrase) = rtf_auto_phrase(unit, value as i64)
+    {
+        return Ok(vec![("literal", phrase.to_owned())]);
+    }
+    let abs = value.abs();
+    let num_s = if abs.fract() == 0.0 {
+        format!("{}", abs as i64)
+    } else {
+        format!("{abs}")
+    };
+    let singular = abs == 1.0;
+    let label = rtf_unit_label(unit, &cfg.style, singular);
+    let mut parts = Vec::new();
+    if value.is_sign_negative() {
+        parts.push(("integer", num_s));
+        parts.push(("literal", format!(" {label} ago")));
+    } else {
+        parts.push(("literal", "in ".to_owned()));
+        parts.push(("integer", num_s));
+        parts.push(("literal", format!(" {label}")));
+    }
+    Ok(parts)
+}
+
+fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(
+        vm,
+        intl,
+        "RelativeTimeFormat",
+        proto,
+        move |vm, this, args| {
+            let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+            let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+            let numeric = get_opt_str(vm, opts, "numeric")?.unwrap_or_else(|| "always".to_owned());
+            let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
+            let obj = ctor_instance(vm, this, proto)?;
+            vm.heap.set_host_data(
+                obj,
+                Box::new(RelativeTimeFormatData {
+                    locale: loc.to_tag(),
+                    numeric,
+                    style,
+                }),
+            )?;
+            Ok(JsValue::from_handle(obj))
+        },
+    )?;
+
+    attach_methods(
+        vm,
+        proto,
+        &[
+            ("format", rtf_format),
+            ("formatToParts", rtf_format_to_parts),
+            ("resolvedOptions", rtf_resolved_options),
+        ],
+    )?;
+    Ok(())
+}
+
+fn rtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let parts = format_rtf_parts(d, val, &unit)?;
+    let mut out = String::new();
+    for (_, v) in parts {
+        out.push_str(&v);
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn rtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let parts = format_rtf_parts(d, val, &unit)?;
+    let mut arr = Vec::with_capacity(parts.len());
+    for (k, v) in parts {
+        arr.push(make_part(vm, k, &v)?);
+    }
+    let ah = vm.heap.alloc_array(arr)?;
+    Ok(JsValue::from_handle(ah))
+}
+
+fn rtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    };
+    let (locale, numeric, style) = (d.locale.clone(), d.numeric.clone(), d.style.clone());
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    for (k, v) in [("locale", locale), ("numeric", numeric), ("style", style)] {
+        let s = vm.heap.alloc_string(v)?;
+        let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
+    }
+    Ok(JsValue::from_handle(obj))
+}

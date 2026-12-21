@@ -9,6 +9,7 @@ mod error_builtins;
 mod eval_fn;
 mod generator;
 mod install;
+mod intl;
 mod iterator;
 mod json;
 mod object_math;

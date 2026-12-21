@@ -63,7 +63,7 @@ fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn revive_value(vm: &mut Vm, reviver: JsValue, holder: JsValue, name: &str) -> EcmaResult<JsValue> {
-    let val = vm.get_prop_ic(holder, name, 0, 0)?;
+    let val = vm.get_prop_ic(holder, name, u32::MAX, 0)?;
     if let Some(h) = val.as_handle() {
         match h.kind() {
             HeapKind::Array => {

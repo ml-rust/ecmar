@@ -481,7 +481,7 @@ fn reflect_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let desc_fn = vm.get_prop_ic(obj, "getOwnPropertyDescriptor", 0, 0)?;
+    let desc_fn = vm.get_prop_ic(obj, "getOwnPropertyDescriptor", u32::MAX, 0)?;
     if is_callable(desc_fn) {
         return vm.call_value(desc_fn, obj, &[target, key]);
     }
@@ -503,7 +503,7 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let def_fn = vm.get_prop_ic(obj, "defineProperty", 0, 0)?;
+    let def_fn = vm.get_prop_ic(obj, "defineProperty", u32::MAX, 0)?;
     if is_callable(def_fn) {
         let ok = vm.call_value(def_fn, obj, &[target, key, desc]).is_ok();
         return Ok(JsValue::from_bool(ok));
@@ -523,7 +523,7 @@ fn reflect_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let fn_v = vm.get_prop_ic(obj, "getPrototypeOf", 0, 0)?;
+    let fn_v = vm.get_prop_ic(obj, "getPrototypeOf", u32::MAX, 0)?;
     if is_callable(fn_v) {
         return vm.call_value(fn_v, obj, &[target]);
     }
@@ -544,7 +544,7 @@ fn reflect_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let fn_v = vm.get_prop_ic(obj, "setPrototypeOf", 0, 0)?;
+    let fn_v = vm.get_prop_ic(obj, "setPrototypeOf", u32::MAX, 0)?;
     if is_callable(fn_v) {
         let ok = vm.call_value(fn_v, obj, &[target, proto]).is_ok();
         return Ok(JsValue::from_bool(ok));
