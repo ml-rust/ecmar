@@ -1,5 +1,7 @@
 //! Cohesive opcode execution helpers for [`Vm`].
 
+#[cfg(feature = "jit")]
+use super::state::{JitTableEntry, MAX_JIT_DEOPTS, MAX_OSR_CACHE_ENTRIES, OsrCacheEntry};
 use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject, JsClosure, PromiseReaction, PromiseState};
@@ -1501,46 +1503,118 @@ impl Vm {
         proto_id: u32,
         target: u32,
     ) -> OsrOutcome {
-        if matches!(self.jit_table.get(proto_id as usize), Some(Some(None))) {
+        if matches!(
+            self.jit_table.get(proto_id as usize),
+            Some(Some(e)) if e.compiled.is_none()
+        ) {
             return OsrOutcome::Skip;
         }
-        let Some((has_try, initial_boxed)) = self.frames.get(frame_idx).map(|f| {
-            let boxed: Vec<u16> = if f.has_boxed {
-                f.boxed
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, slot)| slot.as_ref().map(|_| i as u16))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (!f.try_stack.is_empty(), boxed)
-        }) else {
+        let Some((has_try, has_boxed)) = self
+            .frames
+            .get(frame_idx)
+            .map(|f| (!f.try_stack.is_empty(), f.has_boxed))
+        else {
             return OsrOutcome::Skip;
         };
         if has_try {
             return OsrOutcome::Skip;
         }
-        let key = (proto_id, target, initial_boxed.clone());
-        if !self.osr_cache.contains_key(&key) {
-            let Some(compiler) = self.jit_compiler.as_ref() else {
+        let boxed_key: Option<Box<[u16]>> = if has_boxed {
+            let Some(f) = self.frames.get(frame_idx) else {
                 return OsrOutcome::Skip;
             };
-            let Some(proto) = self.protos.get(proto_id as usize) else {
-                return OsrOutcome::Skip;
-            };
-            let mut osr_boxed = initial_boxed.clone();
-            osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-            let compiled = compiler
-                .compile_osr(proto, target, &osr_boxed)
-                .map(std::sync::Arc::new);
-            if compiled.is_some() {
-                self.stats.native_jit_compilations += 1;
+            Some(
+                f.boxed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.as_ref().map(|_| i as u16))
+                    .collect::<Vec<u16>>()
+                    .into_boxed_slice(),
+            )
+        } else {
+            None
+        };
+        let compiled = if let Some(boxed) = &boxed_key {
+            let key = (proto_id, target, boxed.clone());
+            if !self.osr_boxed_cache.contains_key(&key) {
+                if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
+                    >= MAX_OSR_CACHE_ENTRIES
+                {
+                    return OsrOutcome::Skip;
+                }
+                let Some(compiler) = self.jit_compiler.as_ref() else {
+                    return OsrOutcome::Skip;
+                };
+                let Some(proto) = self.protos.get(proto_id as usize) else {
+                    return OsrOutcome::Skip;
+                };
+                let mut osr_boxed = boxed.to_vec();
+                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let compiled = compiler
+                    .compile_osr(proto, target, &osr_boxed)
+                    .map(std::sync::Arc::new);
+                if compiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                self.osr_boxed_cache.insert(
+                    key.clone(),
+                    OsrCacheEntry {
+                        compiled,
+                        deopt_count: 0,
+                        disabled: false,
+                    },
+                );
             }
-            self.osr_cache.insert(key.clone(), compiled);
-        }
-        let Some(compiled) = self.osr_cache.get(&key).and_then(|c| c.clone()) else {
-            return OsrOutcome::Skip;
+            let Some(entry) = self.osr_boxed_cache.get(&key) else {
+                return OsrOutcome::Skip;
+            };
+            if entry.disabled {
+                return OsrOutcome::Skip;
+            }
+            let Some(compiled) = entry.compiled.clone() else {
+                return OsrOutcome::Skip;
+            };
+            compiled
+        } else {
+            let key = (proto_id, target);
+            if !self.osr_unboxed_cache.contains_key(&key) {
+                if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
+                    >= MAX_OSR_CACHE_ENTRIES
+                {
+                    return OsrOutcome::Skip;
+                }
+                let Some(compiler) = self.jit_compiler.as_ref() else {
+                    return OsrOutcome::Skip;
+                };
+                let Some(proto) = self.protos.get(proto_id as usize) else {
+                    return OsrOutcome::Skip;
+                };
+                let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let compiled = compiler
+                    .compile_osr(proto, target, &osr_boxed)
+                    .map(std::sync::Arc::new);
+                if compiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                self.osr_unboxed_cache.insert(
+                    key,
+                    OsrCacheEntry {
+                        compiled,
+                        deopt_count: 0,
+                        disabled: false,
+                    },
+                );
+            }
+            let Some(entry) = self.osr_unboxed_cache.get(&key) else {
+                return OsrOutcome::Skip;
+            };
+            if entry.disabled {
+                return OsrOutcome::Skip;
+            }
+            let Some(compiled) = entry.compiled.clone() else {
+                return OsrOutcome::Skip;
+            };
+            compiled
         };
         let (reg_count, this_bits, regs_ptr) = match self.frames.get_mut(frame_idx) {
             Some(f) => (
@@ -1601,6 +1675,17 @@ impl Vm {
                 OsrOutcome::Error(err)
             }
             crate::jit::JitOutcome::Bailout { resume_pc } => {
+                let entry = if let Some(boxed) = boxed_key {
+                    self.osr_boxed_cache.get_mut(&(proto_id, target, boxed))
+                } else {
+                    self.osr_unboxed_cache.get_mut(&(proto_id, target))
+                };
+                if let Some(entry) = entry {
+                    entry.deopt_count = entry.deopt_count.saturating_add(1);
+                    if entry.deopt_count >= MAX_JIT_DEOPTS {
+                        entry.disabled = true;
+                    }
+                }
                 restore_frame(self, resume_pc);
                 OsrOutcome::Deopt
             }
@@ -1653,7 +1738,11 @@ impl Vm {
             self.jit_table.resize_with(idx + 1, || None);
         }
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            *slot = Some(compiled);
+            *slot = Some(JitTableEntry {
+                compiled,
+                deopt_count: 0,
+                disabled: false,
+            });
         }
     }
 
@@ -1669,7 +1758,8 @@ impl Vm {
             .jit_table
             .get(proto_id as usize)
             .and_then(|entry| entry.as_ref())
-            .and_then(|opt| opt.as_ref())
+            .filter(|entry| !entry.disabled)
+            .and_then(|entry| entry.compiled.as_ref())
             .cloned()?;
         let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
             if p.arguments_reg.is_some() {
@@ -1744,6 +1834,12 @@ impl Vm {
                 .take()
                 .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
             crate::jit::JitOutcome::Bailout { resume_pc } => {
+                if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                    entry.deopt_count = entry.deopt_count.saturating_add(1);
+                    if entry.deopt_count >= MAX_JIT_DEOPTS {
+                        entry.disabled = true;
+                    }
+                }
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = resume_pc as usize;
                 }
@@ -1772,4 +1868,104 @@ pub(super) enum OsrOutcome {
     Return(JsValue),
     /// JIT hit fuel exhaustion or a runtime error.
     Error(EcmaError),
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod jit_deopt_tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    fn run_script(vm: &mut Vm, src: &str) -> EcmaResult<JsValue> {
+        vm.eval_source(src)
+    }
+
+    #[test]
+    fn smi_osr_uses_unboxed_cache() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let val = run_script(
+            &mut vm,
+            "let s = 0; for (let i = 0; i < 5000; i++) { s = s + i; } s;",
+        )?;
+        assert_eq!(val.as_int(), Some(12_497_500));
+        assert!(!vm.osr_unboxed_cache.is_empty());
+        assert!(vm.osr_boxed_cache.is_empty());
+        for entry in vm.osr_unboxed_cache.values() {
+            assert_eq!(entry.deopt_count, 0);
+            assert!(!entry.disabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn osr_deopt_loop_caps_and_disables() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let src = "function f(n, x) { let s = 0; for (let i = 0; i < n; i++) { s = s + (x | 0); } return s; } f(2000, 1);";
+        let _ = run_script(&mut vm, src)?;
+        for _ in 0..(MAX_JIT_DEOPTS + 2) {
+            let _ = run_script(&mut vm, "f(2000, 1.5);")?;
+        }
+        let disabled_entry = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .find(|e| e.disabled);
+        assert!(
+            disabled_entry.is_some(),
+            "expected disabled OSR entry after repeated bailouts"
+        );
+        if let Some(entry) = disabled_entry {
+            assert_eq!(entry.deopt_count, MAX_JIT_DEOPTS);
+            assert!(entry.disabled);
+            let execs_after_disable = vm.stats.native_jit_executions;
+            let _ = run_script(&mut vm, "f(2000, 1.5);")?;
+            assert_eq!(vm.stats.native_jit_executions, execs_after_disable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_function_deopt_caps_and_disables() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let _ = run_script(
+            &mut vm,
+            "function bit(x) { return x | 0; } for (let i = 0; i < 1000; i++) { bit(1); }",
+        )?;
+        let has_compiled = vm
+            .jit_table
+            .iter()
+            .any(|slot| matches!(slot, Some(e) if e.compiled.is_some()));
+        assert!(
+            has_compiled,
+            "expected function to compile before deopt test"
+        );
+        for _ in 0..(MAX_JIT_DEOPTS + 2) {
+            let _ = run_script(&mut vm, "bit(1.5);")?;
+        }
+        let disabled_entry = vm
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|e| e.disabled);
+        assert!(
+            disabled_entry.is_some(),
+            "expected disabled JIT entry after repeated bailouts"
+        );
+        if let Some(entry) = disabled_entry {
+            assert_eq!(entry.deopt_count, MAX_JIT_DEOPTS);
+            assert!(entry.disabled);
+            let execs_after_disable = vm.stats.native_jit_executions;
+            let _ = run_script(&mut vm, "bit(1.5);")?;
+            assert_eq!(vm.stats.native_jit_executions, execs_after_disable);
+        }
+        Ok(())
+    }
 }

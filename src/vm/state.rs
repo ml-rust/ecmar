@@ -397,13 +397,45 @@ pub struct Vm {
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
-    /// Flat O(1) table mapping `proto_id` to compiled native code (`Some(None)` means ineligible/failed).
+    /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
-    pub(crate) jit_table: Vec<Option<Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>>,
-    /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to compiled OSR native entry points.
+    pub(crate) jit_table: Vec<Option<JitTableEntry>>,
+    /// Zero-alloc cache mapping `(proto_id, loop_header_pc)` to OSR entries with no boxed regs.
     #[cfg(feature = "jit")]
-    pub(crate) osr_cache:
-        FxHashMap<(u32, u32, Vec<u16>), Option<std::sync::Arc<crate::jit::CompiledNativeFn>>>,
+    pub(crate) osr_unboxed_cache: FxHashMap<(u32, u32), OsrCacheEntry>,
+    /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to OSR entries with boxed regs.
+    #[cfg(feature = "jit")]
+    pub(crate) osr_boxed_cache: FxHashMap<(u32, u32, Box<[u16]>), OsrCacheEntry>,
+}
+
+/// Maximum number of JIT bailouts before a compiled entry is permanently disabled.
+#[cfg(feature = "jit")]
+pub(crate) const MAX_JIT_DEOPTS: u8 = 3;
+
+/// Maximum combined number of entries across `osr_unboxed_cache` and `osr_boxed_cache`.
+#[cfg(feature = "jit")]
+pub(crate) const MAX_OSR_CACHE_ENTRIES: usize = 512;
+
+/// Entry in `Vm::jit_table` tracking compiled native code and deoptimization state.
+#[cfg(feature = "jit")]
+pub(crate) struct JitTableEntry {
+    /// Compiled native function, or `None` if ineligible or compilation failed.
+    pub(crate) compiled: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Number of bailouts recorded for this function.
+    pub(crate) deopt_count: u8,
+    /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
+    pub(crate) disabled: bool,
+}
+
+/// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
+#[cfg(feature = "jit")]
+pub(crate) struct OsrCacheEntry {
+    /// Compiled OSR entry point, or `None` if ineligible or compilation failed.
+    pub(crate) compiled: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Number of bailouts recorded for this OSR entry.
+    pub(crate) deopt_count: u8,
+    /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
+    pub(crate) disabled: bool,
 }
 
 impl std::fmt::Debug for Vm {
@@ -492,7 +524,9 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
-            osr_cache: FxHashMap::default(),
+            osr_unboxed_cache: FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            osr_boxed_cache: FxHashMap::default(),
         }
     }
 
@@ -510,7 +544,8 @@ impl Vm {
             } else {
                 self.jit_compiler = None;
                 self.jit_table.clear();
-                self.osr_cache.clear();
+                self.osr_unboxed_cache.clear();
+                self.osr_boxed_cache.clear();
             }
         }
         #[cfg(not(feature = "jit"))]

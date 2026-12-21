@@ -495,7 +495,12 @@ impl Vm {
             self.maybe_compile_native_jit(proto_id);
         }
         #[cfg(feature = "jit")]
-        if is_hot && matches!(self.jit_table.get(proto_id as usize), Some(Some(None))) {
+        if is_hot
+            && matches!(
+                self.jit_table.get(proto_id as usize),
+                Some(Some(e)) if e.compiled.is_none()
+            )
+        {
             return false;
         }
         #[cfg(not(feature = "jit"))]

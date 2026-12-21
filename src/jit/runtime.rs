@@ -401,8 +401,7 @@ pub(crate) extern "C" fn jit_call(
                     .jit_table
                     .get(f.proto_id as usize)
                     .and_then(|e| e.as_ref())
-                    .and_then(|o| o.as_ref())
-                    .is_some()
+                    .is_some_and(|e| !e.disabled && e.compiled.is_some())
                 && vm
                     .protos
                     .get(f.proto_id as usize)
