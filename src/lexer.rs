@@ -27,6 +27,15 @@ pub enum TokenKind {
     TemplateMiddle(String),
     /// Closing chunk of an interpolated template literal: `` } tail` ``.
     TemplateTail(String),
+    /// Regular expression literal `/pattern/flags`.
+    RegExp {
+        /// Pattern source without delimiting slashes.
+        pattern: String,
+        /// Flag characters following the closing slash.
+        flags: String,
+    },
+    /// Private identifier `#name`.
+    PrivateIdent(String),
     /// Identifier name.
     Ident(String),
     /// Boolean literal `true`.
@@ -69,6 +78,12 @@ pub enum TokenKind {
     Break,
     /// `continue`
     Continue,
+    /// `switch`
+    Switch,
+    /// `case`
+    Case,
+    /// `default`
+    Default,
     /// `class`
     Class,
     /// `extends`
@@ -223,6 +238,8 @@ pub struct Lexer<'a> {
     col: u32,
     /// Nesting stack tracking `{` depth inside template `${ ... }` expressions.
     template_braces: Vec<usize>,
+    /// Whether `/` starts a regex literal in the current lexer position.
+    regex_allowed: bool,
     _src: &'a str,
 }
 
@@ -235,6 +252,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             template_braces: Vec::new(),
+            regex_allowed: true,
             _src: src,
         }
     }
@@ -331,14 +349,14 @@ impl<'a> Lexer<'a> {
             if *depth == 0 {
                 self.advance();
                 let kind = self.read_template_chunk(false)?;
+                self.regex_allowed = token_allows_regex(&kind);
                 return Ok(Token { kind, span });
             }
             *depth -= 1;
             self.advance();
-            return Ok(Token {
-                kind: TokenKind::RBrace,
-                span,
-            });
+            let kind = TokenKind::RBrace;
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
         }
 
         if ch == '{' {
@@ -346,42 +364,120 @@ impl<'a> Lexer<'a> {
                 *depth += 1;
             }
             self.advance();
-            return Ok(Token {
-                kind: TokenKind::LBrace,
-                span,
-            });
+            let kind = TokenKind::LBrace;
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
         }
 
         if ch == '`' {
             self.advance();
             let kind = self.read_template_chunk(true)?;
+            self.regex_allowed = token_allows_regex(&kind);
             return Ok(Token { kind, span });
         }
 
         if ch == '\'' || ch == '"' {
             let s = self.read_string(ch)?;
-            return Ok(Token {
-                kind: TokenKind::String(s),
-                span,
-            });
+            let kind = TokenKind::String(s);
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
+        }
+
+        if ch == '/' && self.regex_allowed && !matches!(self.peek_at(1), Some('/' | '*')) {
+            let kind = self.read_regexp()?;
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
+        }
+
+        if ch == '#' && self.peek_at(1).is_some_and(is_ident_start) {
+            self.advance();
+            let mut s = String::from("#");
+            while let Some(c) = self.peek() {
+                if is_ident_part(c) {
+                    s.push(c);
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let kind = TokenKind::PrivateIdent(s);
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
         }
 
         if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
         {
             let num = self.read_number()?;
-            return Ok(Token {
-                kind: TokenKind::Number(num),
-                span,
-            });
+            let kind = TokenKind::Number(num);
+            self.regex_allowed = token_allows_regex(&kind);
+            return Ok(Token { kind, span });
         }
 
         if is_ident_start(ch) {
             let kind = self.read_ident_or_keyword();
+            self.regex_allowed = token_allows_regex(&kind);
             return Ok(Token { kind, span });
         }
 
         let kind = self.read_punct_or_op()?;
+        self.regex_allowed = token_allows_regex(&kind);
         Ok(Token { kind, span })
+    }
+
+    fn read_regexp(&mut self) -> EcmaResult<TokenKind> {
+        self.advance();
+        let mut pattern = String::new();
+        let mut in_class = false;
+        let mut closed = false;
+        while let Some(ch) = self.advance() {
+            if ch == '\n' || ch == '\r' {
+                return Err(EcmaError::SyntaxError(
+                    "Unterminated regular expression literal".into(),
+                ));
+            }
+            if ch == '\\' {
+                pattern.push('\\');
+                let Some(next) = self.advance() else {
+                    return Err(EcmaError::SyntaxError(
+                        "Unterminated escape in regular expression literal".into(),
+                    ));
+                };
+                if next == '\n' || next == '\r' {
+                    return Err(EcmaError::SyntaxError(
+                        "Unterminated regular expression literal".into(),
+                    ));
+                }
+                pattern.push(next);
+                continue;
+            }
+            if ch == '[' {
+                in_class = true;
+                pattern.push(ch);
+            } else if ch == ']' {
+                in_class = false;
+                pattern.push(ch);
+            } else if ch == '/' && !in_class {
+                closed = true;
+                break;
+            } else {
+                pattern.push(ch);
+            }
+        }
+        if !closed {
+            return Err(EcmaError::SyntaxError(
+                "Unterminated regular expression literal".into(),
+            ));
+        }
+        let mut flags = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphabetic() {
+                flags.push(c);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(TokenKind::RegExp { pattern, flags })
     }
 
     fn read_escape(&mut self) -> EcmaResult<char> {
@@ -590,6 +686,9 @@ impl<'a> Lexer<'a> {
             "in" => TokenKind::In,
             "break" => TokenKind::Break,
             "continue" => TokenKind::Continue,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
             "class" => TokenKind::Class,
             "extends" => TokenKind::Extends,
             "static" => TokenKind::Static,
@@ -766,4 +865,68 @@ fn is_ident_start(ch: char) -> bool {
 
 fn is_ident_part(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn token_allows_regex(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::Comma
+            | TokenKind::Semi
+            | TokenKind::Colon
+            | TokenKind::Question
+            | TokenKind::Arrow
+            | TokenKind::Ellipsis
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::StarStar
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Eq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::AndAndEq
+            | TokenKind::OrOrEq
+            | TokenKind::NullishEq
+            | TokenKind::EqEq
+            | TokenKind::BangEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEqEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Bang
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Nullish
+            | TokenKind::Amp
+            | TokenKind::Pipe
+            | TokenKind::Caret
+            | TokenKind::Tilde
+            | TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::UShr
+            | TokenKind::Return
+            | TokenKind::Throw
+            | TokenKind::Case
+            | TokenKind::In
+            | TokenKind::Of
+            | TokenKind::Instanceof
+            | TokenKind::Typeof
+            | TokenKind::Void
+            | TokenKind::Delete
+            | TokenKind::New
+            | TokenKind::Await
+            | TokenKind::Else
+            | TokenKind::Do
+            | TokenKind::TemplateHead(_)
+            | TokenKind::TemplateMiddle(_)
+    )
 }

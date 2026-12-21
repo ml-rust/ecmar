@@ -55,7 +55,8 @@ fn is_jump_target(code: &[OpCode], target: u32) -> bool {
         | OpCode::LoopBack { target: t }
         | OpCode::JumpIfFalse { target: t, .. }
         | OpCode::JumpIfTrue { target: t, .. }
-        | OpCode::JumpIfNullish { target: t, .. } => t == target,
+        | OpCode::JumpIfNullish { target: t, .. }
+        | OpCode::JumpIfUndef { target: t, .. } => t == target,
         OpCode::PushTry {
             catch_target,
             finally_target,

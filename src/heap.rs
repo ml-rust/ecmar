@@ -34,6 +34,8 @@ pub struct JsObject {
     pub proto: Option<Handle>,
     /// Lazily allocated descriptor metadata for non-default or accessor slots.
     pub descriptors: Option<Box<HashMap<u32, PropertyDescriptor>>>,
+    /// Lazily allocated private field/method slot table (`#name`).
+    pub private_fields: Option<Box<HashMap<String, JsValue>>>,
     /// Whether this object has been frozen via `Object.freeze`.
     pub frozen: bool,
     /// Optional opaque Rust state attached by the embedder.
@@ -47,6 +49,7 @@ impl std::fmt::Debug for JsObject {
             .field("slots", &self.slots)
             .field("proto", &self.proto)
             .field("descriptors", &self.descriptors)
+            .field("has_private_fields", &self.private_fields.is_some())
             .field("frozen", &self.frozen)
             .field("has_host_data", &self.host_data.is_some())
             .finish()
@@ -233,7 +236,13 @@ impl HeapObject {
         HEADER_BYTES
             + match self {
                 Self::String(s) => s.len(),
-                Self::Object(o) => o.slots.len().saturating_mul(VALUE_BYTES),
+                Self::Object(o) => {
+                    let priv_len = o.private_fields.as_ref().map_or(0, |m| m.len());
+                    o.slots
+                        .len()
+                        .saturating_add(priv_len)
+                        .saturating_mul(VALUE_BYTES)
+                }
                 Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
                 Self::Function(f) => f.upvalues.len().saturating_mul(8),
                 Self::NativeFn(_) => 8,
@@ -384,6 +393,7 @@ impl Heap {
             slots: Vec::new(),
             proto,
             descriptors: None,
+            private_fields: None,
             frozen: false,
             host_data: None,
         }))
@@ -687,6 +697,59 @@ impl Heap {
         o.host_data.take()
     }
 
+    /// Initializes a private field or method slot (`#name`) on an object.
+    pub fn init_private(&mut self, handle: Handle, key: &str, value: JsValue) -> EcmaResult<()> {
+        let needs_grow = match self.get(handle) {
+            Some(HeapObject::Object(o)) => o
+                .private_fields
+                .as_ref()
+                .is_none_or(|m| !m.contains_key(key)),
+            _ => {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot initialize private member '{key}' on non-object"
+                )));
+            }
+        };
+        if needs_grow {
+            self.grow_accounting(VALUE_BYTES)?;
+        }
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.private_fields
+                .get_or_insert_with(|| Box::new(HashMap::new()))
+                .insert(key.to_owned(), value);
+        }
+        Ok(())
+    }
+
+    /// Reads a private field or method slot (`#name`) from an object.
+    pub fn get_private(&self, handle: Handle, key: &str) -> Option<JsValue> {
+        let HeapObject::Object(o) = self.get(handle)? else {
+            return None;
+        };
+        o.private_fields.as_ref()?.get(key).copied()
+    }
+
+    /// Writes an existing private field slot (`#name`) on an object.
+    pub fn set_private(&mut self, handle: Handle, key: &str, value: JsValue) -> bool {
+        let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
+            return false;
+        };
+        let Some(map) = o.private_fields.as_mut() else {
+            return false;
+        };
+        if let Some(slot) = map.get_mut(key) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `handle` owns a private field or method named `key`.
+    pub fn has_private(&self, handle: Handle, key: &str) -> bool {
+        self.get_private(handle, key).is_some()
+    }
+
     /// Returns the own property attributes for `key`, if `handle` is an ordinary object.
     pub fn get_property_attributes(
         &self,
@@ -807,6 +870,13 @@ impl Heap {
                             {
                                 worklist.push_back(h);
                             }
+                        }
+                    }
+                }
+                if let Some(private_fields) = &o.private_fields {
+                    for val in private_fields.values() {
+                        if let Some(h) = val.as_handle() {
+                            worklist.push_back(h);
                         }
                     }
                 }

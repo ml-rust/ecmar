@@ -259,12 +259,19 @@ impl Vm {
                 self.get_proto_property(self.object_proto, obj, name)
             }
             HeapKind::NativeFn => {
-                if name == "prototype"
-                    && let Some(HeapObject::NativeFn(id)) = self.heap.get(handle)
-                    && let Some(NativeCallable::HostCtor { prototype, .. }) =
-                        self.natives.get(id.0 as usize)
-                {
-                    return Ok(JsValue::from_handle(*prototype));
+                if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
+                    let nid = id.0;
+                    if name == "prototype"
+                        && let Some(NativeCallable::HostCtor { prototype, .. }) =
+                            self.natives.get(nid as usize)
+                    {
+                        return Ok(JsValue::from_handle(*prototype));
+                    }
+                    if let Some(bag) = self.native_props.get(&nid).copied()
+                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                    {
+                        return Ok(val);
+                    }
                 }
                 Ok(JsValue::undefined())
             }

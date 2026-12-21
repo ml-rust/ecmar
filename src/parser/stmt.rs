@@ -1,13 +1,14 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
 use crate::ast::{
-    ClassDecl, ClassMethod, ForInit, FuncDecl, Param, Program, Stmt, TryStmt, VarKind,
+    ClassDecl, ClassField, ClassMethod, ForInit, FuncDecl, MethodKind, Param, Pattern, Program,
+    Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
 
 /// Maximum nesting depth permitted by [`Parser`].
-const MAX_PARSE_DEPTH: usize = 256;
+const MAX_PARSE_DEPTH: usize = 128;
 
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
 pub struct Parser {
@@ -120,6 +121,18 @@ impl Parser {
         self.eat(&TokenKind::Semi);
     }
 
+    fn current_line(&self) -> u32 {
+        self.tokens.get(self.pos).map_or(0, |t| t.span.line)
+    }
+
+    fn prev_line(&self) -> u32 {
+        if self.pos == 0 {
+            0
+        } else {
+            self.tokens.get(self.pos - 1).map_or(0, |t| t.span.line)
+        }
+    }
+
     pub(super) fn parse_stmt(&mut self) -> EcmaResult<Stmt> {
         self.with_depth(|p| p.parse_stmt_inner())
     }
@@ -144,19 +157,40 @@ impl Parser {
             TokenKind::Throw => self.parse_throw(),
             TokenKind::Break => {
                 self.advance();
+                let label = if matches!(self.peek(), TokenKind::Ident(_))
+                    && self.current_line() == self.prev_line()
+                {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
                 self.eat_semi();
-                Ok(Stmt::Break)
+                Ok(Stmt::Break(label))
             }
             TokenKind::Continue => {
                 self.advance();
+                let label = if matches!(self.peek(), TokenKind::Ident(_))
+                    && self.current_line() == self.prev_line()
+                {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
                 self.eat_semi();
-                Ok(Stmt::Continue)
+                Ok(Stmt::Continue(label))
             }
+            TokenKind::Switch => self.parse_switch(),
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::Do => self.parse_do_while(),
             TokenKind::For => self.parse_for(),
             TokenKind::Try => self.parse_try(),
+            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Colon) => {
+                let label = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let body = Box::new(self.parse_stmt()?);
+                Ok(Stmt::Labeled { label, body })
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 self.eat_semi();
@@ -181,13 +215,17 @@ impl Parser {
         self.advance();
         let mut decls = Vec::new();
         loop {
-            let name = self.expect_ident()?;
+            let pattern = self.parse_pattern()?;
             let init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
             } else {
                 None
             };
-            decls.push(Stmt::VarDecl { kind, name, init });
+            decls.push(Stmt::VarDecl {
+                kind,
+                pattern,
+                init,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -205,14 +243,14 @@ impl Parser {
         let mut params = Vec::new();
         while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
             let is_rest = self.eat(&TokenKind::Ellipsis);
-            let name = self.expect_ident()?;
+            let pattern = self.parse_pattern()?;
             let default = if !is_rest && self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
             } else {
                 None
             };
             params.push(Param {
-                name,
+                pattern,
                 default,
                 is_rest,
             });
@@ -264,37 +302,128 @@ impl Parser {
         };
         self.expect(&TokenKind::LBrace)?;
         let mut methods = Vec::new();
+        let mut fields = Vec::new();
+        let mut static_blocks = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Semi) {
                 continue;
             }
             let is_static = self.eat(&TokenKind::Static);
+            if is_static && matches!(self.peek(), TokenKind::LBrace) {
+                static_blocks.push(self.parse_block()?);
+                continue;
+            }
             let is_async = matches!(self.peek(), TokenKind::Async)
-                && !matches!(self.peek_at(1), TokenKind::LParen);
+                && !matches!(
+                    self.peek_at(1),
+                    TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                );
             if is_async {
                 self.advance();
             }
-            let method_name = self.expect_property_name()?;
-            let params = self.parse_params()?;
-            let body = self.parse_block()?;
-            methods.push(ClassMethod {
-                name: method_name.clone(),
-                func: FuncDecl {
-                    name: Some(method_name),
-                    params,
-                    body,
-                    is_async,
-                    is_arrow: false,
-                },
-                is_static,
-            });
+            let kind = match self.peek() {
+                TokenKind::Ident(s)
+                    if s == "get"
+                        && !matches!(
+                            self.peek_at(1),
+                            TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                        ) =>
+                {
+                    self.advance();
+                    MethodKind::Getter
+                }
+                TokenKind::Ident(s)
+                    if s == "set"
+                        && !matches!(
+                            self.peek_at(1),
+                            TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                        ) =>
+                {
+                    self.advance();
+                    MethodKind::Setter
+                }
+                _ => MethodKind::Normal,
+            };
+            let (member_name, is_private) = match self.peek().clone() {
+                TokenKind::PrivateIdent(s) => {
+                    self.advance();
+                    (s, true)
+                }
+                _ => (self.expect_property_name()?, false),
+            };
+            if matches!(self.peek(), TokenKind::LParen) {
+                let params = self.parse_params()?;
+                let body = self.parse_block()?;
+                methods.push(ClassMethod {
+                    name: member_name.clone(),
+                    func: FuncDecl {
+                        name: Some(member_name),
+                        params,
+                        body,
+                        is_async,
+                        is_arrow: false,
+                    },
+                    is_static,
+                    is_private,
+                    kind,
+                });
+            } else {
+                let init = if self.eat(&TokenKind::Eq) {
+                    Some(self.parse_assign_expr()?)
+                } else {
+                    None
+                };
+                self.eat_semi();
+                fields.push(ClassField {
+                    name: member_name,
+                    init,
+                    is_static,
+                    is_private,
+                });
+            }
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(ClassDecl {
             name,
             super_class,
             methods,
+            fields,
+            static_blocks,
         })
+    }
+
+    fn parse_switch(&mut self) -> EcmaResult<Stmt> {
+        self.advance();
+        self.expect(&TokenKind::LParen)?;
+        let discr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut cases = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let test = if self.eat(&TokenKind::Case) {
+                let expr = self.parse_expr()?;
+                self.expect(&TokenKind::Colon)?;
+                Some(expr)
+            } else if self.eat(&TokenKind::Default) {
+                self.expect(&TokenKind::Colon)?;
+                None
+            } else {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Expected 'case' or 'default' in switch, got {:?}",
+                    self.peek()
+                )));
+            };
+            let mut body = Vec::new();
+            while !matches!(
+                self.peek(),
+                TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                body.push(self.parse_stmt()?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Stmt::Switch { discr, cases })
     }
 
     fn parse_return(&mut self) -> EcmaResult<Stmt> {
@@ -370,14 +499,14 @@ impl Parser {
         };
         if let Some(var_kind) = kind {
             self.advance();
-            let name = self.expect_ident()?;
+            let pattern = self.parse_pattern()?;
             if self.eat(&TokenKind::Of) {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = Box::new(self.parse_stmt()?);
                 return Ok(Stmt::ForOf {
                     kind: Some(var_kind),
-                    name,
+                    pattern,
                     iterable,
                     body,
                 });
@@ -388,7 +517,7 @@ impl Parser {
                 let body = Box::new(self.parse_stmt()?);
                 return Ok(Stmt::ForIn {
                     kind: Some(var_kind),
-                    name,
+                    pattern,
                     object,
                     body,
                 });
@@ -399,7 +528,7 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::Semi)?;
-            return self.parse_for_tail(Some(ForInit::Var(var_kind, name, init)));
+            return self.parse_for_tail(Some(ForInit::Var(var_kind, pattern, init)));
         }
         if let TokenKind::Ident(_) = self.peek()
             && matches!(self.peek_at(1), TokenKind::Of | TokenKind::In)
@@ -411,7 +540,7 @@ impl Parser {
                 let body = Box::new(self.parse_stmt()?);
                 return Ok(Stmt::ForOf {
                     kind: None,
-                    name,
+                    pattern: Pattern::Ident(name),
                     iterable,
                     body,
                 });
@@ -422,7 +551,7 @@ impl Parser {
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::ForIn {
                 kind: None,
-                name,
+                pattern: Pattern::Ident(name),
                 object,
                 body,
             });

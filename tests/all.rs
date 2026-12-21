@@ -1068,3 +1068,273 @@ fn host_ctor_prototype_survives_gc_inside_ctor() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "true:7");
     Ok(())
 }
+
+#[test]
+fn switch_statements_and_labeled_break_continue() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            function classify(x) {
+                let res = "";
+                switch (x) {
+                    case 1:
+                        res = "one";
+                        break;
+                    case 2:
+                        res += "two-";
+                    case 3:
+                        res += "three";
+                        break;
+                    default:
+                        res = "other";
+                }
+                return res;
+            }
+            let found = "";
+            outer: for (let i = 0; i < 4; i++) {
+                for (let j = 0; j < 4; j++) {
+                    if (j === 2 && i === 1) continue outer;
+                    if (i === 2 && j === 1) break outer;
+                    found += `${i}${j},`;
+                }
+            }
+            let blk = 0;
+            done: {
+                blk = 1;
+                break done;
+                blk = 2;
+            }
+            `${classify(1)}|${classify(2)}|${classify(9)}|${blk}|${found}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "one|two-three|other|1|00,01,02,03,10,11,20,"
+    );
+    Ok(())
+}
+
+#[test]
+fn destructuring_and_call_site_spread() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const [a, b = 10, , ...rest] = [1, undefined, 99, 4, 5];
+            const [n = 7] = [null];
+            const { x, y: z = 20, nested: { p }, ...others } = {
+                x: 2,
+                nested: { p: 3 },
+                k: 8,
+            };
+            function sum([u, v = 5], { w }) {
+                return u + v + w;
+            }
+            let pairSum = 0;
+            for (const [k, v] of [["a", 1], ["b", 2]]) {
+                pairSum += v;
+            }
+            let keyCount = 0;
+            for (const k in others) {
+                keyCount++;
+            }
+            function addAll(p1, p2, p3, p4) {
+                return p1 + p2 + p3 + p4;
+            }
+            const mid = [2, 3];
+            const spreadRes = addAll(1, ...mid, 4);
+            class Box {
+                constructor(a1, a2, a3) {
+                    this.total = a1 + a2 + a3;
+                }
+            }
+            const box = new Box(...[10, 20, 30]);
+            `${a},${b},${rest.join("+")},${n},${x},${z},${p},${others.k},${sum([4], { w: 6 })},${pairSum},${keyCount},${spreadRes},${box.total}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "1,10,4+5,null,2,20,3,8,15,3,1,10,60"
+    );
+    Ok(())
+}
+
+#[test]
+fn real_error_objects_stack_cause_and_is_error() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            function boom() {
+                const root = new Error("root");
+                throw new TypeError("bad type", { cause: root });
+            }
+            let caughtInfo = "";
+            try {
+                boom();
+            } catch (e) {
+                caughtInfo = `${Error.isError(e)}|${e instanceof TypeError}|${e instanceof Error}|${e.name}|${e.message}|${e.cause.message}|${e.stack.includes("boom")}`;
+            }
+            let aggInfo = "";
+            try {
+                throw new AggregateError([new RangeError("r1")], "many");
+            } catch (e) {
+                aggInfo = `${e.name}|${e.message}|${e.errors.length}|${e.errors[0].name}`;
+            }
+            let sup = new SuppressedError(new Error("e1"), new Error("e2"), "sup");
+            let runtimeType = "";
+            try {
+                let n = null;
+                n.prop;
+            } catch (e) {
+                runtimeType = `${Error.isError(e)}|${e instanceof TypeError}|${e.name}`;
+            }
+            let rawCaught = 0;
+            try {
+                throw { code: 42 };
+            } catch (e) {
+                rawCaught = e.code;
+            }
+            `${caughtInfo}||${aggInfo}||${sup.name}:${sup.error.message}:${sup.suppressed.message}||${runtimeType}||${rawCaught}||${Error.isError({ name: "Error", message: "fake" })}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|true|true|TypeError|bad type|root|true||AggregateError|many|1|RangeError||SuppressedError:e1:e2||true|true|TypeError||42||false"
+    );
+    Ok(())
+}
+
+#[test]
+fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r##"
+            const ratio = 10 / 2;
+            const re = /foo/gi;
+            const matches = "Foo bar FOO".match(re).join(",");
+            const all = "a1 b2".matchAll(/([a-z])(\d)/g);
+            const allStr = all.map(m => `${m[1]}=${m[2]}`).join(";");
+            const replaced = "a1b2".replace(/\d/g, "#");
+            const repCb = "hi there".replace(/\w+/g, w => w.toUpperCase());
+            const repAll = "x-x-x".replaceAll(/x/g, "y");
+            const parts = "a, b;  c".split(/[,;]\s*/).join("|");
+            const idx = "hello 42 world".search(/\d+/);
+            const escaped = RegExp.escape("a.b*c?");
+            const escapedRe = new RegExp(escaped);
+            const escTest = escapedRe.test("a.b*c?") && !escapedRe.test("axbxc");
+            const multi = /^bar/m.test("foo\nbar");
+            const dotall = /a.b/s.test("a\nb");
+            `${ratio}|${matches}|${allStr}|${replaced}|${repCb}|${repAll}|${parts}|${idx}|${escTest}|${multi}|${dotall}`;
+        "##,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "5|Foo,FOO|a=1;b=2|a#b#|HI THERE|y-y-y|a|b|c|6|true|true|true"
+    );
+    Ok(())
+}
+
+#[test]
+fn class_fields_static_blocks_accessors_and_private_members() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            class Counter {
+                #count = 0;
+                label = "counter";
+                static step = 2;
+                static initialized = 0;
+                static {
+                    this.initialized = this.step * 10;
+                }
+                constructor(start) {
+                    this.#count = start;
+                }
+                #bump(n) {
+                    this.#count += n;
+                }
+                inc() {
+                    this.#bump(Counter.step);
+                    return this.#count;
+                }
+                get value() {
+                    return this.#count;
+                }
+                set value(v) {
+                    this.#count = v;
+                }
+                hasPrivate(other) {
+                    return #count in other;
+                }
+            }
+            const c = new Counter(5);
+            const afterInc = c.inc();
+            c.value = 12;
+            let brandErr = false;
+            try {
+                const bad = { inc: Counter.prototype.inc };
+                bad.inc();
+            } catch (e) {
+                brandErr = e instanceof TypeError;
+            }
+            const hasSelf = c.hasPrivate(c);
+            const hasOther = c.hasPrivate({});
+            `${c.label}|${afterInc}|${c.value}|${Counter.step}|${Counter.initialized}|${hasSelf}|${hasOther}|${brandErr}`;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "counter|7|12|2|20|true|false|true");
+    Ok(())
+}
+
+#[test]
+fn review_fixes_private_in_replace_all_split_switch_and_nested_labels() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r##"
+            // 1. `#secret in obj` vs `"#secret" in obj`
+            class Box {
+                #secret = 1;
+                hasPriv(o) {
+                    return #secret in o;
+                }
+            }
+            const b = new Box();
+            const fake = { "#secret": 1 };
+            const privChecks = `${b.hasPriv(b)}|${b.hasPriv(fake)}|${"#secret" in b}|${"#secret" in fake}`;
+
+            // 2. `String.prototype.replaceAll` with callable replacer for string search
+            const repCalls = [];
+            const repAll = "aaa".replaceAll("a", (m, offset, str) => {
+                repCalls.push(`${m}@${offset}/${str.length}`);
+                return "b";
+            });
+
+            // 3. `String.prototype.split` with zero-length RegExp matches
+            const splitEmpty = "ab".split(/(?:)/).join(",");
+
+            // 5. Nested labels on a loop
+            let sum = 0;
+            let i = 0;
+            outer: inner: while (i < 5) {
+                i++;
+                if (i === 2) {
+                    continue inner;
+                }
+                sum += i;
+                if (i === 4) {
+                    break outer;
+                }
+            }
+
+            `${privChecks}||${repAll}:${repCalls.join(";")}||${splitEmpty}||${sum}`;
+        "##,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|false|false|true||bbb:a@0/3;a@1/3;a@2/3||a,b||8"
+    );
+
+    // 4. Duplicate `default:` clauses in `switch` produce SyntaxError
+    let dup = realm.eval("switch (1) { default: break; default: break; }");
+    assert!(matches!(dup, Err(EcmaError::SyntaxError(_))));
+    Ok(())
+}

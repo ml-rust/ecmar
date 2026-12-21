@@ -18,11 +18,52 @@ pub enum VarKind {
     Var,
 }
 
+/// Binding destructuring pattern used in declarations, parameters, and loops.
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    /// Simple identifier binding `x`.
+    Ident(String),
+    /// Array destructuring pattern `[a, b = 1, ...rest]`.
+    Array(Vec<ArrayPatElem>),
+    /// Object destructuring pattern `{ x, y: z = 2, ...others }`.
+    Object(Vec<ObjectPatProp>),
+}
+
+/// Element inside an array destructuring pattern.
+#[derive(Debug, Clone)]
+pub struct ArrayPatElem {
+    /// Target binding pattern (`None` for elided slots).
+    pub pattern: Option<Pattern>,
+    /// Optional default value expression.
+    pub default: Option<Expr>,
+    /// Whether this element is a `...rest` element.
+    pub is_rest: bool,
+}
+
+/// Property entry inside an object destructuring pattern.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ObjectPatProp {
+    /// Named or computed key binding (`x`, `y: z = 2`, `[k]: v`).
+    Key {
+        /// Property key expression.
+        key: Expr,
+        /// Whether the key is computed (`[k]`).
+        computed: bool,
+        /// Target binding pattern.
+        pattern: Pattern,
+        /// Optional default value expression.
+        default: Option<Expr>,
+    },
+    /// Rest property `...others` capturing remaining enumerable own keys.
+    Rest(String),
+}
+
 /// Function parameter with optional default expression or rest flag.
 #[derive(Debug, Clone)]
 pub struct Param {
-    /// Parameter identifier name.
-    pub name: String,
+    /// Parameter binding pattern.
+    pub pattern: Pattern,
     /// Optional default value expression.
     pub default: Option<Expr>,
     /// Whether this is a `...rest` parameter.
@@ -44,15 +85,43 @@ pub struct FuncDecl {
     pub is_arrow: bool,
 }
 
+/// Kind of method declared inside a `class` body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    /// Regular method or constructor.
+    Normal,
+    /// Getter accessor `get foo()`.
+    Getter,
+    /// Setter accessor `set foo(v)`.
+    Setter,
+}
+
 /// Method definition inside a `class` body.
 #[derive(Debug, Clone)]
 pub struct ClassMethod {
-    /// Method name (`"constructor"` for constructor).
+    /// Method name (`"constructor"` for constructor; includes `#` if private).
     pub name: String,
     /// Underlying function definition.
     pub func: FuncDecl,
     /// Whether the method is marked `static`.
     pub is_static: bool,
+    /// Whether the method is private (`#method`).
+    pub is_private: bool,
+    /// Method kind (normal, getter, or setter).
+    pub kind: MethodKind,
+}
+
+/// Field initializer inside a `class` body.
+#[derive(Debug, Clone)]
+pub struct ClassField {
+    /// Field name (includes leading `#` for private fields).
+    pub name: String,
+    /// Optional initializer expression.
+    pub init: Option<Expr>,
+    /// Whether the field is marked `static`.
+    pub is_static: bool,
+    /// Whether the field is private (`#field`).
+    pub is_private: bool,
 }
 
 /// `class` declaration or expression.
@@ -64,6 +133,19 @@ pub struct ClassDecl {
     pub super_class: Option<Box<Expr>>,
     /// Declared methods and constructor.
     pub methods: Vec<ClassMethod>,
+    /// Declared public and private fields.
+    pub fields: Vec<ClassField>,
+    /// Declared `static { ... }` initializer blocks.
+    pub static_blocks: Vec<Vec<Stmt>>,
+}
+
+/// `case` or `default` clause inside a `switch` statement.
+#[derive(Debug, Clone)]
+pub struct SwitchCase {
+    /// Case test expression (`None` for `default:`).
+    pub test: Option<Expr>,
+    /// Statements belonging to this case clause.
+    pub body: Vec<Stmt>,
 }
 
 /// `try` / `catch` / `finally` statement.
@@ -82,14 +164,15 @@ pub struct TryStmt {
 /// For-loop initializer.
 #[derive(Debug, Clone)]
 pub enum ForInit {
-    /// Variable declaration (`let i = 0`).
-    Var(VarKind, String, Option<Expr>),
+    /// Variable declaration (`let i = 0` or `let [a, b] = pair`).
+    Var(VarKind, Pattern, Option<Expr>),
     /// Arbitrary expression (`i = 0`).
     Expr(Expr),
 }
 
 /// Statement AST node.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Stmt {
     /// Empty statement `;`.
     Empty,
@@ -97,12 +180,12 @@ pub enum Stmt {
     Expr(Expr),
     /// Block statement `{ ... }`.
     Block(Vec<Stmt>),
-    /// Single variable declaration.
+    /// Single variable declaration or destructuring binding.
     VarDecl {
         /// `let`, `const`, or `var`.
         kind: VarKind,
-        /// Binding name.
-        name: String,
+        /// Binding pattern.
+        pattern: Pattern,
         /// Optional initializer expression.
         init: Option<Expr>,
     },
@@ -114,10 +197,24 @@ pub enum Stmt {
     Return(Option<Expr>),
     /// `throw expr`
     Throw(Expr),
-    /// `break`
-    Break,
-    /// `continue`
-    Continue,
+    /// `break label?`
+    Break(Option<String>),
+    /// `continue label?`
+    Continue(Option<String>),
+    /// Labeled statement `label: stmt`.
+    Labeled {
+        /// Label identifier.
+        label: String,
+        /// Labeled body statement.
+        body: Box<Stmt>,
+    },
+    /// `switch (discriminant) { cases... }`
+    Switch {
+        /// Discriminant expression evaluated once.
+        discr: Expr,
+        /// Case and default clauses in source order.
+        cases: Vec<SwitchCase>,
+    },
     /// `if (cond) consequent else alternate?`
     If {
         /// Condition expression.
@@ -156,8 +253,8 @@ pub enum Stmt {
     ForOf {
         /// Optional declaration kind.
         kind: Option<VarKind>,
-        /// Loop variable name.
-        name: String,
+        /// Loop binding pattern.
+        pattern: Pattern,
         /// Iterable expression.
         iterable: Expr,
         /// Loop body.
@@ -167,8 +264,8 @@ pub enum Stmt {
     ForIn {
         /// Optional declaration kind.
         kind: Option<VarKind>,
-        /// Loop variable name.
-        name: String,
+        /// Loop binding pattern.
+        pattern: Pattern,
         /// Object expression.
         object: Expr,
         /// Loop body.
@@ -300,6 +397,15 @@ pub enum ArrayElem {
     Spread(Expr),
 }
 
+/// Argument entry in a call or `new` expression.
+#[derive(Debug, Clone)]
+pub enum CallArg {
+    /// Regular positional argument.
+    Value(Expr),
+    /// Spread argument `...expr`.
+    Spread(Expr),
+}
+
 /// Expression AST node.
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -307,6 +413,13 @@ pub enum Expr {
     Number(f64),
     /// String literal.
     String(String),
+    /// Regular expression literal `/pattern/flags`.
+    RegExp {
+        /// Pattern source string.
+        pattern: String,
+        /// Flags string.
+        flags: String,
+    },
     /// Boolean literal.
     Bool(bool),
     /// `null`
@@ -357,6 +470,13 @@ pub enum Expr {
         /// Right-hand side.
         right: Box<Expr>,
     },
+    /// Private brand check `#name in object`.
+    HasPrivate {
+        /// Private member name (includes leading `#`).
+        name: String,
+        /// Target object expression.
+        object: Box<Expr>,
+    },
     /// Ternary conditional `cond ? then_expr : else_expr`.
     Conditional {
         /// Condition expression.
@@ -398,7 +518,7 @@ pub enum Expr {
         /// Callee expression.
         callee: Box<Expr>,
         /// Call arguments.
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
         /// Whether this uses optional chaining (`?.()`).
         optional: bool,
     },
@@ -407,7 +527,7 @@ pub enum Expr {
         /// Constructor expression.
         callee: Box<Expr>,
         /// Constructor arguments.
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
     },
     /// `await expr`.
     Await(Box<Expr>),

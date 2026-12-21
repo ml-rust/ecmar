@@ -190,6 +190,82 @@ pub enum OpCode {
         /// Source object register.
         src: u16,
     },
+    /// Slices `arr[start..]` into a new array stored in `dst`.
+    ArraySlice {
+        /// Destination array register.
+        dst: u16,
+        /// Source array register.
+        arr: u16,
+        /// Start element index.
+        start: u16,
+    },
+    /// Copies enumerable own properties of `src` excluding keys in `exclude_arr` into `dst`.
+    ObjectRest {
+        /// Destination object register.
+        dst: u16,
+        /// Source object register.
+        src: u16,
+        /// Array register containing key strings to exclude.
+        exclude_arr: u16,
+    },
+    /// Allocates a `RegExp` object from pattern and flags constant indices.
+    NewRegExp {
+        /// Destination register.
+        dst: u16,
+        /// Pattern constant index.
+        pattern_idx: u16,
+        /// Flags constant index.
+        flags_idx: u16,
+    },
+    /// Reads a private member (`#name`) from `obj` with brand check.
+    GetPrivate {
+        /// Destination register.
+        dst: u16,
+        /// Receiver object register.
+        obj: u16,
+        /// Private name constant index.
+        name_idx: u16,
+    },
+    /// Writes a private member (`#name`) on `obj` with brand check.
+    SetPrivate {
+        /// Receiver object register.
+        obj: u16,
+        /// Private name constant index.
+        name_idx: u16,
+        /// Value register.
+        val: u16,
+    },
+    /// Initializes a private member slot (`#name`) on `obj`.
+    InitPrivate {
+        /// Receiver object register.
+        obj: u16,
+        /// Private name constant index.
+        name_idx: u16,
+        /// Value register.
+        val: u16,
+    },
+    /// Checks whether private member (`#name`) exists on `obj`.
+    HasPrivate {
+        /// Destination register receiving boolean result.
+        dst: u16,
+        /// Receiver object register.
+        obj: u16,
+        /// Private name constant index.
+        name_idx: u16,
+    },
+    /// Attaches a getter or setter accessor to a class constructor or its `.prototype`.
+    AttachAccessor {
+        /// Constructor closure register.
+        ctor: u16,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Accessor closure register.
+        func: u16,
+        /// `true` for `static` accessors.
+        is_static: bool,
+        /// `true` for setter, `false` for getter.
+        is_setter: bool,
+    },
     /// Produces an array of enumerable own property keys for `for..in`.
     ObjectKeys {
         /// Destination register receiving key array.
@@ -502,6 +578,13 @@ pub enum OpCode {
         /// Target instruction index.
         target: u32,
     },
+    /// Jumps to `target` when `val` is strictly `undefined`.
+    JumpIfUndef {
+        /// Value register.
+        val: u16,
+        /// Target instruction index.
+        target: u32,
+    },
     /// Calls `callee` with arguments `[base..base+argc]`.
     Call {
         /// Destination register receiving return value.
@@ -536,6 +619,35 @@ pub enum OpCode {
         base: u16,
         /// Number of arguments.
         argc: u16,
+    },
+    /// Calls `callee` with arguments expanded from array register `args_arr`.
+    CallSpread {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Callee register.
+        callee: u16,
+        /// Array register holding call arguments.
+        args_arr: u16,
+    },
+    /// Calls method `callee` with explicit `this` and arguments from `args_arr`.
+    CallMethodSpread {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Receiver `this` register.
+        this_reg: u16,
+        /// Callee register.
+        callee: u16,
+        /// Array register holding call arguments.
+        args_arr: u16,
+    },
+    /// Constructs a new instance with `new callee(...args_arr)`.
+    NewSpread {
+        /// Destination register receiving the constructed instance.
+        dst: u16,
+        /// Constructor register.
+        callee: u16,
+        /// Array register holding constructor arguments.
+        args_arr: u16,
     },
     /// Returns `src` from the current call frame.
     Return {

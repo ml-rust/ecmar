@@ -155,7 +155,7 @@ pub(crate) struct CallFrame {
     pub(crate) upvalues: Vec<UpvalueId>,
     pub(crate) this_val: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
-    pub(crate) pending_throws: Vec<(u32, EcmaError)>,
+    pub(crate) pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
 }
 
 impl CallFrame {
@@ -227,6 +227,14 @@ pub struct Vm {
     pub(crate) typed_array_proto: Option<Handle>,
     /// Cached `RegExp.prototype` handle.
     pub(crate) regexp_proto: Option<Handle>,
+    /// Cached `Error.prototype` handle.
+    pub(crate) error_proto: Option<Handle>,
+    /// Cached prototype handles for `Error` subclasses keyed by constructor name.
+    pub(crate) error_protos: HashMap<String, Handle>,
+    /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
+    pub(crate) native_props: HashMap<u32, Handle>,
+    /// Active thrown JS value preserved during exception unwinding within a realm.
+    pub(crate) pending_exception: Option<JsValue>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
@@ -276,6 +284,10 @@ impl Vm {
             symbol_proto: None,
             typed_array_proto: None,
             regexp_proto: None,
+            error_proto: None,
+            error_protos: HashMap::new(),
+            native_props: HashMap::new(),
+            pending_exception: None,
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
@@ -308,6 +320,25 @@ impl Vm {
         }
         #[cfg(not(feature = "jit"))]
         let _ = enabled;
+    }
+
+    /// Attaches a static property onto a native function or constructor by `NativeFnId`.
+    pub(crate) fn set_native_prop(
+        &mut self,
+        native_id: u32,
+        key: &str,
+        value: JsValue,
+    ) -> EcmaResult<()> {
+        let bag = match self.native_props.get(&native_id).copied() {
+            Some(h) => h,
+            None => {
+                let h = self.heap.alloc_object(self.object_proto)?;
+                self.native_props.insert(native_id, h);
+                h
+            }
+        };
+        let _ = self.heap.set_property(bag, key, value, &mut self.shapes)?;
+        Ok(())
     }
 
     /// Registers a builtin native function and returns its callable [`JsValue`].
@@ -522,11 +553,28 @@ impl Vm {
             self.symbol_proto,
             self.typed_array_proto,
             self.regexp_proto,
+            self.error_proto,
         ]
         .into_iter()
         .flatten()
         {
             roots.push(JsValue::from_handle(proto));
+        }
+        for proto in self.error_protos.values() {
+            roots.push(JsValue::from_handle(*proto));
+        }
+        for bag in self.native_props.values() {
+            roots.push(JsValue::from_handle(*bag));
+        }
+        if let Some(exc) = self.pending_exception {
+            roots.push(exc);
+        }
+        for frame in &self.frames {
+            for (_, _, exc) in &frame.pending_throws {
+                if let Some(v) = exc {
+                    roots.push(*v);
+                }
+            }
         }
 
         let reclaimed = self.heap.collect_garbage(&roots);

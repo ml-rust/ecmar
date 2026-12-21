@@ -16,6 +16,15 @@ pub struct PropertyAttributes {
 }
 
 impl PropertyAttributes {
+    /// Construct property attributes with explicit writable, enumerable, and configurable flags.
+    pub const fn new(writable: bool, enumerable: bool, configurable: bool) -> Self {
+        Self {
+            writable,
+            enumerable,
+            configurable,
+        }
+    }
+
     /// Default attributes for ordinary assigned data properties (`true, true, true`).
     pub const DATA_DEFAULT: Self = Self {
         writable: true,

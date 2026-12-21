@@ -15,9 +15,11 @@ pub(super) struct Local {
     pub(super) is_captured: bool,
 }
 
-/// Active loop patch lists for `break` and `continue`.
+/// Active loop or switch patch lists for `break` and `continue`.
 #[derive(Debug, Clone)]
 pub(super) struct LoopCtx {
+    pub(super) labels: Vec<String>,
+    pub(super) is_switch: bool,
     pub(super) break_jumps: Vec<usize>,
     pub(super) continue_jumps: Vec<usize>,
 }
@@ -40,6 +42,7 @@ pub(super) struct FuncState {
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
     pub(super) loops: Vec<LoopCtx>,
+    pub(super) pending_labels: Vec<String>,
 }
 
 impl FuncState {
@@ -65,6 +68,7 @@ impl FuncState {
             next_reg: 0,
             max_reg: 0,
             loops: Vec::new(),
+            pending_labels: Vec::new(),
         }
     }
 
@@ -116,7 +120,8 @@ impl FuncState {
             | OpCode::LoopBack { target: t }
             | OpCode::JumpIfFalse { target: t, .. }
             | OpCode::JumpIfTrue { target: t, .. }
-            | OpCode::JumpIfNullish { target: t, .. } => *t = target,
+            | OpCode::JumpIfNullish { target: t, .. }
+            | OpCode::JumpIfUndef { target: t, .. } => *t = target,
             _ => {}
         }
     }

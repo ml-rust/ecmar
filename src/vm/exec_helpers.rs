@@ -131,6 +131,170 @@ impl Vm {
         Ok(())
     }
 
+    /// Executes `OpCode::AttachAccessor`, merging getter/setter onto the same descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_attach_accessor(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        ctor: u16,
+        name_idx: u16,
+        func: u16,
+        is_static: bool,
+        is_setter: bool,
+    ) -> EcmaResult<()> {
+        let ctor_v = self.read_reg(frame_idx, ctor);
+        let fn_v = self.read_reg(frame_idx, func);
+        let name = self.read_const_string(proto_id, name_idx);
+        let Some(ch) = ctor_v.as_handle() else {
+            return Ok(());
+        };
+        let target = if is_static {
+            let existing = match self.heap.get(ch) {
+                Some(HeapObject::Function(f)) => f.props,
+                _ => return Ok(()),
+            };
+            match existing {
+                Some(p) => Some(p),
+                None => {
+                    let p = self.heap.alloc_object(self.object_proto)?;
+                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(ch) {
+                        f.props = Some(p);
+                    }
+                    Some(p)
+                }
+            }
+        } else {
+            match self.heap.get(ch) {
+                Some(HeapObject::Function(f)) => f.prototype,
+                _ => None,
+            }
+        };
+        let Some(t) = target else {
+            return Ok(());
+        };
+        let (mut getter, mut setter) = match self
+            .heap
+            .get_property_descriptor(t, &name, &self.shapes)
+            .map(|(_, d)| d.kind)
+        {
+            Some(crate::property::PropertyKind::Accessor { getter, setter }) => (getter, setter),
+            _ => (None, None),
+        };
+        if is_setter {
+            setter = Some(fn_v);
+        } else {
+            getter = Some(fn_v);
+        }
+        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        let _ = self.heap.define_property(
+            t,
+            &name,
+            JsValue::undefined(),
+            crate::property::PropertyDescriptor::accessor(getter, setter, attrs),
+            &mut self.shapes,
+        )?;
+        Ok(())
+    }
+
+    fn private_bag_handle(
+        &mut self,
+        obj: JsValue,
+        create: bool,
+    ) -> EcmaResult<Option<crate::value::Handle>> {
+        let Some(h) = obj.as_handle() else {
+            return Ok(None);
+        };
+        match h.kind() {
+            HeapKind::Object => Ok(Some(h)),
+            HeapKind::Function => {
+                let props = match self.heap.get(h) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => None,
+                };
+                if let Some(p) = props {
+                    return Ok(Some(p));
+                }
+                if create {
+                    let p = self.heap.alloc_object(self.object_proto)?;
+                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(h) {
+                        f.props = Some(p);
+                    }
+                    Ok(Some(p))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Initializes a private member slot (`#name`) on an object or class constructor.
+    pub(super) fn exec_init_private(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        val: JsValue,
+    ) -> EcmaResult<()> {
+        let Some(bag) = self.private_bag_handle(obj, true)? else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot initialize private member '{name}' on non-object"
+            )));
+        };
+        self.heap.init_private(bag, name, val)
+    }
+
+    /// Reads a private member (`#name`) with brand checking.
+    pub(super) fn exec_get_private(&mut self, obj: JsValue, name: &str) -> EcmaResult<JsValue> {
+        let Some(bag) = self.private_bag_handle(obj, false)? else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot read private member '{name}' from an object whose class did not declare it"
+            )));
+        };
+        self.heap.get_private(bag, name).ok_or_else(|| {
+            EcmaError::TypeError(format!(
+                "Cannot read private member '{name}' from an object whose class did not declare it"
+            ))
+        })
+    }
+
+    /// Writes a private member (`#name`) with brand checking.
+    pub(super) fn exec_set_private(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        val: JsValue,
+    ) -> EcmaResult<()> {
+        let Some(bag) = self.private_bag_handle(obj, false)? else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot write private member '{name}' to an object whose class did not declare it"
+            )));
+        };
+        if !self.heap.set_private(bag, name, val) {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot write private member '{name}' to an object whose class did not declare it"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks whether private member (`#name`) exists on an object or class constructor.
+    pub(super) fn exec_has_private(&self, obj: JsValue, name: &str) -> bool {
+        let Some(handle) = obj.as_handle() else {
+            return false;
+        };
+        match handle.kind() {
+            HeapKind::Object => self.heap.has_private(handle, name),
+            HeapKind::Function => match self.heap.get(handle) {
+                Some(HeapObject::Function(f)) => {
+                    f.props.is_some_and(|p| self.heap.has_private(p, name))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Executes `OpCode::InheritClass`.
     pub(super) fn exec_inherit_class(&mut self, frame_idx: usize, sub_ctor: u16, super_ctor: u16) {
         let sub_v = self.read_reg(frame_idx, sub_ctor);
@@ -436,7 +600,13 @@ impl Vm {
         };
         match state {
             PromiseState::Fulfilled(v) => Ok(v),
-            PromiseState::Rejected(r) => Err(EcmaError::Thrown(self.format_value(r))),
+            PromiseState::Rejected(r) => {
+                self.pending_exception = Some(r);
+                Err(EcmaError::Thrown(
+                    crate::builtins::format_error_object(self, r)
+                        .unwrap_or_else(|| self.format_value(r)),
+                ))
+            }
             PromiseState::Pending => Ok(JsValue::undefined()),
         }
     }

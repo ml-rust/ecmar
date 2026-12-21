@@ -1,6 +1,6 @@
 //! Expression bytecode compilation.
 
-use crate::ast::{ArrayElem, AssignOp, BinOp, Expr, ObjectProp, UnaryOp};
+use crate::ast::{ArrayElem, AssignOp, BinOp, CallArg, Expr, ObjectProp, UnaryOp};
 use crate::bytecode::{Constant, OpCode};
 use crate::compiler::scope::Compiler;
 use crate::error::{EcmaError, EcmaResult};
@@ -39,6 +39,16 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
                 Ok(())
             }
+            Expr::RegExp { pattern, flags } => {
+                let pattern_idx = self.cur_mut()?.add_string_const(pattern)?;
+                let flags_idx = self.cur_mut()?.add_string_const(flags)?;
+                self.cur_mut()?.emit(OpCode::NewRegExp {
+                    dst,
+                    pattern_idx,
+                    flags_idx,
+                });
+                Ok(())
+            }
             Expr::Bool(b) => {
                 self.cur_mut()?.emit(OpCode::LoadBool { dst, val: *b });
                 Ok(())
@@ -70,6 +80,17 @@ impl Compiler {
                 prefix,
             } => self.compile_update(target, *increment, *prefix, dst),
             Expr::Binary { op, left, right } => self.compile_binary(*op, left, right, dst),
+            Expr::HasPrivate { name, object } => {
+                let obj_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
+                self.cur_mut()?.emit(OpCode::HasPrivate {
+                    dst,
+                    obj: obj_reg,
+                    name_idx,
+                });
+                Ok(())
+            }
             Expr::Conditional {
                 cond,
                 then_expr,
@@ -534,6 +555,14 @@ impl Compiler {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 let name_idx = self.cur_mut()?.add_string_const(property)?;
+                if property.starts_with('#') {
+                    self.cur_mut()?.emit(OpCode::SetPrivate {
+                        obj: obj_reg,
+                        name_idx,
+                        val: val_reg,
+                    });
+                    return Ok(());
+                }
                 let ic_idx = self.cur_mut()?.add_ic()?;
                 self.cur_mut()?.emit(OpCode::SetPropIc {
                     obj: obj_reg,
@@ -578,13 +607,21 @@ impl Compiler {
             None
         };
         let name_idx = self.cur_mut()?.add_string_const(property)?;
-        let ic_idx = self.cur_mut()?.add_ic()?;
-        self.cur_mut()?.emit(OpCode::GetPropIc {
-            dst,
-            obj: obj_reg,
-            name_idx,
-            ic_idx,
-        });
+        if property.starts_with('#') {
+            self.cur_mut()?.emit(OpCode::GetPrivate {
+                dst,
+                obj: obj_reg,
+                name_idx,
+            });
+        } else {
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst,
+                obj: obj_reg,
+                name_idx,
+                ic_idx,
+            });
+        }
         if let Some(j) = j_null {
             let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let null_target = self.cur()?.code.len() as u32;
@@ -637,7 +674,7 @@ impl Compiler {
     fn compile_call(
         &mut self,
         callee: &Expr,
-        args: &[Expr],
+        args: &[CallArg],
         optional: bool,
         dst: u16,
     ) -> EcmaResult<()> {
@@ -649,13 +686,38 @@ impl Compiler {
         res
     }
 
+    fn compile_call_args_array(&mut self, args: &[CallArg], dst: u16) -> EcmaResult<()> {
+        self.cur_mut()?.emit(OpCode::NewArray {
+            dst,
+            start: 0,
+            count: 0,
+        });
+        for arg in args {
+            let tmp = self.alloc_temp()?;
+            match arg {
+                CallArg::Value(expr) => {
+                    self.compile_expr(expr, tmp)?;
+                    self.cur_mut()?
+                        .emit(OpCode::ArrayPush { arr: dst, val: tmp });
+                }
+                CallArg::Spread(expr) => {
+                    self.compile_expr(expr, tmp)?;
+                    self.cur_mut()?
+                        .emit(OpCode::ArraySpread { arr: dst, src: tmp });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compile_call_inner(
         &mut self,
         callee: &Expr,
-        args: &[Expr],
+        args: &[CallArg],
         optional: bool,
         dst: u16,
     ) -> EcmaResult<()> {
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         match callee {
             Expr::Member {
                 object,
@@ -674,26 +736,47 @@ impl Compiler {
                 };
                 let fn_reg = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(property)?;
-                let ic_idx = self.cur_mut()?.add_ic()?;
-                self.cur_mut()?.emit(OpCode::GetPropIc {
-                    dst: fn_reg,
-                    obj: this_reg,
-                    name_idx,
-                    ic_idx,
-                });
-                let base = self.cur()?.next_reg;
-                for arg in args {
-                    let r = self.alloc_temp()?;
-                    self.compile_expr(arg, r)?;
+                if property.starts_with('#') {
+                    self.cur_mut()?.emit(OpCode::GetPrivate {
+                        dst: fn_reg,
+                        obj: this_reg,
+                        name_idx,
+                    });
+                } else {
+                    let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: fn_reg,
+                        obj: this_reg,
+                        name_idx,
+                        ic_idx,
+                    });
                 }
-                self.cur_mut()?.emit(OpCode::CallMethod {
-                    dst,
-                    this_reg,
-                    callee: fn_reg,
-                    base,
-                    argc: args.len() as u16,
-                });
-                self.cur_mut()?.next_reg = base;
+                if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                        dst,
+                        this_reg,
+                        callee: fn_reg,
+                        args_arr,
+                    });
+                } else {
+                    let base = self.cur()?.next_reg;
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    self.cur_mut()?.emit(OpCode::CallMethod {
+                        dst,
+                        this_reg,
+                        callee: fn_reg,
+                        base,
+                        argc: args.len() as u16,
+                    });
+                    self.cur_mut()?.next_reg = base;
+                }
                 if let Some(j) = j_null {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let null_target = self.cur()?.code.len() as u32;
@@ -715,18 +798,30 @@ impl Compiler {
                 } else {
                     None
                 };
-                let base = self.cur()?.next_reg;
-                for arg in args {
-                    let r = self.alloc_temp()?;
-                    self.compile_expr(arg, r)?;
+                if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    self.cur_mut()?.emit(OpCode::CallSpread {
+                        dst,
+                        callee: fn_reg,
+                        args_arr,
+                    });
+                } else {
+                    let base = self.cur()?.next_reg;
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    self.cur_mut()?.emit(OpCode::Call {
+                        dst,
+                        callee: fn_reg,
+                        base,
+                        argc: args.len() as u16,
+                    });
+                    self.cur_mut()?.next_reg = base;
                 }
-                self.cur_mut()?.emit(OpCode::Call {
-                    dst,
-                    callee: fn_reg,
-                    base,
-                    argc: args.len() as u16,
-                });
-                self.cur_mut()?.next_reg = base;
                 if let Some(j) = j_null {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let null_target = self.cur()?.code.len() as u32;
@@ -740,21 +835,34 @@ impl Compiler {
         }
     }
 
-    fn compile_new(&mut self, callee: &Expr, args: &[Expr], dst: u16) -> EcmaResult<()> {
+    fn compile_new(&mut self, callee: &Expr, args: &[CallArg], dst: u16) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let ctor_reg = self.alloc_temp()?;
         self.compile_expr(callee, ctor_reg)?;
-        let base = self.cur()?.next_reg;
-        for arg in args {
-            let r = self.alloc_temp()?;
-            self.compile_expr(arg, r)?;
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if has_spread {
+            let args_arr = self.alloc_temp()?;
+            self.compile_call_args_array(args, args_arr)?;
+            self.cur_mut()?.emit(OpCode::NewSpread {
+                dst,
+                callee: ctor_reg,
+                args_arr,
+            });
+        } else {
+            let base = self.cur()?.next_reg;
+            for arg in args {
+                let r = self.alloc_temp()?;
+                if let CallArg::Value(expr) = arg {
+                    self.compile_expr(expr, r)?;
+                }
+            }
+            self.cur_mut()?.emit(OpCode::New {
+                dst,
+                callee: ctor_reg,
+                base,
+                argc: args.len() as u16,
+            });
         }
-        self.cur_mut()?.emit(OpCode::New {
-            dst,
-            callee: ctor_reg,
-            base,
-            argc: args.len() as u16,
-        });
         self.cur_mut()?.next_reg = saved_regs;
         Ok(())
     }

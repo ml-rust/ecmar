@@ -1,6 +1,8 @@
 //! Expression parser implementing ECMAScript precedence, arrow functions, and literals.
 
-use crate::ast::{ArrayElem, AssignOp, BinOp, Expr, FuncDecl, ObjectProp, Param, Stmt, UnaryOp};
+use crate::ast::{
+    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ObjectProp, Param, Pattern, Stmt, UnaryOp,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::TokenKind;
 use crate::parser::Parser;
@@ -54,6 +56,7 @@ impl Parser {
         Ok(left)
     }
 
+    #[inline(never)]
     fn try_parse_arrow(&mut self) -> EcmaResult<Option<Expr>> {
         let save = self.pos;
         let is_async = if matches!(self.peek(), TokenKind::Async)
@@ -69,7 +72,7 @@ impl Parser {
             TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Arrow) => {
                 let name = self.expect_ident()?;
                 Some(vec![Param {
-                    name,
+                    pattern: Pattern::Ident(name),
                     default: None,
                     is_rest: false,
                 }])
@@ -151,7 +154,20 @@ impl Parser {
     }
 
     fn parse_binary(&mut self, min_bp: u8) -> EcmaResult<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = if min_bp <= 14
+            && matches!(self.peek_at(1), TokenKind::In)
+            && let TokenKind::PrivateIdent(name) = self.peek().clone()
+        {
+            self.advance();
+            self.advance();
+            let object = self.parse_binary(15)?;
+            Expr::HasPrivate {
+                name,
+                object: Box::new(object),
+            }
+        } else {
+            self.parse_unary()?
+        };
         while let Some((l_bp, r_bp, op)) = Self::binary_bp(self.peek()) {
             if l_bp < min_bp {
                 break;
@@ -284,7 +300,13 @@ impl Parser {
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
-                    let property = self.expect_property_name()?;
+                    let property = match self.peek().clone() {
+                        TokenKind::PrivateIdent(s) => {
+                            self.advance();
+                            s
+                        }
+                        _ => self.expect_property_name()?,
+                    };
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property,
@@ -328,7 +350,13 @@ impl Parser {
                             optional: true,
                         };
                     } else {
-                        let property = self.expect_property_name()?;
+                        let property = match self.peek().clone() {
+                            TokenKind::PrivateIdent(s) => {
+                                self.advance();
+                                s
+                            }
+                            _ => self.expect_property_name()?,
+                        };
                         expr = Expr::Member {
                             object: Box::new(expr),
                             property,
@@ -348,7 +376,13 @@ impl Parser {
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
-                    let property = self.expect_property_name()?;
+                    let property = match self.peek().clone() {
+                        TokenKind::PrivateIdent(s) => {
+                            self.advance();
+                            s
+                        }
+                        _ => self.expect_property_name()?,
+                    };
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property,
@@ -371,11 +405,15 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_arg_list(&mut self) -> EcmaResult<Vec<Expr>> {
+    fn parse_arg_list(&mut self) -> EcmaResult<Vec<CallArg>> {
         self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
-            args.push(self.parse_assign_expr()?);
+            if self.eat(&TokenKind::Ellipsis) {
+                args.push(CallArg::Spread(self.parse_assign_expr()?));
+            } else {
+                args.push(CallArg::Value(self.parse_assign_expr()?));
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -401,6 +439,9 @@ impl Parser {
             TokenKind::Finally => Ok("finally".into()),
             TokenKind::Static => Ok("static".into()),
             TokenKind::Return => Ok("return".into()),
+            TokenKind::Switch => Ok("switch".into()),
+            TokenKind::Case => Ok("case".into()),
+            TokenKind::Default => Ok("default".into()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected property name, got {other:?}"
             ))),
@@ -420,6 +461,10 @@ impl Parser {
             TokenKind::String(s) => {
                 self.advance();
                 Ok(Expr::String(s))
+            }
+            TokenKind::RegExp { pattern, flags } => {
+                self.advance();
+                Ok(Expr::RegExp { pattern, flags })
             }
             TokenKind::TemplateNoSub(s) => {
                 self.advance();

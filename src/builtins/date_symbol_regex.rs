@@ -100,32 +100,28 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .set_property(proto, "exec", exec_fn, &mut vm.shapes)?;
 
     let ctor = vm.alloc_builtin(regexp_ctor)?;
+    let ctor_nid = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    });
+    if let Some(nid) = ctor_nid {
+        let esc_fn = vm.alloc_builtin(regexp_escape)?;
+        vm.set_native_prop(nid, "escape", esc_fn)?;
+    }
     vm.globals.insert("RegExp".into(), ctor);
     Ok(())
 }
 
-fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let source = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
+/// Allocates a compiled `RegExp` object from pattern source and raw flags.
+pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<JsValue> {
     if source.len() > MAX_PATTERN_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp pattern exceeds maximum allowed length".into(),
         ));
     }
-
-    let raw_flags = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
-    let (ignore_case, multiline, dot_all, global) = parse_flags(&raw_flags)?;
+    let (ignore_case, multiline, dot_all, global) = parse_flags(raw_flags)?;
     let flags = format_flags(global, ignore_case, multiline, dot_all);
-    let effective = build_effective_pattern(&source, ignore_case, multiline, dot_all);
+    let effective = build_effective_pattern(source, ignore_case, multiline, dot_all);
 
     let compiled = RegexBuilder::new(&effective)
         .size_limit(REGEX_SIZE_LIMIT)
@@ -135,7 +131,7 @@ fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
 
     let h = vm.heap.alloc(HeapObject::RegExp(JsRegExp {
-        source,
+        source: source.to_owned(),
         flags,
         ignore_case,
         multiline,
@@ -145,6 +141,77 @@ fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         regex: Arc::new(compiled),
     }))?;
     Ok(JsValue::from_handle(h))
+}
+
+/// Extracts `(regex, global, last_index, handle)` when `val` is a `RegExp`.
+pub(crate) fn extract_regexp(
+    vm: &Vm,
+    val: JsValue,
+) -> Option<(Arc<regexr::Regex>, bool, usize, Handle)> {
+    let h = val.as_handle()?;
+    match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => Some((Arc::clone(&re.regex), re.global, re.last_index, h)),
+        _ => None,
+    }
+}
+
+/// Updates `lastIndex` on a `RegExp` heap handle.
+pub(crate) fn set_regexp_last_index(vm: &mut Vm, handle: Handle, next: usize) {
+    set_last_index(vm, handle, next);
+}
+
+fn regexp_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(arg) = args.first().copied() else {
+        return Err(EcmaError::TypeError(
+            "RegExp.escape requires a string argument".into(),
+        ));
+    };
+    let Some(input) = vm.heap.as_str(arg) else {
+        return Err(EcmaError::TypeError(
+            "RegExp.escape requires a string argument".into(),
+        ));
+    };
+    let mut out = String::with_capacity(input.len() + 8);
+    for (idx, ch) in input.chars().enumerate() {
+        if idx == 0 && ch.is_ascii_alphanumeric() {
+            out.push_str(&format!("\\x{:02x}", ch as u32));
+            continue;
+        }
+        match ch {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '/' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000b}' => out.push_str("\\v"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\''
+            | '"' | '`' | ' ' => {
+                out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let source = args
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.format_value(v))
+        .unwrap_or_default();
+    let raw_flags = args
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.format_value(v))
+        .unwrap_or_default();
+    alloc_regexp(vm, &source, &raw_flags)
 }
 
 fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool)> {
@@ -209,7 +276,7 @@ fn build_effective_pattern(
     prefix
 }
 
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i < s.len() && !s.is_char_boundary(i) {
         i += 1;
