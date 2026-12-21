@@ -7,7 +7,45 @@ use crate::vm::state::{Microtask, Vm};
 
 impl Vm {
     /// Fulfills a promise and enqueues any attached reactions in FIFO order.
+    ///
+    /// Implements ECMA-262 Promise resolution adoption when `value` is itself a `Promise`.
     pub(crate) fn fulfill_promise(&mut self, handle: Handle, value: JsValue) {
+        if let Some(inner) = value.as_handle()
+            && inner.kind() == HeapKind::Promise
+        {
+            if inner == handle {
+                if let Ok(err_val) = self.error_to_js_value(&crate::error::EcmaError::TypeError(
+                    "Chaining cycle detected for promise".into(),
+                )) {
+                    self.reject_promise(handle, err_val);
+                }
+                return;
+            }
+            let inner_state = match self.heap.get(inner) {
+                Some(HeapObject::Promise(p)) => p.state.clone(),
+                _ => PromiseState::Fulfilled(JsValue::undefined()),
+            };
+            match inner_state {
+                PromiseState::Fulfilled(v) => {
+                    self.fulfill_promise(handle, v);
+                    return;
+                }
+                PromiseState::Rejected(r) => {
+                    self.reject_promise(handle, r);
+                    return;
+                }
+                PromiseState::Pending => {
+                    if let Some(HeapObject::Promise(p)) = self.heap.get_mut(inner) {
+                        p.reactions.push(PromiseReaction::Then {
+                            result_promise: handle,
+                            on_fulfilled: None,
+                            on_rejected: None,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
         let reactions = match self.heap.get_mut(handle) {
             Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending) => {
                 p.state = PromiseState::Fulfilled(value);
