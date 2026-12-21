@@ -60,6 +60,17 @@ fn string_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let Some(&val) = args.first() else {
         return vm.heap.alloc_string(String::new());
     };
+    if let Some(h) = val.as_handle()
+        && h.kind() == HeapKind::Object
+        && let Ok(to_str) = vm.get_property(val, "toString")
+        && to_str
+            .as_handle()
+            .is_some_and(|fh| matches!(fh.kind(), HeapKind::Function | HeapKind::NativeFn))
+    {
+        let res = vm.call_value(to_str, val, &[])?;
+        let s = vm.format_value(res);
+        return vm.heap.alloc_string(s);
+    }
     let s = vm.format_value(val);
     vm.heap.alloc_string(s)
 }
