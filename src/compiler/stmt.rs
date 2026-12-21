@@ -5,7 +5,9 @@ use crate::ast::{
     Pattern, Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
-use crate::compiler::scope::{Compiler, FuncState, LoopCtx, next_super_name};
+use crate::compiler::scope::{
+    Compiler, FuncState, LoopCtx, next_super_name, pattern_binds_name, stmts_mention_ident,
+};
 use crate::error::{EcmaError, EcmaResult};
 
 impl Compiler {
@@ -517,6 +519,18 @@ impl Compiler {
         }
         for (reg, pat) in destruct_params {
             self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+        }
+
+        let param_shadows_arguments = func
+            .params
+            .iter()
+            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        if !func.is_arrow
+            && !param_shadows_arguments
+            && stmts_mention_ident(&func.body, "arguments")
+        {
+            let args_reg = self.declare_local("arguments", false)?;
+            self.cur_mut()?.arguments_reg = Some(args_reg);
         }
 
         if let Some(self_name) = bind_this_as {
@@ -1511,5 +1525,27 @@ mod tests {
         realm.drain_microtasks().expect("drain microtasks");
         let out = realm.eval("out").expect("read out");
         assert_eq!(out.as_int(), Some(12));
+    }
+
+    #[test]
+    fn arguments_object_length_and_index() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                "function sum() { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; } sum(1, 2, 3, 4) === 10",
+            )
+            .expect("eval arguments sum");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn arrow_captures_outer_arguments() {
+        let mut realm = Realm::new().expect("create realm");
+        let ok = realm
+            .eval(
+                "function outer() { const arrow = () => arguments.length; return arrow(); } outer(1, 2, 3) === 3",
+            )
+            .expect("eval arrow arguments");
+        assert_eq!(ok.as_bool(), Some(true));
     }
 }

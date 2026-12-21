@@ -1408,10 +1408,13 @@ impl Vm {
         if !matches!(self.jit_cache.get(&proto_id), Some(Some(_))) {
             return None;
         }
-        let (reg_count, param_count) = self
-            .protos
-            .get(proto_id as usize)
-            .map(|p| (p.reg_count, p.param_count as usize))?;
+        let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
+            if p.arguments_reg.is_some() {
+                None
+            } else {
+                Some((p.reg_count, p.param_count as usize))
+            }
+        })?;
         let mut frame = CallFrame::new(proto_id, reg_count, upvalues.to_vec(), this_val);
         let mut regs_buf = vec![JsValue::undefined().to_bits(); reg_count as usize];
         for i in 0..param_count {

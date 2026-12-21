@@ -44,6 +44,7 @@ pub(super) struct FuncState {
     pub(super) is_async: bool,
     pub(super) is_generator: bool,
     pub(super) is_arrow: bool,
+    pub(super) arguments_reg: Option<u16>,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
     pub(super) ics: Vec<PropertyIc>,
@@ -74,6 +75,7 @@ impl FuncState {
             is_async,
             is_generator,
             is_arrow,
+            arguments_reg: None,
             code: Vec::new(),
             constants: Vec::new(),
             ics: Vec::new(),
@@ -151,6 +153,7 @@ impl FuncState {
             is_async: self.is_async,
             is_generator: self.is_generator,
             is_arrow: self.is_arrow,
+            arguments_reg: self.arguments_reg,
             code: self.code,
             constants: self.constants,
             upvalues: self.upvalues,
@@ -489,5 +492,166 @@ fn expr_has_await(expr: &Expr) -> bool {
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
         Expr::DynamicImport(e) => expr_has_await(e),
+    }
+}
+
+pub(super) fn pattern_binds_name(pattern: &crate::ast::Pattern, name: &str) -> bool {
+    match pattern {
+        crate::ast::Pattern::Ident(n) => n == name,
+        crate::ast::Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern
+                .as_ref()
+                .is_some_and(|p| pattern_binds_name(p, name))
+        }),
+        crate::ast::Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key { pattern, .. } => pattern_binds_name(pattern, name),
+            crate::ast::ObjectPatProp::Rest(n) => n == name,
+        }),
+    }
+}
+
+pub(super) fn stmts_mention_ident(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_mentions_ident(s, name))
+}
+
+fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_mentions_ident(e, name),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(|e| expr_mentions_ident(e, name)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_mention_ident(ss, name),
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(|e| expr_mentions_ident(e, name)),
+        Stmt::Labeled { body, .. } => stmt_mentions_ident(body, name),
+        Stmt::Switch { discr, cases } => {
+            expr_mentions_ident(discr, name)
+                || cases.iter().any(|c| {
+                    c.test
+                        .as_ref()
+                        .is_some_and(|e| expr_mentions_ident(e, name))
+                        || stmts_mention_ident(&c.body, name)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_ident(cond, name)
+                || stmt_mentions_ident(then_branch, name)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_mentions_ident(s, name))
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_mentions_ident(cond, name) || stmt_mentions_ident(body, name)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_mentions = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(_, e)| {
+                    e.as_ref()
+                        .is_some_and(|expr| expr_mentions_ident(expr, name))
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => expr_mentions_ident(e, name),
+                None => false,
+            };
+            init_mentions
+                || cond.as_ref().is_some_and(|e| expr_mentions_ident(e, name))
+                || update
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_ident(e, name))
+                || stmt_mentions_ident(body, name)
+        }
+        Stmt::ForOf { iterable, body, .. } => {
+            expr_mentions_ident(iterable, name) || stmt_mentions_ident(body, name)
+        }
+        Stmt::ForIn { object, body, .. } => {
+            expr_mentions_ident(object, name) || stmt_mentions_ident(body, name)
+        }
+        Stmt::Try(t) => {
+            stmts_mention_ident(&t.block, name)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|ss| stmts_mention_ident(ss, name))
+                || t.finally_body
+                    .as_deref()
+                    .is_some_and(|ss| stmts_mention_ident(ss, name))
+        }
+        Stmt::Export(ex) => match ex {
+            crate::ast::ExportDecl::Default(e) => expr_mentions_ident(e, name),
+            crate::ast::ExportDecl::Decl(s) => stmt_mentions_ident(s, name),
+            crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
+        },
+    }
+}
+
+fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Ident(n) => n == name,
+        Expr::Function(f) => f.is_arrow && stmts_mention_ident(&f.body, name),
+        Expr::Class(_) => false,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+                expr_mentions_ident(x, name)
+            }
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::KeyValue { key, value, .. } => {
+                expr_mentions_ident(key, name) || expr_mentions_ident(value, name)
+            }
+            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
+                *computed && expr_mentions_ident(key, name)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_mentions_ident(x, name),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            exprs.iter().any(|e| expr_mentions_ident(e, name))
+        }
+        Expr::Unary { arg, .. } => expr_mentions_ident(arg, name),
+        Expr::Update { target, .. } => expr_mentions_ident(target, name),
+        Expr::Binary { left, right, .. } => {
+            expr_mentions_ident(left, name) || expr_mentions_ident(right, name)
+        }
+        Expr::HasPrivate { object, .. } => expr_mentions_ident(object, name),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_mentions_ident(cond, name)
+                || expr_mentions_ident(then_expr, name)
+                || expr_mentions_ident(else_expr, name)
+        }
+        Expr::Assign { target, value, .. } => {
+            expr_mentions_ident(target, name) || expr_mentions_ident(value, name)
+        }
+        Expr::Member { object, .. } => expr_mentions_ident(object, name),
+        Expr::Index { object, index, .. } => {
+            expr_mentions_ident(object, name) || expr_mentions_ident(index, name)
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_mentions_ident(callee, name)
+                || args.iter().any(|a| match a {
+                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                        expr_mentions_ident(x, name)
+                    }
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mentions_ident(e, name)),
+        Expr::Await(e) | Expr::DynamicImport(e) => expr_mentions_ident(e, name),
     }
 }

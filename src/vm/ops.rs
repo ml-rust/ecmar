@@ -121,7 +121,8 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         if obj.is_nullish() {
             return Err(EcmaError::TypeError(format!(
-                "Cannot read property '{name}' of null or undefined"
+                "Cannot read property '{name}' of null or undefined{}",
+                self.format_stack_suffix()
             )));
         }
 
@@ -504,7 +505,8 @@ impl Vm {
     ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
             return Err(EcmaError::TypeError(format!(
-                "Cannot set property '{name}' on primitive"
+                "Cannot set property '{name}' on primitive{}",
+                self.format_stack_suffix()
             )));
         };
         match handle.kind() {
@@ -738,7 +740,10 @@ impl Vm {
 
     pub(crate) fn set_index(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
-            return Err(EcmaError::TypeError("Cannot set index on primitive".into()));
+            return Err(EcmaError::TypeError(format!(
+                "Cannot set index on primitive{}",
+                self.format_stack_suffix()
+            )));
         };
         match handle.kind() {
             HeapKind::Array => {

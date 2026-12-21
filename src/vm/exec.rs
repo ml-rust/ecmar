@@ -126,6 +126,22 @@ impl Vm {
         }
     }
 
+    pub(super) fn format_stack_suffix(&self) -> String {
+        let stack: Vec<&str> = self
+            .frames
+            .iter()
+            .rev()
+            .take(4)
+            .filter_map(|f| self.protos.get(f.proto_id as usize))
+            .map(|p| p.name.as_deref().unwrap_or("<script>"))
+            .collect();
+        if stack.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", stack.join(" <- "))
+        }
+    }
+
     pub(super) fn format_not_a_function(&self, callee: JsValue) -> String {
         let mut hint = String::new();
         if let Some(frame) = self.frames.last()
@@ -161,23 +177,11 @@ impl Vm {
                 }
             }
         }
-        let stack: Vec<&str> = self
-            .frames
-            .iter()
-            .rev()
-            .take(4)
-            .filter_map(|f| self.protos.get(f.proto_id as usize))
-            .map(|p| p.name.as_deref().unwrap_or("<script>"))
-            .collect();
         let val_str = self.format_value(callee);
-        if stack.is_empty() {
-            format!("Value '{val_str}'{hint} is not a function")
-        } else {
-            format!(
-                "Value '{val_str}'{hint} is not a function [{}]",
-                stack.join(" <- ")
-            )
-        }
+        format!(
+            "Value '{val_str}'{hint} is not a function{}",
+            self.format_stack_suffix()
+        )
     }
 
     fn call_js_function(
@@ -210,10 +214,16 @@ impl Vm {
                 return res;
             }
         }
-        let (reg_count, param_count, has_rest) = match self.protos.get(proto_id as usize) {
-            Some(p) => (p.reg_count, p.param_count as usize, p.has_rest),
-            None => return Err(EcmaError::TypeError("Missing function prototype".into())),
-        };
+        let (reg_count, param_count, has_rest, arguments_reg) =
+            match self.protos.get(proto_id as usize) {
+                Some(p) => (
+                    p.reg_count,
+                    p.param_count as usize,
+                    p.has_rest,
+                    p.arguments_reg,
+                ),
+                None => return Err(EcmaError::TypeError("Missing function prototype".into())),
+            };
         let effective_this = bound_this.unwrap_or(this_val);
         let mut frame = CallFrame::new(proto_id, reg_count, upvalues.clone(), effective_this);
         for i in 0..param_count {
@@ -229,6 +239,12 @@ impl Vm {
             };
             let arr = self.heap.alloc_array(rest)?;
             if let Some(slot) = frame.regs.get_mut(param_count) {
+                *slot = JsValue::from_handle(arr);
+            }
+        }
+        if let Some(reg) = arguments_reg {
+            let arr = self.heap.alloc_array(args.to_vec())?;
+            if let Some(slot) = frame.regs.get_mut(reg as usize) {
                 *slot = JsValue::from_handle(arr);
             }
         }

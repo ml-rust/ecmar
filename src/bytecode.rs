@@ -798,6 +798,8 @@ pub struct FunctionProto {
     pub is_generator: bool,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
+    /// Optional register holding the `arguments` array for non-arrow functions.
+    pub arguments_reg: Option<u16>,
     /// Instruction stream.
     pub code: Vec<OpCode>,
     /// Constant pool.
