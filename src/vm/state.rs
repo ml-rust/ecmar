@@ -407,6 +407,10 @@ pub struct Vm {
     pub(crate) current_module_url: Option<String>,
     /// Unhandled promise rejections recorded when a promise rejects without a rejection handler.
     pub(crate) unhandled_rejections: Vec<(Handle, String)>,
+    /// Reusable scratch buffer for GC root values.
+    pub(crate) gc_roots_scratch: Vec<JsValue>,
+    /// Reusable scratch buffer for GC root upvalue identifiers.
+    pub(crate) gc_upvalues_scratch: Vec<UpvalueId>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
@@ -546,6 +550,8 @@ impl Vm {
             modules: FxHashMap::default(),
             current_module_url: None,
             unhandled_rejections: Vec::new(),
+            gc_roots_scratch: Vec::new(),
+            gc_upvalues_scratch: Vec::new(),
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
@@ -996,11 +1002,14 @@ impl Vm {
 
     /// Collects all GC roots from globals, active frames, microtasks, and cached prototypes.
     pub fn collect_garbage(&mut self) -> usize {
-        let mut roots: Vec<JsValue> = self.globals.values().copied().collect();
+        let mut roots = std::mem::take(&mut self.gc_roots_scratch);
+        roots.clear();
+        roots.extend(self.globals.values().copied());
         if self.global_this.as_handle().is_some() {
             roots.push(self.global_this);
         }
-        let mut root_upvalues: Vec<UpvalueId> = Vec::new();
+        let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
+        root_upvalues.clear();
         roots.extend(self.temp_roots.iter().copied());
         for frame in &self.frames {
             roots.extend(frame.regs.iter().copied());
@@ -1181,6 +1190,10 @@ impl Vm {
         let (reclaimed, pending_finalizers) = self
             .heap
             .collect_garbage_with_finalizers(&roots, &root_upvalues);
+        roots.clear();
+        root_upvalues.clear();
+        self.gc_roots_scratch = roots;
+        self.gc_upvalues_scratch = root_upvalues;
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;

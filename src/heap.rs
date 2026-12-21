@@ -36,8 +36,6 @@
 //!   slot count bounds pause duration without requiring a concurrent write
 //!   barrier.
 
-use std::collections::VecDeque;
-
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
@@ -2207,7 +2205,7 @@ impl Heap {
                 *m = true;
             }
         }
-        let mut worklist = VecDeque::new();
+        let mut worklist = Vec::new();
         let mut weak_maps = Vec::new();
         let mut weak_sets = Vec::new();
         let mut weak_refs = Vec::new();
@@ -2215,7 +2213,7 @@ impl Heap {
 
         for root in roots {
             if let Some(handle) = root.as_handle() {
-                worklist.push_back(handle);
+                worklist.push(handle);
             }
         }
 
@@ -2228,10 +2226,16 @@ impl Heap {
         );
 
         // Ephemeron fixed-point: for every reachable WeakMap, mark values whose keys are marked.
+        // Track maps that still have unmarked keys so converged maps are skipped on later passes.
+        let mut weak_map_active = vec![true; weak_maps.len()];
         loop {
             let mut newly_marked = false;
-            for &wm_h in &weak_maps {
+            for (wm_i, &wm_h) in weak_maps.iter().enumerate() {
+                if !weak_map_active.get(wm_i).copied().unwrap_or(true) {
+                    continue;
+                }
                 let idx = wm_h.index() as usize;
+                let mut has_unmarked_key = false;
                 if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get(idx) {
                     for (&key_h, &val) in &wm.entries {
                         if self
@@ -2239,22 +2243,30 @@ impl Heap {
                             .get(key_h.index() as usize)
                             .copied()
                             .unwrap_or(false)
-                            && let Some(val_h) = val.as_handle()
-                            && !self
-                                .marks
-                                .get(val_h.index() as usize)
-                                .copied()
-                                .unwrap_or(false)
                         {
-                            worklist.push_back(val_h);
-                            newly_marked = true;
+                            if let Some(val_h) = val.as_handle()
+                                && !self
+                                    .marks
+                                    .get(val_h.index() as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                worklist.push(val_h);
+                                newly_marked = true;
+                            }
+                        } else {
+                            has_unmarked_key = true;
                         }
                     }
+                }
+                if let Some(active) = weak_map_active.get_mut(wm_i) {
+                    *active = has_unmarked_key;
                 }
             }
             if !newly_marked {
                 break;
             }
+            let prev_len = weak_maps.len();
             self.drain_mark_worklist(
                 &mut worklist,
                 &mut weak_maps,
@@ -2262,6 +2274,9 @@ impl Heap {
                 &mut weak_refs,
                 &mut finalizers,
             );
+            if weak_maps.len() > prev_len {
+                weak_map_active.resize(weak_maps.len(), true);
+            }
         }
 
         // Clear dead weak entries and collect finalization jobs before sweeping.
@@ -2373,13 +2388,13 @@ impl Heap {
 
     fn drain_mark_worklist(
         &mut self,
-        worklist: &mut VecDeque<Handle>,
+        worklist: &mut Vec<Handle>,
         weak_maps: &mut Vec<Handle>,
         weak_sets: &mut Vec<Handle>,
         weak_refs: &mut Vec<Handle>,
         finalizers: &mut Vec<Handle>,
     ) {
-        while let Some(handle) = worklist.pop_front() {
+        while let Some(handle) = worklist.pop() {
             let idx = handle.index() as usize;
             let Some(mark) = self.marks.get_mut(idx) else {
                 continue;
@@ -2409,7 +2424,7 @@ impl Heap {
         obj: &HeapObject,
         upvalues: &[Option<JsValue>],
         upvalue_marks: &mut [bool],
-        worklist: &mut VecDeque<Handle>,
+        worklist: &mut Vec<Handle>,
     ) {
         match obj {
             HeapObject::String(_)
@@ -2423,26 +2438,26 @@ impl Heap {
             | HeapObject::WeakSet(_)
             | HeapObject::WeakRef(_) => {}
             HeapObject::TypedArray(ta) => {
-                worklist.push_back(ta.buffer);
+                worklist.push(ta.buffer);
             }
             HeapObject::DataView(dv) => {
-                worklist.push_back(dv.buffer);
+                worklist.push(dv.buffer);
             }
             HeapObject::Proxy(px) => {
                 if let Some(h) = px.target.as_handle() {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
                 if let Some(h) = px.handler.as_handle() {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
             }
             HeapObject::FinalizationRegistry(fr) => {
                 if let Some(h) = fr.callback.as_handle() {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
                 for entry in &fr.entries {
                     if let Some(h) = entry.held_value.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
             }
@@ -2450,52 +2465,52 @@ impl Heap {
                 match &it.source {
                     IteratorSource::Wrapped(v) => {
                         if let Some(h) = v.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                     IteratorSource::Array { array, .. }
-                    | IteratorSource::TypedArray { array, .. } => worklist.push_back(*array),
+                    | IteratorSource::TypedArray { array, .. } => worklist.push(*array),
                     IteratorSource::String { .. } => {}
-                    IteratorSource::Map { map, .. } => worklist.push_back(*map),
-                    IteratorSource::Set { set, .. } => worklist.push_back(*set),
+                    IteratorSource::Map { map, .. } => worklist.push(*map),
+                    IteratorSource::Set { set, .. } => worklist.push(*set),
                     IteratorSource::MapOp {
                         source, callback, ..
                     }
                     | IteratorSource::FilterOp {
                         source, callback, ..
                     } => {
-                        worklist.push_back(*source);
+                        worklist.push(*source);
                         if let Some(h) = callback.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                     IteratorSource::TakeOp { source, .. }
-                    | IteratorSource::DropOp { source, .. } => worklist.push_back(*source),
+                    | IteratorSource::DropOp { source, .. } => worklist.push(*source),
                     IteratorSource::FlatMapOp {
                         source,
                         callback,
                         inner,
                         ..
                     } => {
-                        worklist.push_back(*source);
+                        worklist.push(*source);
                         if let Some(h) = callback.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                         if let Some(v) = inner
                             && let Some(h) = v.as_handle()
                         {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
             }
             HeapObject::Object(o) => {
                 if let Some(proto) = o.proto {
-                    worklist.push_back(proto);
+                    worklist.push(proto);
                 }
                 for val in &o.slots {
                     if let Some(h) = val.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
                 if let Some(descs) = &o.descriptors {
@@ -2504,12 +2519,12 @@ impl Heap {
                             if let Some(g) = getter
                                 && let Some(h) = g.as_handle()
                             {
-                                worklist.push_back(h);
+                                worklist.push(h);
                             }
                             if let Some(s) = setter
                                 && let Some(h) = s.as_handle()
                             {
-                                worklist.push_back(h);
+                                worklist.push(h);
                             }
                         }
                     }
@@ -2517,7 +2532,7 @@ impl Heap {
                 if let Some(dict) = &o.dict {
                     for (_, val, desc_opt) in &dict.entries {
                         if let Some(h) = val.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, setter } = desc.kind
@@ -2525,12 +2540,12 @@ impl Heap {
                             if let Some(g) = getter
                                 && let Some(h) = g.as_handle()
                             {
-                                worklist.push_back(h);
+                                worklist.push(h);
                             }
                             if let Some(s) = setter
                                 && let Some(h) = s.as_handle()
                             {
-                                worklist.push_back(h);
+                                worklist.push(h);
                             }
                         }
                     }
@@ -2538,14 +2553,14 @@ impl Heap {
                 if let Some(private_fields) = &o.private_fields {
                     for val in private_fields.values() {
                         if let Some(h) = val.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
                 if let Some(host_data) = &o.host_data {
                     host_data.trace(&mut |val| {
                         if let Some(h) = val.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     });
                 }
@@ -2553,32 +2568,32 @@ impl Heap {
             HeapObject::Array(elements) => {
                 for val in elements {
                     if let Some(h) = val.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
             }
             HeapObject::Function(f) => {
                 if let Some(proto) = f.prototype {
-                    worklist.push_back(proto);
+                    worklist.push(proto);
                 }
                 if let Some(props) = f.props {
-                    worklist.push_back(props);
+                    worklist.push(props);
                 }
                 if let Some(sup) = f.super_ctor {
-                    worklist.push_back(sup);
+                    worklist.push(sup);
                 }
                 if let Some(proto) = f.proto {
-                    worklist.push_back(proto);
+                    worklist.push(proto);
                 }
                 if let Some(this_val) = f.bound_this
                     && let Some(h) = this_val.as_handle()
                 {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
                 if let Some(nt_val) = f.bound_new_target
                     && let Some(h) = nt_val.as_handle()
                 {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
                 for uv in f.upvalues.as_deref().unwrap_or(&[]) {
                     if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
@@ -2588,7 +2603,7 @@ impl Heap {
                         if let Some(Some(val)) = upvalues.get(uv.0 as usize)
                             && let Some(h) = val.as_handle()
                         {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
@@ -2598,7 +2613,7 @@ impl Heap {
                     PromiseState::Pending => {}
                     PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
                         if let Some(h) = v.as_handle() {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
@@ -2609,16 +2624,16 @@ impl Heap {
                         on_rejected,
                     } = r
                     {
-                        worklist.push_back(*result_promise);
+                        worklist.push(*result_promise);
                         if let Some(v) = on_fulfilled
                             && let Some(h) = v.as_handle()
                         {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                         if let Some(v) = on_rejected
                             && let Some(h) = v.as_handle()
                         {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
@@ -2626,11 +2641,11 @@ impl Heap {
             HeapObject::Generator(g) => {
                 for val in &g.regs {
                     if let Some(h) = val.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
                 if let Some(h) = g.this_val.as_handle() {
-                    worklist.push_back(h);
+                    worklist.push(h);
                 }
                 for uv in g
                     .boxed
@@ -2645,7 +2660,7 @@ impl Heap {
                         if let Some(Some(val)) = upvalues.get(uv.0 as usize)
                             && let Some(h) = val.as_handle()
                         {
-                            worklist.push_back(h);
+                            worklist.push(h);
                         }
                     }
                 }
@@ -2653,17 +2668,17 @@ impl Heap {
             HeapObject::Map(m) => {
                 for (k, v) in m.entries.iter() {
                     if let Some(h) = k.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                     if let Some(h) = v.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
             }
             HeapObject::Set(s) => {
                 for v in s.entries.iter() {
                     if let Some(h) = v.as_handle() {
-                        worklist.push_back(h);
+                        worklist.push(h);
                     }
                 }
             }
