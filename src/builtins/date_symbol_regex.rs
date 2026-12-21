@@ -318,6 +318,8 @@ fn translate_js_pattern(source: &str) -> String {
     let mut out = String::with_capacity(source.len() + 8);
     let mut i = 0;
     let mut in_class = false;
+    let mut at_class_start = false;
+    let mut after_shorthand = false;
     while i < chars.len() {
         let ch = chars[i];
         if in_class {
@@ -326,24 +328,44 @@ fn translate_js_pattern(source: &str) -> String {
                     let next = chars[i + 1];
                     if next == '/' {
                         out.push('/');
+                        after_shorthand = false;
                     } else {
                         out.push('\\');
                         out.push(next);
+                        after_shorthand = matches!(next, 'w' | 'W' | 'd' | 'D' | 's' | 'S');
                     }
+                    at_class_start = false;
                     i += 2;
+                }
+                '-' => {
+                    let at_end = i + 1 < chars.len() && chars[i + 1] == ']';
+                    if at_class_start || after_shorthand || at_end {
+                        out.push_str("\\-");
+                    } else {
+                        out.push('-');
+                    }
+                    at_class_start = false;
+                    after_shorthand = false;
+                    i += 1;
                 }
                 '[' => {
                     // JS character classes do not nest; unescaped `[` is literal.
                     out.push_str("\\[");
+                    at_class_start = false;
+                    after_shorthand = false;
                     i += 1;
                 }
                 ']' => {
                     in_class = false;
+                    at_class_start = false;
+                    after_shorthand = false;
                     out.push(']');
                     i += 1;
                 }
                 _ => {
                     out.push(ch);
+                    at_class_start = false;
+                    after_shorthand = false;
                     i += 1;
                 }
             }
@@ -366,8 +388,16 @@ fn translate_js_pattern(source: &str) -> String {
                     } else if i + 2 < chars.len() && chars[i + 1] == '^' && chars[i + 2] == ']' {
                         out.push_str("[\\s\\S]");
                         i += 3;
+                    } else if i + 1 < chars.len() && chars[i + 1] == '^' {
+                        in_class = true;
+                        at_class_start = true;
+                        after_shorthand = false;
+                        out.push_str("[^");
+                        i += 2;
                     } else {
                         in_class = true;
+                        at_class_start = true;
+                        after_shorthand = false;
                         out.push('[');
                         i += 1;
                     }

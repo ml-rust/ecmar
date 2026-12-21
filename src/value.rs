@@ -10,6 +10,7 @@
 //!   - `TAG_NULL` (3): `null`.
 //!   - `TAG_UNDEFINED` (4): `undefined`.
 //!   - `TAG_HANDLE` (5): 8-bit [`HeapKind`] in bits 32..=39 and `u32` slot index in bits 0..=31.
+//!   - `TAG_EMPTY` (6): sparse array hole sentinel (never exposed directly to JS code).
 
 /// Canonical positive quiet `NaN`.
 const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
@@ -31,6 +32,9 @@ const TAG_UNDEFINED: u64 = 0xfffc_0000_0000_0000;
 
 /// Tag value for typed heap handles.
 const TAG_HANDLE: u64 = 0xfffd_0000_0000_0000;
+
+/// Tag value for sparse array hole sentinels.
+const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
 
 /// Kind tag embedded in a heap [`Handle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +158,8 @@ impl std::fmt::Debug for JsValue {
             f.write_str("Null")
         } else if self.is_undefined() {
             f.write_str("Undefined")
+        } else if self.is_empty() {
+            f.write_str("Empty")
         } else if let Some(h) = self.as_handle() {
             write!(f, "Handle({:?}, {})", h.kind(), h.index())
         } else {
@@ -180,6 +186,22 @@ impl JsValue {
     #[inline]
     pub const fn null() -> Self {
         Self(TAG_NULL)
+    }
+
+    /// Returns the internal sparse array hole sentinel.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(TAG_EMPTY)
+    }
+
+    /// Converts an internal hole sentinel to `undefined`, leaving other values unchanged.
+    #[inline]
+    pub const fn or_undefined(self) -> Self {
+        if self.0 == TAG_EMPTY {
+            Self(TAG_UNDEFINED)
+        } else {
+            self
+        }
     }
 
     /// Encodes a boolean value.
@@ -241,10 +263,16 @@ impl JsValue {
         self.0 == TAG_NULL
     }
 
-    /// Returns `true` if this value is `null` or `undefined`.
+    /// Returns `true` if this value is an internal sparse array hole sentinel.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == TAG_EMPTY
+    }
+
+    /// Returns `true` if this value is `null`, `undefined`, or an empty slot sentinel.
     #[inline]
     pub const fn is_nullish(self) -> bool {
-        self.0 == TAG_NULL || self.0 == TAG_UNDEFINED
+        self.0 == TAG_NULL || self.0 == TAG_UNDEFINED || self.0 == TAG_EMPTY
     }
 
     /// Extracts a boolean if this value holds one.

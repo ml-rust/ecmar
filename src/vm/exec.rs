@@ -209,31 +209,34 @@ impl Vm {
             ),
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };
-        if !is_generator {
-            self.maybe_promote_tier1(proto_id);
-            #[cfg(feature = "jit")]
-            if !is_async
-                && let Some(res) = self.try_exec_native_jit(
-                    proto_id,
-                    args,
-                    bound_this.unwrap_or(this_val),
-                    &upvalues,
-                )
-            {
-                return res;
-            }
-        }
-        let (reg_count, param_count, has_rest, arguments_reg) =
+        let (reg_count, param_count, has_rest, arguments_reg, is_arrow) =
             match self.protos.get(proto_id as usize) {
                 Some(p) => (
                     p.reg_count,
                     p.param_count as usize,
                     p.has_rest,
                     p.arguments_reg,
+                    p.is_arrow,
                 ),
                 None => return Err(EcmaError::TypeError("Missing function prototype".into())),
             };
-        let effective_this = bound_this.unwrap_or(this_val);
+        let mut effective_this = bound_this.unwrap_or(this_val);
+        if !is_arrow
+            && effective_this.is_nullish()
+            && let Some(global_this) = self.globals.get("globalThis").copied()
+        {
+            effective_this = global_this;
+        }
+        if !is_generator {
+            self.maybe_promote_tier1(proto_id);
+            #[cfg(feature = "jit")]
+            if !is_async
+                && let Some(res) =
+                    self.try_exec_native_jit(proto_id, args, effective_this, &upvalues)
+            {
+                return res;
+            }
+        }
         let mut frame = CallFrame::new(proto_id, reg_count, upvalues.clone(), effective_this);
         for i in 0..param_count {
             if let Some(slot) = frame.regs.get_mut(i) {
@@ -343,6 +346,9 @@ impl Vm {
     }
 
     pub(super) fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<FrameExit> {
+        let mut last_gc_inst = self.stats.instructions_executed;
+        let mut gc_interval: u64 = 1024;
+        let mut oom_retry_ip: Option<usize> = None;
         loop {
             let (proto_id, ip) = match self.frames.get(frame_idx) {
                 Some(f) => (f.proto_id, f.ip),
@@ -361,6 +367,26 @@ impl Vm {
                 f.ip += 1;
             }
             self.stats.instructions_executed += 1;
+            if (self.stats.instructions_executed & 255) == 0 {
+                let max = self.heap.max_heap_bytes();
+                let live = self.heap.live_bytes();
+                if max > 0
+                    && live >= (max / 4).saturating_mul(3)
+                    && self
+                        .stats
+                        .instructions_executed
+                        .saturating_sub(last_gc_inst)
+                        >= gc_interval
+                {
+                    let reclaimed = self.collect_garbage();
+                    last_gc_inst = self.stats.instructions_executed;
+                    if reclaimed < max / 16 {
+                        gc_interval = gc_interval.saturating_mul(2).min(65_536);
+                    } else {
+                        gc_interval = 1024;
+                    }
+                }
+            }
             if (self.stats.instructions_executed & 1023) == 0 {
                 self.check_watchdog()?;
             }
@@ -376,7 +402,22 @@ impl Vm {
             };
             match step {
                 Ok(Some(exit)) => return Ok(exit),
-                Ok(None) => {}
+                Ok(None) => {
+                    oom_retry_ip = None;
+                }
+                Err(EcmaError::OutOfMemory) if oom_retry_ip != Some(ip) => {
+                    let reclaimed = self.collect_garbage();
+                    if reclaimed > 0 {
+                        oom_retry_ip = Some(ip);
+                        if let Some(f) = self.frames.get_mut(frame_idx) {
+                            f.ip = ip;
+                        }
+                        continue;
+                    }
+                    if !self.handle_exception(frame_idx, &EcmaError::OutOfMemory)? {
+                        return Err(EcmaError::OutOfMemory);
+                    }
+                }
                 Err(err) => {
                     if !self.handle_exception(frame_idx, &err)? {
                         return Err(err);

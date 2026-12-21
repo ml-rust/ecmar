@@ -985,7 +985,7 @@ impl Vm {
         if val.is_null() {
             return "null".into();
         }
-        if val.is_undefined() {
+        if val.is_undefined() || val.is_empty() {
             return "undefined".into();
         }
         if let Some(f) = val.as_f64() {
@@ -1059,7 +1059,7 @@ impl Vm {
         if val.is_null() {
             return 0.0;
         }
-        if val.is_undefined() {
+        if val.is_undefined() || val.is_empty() {
             return f64::NAN;
         }
         if let Some(s) = self.heap.as_str(val) {

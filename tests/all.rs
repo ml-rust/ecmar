@@ -2482,3 +2482,41 @@ fn class_static_inheritance_fn_index_and_es_syntax_batch() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn boolean_sparse_arrays_descriptors_optional_call_and_sloppy_this() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. jQuery Sizzle [\w-] regex pattern
+            const re = /^[\w-]+$/;
+            const reOk = re.test("foo-bar_1") && !re.test("a b");
+
+            // 2. Boolean constructor
+            const boolOk = `${Boolean(1)}|${Boolean(0)}|${Boolean("")}|${Boolean("x")}`;
+
+            // 3. Object.getOwnPropertyDescriptor on Array and Function
+            const arrLenDesc = Object.getOwnPropertyDescriptor([1, 2], "length");
+            function myFn(a, b) { return a + b; }
+            const fnNameDesc = Object.getOwnPropertyDescriptor(myFn, "name");
+            const descOk = `${arrLenDesc.value}:${arrLenDesc.writable}|${fnNameDesc.value}:${fnNameDesc.configurable}`;
+
+            // 4. Sparse array holes skipped by map (Observable-Plot pattern)
+            const mapped = new Array(3).concat("abcd").map(s => s.length);
+            const sparseOk = `${mapped.length}|${mapped[0]}|${mapped[3]}|${0 in mapped}`;
+
+            // 5. Optional call on missing member property (Lit pattern)
+            const optOk = `${globalThis.nonExistentHook?.(123)}`;
+
+            // 6. Non-strict `Function("return this")()` resolves to globalThis (Angular/Nuxt)
+            const globThisOk = Function("return this")() === globalThis;
+
+            `${reOk}||${boolOk}||${descOk}||${sparseOk}||${optOk}||${globThisOk}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true||true|false|false|true||2:true|myFn:true||4|undefined|4|false||undefined||true"
+    );
+    Ok(())
+}

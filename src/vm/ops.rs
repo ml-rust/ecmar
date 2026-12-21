@@ -182,7 +182,11 @@ impl Vm {
                 if let Ok(idx) = name.parse::<usize>()
                     && let Some(HeapObject::Array(a)) = self.heap.get(handle)
                 {
-                    return Ok(a.get(idx).copied().unwrap_or_else(JsValue::undefined));
+                    return Ok(a
+                        .get(idx)
+                        .copied()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(JsValue::undefined));
                 }
                 if let Some(bag) = self.array_props.get(&handle).copied()
                     && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
@@ -726,6 +730,7 @@ impl Vm {
                     return Ok(a
                         .get(num as usize)
                         .copied()
+                        .filter(|v| !v.is_empty())
                         .unwrap_or_else(JsValue::undefined));
                 }
                 let name = self.format_value(key);
@@ -907,7 +912,7 @@ impl Vm {
         }
         if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle) {
             if idx >= a.len() {
-                a.resize(idx + 1, JsValue::undefined());
+                a.resize(idx + 1, JsValue::empty());
             }
             if let Some(slot) = a.get_mut(idx) {
                 *slot = val;
@@ -974,7 +979,8 @@ impl Vm {
                     return true;
                 }
                 if let Ok(i) = key_str.parse::<usize>()
-                    && i < a.len()
+                    && let Some(slot) = a.get(i)
+                    && !slot.is_empty()
                 {
                     return true;
                 }

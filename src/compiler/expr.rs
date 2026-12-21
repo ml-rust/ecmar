@@ -1456,6 +1456,14 @@ impl Compiler {
                         ic_idx,
                     });
                 }
+                let j_call_null = if optional {
+                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                        val: fn_reg,
+                        target: 0,
+                    }))
+                } else {
+                    None
+                };
                 if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
@@ -1482,10 +1490,15 @@ impl Compiler {
                     });
                     self.cur_mut()?.next_reg = base;
                 }
-                if let Some(j) = j_null {
+                if j_null.is_some() || j_call_null.is_some() {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let null_target = self.cur()?.code.len() as u32;
-                    self.cur_mut()?.patch_jump(j, null_target);
+                    if let Some(j) = j_null {
+                        self.cur_mut()?.patch_jump(j, null_target);
+                    }
+                    if let Some(j) = j_call_null {
+                        self.cur_mut()?.patch_jump(j, null_target);
+                    }
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst });
                     let end = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end);

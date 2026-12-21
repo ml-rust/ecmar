@@ -75,7 +75,53 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(proto_setter),
         PropertyAttributes::new(false, false, true),
     )?;
+    install_boolean(vm, proto)?;
     Ok(())
+}
+
+fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
+    let bool_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    let to_string_fn = vm.alloc_builtin(bool_to_string)?;
+    let value_of_fn = vm.alloc_builtin(bool_value_of)?;
+    let _ = vm
+        .heap
+        .set_property(bool_proto, "toString", to_string_fn, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(bool_proto, "valueOf", value_of_fn, &mut vm.shapes)?;
+
+    let ctor = vm.alloc_builtin(boolean_ctor)?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(bool_proto))?;
+    }
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm
+        .heap
+        .define_property(bool_proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
+    vm.globals.insert("Boolean".into(), ctor);
+    Ok(())
+}
+
+fn boolean_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    Ok(JsValue::from_bool(vm.is_truthy(val)))
+}
+
+fn bool_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let b = this
+        .as_bool()
+        .ok_or_else(|| EcmaError::TypeError("Expected Boolean receiver".into()))?;
+    vm.heap.alloc_string(if b { "true" } else { "false" })
+}
+
+fn bool_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let b = this
+        .as_bool()
+        .ok_or_else(|| EcmaError::TypeError("Expected Boolean receiver".into()))?;
+    Ok(JsValue::from_bool(b))
 }
 
 fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -899,17 +945,171 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
     }
 }
 
+fn get_own_descriptor_for(
+    vm: &mut Vm,
+    target_h: Handle,
+    key: &str,
+    depth: usize,
+) -> EcmaResult<Option<(JsValue, PropertyDescriptor)>> {
+    if depth > 8 {
+        return Ok(None);
+    }
+    match target_h.kind() {
+        HeapKind::Object => Ok(vm.heap.get_property_descriptor(target_h, key, &vm.shapes)),
+        HeapKind::Array => {
+            if key == "length" {
+                let len = match vm.heap.get(target_h) {
+                    Some(HeapObject::Array(a)) => a.len(),
+                    _ => 0,
+                };
+                return Ok(Some((
+                    Vm::number_to_value(len as f64),
+                    PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                )));
+            }
+            if let Ok(idx) = key.parse::<usize>()
+                && let Some(HeapObject::Array(a)) = vm.heap.get(target_h)
+            {
+                let Some(&elem) = a.get(idx) else {
+                    return Ok(None);
+                };
+                if elem.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some((
+                    elem,
+                    PropertyDescriptor::data(PropertyAttributes::new(true, true, true)),
+                )));
+            }
+            if let Some(bag) = vm.array_props.get(&target_h).copied() {
+                return Ok(vm.heap.get_property_descriptor(bag, key, &vm.shapes));
+            }
+            Ok(None)
+        }
+        HeapKind::Function => {
+            let (props, prototype, proto_id) = match vm.heap.get(target_h) {
+                Some(HeapObject::Function(f)) => (f.props, f.prototype, f.proto_id),
+                _ => return Ok(None),
+            };
+            if let Some(bag) = props
+                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+            {
+                return Ok(Some(found));
+            }
+            match key {
+                "name" => {
+                    let fn_name = vm
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.name.clone())
+                        .unwrap_or_default();
+                    let val = vm.heap.alloc_string(fn_name)?;
+                    Ok(Some((
+                        val,
+                        PropertyDescriptor::data(PropertyAttributes::new(false, false, true)),
+                    )))
+                }
+                "length" => {
+                    let arity = vm
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.param_count);
+                    Ok(Some((
+                        JsValue::from_int(i32::from(arity)),
+                        PropertyDescriptor::data(PropertyAttributes::new(false, false, true)),
+                    )))
+                }
+                "prototype" => Ok(prototype.map(|p| {
+                    (
+                        JsValue::from_handle(p),
+                        PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                    )
+                })),
+                _ => Ok(None),
+            }
+        }
+        HeapKind::NativeFn => {
+            let Some(nid) = (match vm.heap.get(target_h) {
+                Some(HeapObject::NativeFn(id)) => Some(id.0),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            if let Some(bag) = vm.native_props.get(&nid).copied()
+                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+            {
+                return Ok(Some(found));
+            }
+            match key {
+                "name" => {
+                    let val = vm.heap.alloc_string("")?;
+                    Ok(Some((
+                        val,
+                        PropertyDescriptor::data(PropertyAttributes::new(false, false, true)),
+                    )))
+                }
+                "length" => Ok(Some((
+                    JsValue::from_int(0),
+                    PropertyDescriptor::data(PropertyAttributes::new(false, false, true)),
+                ))),
+                "prototype" => match vm.natives.get(nid as usize) {
+                    Some(crate::vm::NativeCallable::HostCtor { prototype, .. }) => Ok(Some((
+                        JsValue::from_handle(*prototype),
+                        PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                    ))),
+                    _ => Ok(None),
+                },
+                _ => Ok(None),
+            }
+        }
+        HeapKind::String => {
+            let s = match vm.heap.get(target_h) {
+                Some(HeapObject::String(s)) => s.clone(),
+                _ => return Ok(None),
+            };
+            if key == "length" {
+                let len = s.chars().count();
+                return Ok(Some((
+                    JsValue::from_int(len as i32),
+                    PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+                )));
+            }
+            if let Ok(idx) = key.parse::<usize>()
+                && let Some(ch) = s.chars().nth(idx)
+            {
+                let val = vm.heap.alloc_string(ch.to_string())?;
+                return Ok(Some((
+                    val,
+                    PropertyDescriptor::data(PropertyAttributes::new(false, true, false)),
+                )));
+            }
+            Ok(None)
+        }
+        HeapKind::Proxy => {
+            let inner = match vm.heap.get(target_h) {
+                Some(HeapObject::Proxy(p)) => p.target,
+                _ => return Ok(None),
+            };
+            let Some(inner_h) = inner.as_handle() else {
+                return Ok(None);
+            };
+            get_own_descriptor_for(vm, inner_h, key, depth + 1)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn obj_get_own_property_descriptor(
     vm: &mut Vm,
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let Some(target_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+    let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::undefined());
     };
     let key = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
-    let Some((val, desc)) = vm.heap.get_property_descriptor(target_h, &key, &vm.shapes) else {
+    let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
     build_property_descriptor(vm, val, desc)

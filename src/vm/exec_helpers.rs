@@ -417,6 +417,7 @@ impl Vm {
                 if let Ok(idx) = key.parse::<usize>()
                     && let Some(HeapObject::Array(arr)) = self.heap.get(handle)
                     && idx < arr.len()
+                    && !arr[idx].is_empty()
                 {
                     return true;
                 }
@@ -1236,7 +1237,7 @@ impl Vm {
                 Some(src_h) => match self.heap.get(src_h) {
                     Some(HeapObject::Array(arr)) => {
                         if idx < arr.len() {
-                            (arr[idx], false)
+                            (arr[idx].or_undefined(), false)
                         } else {
                             (JsValue::undefined(), true)
                         }
