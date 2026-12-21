@@ -49,6 +49,11 @@ impl Vm {
             }
             _ => return,
         };
+        if reactions.is_empty() {
+            let text = self.format_rejection_reason(reason);
+            self.unhandled_rejections.push((handle, text));
+            return;
+        }
         for r in reactions {
             match r {
                 PromiseReaction::Then {
@@ -86,6 +91,9 @@ impl Vm {
             Some(HeapObject::Promise(p)) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
         };
+        if on_rejected.is_some() {
+            self.unhandled_rejections.retain(|(h, _)| *h != promise);
+        }
         match state {
             PromiseState::Pending => {
                 if let Some(HeapObject::Promise(p)) = self.heap.get_mut(promise) {
@@ -114,6 +122,38 @@ impl Vm {
             }
         }
         Ok(JsValue::from_handle(result_promise))
+    }
+
+    /// Drains and returns formatted unhandled promise rejection reasons.
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        self.unhandled_rejections
+            .drain(..)
+            .map(|(_, msg)| msg)
+            .collect()
+    }
+
+    fn format_rejection_reason(&mut self, reason: JsValue) -> String {
+        if let Some(h) = reason.as_handle()
+            && matches!(self.heap.get(h), Some(HeapObject::Object(_)))
+        {
+            let name = self
+                .get_property(reason, "name")
+                .ok()
+                .filter(|v| !v.is_undefined())
+                .map(|v| self.format_value(v));
+            let msg = self
+                .get_property(reason, "message")
+                .ok()
+                .filter(|v| !v.is_undefined())
+                .map(|v| self.format_value(v));
+            match (name, msg) {
+                (Some(n), Some(m)) if !m.is_empty() => return format!("{n}: {m}"),
+                (Some(n), _) => return n,
+                (None, Some(m)) if !m.is_empty() => return m,
+                _ => {}
+            }
+        }
+        self.format_value(reason)
     }
 
     /// Executes all queued Promise microtask jobs in strict FIFO order.

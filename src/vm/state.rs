@@ -334,6 +334,8 @@ pub struct Vm {
     pub(crate) modules: HashMap<String, Handle>,
     /// URL of the currently executing ES module (used by `import.meta` and dynamic `import()`).
     pub(crate) current_module_url: Option<String>,
+    /// Unhandled promise rejections recorded when a promise rejects without a rejection handler.
+    pub(crate) unhandled_rejections: Vec<(Handle, String)>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
@@ -412,6 +414,7 @@ impl Vm {
             module_loader: None,
             modules: HashMap::new(),
             current_module_url: None,
+            unhandled_rejections: Vec::new(),
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
