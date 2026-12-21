@@ -1076,6 +1076,7 @@ impl HeapObject {
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
     marks: Vec<bool>,
+    string_is_ascii: Vec<bool>,
     free_list: Vec<u32>,
     upvalues: Vec<Option<JsValue>>,
     upvalue_marks: Vec<bool>,
@@ -1097,6 +1098,7 @@ impl Heap {
         Self {
             slots: Vec::new(),
             marks: Vec::new(),
+            string_is_ascii: Vec::new(),
             free_list: Vec::new(),
             upvalues: Vec::new(),
             upvalue_marks: Vec::new(),
@@ -1144,6 +1146,10 @@ impl Heap {
         let size = obj.byte_size();
         self.check_budget(size)?;
         let kind = obj.kind();
+        let is_ascii = match &obj {
+            HeapObject::String(s) => s.is_ascii(),
+            _ => false,
+        };
         let index = if let Some(idx) = self.free_list.pop() {
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
@@ -1151,11 +1157,15 @@ impl Heap {
             if let Some(mark) = self.marks.get_mut(idx as usize) {
                 *mark = false;
             }
+            if let Some(flag) = self.string_is_ascii.get_mut(idx as usize) {
+                *flag = is_ascii;
+            }
             idx
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
             self.slots.push(Some(obj));
             self.marks.push(false);
+            self.string_is_ascii.push(is_ascii);
             idx
         };
         self.live_bytes = self.live_bytes.saturating_add(size);
@@ -1252,10 +1262,9 @@ impl Heap {
         self.slots.get_mut(handle.index() as usize)?.as_mut()
     }
 
-    /// Returns the string contents if `value` is a string handle.
+    /// Returns the string contents if `handle` references a string object.
     #[inline]
-    pub fn as_str(&self, value: JsValue) -> Option<&str> {
-        let handle = value.as_handle()?;
+    pub fn get_string(&self, handle: Handle) -> Option<&str> {
         if handle.kind() != HeapKind::String {
             return None;
         }
@@ -1263,6 +1272,34 @@ impl Heap {
             HeapObject::String(s) => Some(s.as_str()),
             _ => None,
         }
+    }
+
+    /// Returns `(text, is_ascii)` if `handle` references a string object.
+    #[inline]
+    pub fn get_string_info(&self, handle: Handle) -> Option<(&str, bool)> {
+        if handle.kind() != HeapKind::String {
+            return None;
+        }
+        let idx = handle.index() as usize;
+        match self.slots.get(idx)?.as_ref()? {
+            HeapObject::String(s) => {
+                let is_ascii = self.string_is_ascii.get(idx).copied().unwrap_or(false);
+                Some((s.as_str(), is_ascii))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the string contents if `value` is a string handle.
+    #[inline]
+    pub fn as_str(&self, value: JsValue) -> Option<&str> {
+        self.get_string(value.as_handle()?)
+    }
+
+    /// Returns `(text, is_ascii)` if `value` is a string handle.
+    #[inline]
+    pub fn as_str_info(&self, value: JsValue) -> Option<(&str, bool)> {
+        self.get_string_info(value.as_handle()?)
     }
 
     /// Charges delta bytes when a mutable container grows (arrays, maps, sets, object slots).

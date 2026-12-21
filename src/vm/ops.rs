@@ -295,9 +295,10 @@ impl Vm {
             }
             HeapKind::String => {
                 if name == "length" {
-                    let len = match self.heap.get(handle) {
-                        Some(HeapObject::String(s)) => s.chars().count(),
-                        _ => 0,
+                    let len = match self.heap.get_string_info(handle) {
+                        Some((s, true)) => s.len(),
+                        Some((s, false)) => s.encode_utf16().count(),
+                        None => 0,
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
@@ -939,10 +940,19 @@ impl Vm {
                     && num >= 0.0
                     && num.fract() == 0.0
                     && num <= usize::MAX as f64
-                    && let Some(HeapObject::String(s)) = self.heap.get(handle)
-                    && let Some(ch) = s.chars().nth(num as usize)
                 {
-                    return self.heap.alloc_string(ch.to_string());
+                    let idx = num as usize;
+                    let ch_str = match self.heap.get_string_info(handle) {
+                        Some((s, true)) => idx
+                            .checked_add(1)
+                            .and_then(|end| s.get(idx..end))
+                            .map(str::to_owned),
+                        Some((s, false)) => s.chars().nth(idx).map(|c| c.to_string()),
+                        None => None,
+                    };
+                    if let Some(out) = ch_str {
+                        return self.heap.alloc_string(out);
+                    }
                 }
                 let name = self.to_property_key(key);
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
