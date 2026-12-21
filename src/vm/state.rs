@@ -1183,19 +1183,22 @@ impl Vm {
             }
             return trimmed.parse::<f64>().unwrap_or(f64::NAN);
         }
-        if let Some(h) = val.as_handle()
-            && let Some(HeapObject::Array(a)) = self.heap.get(h)
-        {
-            if a.is_empty() {
-                return 0.0;
+        if let Some(h) = val.as_handle() {
+            if let Some(d) = self.host_data::<crate::builtins::DateData>(h) {
+                return d.0;
             }
-            if a.len() == 1 {
-                let elem = a[0];
-                if elem.is_undefined() || elem.is_null() || elem.is_empty() {
+            if let Some(HeapObject::Array(a)) = self.heap.get(h) {
+                if a.is_empty() {
                     return 0.0;
                 }
-                if elem.as_handle() != Some(h) {
-                    return self.to_number(elem);
+                if a.len() == 1 {
+                    let elem = a[0];
+                    if elem.is_undefined() || elem.is_null() || elem.is_empty() {
+                        return 0.0;
+                    }
+                    if elem.as_handle() != Some(h) {
+                        return self.to_number(elem);
+                    }
                 }
             }
         }
