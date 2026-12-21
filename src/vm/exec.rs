@@ -184,7 +184,8 @@ impl Vm {
         new_target: JsValue,
     ) -> EcmaResult<JsValue> {
         self.consume_fuel()?;
-        if self.frames.len() >= self.max_call_depth {
+        let active_depth = self.frames.len() + self.active_jit_frames_len();
+        if active_depth >= self.max_call_depth {
             return Err(EcmaError::RangeError(format!(
                 "maximum call stack size exceeded{}",
                 self.format_stack_suffix()
@@ -350,7 +351,7 @@ impl Vm {
                 ),
                 _ => return Err(EcmaError::TypeError("Invalid function".into())),
             };
-        let (reg_count, param_count, has_rest, arguments_reg, is_arrow) =
+        let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict) =
             match self.protos.get(proto_id as usize) {
                 Some(p) => (
                     p.reg_count,
@@ -358,11 +359,16 @@ impl Vm {
                     p.has_rest,
                     p.arguments_reg,
                     p.is_arrow,
+                    p.is_strict,
                 ),
                 None => return Err(EcmaError::TypeError("Missing function prototype".into())),
             };
         let mut effective_this = bound_this.unwrap_or(this_val);
-        if !is_arrow && effective_this.is_nullish() && !self.global_this.is_undefined() {
+        if !is_arrow
+            && !is_strict
+            && effective_this.is_nullish()
+            && !self.global_this.is_undefined()
+        {
             effective_this = self.global_this;
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);

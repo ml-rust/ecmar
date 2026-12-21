@@ -716,12 +716,15 @@ impl Compiler {
         } else {
             None
         };
+        let parent_strict = self.funcs.last().is_some_and(|f| f.is_strict);
+        let is_strict = parent_strict || super::scope::has_use_strict_directive(&func.body);
         let mut state = FuncState::new(
             func.name.clone(),
             false,
             func.is_async,
             func.is_generator,
             func.is_arrow,
+            is_strict,
         );
         state.super_ctx = effective_super;
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;

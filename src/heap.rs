@@ -1088,6 +1088,10 @@ pub const FAST_META_SLOW: u32 = u32::MAX;
 /// Sentinel `shape_or_tag` meaning a mutable, non-frozen array with direct `elements` pointer.
 pub const FAST_META_ARRAY: u32 = u32::MAX - 1;
 
+/// Sentinel `len` tag marking a plain JS function with no upvalues or bound `this`/`new.target`.
+/// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id`.
+pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
+
 /// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1185,6 +1189,18 @@ impl Heap {
                     len,
                     proto_index: u32::MAX,
                     data_ptr: a.as_mut_ptr().cast::<u64>(),
+                }
+            }
+            HeapObject::Function(f)
+                if f.upvalues.is_none()
+                    && f.bound_this.is_none()
+                    && f.bound_new_target.is_none() =>
+            {
+                FastSlotMeta {
+                    shape_or_tag: f.proto_id,
+                    len: FAST_META_DIRECT_FN_TAG,
+                    proto_index: u32::MAX,
+                    data_ptr: std::ptr::null_mut(),
                 }
             }
             _ => FastSlotMeta::default(),

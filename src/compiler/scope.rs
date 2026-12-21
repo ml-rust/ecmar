@@ -57,6 +57,7 @@ pub(super) struct FuncState {
     pub(super) is_async: bool,
     pub(super) is_generator: bool,
     pub(super) is_arrow: bool,
+    pub(super) is_strict: bool,
     pub(super) arguments_reg: Option<u16>,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
@@ -88,6 +89,7 @@ impl FuncState {
         is_async: bool,
         is_generator: bool,
         is_arrow: bool,
+        is_strict: bool,
     ) -> Self {
         Self {
             name,
@@ -97,6 +99,7 @@ impl FuncState {
             is_async,
             is_generator,
             is_arrow,
+            is_strict,
             arguments_reg: None,
             code: Vec::new(),
             constants: Vec::new(),
@@ -215,6 +218,7 @@ impl FuncState {
             is_async: self.is_async,
             is_generator: self.is_generator,
             is_arrow: self.is_arrow,
+            is_strict: self.is_strict,
             arguments_reg: self.arguments_reg,
             code: self.code,
             constants: self.constants,
@@ -273,6 +277,7 @@ impl Compiler {
         exported_bindings: HashMap<String, String>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
+        let is_strict = program.is_module || has_use_strict_directive(&program.body);
         let mut compiler = Self {
             funcs: vec![FuncState::new(
                 Some(if program.is_module {
@@ -284,6 +289,7 @@ impl Compiler {
                 is_async,
                 false,
                 false,
+                is_strict,
             )],
             finished: Vec::new(),
             is_module: program.is_module,
@@ -494,6 +500,20 @@ impl Compiler {
     }
 }
 
+/// Returns `true` if `stmts` starts with a `"use strict"` directive prologue.
+pub(super) fn has_use_strict_directive(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Expr(Expr::String(s)) => {
+                if s == "use strict" {
+                    return true;
+                }
+            }
+            _ => break,
+        }
+    }
+    false
+}
 fn has_top_level_await(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         if stmt_has_await(stmt) {

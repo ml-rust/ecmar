@@ -9,6 +9,56 @@ use crate::heap::{FastSlotMeta, HeapObject};
 use crate::value::{HeapKind, JsValue};
 use crate::vm::{GlobalIcEntry, Vm};
 
+/// Fixed-layout (`#[repr(C)]`) direct native-to-native call target descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DirectCallTarget {
+    /// Compiled native entry pointer, or null when ineligible or disabled.
+    pub fn_ptr: *const u8,
+    /// Number of register slots required by the callee frame.
+    pub reg_count: u32,
+    /// Number of named formal parameters (excluding rest).
+    pub param_count: u32,
+    /// `1` if the callee executes in strict mode, `0` otherwise.
+    pub is_strict: u32,
+    /// Base pointer to `Vm::proto_global_ic[proto_id]`.
+    pub global_ics_ptr: *const GlobalIcEntry,
+    /// Number of entries in `global_ics_ptr`.
+    pub global_ics_len: usize,
+}
+
+impl Default for DirectCallTarget {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            fn_ptr: std::ptr::null(),
+            reg_count: 0,
+            param_count: 0,
+            is_strict: 0,
+            global_ics_ptr: std::ptr::null(),
+            global_ics_len: 0,
+        }
+    }
+}
+
+/// Fixed-layout (`#[repr(C)]`) shadow call frame pushed by direct native-to-native JIT calls.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JitFrame {
+    /// Prototype ID of the executing callee function.
+    pub proto_id: u32,
+    /// Base slot offset inside `Vm::reg_stack`.
+    pub reg_base: u32,
+    /// Number of register slots in this frame.
+    pub reg_count: u32,
+    /// Effective `this` binding encoded as raw NaN-boxed `JsValue` bits.
+    pub this_bits: u64,
+    /// Callee function handle encoded as raw NaN-boxed `JsValue` bits.
+    pub callee_bits: u64,
+    /// Active `Vm::frames.len()` when this direct JIT frame was pushed.
+    pub vm_frames_depth: u32,
+}
+
 /// Execution context passed as the sole argument to every Cranelift-compiled entry point.
 #[repr(C)]
 pub struct JitContext {
@@ -54,6 +104,26 @@ pub struct JitContext {
     pub ic_hits: u64,
     /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
     pub typeof_bits: [u64; 8],
+    /// Base pointer to `Vm::jit_direct_targets`.
+    pub direct_targets_ptr: *const DirectCallTarget,
+    /// Number of entries in `direct_targets_ptr`.
+    pub direct_targets_len: usize,
+    /// Base pointer to `Vm::jit_frames`.
+    pub jit_frames_ptr: *mut JitFrame,
+    /// Pointer to `Vm::jit_frames_len`.
+    pub jit_frames_len_ptr: *mut usize,
+    /// Pre-allocated capacity of `jit_frames_ptr`.
+    pub jit_frames_cap: usize,
+    /// Base pointer to `Vm::reg_stack` buffer.
+    pub reg_stack_base_ptr: *mut u64,
+    /// Pointer to `Vm::reg_top`.
+    pub reg_top_ptr: *mut usize,
+    /// Initialized slot capacity of `reg_stack_base_ptr`.
+    pub reg_stack_cap: usize,
+    /// Raw NaN-boxed bits of `Vm::global_this` for sloppy-mode `this` coercion.
+    pub global_this_bits: u64,
+    /// Active `Vm::frames.len()` at entry to this native JIT frame.
+    pub vm_frames_depth: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }
@@ -108,6 +178,8 @@ pub struct JitHelpers {
     pub is_truthy: extern "C" fn(*mut JitContext, u64) -> i32,
     /// Exact ECMAScript `ToInt32` wraparound modulo `2^32`.
     pub to_int32: extern "C" fn(f64) -> i32,
+    /// Resumes or propagates status when a direct native-to-native child returns non-OK.
+    pub resume_child: extern "C" fn(*mut JitContext, *mut JitContext, i32) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -135,6 +207,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     str_eq: jit_str_eq,
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
+    resume_child: jit_resume_child,
 };
 
 #[inline]
@@ -198,16 +271,26 @@ fn with_ctx_vm_rooted<R>(
     let res = f(vm, frame_idx, proto_id);
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
     let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
+    let dt_ptr = vm.jit_direct_targets.as_ptr();
+    let dt_len = vm.jit_direct_targets.len();
+    let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+    let rs_cap = vm.reg_stack.len();
     // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
-    // Refresh `regs_ptr` in case a nested call reallocated `vm.reg_stack`.
+    // Refresh `regs_ptr` and direct-call/register-stack base pointers in case a nested
+    // call reallocated `vm.reg_stack` or `vm.jit_direct_targets`.
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
         (*ctx).global_ics_ptr = gic_ptr;
         (*ctx).global_ics_len = gic_len;
+        (*ctx).direct_targets_ptr = dt_ptr;
+        (*ctx).direct_targets_len = dt_len;
+        (*ctx).reg_stack_base_ptr = rs_base;
+        (*ctx).reg_stack_cap = rs_cap;
+        (*ctx).vm_frames_depth = vm.frames.len() as u32;
         let reg_base = (*ctx).reg_base;
-        if reg_base <= vm.reg_stack.len() {
-            (*ctx).regs_ptr = vm.reg_stack.as_mut_ptr().add(reg_base).cast::<u64>();
+        if reg_base <= rs_cap {
+            (*ctx).regs_ptr = rs_base.add(reg_base);
         }
     }
     match res {
@@ -466,7 +549,7 @@ pub(crate) extern "C" fn jit_call(
             if vm.heap.should_collect() {
                 vm.collect_garbage();
             }
-            let res = if vm.frames.len() < vm.max_call_depth
+            let res = if vm.frames.len() + vm.active_jit_frames_len() < vm.max_call_depth
                 && let Some(handle) = callee.as_handle()
                 && handle.kind() == HeapKind::Function
                 && let Some(HeapObject::Function(f)) = vm.heap.get(handle)
@@ -486,12 +569,16 @@ pub(crate) extern "C" fn jit_call(
                 let callee_proto_id = f.proto_id;
                 let upvalues = f.upvalues.clone();
                 let bound_this = f.bound_this;
-                let is_arrow = vm
+                let (is_arrow, is_strict) = vm
                     .protos
                     .get(callee_proto_id as usize)
-                    .is_some_and(|p| p.is_arrow);
+                    .map_or((false, false), |p| (p.is_arrow, p.is_strict));
                 let mut effective_this = bound_this.unwrap_or(this_val);
-                if !is_arrow && effective_this.is_nullish() && !vm.global_this.is_undefined() {
+                if !is_arrow
+                    && !is_strict
+                    && effective_this.is_nullish()
+                    && !vm.global_this.is_undefined()
+                {
                     effective_this = vm.global_this;
                 }
                 match vm.consume_fuel() {
@@ -797,6 +884,110 @@ pub extern "C" fn jit_is_truthy(ctx: *mut JitContext, val_bits: u64) -> i32 {
     i32::from(vm.is_truthy(JsValue::from_bits(val_bits)))
 }
 
+/// Handles a non-OK return status (`Bailout`, `FuelExhausted`, or `Error`) from a direct
+/// native-to-native child JIT call.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_resume_child(
+    parent_ctx: *mut JitContext,
+    child_ctx: *mut JitContext,
+    status: i32,
+) -> u64 {
+    if parent_ctx.is_null() || child_ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: Both `parent_ctx` and `child_ctx` are valid, live, and exclusively accessed
+    // during this synchronous trampoline call.
+    let (
+        vm_ptr,
+        child_proto_id,
+        child_reg_base,
+        child_reg_count,
+        child_resume_pc,
+        child_this_bits,
+        child_fuel,
+        child_ic_hits,
+    ) = unsafe {
+        (
+            (*parent_ctx).vm,
+            (*child_ctx).proto_id,
+            (*child_ctx).reg_base,
+            (*child_ctx).reg_count,
+            (*child_ctx).resume_pc,
+            (*child_ctx).this_bits,
+            (*child_ctx).fuel,
+            (*child_ctx).ic_hits,
+        )
+    };
+    if vm_ptr.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    vm.fuel = child_fuel;
+    vm.stats.ic_hits += child_ic_hits;
+    // SAFETY: `parent_ctx` is valid for the duration of this trampoline call.
+    unsafe {
+        (*parent_ctx).fuel = child_fuel;
+    }
+
+    match status {
+        crate::jit::JIT_STATUS_ERROR => {
+            // SAFETY: Caller guarantees `child_ctx` and `parent_ctx` are valid.
+            let err = unsafe {
+                (*child_ctx)
+                    .pending_error
+                    .take()
+                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))
+            };
+            record_error(parent_ctx, err);
+            JsValue::undefined().to_bits()
+        }
+        crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
+            record_error(parent_ctx, EcmaError::FuelExhausted);
+            JsValue::undefined().to_bits()
+        }
+        _ => {
+            let res = vm.resume_direct_child_bailout(
+                child_proto_id,
+                child_reg_base,
+                child_reg_count,
+                child_resume_pc,
+                JsValue::from_bits(child_this_bits),
+            );
+            let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+            // SAFETY: `parent_ctx` is valid and exclusively accessed.
+            let parent_proto_id = unsafe { (*parent_ctx).proto_id };
+            let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
+            let dt_ptr = vm.jit_direct_targets.as_ptr();
+            let dt_len = vm.jit_direct_targets.len();
+            let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+            let rs_cap = vm.reg_stack.len();
+            // SAFETY: Refresh cached pointers in case the resumed interpreter reallocated.
+            unsafe {
+                (*parent_ctx).fuel = vm.fuel;
+                (*parent_ctx).fast_meta_ptr = fm_ptr;
+                (*parent_ctx).fast_meta_len = fm_len;
+                (*parent_ctx).global_ics_ptr = gic_ptr;
+                (*parent_ctx).global_ics_len = gic_len;
+                (*parent_ctx).direct_targets_ptr = dt_ptr;
+                (*parent_ctx).direct_targets_len = dt_len;
+                (*parent_ctx).reg_stack_base_ptr = rs_base;
+                (*parent_ctx).reg_stack_cap = rs_cap;
+                let p_base = (*parent_ctx).reg_base;
+                if p_base <= rs_cap {
+                    (*parent_ctx).regs_ptr = rs_base.add(p_base);
+                }
+            }
+            match res {
+                Ok(v) => v.to_bits(),
+                Err(err) => {
+                    record_error(parent_ctx, err);
+                    JsValue::undefined().to_bits()
+                }
+            }
+        }
+    }
+}
 /// Exact ECMAScript `ToInt32` conversion with wraparound modulo `2^32`.
 pub extern "C" fn jit_to_int32(x: f64) -> i32 {
     crate::vm::f64_to_i32(x)
@@ -811,7 +1002,14 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         return 1;
     }
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
-    let saved_fuel = unsafe { (*ctx).fuel };
+    let (saved_fuel, reg_base, reg_count, this_bits) = unsafe {
+        (
+            (*ctx).fuel,
+            (*ctx).reg_base,
+            (*ctx).reg_count,
+            (*ctx).this_bits,
+        )
+    };
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
         if vm.heap.should_collect() {
             vm.collect_garbage();
@@ -824,11 +1022,35 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         else {
             return Ok(0);
         };
-        if let Some(frame) = vm.frames.get_mut(frame_idx) {
-            frame.ip = pc as usize + 1;
-        }
+        let is_shadow = frame_idx == usize::MAX;
+        let (exec_frame_idx, saved_jit_frames_len) = if is_shadow {
+            let saved_len = vm.jit_frames_len;
+            if saved_len > 0 {
+                vm.jit_frames_len = saved_len - 1;
+            }
+            let mut temp = crate::vm::CallFrame::new(
+                proto_id,
+                reg_base,
+                reg_count,
+                None,
+                JsValue::from_bits(this_bits),
+            );
+            temp.ip = pc as usize + 1;
+            let idx = vm.frames.len();
+            vm.frames.push(temp);
+            (idx, saved_len)
+        } else {
+            if let Some(frame) = vm.frames.get_mut(frame_idx) {
+                frame.ip = pc as usize + 1;
+            }
+            (frame_idx, vm.jit_frames_len)
+        };
         vm.fuel = saved_fuel;
-        let exec_res = vm.exec_one(frame_idx, proto_id, op);
+        let exec_res = vm.exec_one(exec_frame_idx, proto_id, op);
+        if is_shadow {
+            vm.frames.pop();
+            vm.jit_frames_len = saved_jit_frames_len;
+        }
         // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
         unsafe {
             (*ctx).fuel = vm.fuel;

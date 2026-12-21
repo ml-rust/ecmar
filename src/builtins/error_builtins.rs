@@ -57,7 +57,23 @@ pub(crate) fn format_stack(vm: &Vm, name: &str, message: &str) -> String {
     } else {
         format!("{name}: {message}")
     };
-    for frame in vm.frames.iter().rev() {
+    let mut cur_vm_depth = vm.frames.len();
+    #[cfg(feature = "jit")]
+    let mut jit_idx = vm.jit_frames_len;
+    while cur_vm_depth > 0 {
+        #[cfg(feature = "jit")]
+        while jit_idx > 0 && vm.jit_frames[jit_idx - 1].vm_frames_depth as usize >= cur_vm_depth {
+            let jf = &vm.jit_frames[jit_idx - 1];
+            let fn_name = vm
+                .protos
+                .get(jf.proto_id as usize)
+                .and_then(|p| p.name.as_deref())
+                .unwrap_or("<anonymous>");
+            out.push_str("\n    at ");
+            out.push_str(fn_name);
+            jit_idx -= 1;
+        }
+        let frame = &vm.frames[cur_vm_depth - 1];
         let fn_name = vm
             .protos
             .get(frame.proto_id as usize)
@@ -65,6 +81,19 @@ pub(crate) fn format_stack(vm: &Vm, name: &str, message: &str) -> String {
             .unwrap_or("<anonymous>");
         out.push_str("\n    at ");
         out.push_str(fn_name);
+        cur_vm_depth -= 1;
+    }
+    #[cfg(feature = "jit")]
+    while jit_idx > 0 {
+        let jf = &vm.jit_frames[jit_idx - 1];
+        let fn_name = vm
+            .protos
+            .get(jf.proto_id as usize)
+            .and_then(|p| p.name.as_deref())
+            .unwrap_or("<anonymous>");
+        out.push_str("\n    at ");
+        out.push_str(fn_name);
+        jit_idx -= 1;
     }
     out
 }

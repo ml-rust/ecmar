@@ -8,7 +8,7 @@ mod state;
 
 #[cfg(feature = "jit")]
 pub(crate) use exec::f64_to_i32;
-#[cfg(test)]
+#[cfg(any(test, feature = "jit"))]
 pub(crate) use state::CallFrame;
 pub(crate) use state::{BuiltinFn, NativeCallable};
 pub use state::{

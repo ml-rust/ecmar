@@ -883,6 +883,8 @@ pub struct FunctionProto {
     pub is_generator: bool,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
+    /// Whether this function executes in ECMAScript strict mode.
+    pub is_strict: bool,
     /// Optional register holding the `arguments` array for non-arrow functions.
     pub arguments_reg: Option<u16>,
     /// Instruction stream.

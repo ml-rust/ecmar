@@ -195,6 +195,7 @@ mod tests {
             is_async: false,
             is_generator: false,
             is_arrow: false,
+            is_strict: false,
             arguments_reg: None,
             code,
             constants: Vec::new(),

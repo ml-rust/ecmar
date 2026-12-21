@@ -320,6 +320,8 @@ pub struct Vm {
     pub(crate) frames: Vec<CallFrame>,
     /// Contiguous register window backing all active [`CallFrame`]s.
     pub(crate) reg_stack: Vec<JsValue>,
+    /// Active register stack pointer (number of live slots in `reg_stack`).
+    pub(crate) reg_top: usize,
     /// Cached GC-rooted strings returned by `typeof`.
     pub(crate) typeof_strings: [Option<Handle>; 8],
     /// Lazily-populated GC-rooted 1-character ASCII string handle cache.
@@ -424,6 +426,18 @@ pub struct Vm {
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
+    /// Flat O(1) table of direct native-to-native call descriptors indexed by `proto_id`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_direct_targets: Vec<crate::jit::runtime::DirectCallTarget>,
+    /// Pre-allocated shadow call-frame stack for direct native-to-native JIT calls.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_frames: Vec<crate::jit::runtime::JitFrame>,
+    /// Number of active shadow frames in [`Vm::jit_frames`].
+    #[cfg(feature = "jit")]
+    pub(crate) jit_frames_len: usize,
+    /// Retired native JIT code objects kept alive until no direct JIT frames remain on the stack.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_retired_code: Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
     /// Zero-alloc cache mapping `(proto_id, loop_header_pc)` to OSR entries with no boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_unboxed_cache: FxHashMap<(u32, u32), OsrCacheEntry>,
@@ -510,6 +524,7 @@ impl Vm {
             watchdog: config.watchdog,
             frames: Vec::new(),
             reg_stack: Vec::with_capacity(4096),
+            reg_top: 0,
             typeof_strings: [None; 8],
             ascii_chars: [None; 128],
             proto_str_cache: Vec::new(),
@@ -568,6 +583,14 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
+            jit_direct_targets: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit_frames: vec![crate::jit::runtime::JitFrame::default(); config.max_call_depth],
+            #[cfg(feature = "jit")]
+            jit_frames_len: 0,
+            #[cfg(feature = "jit")]
+            jit_retired_code: Vec::new(),
+            #[cfg(feature = "jit")]
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
             osr_boxed_cache: FxHashMap::default(),
@@ -587,7 +610,16 @@ impl Vm {
                 }
             } else {
                 self.jit_compiler = None;
-                self.jit_table.clear();
+                if self.jit_frames_len > 0 {
+                    for entry in self.jit_table.drain(..).flatten() {
+                        if let Some(compiled) = entry.compiled {
+                            self.jit_retired_code.push(compiled);
+                        }
+                    }
+                } else {
+                    self.jit_table.clear();
+                }
+                self.jit_direct_targets.clear();
                 self.osr_unboxed_cache.clear();
                 self.osr_boxed_cache.clear();
             }
@@ -1001,19 +1033,110 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns the number of active direct-native JIT shadow frames.
+    #[inline]
+    pub(crate) fn active_jit_frames_len(&self) -> usize {
+        #[cfg(feature = "jit")]
+        {
+            self.jit_frames_len
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            0
+        }
+    }
+
+    /// Ensures `reg_stack` has initialized headroom for direct native-to-native JIT frames.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn ensure_jit_reg_headroom(&mut self) {
+        let target = self.reg_top.saturating_add(4096).min(MAX_REG_STACK);
+        if self.reg_stack.len() < target {
+            self.reg_stack.resize(target, JsValue::undefined());
+        }
+    }
+
+    /// Synchronizes `jit_direct_targets[proto_id]` with `jit_table[proto_id]` and `protos[proto_id]`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn update_direct_call_target(&mut self, proto_id: u32) {
+        use crate::jit::runtime::DirectCallTarget;
+        let idx = proto_id as usize;
+        if self.jit_direct_targets.len() <= idx {
+            self.jit_direct_targets
+                .resize_with(idx + 1, DirectCallTarget::default);
+        }
+        let Some(slot) = self.jit_direct_targets.get_mut(idx) else {
+            return;
+        };
+        let Some(proto) = self.protos.get(idx) else {
+            *slot = DirectCallTarget::default();
+            return;
+        };
+        let eligible = !proto.is_generator
+            && !proto.is_async
+            && !proto.has_rest
+            && !proto.is_arrow
+            && proto.arguments_reg.is_none()
+            && proto.upvalues.is_empty()
+            && !proto
+                .code
+                .iter()
+                .any(|op| matches!(op, OpCode::BoxLocal { .. } | OpCode::CloseLocal { .. }));
+        let fn_ptr = if eligible {
+            self.jit_table
+                .get(idx)
+                .and_then(Option::as_ref)
+                .filter(|e| !e.disabled)
+                .and_then(|e| e.compiled.as_ref())
+                .map_or(std::ptr::null(), |c| c.entry_ptr())
+        } else {
+            std::ptr::null()
+        };
+        let (global_ics_ptr, global_ics_len) = self
+            .proto_global_ic
+            .get(idx)
+            .map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
+        *slot = DirectCallTarget {
+            fn_ptr,
+            reg_count: u32::from(proto.reg_count),
+            param_count: u32::from(proto.param_count),
+            is_strict: u32::from(proto.is_strict),
+            global_ics_ptr,
+            global_ics_len,
+        };
+    }
+
+    /// Clears the native entry pointer in `jit_direct_targets[proto_id]`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn disable_direct_call_target(&mut self, proto_id: u32) {
+        if let Some(slot) = self.jit_direct_targets.get_mut(proto_id as usize) {
+            slot.fn_ptr = std::ptr::null();
+        }
+    }
+
     /// Pushes `frame` onto the call stack and allocates `frame.reg_count` `undefined` slots
     /// on [`Vm::reg_stack`].
     #[inline]
     pub(crate) fn push_frame(&mut self, mut frame: CallFrame) -> EcmaResult<usize> {
-        if self.reg_stack.len().saturating_add(frame.reg_count) > MAX_REG_STACK {
+        let base = self.reg_top;
+        let Some(new_top) = base.checked_add(frame.reg_count) else {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        };
+        if new_top > MAX_REG_STACK {
             return Err(EcmaError::RangeError(
                 "Maximum call stack size exceeded".to_owned(),
             ));
         }
-        let base = self.reg_stack.len();
+        if new_top > self.reg_stack.len() {
+            self.reg_stack.resize(new_top, JsValue::undefined());
+        } else if let Some(slice) = self.reg_stack.get_mut(base..new_top) {
+            slice.fill(JsValue::undefined());
+        }
+        self.reg_top = new_top;
         frame.reg_base = base;
-        self.reg_stack
-            .resize(base + frame.reg_count, JsValue::undefined());
         let frame_idx = self.frames.len();
         self.frames.push(frame);
         Ok(frame_idx)
@@ -1026,25 +1149,41 @@ impl Vm {
         mut frame: CallFrame,
         regs: &[JsValue],
     ) -> EcmaResult<usize> {
-        if self.reg_stack.len().saturating_add(regs.len()) > MAX_REG_STACK {
+        let base = self.reg_top;
+        let Some(new_top) = base.checked_add(regs.len()) else {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        };
+        if new_top > MAX_REG_STACK {
             return Err(EcmaError::RangeError(
                 "Maximum call stack size exceeded".to_owned(),
             ));
         }
-        let base = self.reg_stack.len();
+        if new_top > self.reg_stack.len() {
+            self.reg_stack.resize(new_top, JsValue::undefined());
+        }
+        if let Some(slice) = self.reg_stack.get_mut(base..new_top) {
+            slice.copy_from_slice(regs);
+        }
+        self.reg_top = new_top;
         frame.reg_base = base;
         frame.reg_count = regs.len();
-        self.reg_stack.extend_from_slice(regs);
         let frame_idx = self.frames.len();
         self.frames.push(frame);
         Ok(frame_idx)
     }
 
-    /// Pops the top call frame and truncates [`Vm::reg_stack`] to its `reg_base`.
+    /// Pops the top call frame and rewinds [`Vm::reg_top`] to its `reg_base`.
     #[inline]
     pub(crate) fn pop_frame(&mut self) -> Option<CallFrame> {
         let popped = self.frames.pop()?;
-        self.reg_stack.truncate(popped.reg_base);
+        self.reg_top = popped.reg_base;
+        if self.reg_top == 0 && self.active_jit_frames_len() == 0 {
+            self.reg_stack.clear();
+            #[cfg(feature = "jit")]
+            self.jit_retired_code.clear();
+        }
         Some(popped)
     }
 
@@ -1116,7 +1255,13 @@ impl Vm {
         let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
         root_upvalues.clear();
         roots.extend(self.temp_roots.iter().copied());
-        roots.extend(self.reg_stack.iter().copied());
+        let active_top = self.reg_top.min(self.reg_stack.len());
+        roots.extend(self.reg_stack[..active_top].iter().copied());
+        #[cfg(feature = "jit")]
+        for jf in &self.jit_frames[..self.jit_frames_len] {
+            roots.push(JsValue::from_bits(jf.this_bits));
+            roots.push(JsValue::from_bits(jf.callee_bits));
+        }
         for frame in &self.frames {
             roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);

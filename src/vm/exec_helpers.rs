@@ -1752,13 +1752,22 @@ impl Vm {
             Some(f) => (f.reg_base, f.reg_count, f.this_val.to_bits()),
             None => return OsrOutcome::Skip,
         };
-        let regs_ptr = self.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        self.ensure_jit_reg_headroom();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
+        let jit_frames_cap = self.jit_frames.len();
+        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        let reg_stack_cap = self.reg_stack.len();
+        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        let global_this_bits = self.global_this.to_bits();
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -1766,7 +1775,11 @@ impl Vm {
             proto_id,
             has_error: 0,
             reg_base,
-            regs_ptr,
+            regs_ptr: self
+                .reg_stack
+                .as_mut_ptr()
+                .wrapping_add(reg_base)
+                .cast::<u64>(),
             reg_count,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
@@ -1782,6 +1795,16 @@ impl Vm {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            direct_targets_ptr,
+            direct_targets_len,
+            jit_frames_ptr,
+            jit_frames_len_ptr,
+            jit_frames_cap,
+            reg_stack_base_ptr,
+            reg_top_ptr,
+            reg_stack_cap,
+            global_this_bits,
+            vm_frames_depth: self.frames.len() as u32,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -1874,12 +1897,16 @@ impl Vm {
                 self.stats.native_jit_compilations += 1;
             }
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
-                if let Some(new_fn) = recompiled {
-                    entry.compiled = Some(new_fn);
+                if let Some(new_fn) = recompiled
+                    && let Some(old_fn) = entry.compiled.replace(new_fn)
+                    && self.jit_frames_len > 0
+                {
+                    self.jit_retired_code.push(old_fn);
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
                 entry.recompile_count = entry.recompile_count.saturating_add(1);
             }
+            self.update_direct_call_target(proto_id);
             return;
         }
         let extra_boxed = self.collect_captured_local_regs(proto_id);
@@ -1908,6 +1935,43 @@ impl Vm {
                 recompile_count: 0,
             });
         }
+        self.update_direct_call_target(proto_id);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn resume_direct_child_bailout(
+        &mut self,
+        proto_id: u32,
+        reg_base: usize,
+        reg_count: usize,
+        resume_pc: u32,
+        this_val: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let mut disable_direct = false;
+        if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+            entry.deopt_count = entry.deopt_count.saturating_add(1);
+            if entry.deopt_count >= MAX_JIT_DEOPTS {
+                entry.disabled = true;
+                disable_direct = true;
+            }
+        }
+        if disable_direct {
+            self.disable_direct_call_target(proto_id);
+        }
+        // Replace the child's shadow JitFrame with a real CallFrame at the same reg_base,
+        // preserving all register values the child already wrote in `self.reg_stack`.
+        let frame_idx = self.frames.len();
+        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, None, this_val);
+        frame.ip = resume_pc as usize;
+        self.frames.push(frame);
+        self.jit_frames_len = self.jit_frames_len.saturating_sub(1);
+        let res = self.run_frame_loop(frame_idx).map(|exit| match exit {
+            FrameExit::Return(v) => v,
+            FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+            FrameExit::SuspendedYield { value, .. } => value,
+        });
+        let _ = self.pop_frame();
+        res
     }
 
     #[cfg(feature = "jit")]
@@ -1962,13 +2026,22 @@ impl Vm {
             }
         }
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
-        let regs_ptr = self.frame_regs_mut(frame_idx).as_mut_ptr().cast::<u64>();
+        self.ensure_jit_reg_headroom();
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
+        let jit_frames_cap = self.jit_frames.len();
+        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        let reg_stack_cap = self.reg_stack.len();
+        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        let global_this_bits = self.global_this.to_bits();
         let vm_ptr = std::ptr::from_mut(self);
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -1976,7 +2049,11 @@ impl Vm {
             proto_id,
             has_error: 0,
             reg_base,
-            regs_ptr,
+            regs_ptr: self
+                .reg_stack
+                .as_mut_ptr()
+                .wrapping_add(reg_base)
+                .cast::<u64>(),
             reg_count: reg_count as usize,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
@@ -1992,6 +2069,16 @@ impl Vm {
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            direct_targets_ptr,
+            direct_targets_len,
+            jit_frames_ptr,
+            jit_frames_len_ptr,
+            jit_frames_cap,
+            reg_stack_base_ptr,
+            reg_top_ptr,
+            reg_stack_cap,
+            global_this_bits,
+            vm_frames_depth: self.frames.len() as u32,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -2007,11 +2094,16 @@ impl Vm {
                 .take()
                 .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
             crate::jit::JitOutcome::Bailout { resume_pc } => {
+                let mut disable_direct = false;
                 if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
                     entry.deopt_count = entry.deopt_count.saturating_add(1);
                     if entry.deopt_count >= MAX_JIT_DEOPTS {
                         entry.disabled = true;
+                        disable_direct = true;
                     }
+                }
+                if disable_direct {
+                    self.disable_direct_call_target(proto_id);
                 }
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = resume_pc as usize;
@@ -2403,6 +2495,132 @@ mod jit_deopt_tests {
             realm.vm().stats.ic_hits > hits_before_str,
             "expected String prototype IC hits in hot JIT loop"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn jit_direct_native_call_fast_path_and_strict_this() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig::default())?;
+
+        // 1. Hot leaf calls (B05/B09-style) exercise direct native-to-native call path.
+        let sum_val = realm.eval(
+            r#"
+                function addLeaf(a, b) {
+                    return a + b;
+                }
+                function driveLeaf(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) {
+                        s += addLeaf(i, 1);
+                    }
+                    return s;
+                }
+                driveLeaf(5000);
+            "#,
+        )?;
+        assert_eq!(sum_val.as_number(), Some(12_502_500.0));
+        assert!(
+            realm
+                .vm()
+                .jit_direct_targets
+                .iter()
+                .any(|t| !t.fn_ptr.is_null()),
+            "expected at least one populated direct native call target"
+        );
+
+        // 2. Strict vs sloppy `this` coercion across direct calls.
+        let this_res = realm.eval(
+            r#"
+                function strictThis() {
+                    "use strict";
+                    return this === undefined ? 1 : 0;
+                }
+                function sloppyThis() {
+                    return this === globalThis ? 1 : 0;
+                }
+                function callBoth() {
+                    let s = 0;
+                    for (let i = 0; i < 2000; i++) {
+                        s += strictThis() * 10 + sloppyThis();
+                    }
+                    return s;
+                }
+                callBoth();
+            "#,
+        )?;
+        assert_eq!(this_res.as_number(), Some(22_000.0));
+
+        // 3. argc < param_count fills missing parameters with `undefined`.
+        let arity_res = realm.eval(
+            r#"
+                function missingArgs(a, b, c) {
+                    return (a === 7 ? 1 : 0) + (b === undefined ? 2 : 0) + (c === undefined ? 4 : 0);
+                }
+                function driveArity() {
+                    let s = 0;
+                    for (let i = 0; i < 2000; i++) {
+                        s += missingArgs(7);
+                    }
+                    return s;
+                }
+                driveArity();
+            "#,
+        )?;
+        assert_eq!(arity_res.as_number(), Some(14_000.0));
+
+        // 4. Error().stack includes direct-called callee frame.
+        let stack_res = realm.eval(
+            r#"
+                function deepLeaf(makeErr) {
+                    if (makeErr) return new Error("boom").stack;
+                    return 0;
+                }
+                function callerFrame(n) {
+                    let out = "";
+                    for (let i = 0; i < n; i++) {
+                        out = deepLeaf(i === n - 1);
+                    }
+                    return out;
+                }
+                callerFrame(2000);
+            "#,
+        )?;
+        let stack_str = stack_res
+            .as_handle()
+            .and_then(|h| realm.vm().heap.as_str(JsValue::from_handle(h)))
+            .unwrap_or("");
+        assert!(
+            stack_str.contains("deepLeaf"),
+            "expected stack trace to contain direct-called callee frame 'deepLeaf', got: {stack_str}"
+        );
+        assert!(
+            stack_str.contains("callerFrame"),
+            "expected stack trace to contain caller frame 'callerFrame', got: {stack_str}"
+        );
+
+        // 5. Child bailout resumes cleanly without duplicating side effects.
+        let bail_res = realm.eval(
+            r#"
+                let sideEffects = 0;
+                function maybeBail(flag) {
+                    sideEffects += 1;
+                    if (flag) {
+                        const o = {};
+                        o.x = 1;
+                        return sideEffects;
+                    }
+                    return 0;
+                }
+                function driveBail() {
+                    for (let i = 0; i < 2000; i++) {
+                        maybeBail(i === 1999);
+                    }
+                    return sideEffects;
+                }
+                driveBail();
+            "#,
+        )?;
+        assert_eq!(bail_res.as_number(), Some(2000.0));
         Ok(())
     }
 }
