@@ -300,7 +300,7 @@ impl Vm {
                         {
                             return None;
                         }
-                        o.slots.get(slot as usize).copied()?
+                        self.heap.get_object_slot(handle, slot)?
                     }
                     _ => return None,
                 };
@@ -327,7 +327,8 @@ impl Vm {
                 {
                     return None;
                 }
-                h.slots.get(entry.holder_slot as usize).copied()?
+                self.heap
+                    .get_object_slot(entry.holder_handle, entry.holder_slot)?
             }
             _ => return None,
         };
@@ -366,10 +367,7 @@ impl Vm {
         else {
             return false;
         };
-        if self
-            .heap
-            .set_object_slot_in_place(handle, slot as usize, val)
-        {
+        if self.heap.set_object_slot_in_place(handle, slot, val) {
             self.stats.ic_hits += 1;
             return true;
         }
@@ -820,7 +818,7 @@ impl Vm {
                 {
                     (None, Some(getter))
                 } else {
-                    (o.slots.get(slot as usize).copied(), None)
+                    (self.heap.get_object_slot(handle, slot), None)
                 }
             }
             _ => (None, None),
@@ -999,10 +997,7 @@ impl Vm {
                         .and_then(|ic| ic.lookup(shape))
                 {
                     self.stats.ic_hits += 1;
-                    if let Some(HeapObject::Object(o)) = self.heap.get_mut(handle)
-                        && let Some(cell) = o.slots.get_mut(slot as usize)
-                    {
-                        *cell = val;
+                    if self.heap.set_object_slot_in_place(handle, slot, val) {
                         return Ok(());
                     }
                 }

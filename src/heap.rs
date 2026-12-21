@@ -143,13 +143,22 @@ impl DictProperties {
     }
 }
 
-/// Ordinary ECMAScript object backed by a hidden class and fixed slot storage,
+/// Number of property slots stored inline per heap entry in [`Heap::inline_slots`].
+pub(crate) const INLINE_PROP_SLOTS: usize = 4;
+
+/// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
+pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
+
+/// Ordinary ECMAScript object backed by a hidden class and inline+overflow slot storage,
 /// or dictionary storage after crossing [`DICT_MODE_THRESHOLD`] or hitting `MAX_SHAPES`.
 pub struct JsObject {
     /// Current hidden class describing property offsets.
     pub shape: ShapeId,
-    /// Slot values indexed by [`Shape::slot_of`](crate::shape::Shape::slot_of).
-    pub slots: Vec<JsValue>,
+    /// Total number of initialized property slots (inline `0..4` plus optional overflow `4..`).
+    pub(crate) slot_len: u32,
+    /// Lazily allocated overflow slot storage for slots `>= INLINE_PROP_SLOTS`.
+    #[allow(clippy::box_collection)]
+    pub(crate) overflow: Option<Box<Vec<JsValue>>>,
     /// Optional prototype object handle.
     pub proto: Option<Handle>,
     /// Lazily allocated descriptor metadata for non-default or accessor slots.
@@ -172,7 +181,8 @@ impl std::fmt::Debug for JsObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JsObject")
             .field("shape", &self.shape)
-            .field("slots", &self.slots)
+            .field("slot_len", &self.slot_len)
+            .field("overflow_len", &self.overflow.as_ref().map(|v| v.len()))
             .field("proto", &self.proto)
             .field("descriptors", &self.descriptors)
             .field("dict_len", &self.dict.as_ref().map(|d| d.len()))
@@ -185,7 +195,55 @@ impl std::fmt::Debug for JsObject {
     }
 }
 
-fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
+#[inline]
+fn read_object_slot_parts(
+    o: &JsObject,
+    inline_row: &[JsValue; INLINE_PROP_SLOTS],
+    slot: u32,
+) -> Option<JsValue> {
+    if slot >= o.slot_len {
+        return None;
+    }
+    let slot_usize = slot as usize;
+    if slot_usize < INLINE_PROP_SLOTS {
+        Some(inline_row[slot_usize])
+    } else {
+        o.overflow
+            .as_ref()
+            .and_then(|ov| ov.get(slot_usize - INLINE_PROP_SLOTS).copied())
+    }
+}
+
+#[inline]
+fn write_object_slot_parts(
+    o: &mut JsObject,
+    inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
+    slot: u32,
+    val: JsValue,
+) {
+    let slot_usize = slot as usize;
+    if slot >= o.slot_len {
+        o.slot_len = slot + 1;
+    }
+    if slot_usize < INLINE_PROP_SLOTS {
+        inline_row[slot_usize] = val;
+    } else {
+        let ov_idx = slot_usize - INLINE_PROP_SLOTS;
+        let ov = o.overflow.get_or_insert_with(|| Box::new(Vec::new()));
+        if ov.len() <= ov_idx {
+            ov.resize(ov_idx + 1, JsValue::undefined());
+        }
+        if let Some(cell) = ov.get_mut(ov_idx) {
+            *cell = val;
+        }
+    }
+}
+
+fn convert_object_to_dict(
+    o: &mut JsObject,
+    inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
+    shapes: &ShapeTable,
+) {
     if o.dict.is_some() {
         return;
     }
@@ -195,7 +253,8 @@ fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
         dict.entries.reserve(keys.len());
         dict.index.reserve(keys.len());
         for (idx, k) in keys.iter().enumerate() {
-            let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
+            let val = read_object_slot_parts(o, inline_row, idx as u32)
+                .unwrap_or_else(JsValue::undefined);
             let desc = o
                 .descriptors
                 .as_ref()
@@ -207,8 +266,9 @@ fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
         }
     }
     o.shape = ShapeId::ROOT;
-    o.slots.clear();
-    o.slots.shrink_to_fit();
+    o.slot_len = 0;
+    o.overflow = None;
+    *inline_row = [JsValue::undefined(); INLINE_PROP_SLOTS];
     o.descriptors = None;
     o.dict = Some(dict);
 }
@@ -978,21 +1038,21 @@ pub enum HeapObject {
     /// Native or host function reference.
     NativeFn(NativeFnId),
     /// Promise object.
-    Promise(JsPromise),
+    Promise(Box<JsPromise>),
     /// Map collection.
-    Map(JsMap),
+    Map(Box<JsMap>),
     /// Set collection.
-    Set(JsSet),
+    Set(Box<JsSet>),
     /// Unique symbol value.
     Symbol(JsSymbol),
     /// Raw byte buffer (`ArrayBuffer`).
-    ArrayBuffer(JsArrayBuffer),
+    ArrayBuffer(Box<JsArrayBuffer>),
     /// Typed array view (`Int8Array`..`BigUint64Array`).
     TypedArray(JsTypedArray),
     /// Regular expression (`RegExp`).
-    RegExp(JsRegExp),
+    RegExp(Box<JsRegExp>),
     /// Generator or async generator object.
-    Generator(JsGenerator),
+    Generator(Box<JsGenerator>),
     /// ECMAScript `Proxy` object.
     Proxy(JsProxy),
     /// ECMAScript `WeakMap` collection.
@@ -1002,7 +1062,7 @@ pub enum HeapObject {
     /// ECMAScript `WeakRef` handle wrapper.
     WeakRef(JsWeakRef),
     /// ECMAScript `FinalizationRegistry`.
-    FinalizationRegistry(JsFinalizationRegistry),
+    FinalizationRegistry(Box<JsFinalizationRegistry>),
     /// ECMAScript `BigInt` value.
     BigInt(i128),
     /// ECMAScript `DataView`.
@@ -1050,8 +1110,7 @@ impl HeapObject {
                 Self::Object(o) => {
                     let dict_len = o.dict.as_ref().map_or(0, |d| d.len());
                     let priv_len = o.private_fields.as_ref().map_or(0, |m| m.len());
-                    o.slots
-                        .len()
+                    (o.slot_len as usize)
                         .saturating_add(dict_len)
                         .saturating_add(priv_len)
                         .saturating_mul(VALUE_BYTES)
@@ -1123,6 +1182,7 @@ impl Default for FastSlotMeta {
 #[derive(Debug)]
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
+    inline_slots: Vec<[JsValue; INLINE_PROP_SLOTS]>,
     fast_meta: Vec<FastSlotMeta>,
     fast_meta_enabled: bool,
     marks: Vec<bool>,
@@ -1147,6 +1207,7 @@ impl Heap {
     pub fn new(max_heap_bytes: usize) -> Self {
         Self {
             slots: Vec::new(),
+            inline_slots: Vec::new(),
             fast_meta: Vec::new(),
             fast_meta_enabled: false,
             marks: Vec::new(),
@@ -1171,14 +1232,18 @@ impl Heap {
                     && o.descriptors.is_none()
                     && o.shape.0 < FAST_META_ARRAY =>
             {
-                let Ok(len) = u32::try_from(o.slots.len()) else {
-                    return FastSlotMeta::default();
+                let data_ptr = if o.slot_len as usize <= INLINE_PROP_SLOTS {
+                    INLINE_SLOT_SENTINEL
+                } else {
+                    o.overflow
+                        .as_mut()
+                        .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr().cast::<u64>())
                 };
                 FastSlotMeta {
                     shape_or_tag: o.shape.0,
-                    len,
+                    len: o.slot_len,
                     proto_index: o.proto.map_or(u32::MAX, |h| h.index()),
-                    data_ptr: o.slots.as_mut_ptr().cast::<u64>(),
+                    data_ptr,
                 }
             }
             HeapObject::Array(a) => {
@@ -1258,22 +1323,85 @@ impl Heap {
         }
     }
 
+    /// Reads a plain object slot value from inline or overflow storage.
+    #[inline]
+    pub(crate) fn get_object_slot(&self, handle: Handle, slot: u32) -> Option<JsValue> {
+        let idx = handle.index() as usize;
+        let Some(Some(HeapObject::Object(o))) = self.slots.get(idx) else {
+            return None;
+        };
+        let row = self.inline_slots.get(idx)?;
+        read_object_slot_parts(o, row, slot)
+    }
+
+    /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
+    #[inline]
+    pub(crate) fn clone_object_slots_into(&mut self, src: Handle, dst: Handle, shape: ShapeId) {
+        let src_idx = src.index() as usize;
+        let dst_idx = dst.index() as usize;
+        if src_idx == dst_idx {
+            return;
+        }
+        let Some(src_row) = self.inline_slots.get(src_idx).copied() else {
+            return;
+        };
+        let (slot_len, overflow) = match self.slots.get(src_idx).and_then(Option::as_ref) {
+            Some(HeapObject::Object(sobj)) => (sobj.slot_len, sobj.overflow.clone()),
+            _ => return,
+        };
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(dst_idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        if let Some(Some(HeapObject::Object(tobj))) = self.slots.get_mut(dst_idx)
+            && let Some(dst_row) = self.inline_slots.get_mut(dst_idx)
+        {
+            tobj.shape = shape;
+            tobj.slot_len = slot_len;
+            tobj.overflow = overflow;
+            *dst_row = src_row;
+        }
+        self.refresh_fast_meta(dst);
+    }
+
     /// Overwrites an existing plain object slot in place without invalidating `fast_meta`.
     #[inline]
     pub(crate) fn set_object_slot_in_place(
         &mut self,
         handle: Handle,
-        slot: usize,
+        slot: u32,
         val: JsValue,
     ) -> bool {
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(handle.index() as usize)
-            && let Some(cell) = o.slots.get_mut(slot)
+        let idx = handle.index() as usize;
+        let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) else {
+            return false;
+        };
+        if slot >= o.slot_len {
+            return false;
+        }
+        let slot_usize = slot as usize;
+        if slot_usize < INLINE_PROP_SLOTS {
+            if let Some(row) = self.inline_slots.get_mut(idx) {
+                row[slot_usize] = val;
+                return true;
+            }
+            false
+        } else if let Some(ov) = o.overflow.as_mut()
+            && let Some(cell) = ov.get_mut(slot_usize - INLINE_PROP_SLOTS)
         {
             *cell = val;
             true
         } else {
             false
         }
+    }
+
+    /// Returns a raw pointer to the parallel `inline_slots` slab.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn inline_slots_raw(&mut self) -> *mut u64 {
+        self.inline_slots.as_mut_ptr().cast::<u64>()
     }
 
     /// Returns the raw pointer and length of the parallel `fast_meta` side-table.
@@ -1331,6 +1459,9 @@ impl Heap {
             _ => false,
         };
         let index = if let Some(idx) = self.free_list.pop() {
+            if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
+                *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
+            }
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
                 if self.fast_meta_enabled {
@@ -1353,6 +1484,8 @@ impl Heap {
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
             self.slots.push(Some(obj));
+            self.inline_slots
+                .push([JsValue::undefined(); INLINE_PROP_SLOTS]);
             if self.fast_meta_enabled {
                 let meta = self
                     .slots
@@ -1424,7 +1557,8 @@ impl Heap {
     pub fn alloc_object(&mut self, proto: Option<Handle>) -> EcmaResult<Handle> {
         self.alloc(HeapObject::Object(JsObject {
             shape: ShapeId::ROOT,
-            slots: Vec::new(),
+            slot_len: 0,
+            overflow: None,
             proto,
             descriptors: None,
             dict: None,
@@ -1451,10 +1585,10 @@ impl Heap {
 
     /// Allocates a pending promise object.
     pub fn alloc_promise(&mut self) -> EcmaResult<Handle> {
-        self.alloc(HeapObject::Promise(JsPromise {
+        self.alloc(HeapObject::Promise(Box::new(JsPromise {
             state: PromiseState::Pending,
             reactions: Vec::new(),
-        }))
+        })))
     }
 
     /// Borrows a heap object by handle.
@@ -1652,7 +1786,7 @@ impl Heap {
                     (
                         false,
                         o.shape,
-                        o.slots.len(),
+                        o.slot_len as usize,
                         o.frozen,
                         o.extensible,
                         existing,
@@ -1670,18 +1804,19 @@ impl Heap {
             if !writable {
                 return Ok(slot);
             }
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            let idx = handle.index() as usize;
+            if self.fast_meta_enabled
+                && let Some(fm) = self.fast_meta.get_mut(idx)
+            {
+                *fm = FastSlotMeta::default();
+            }
+            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) {
                 if let Some(dict) = o.dict.as_mut() {
                     if let Some(entry) = dict.entries.get_mut(slot as usize) {
                         entry.1 = value;
                     }
-                } else {
-                    if o.slots.len() <= slot as usize {
-                        o.slots.resize(slot as usize + 1, JsValue::undefined());
-                    }
-                    if let Some(s) = o.slots.get_mut(slot as usize) {
-                        *s = value;
-                    }
+                } else if let Some(row) = self.inline_slots.get_mut(idx) {
+                    write_object_slot_parts(o, row, slot, value);
                 }
             }
             self.refresh_fast_meta(handle);
@@ -1702,8 +1837,16 @@ impl Heap {
         }
         if slot_count >= DICT_MODE_THRESHOLD {
             self.grow_accounting(VALUE_BYTES)?;
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-                convert_object_to_dict(o, shapes);
+            let idx = handle.index() as usize;
+            if self.fast_meta_enabled
+                && let Some(fm) = self.fast_meta.get_mut(idx)
+            {
+                *fm = FastSlotMeta::default();
+            }
+            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+                && let Some(row) = self.inline_slots.get_mut(idx)
+            {
+                convert_object_to_dict(o, row, shapes);
                 if let Some(dict) = o.dict.as_mut() {
                     let (idx, _) = dict.insert(key.to_owned(), value, None);
                     return Ok(idx as u32);
@@ -1715,8 +1858,16 @@ impl Heap {
             Ok(res) => res,
             Err(EcmaError::OutOfMemory) => {
                 self.grow_accounting(VALUE_BYTES)?;
-                if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-                    convert_object_to_dict(o, shapes);
+                let idx = handle.index() as usize;
+                if self.fast_meta_enabled
+                    && let Some(fm) = self.fast_meta.get_mut(idx)
+                {
+                    *fm = FastSlotMeta::default();
+                }
+                if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+                    && let Some(row) = self.inline_slots.get_mut(idx)
+                {
+                    convert_object_to_dict(o, row, shapes);
                     if let Some(dict) = o.dict.as_mut() {
                         let (idx, _) = dict.insert(key.to_owned(), value, None);
                         return Ok(idx as u32);
@@ -1729,14 +1880,17 @@ impl Heap {
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+            && let Some(row) = self.inline_slots.get_mut(idx)
+        {
             o.shape = new_shape;
-            if o.slots.len() <= slot as usize {
-                o.slots.resize(slot as usize + 1, JsValue::undefined());
-            }
-            if let Some(s) = o.slots.get_mut(slot as usize) {
-                *s = value;
-            }
+            write_object_slot_parts(o, row, slot, value);
         }
         self.refresh_fast_meta(handle);
         Ok(slot)
@@ -1773,12 +1927,16 @@ impl Heap {
                         let existing_desc =
                             existing.and_then(|s| o.descriptors.as_ref()?.get(&s).copied());
                         let existing_val = existing
-                            .and_then(|s| o.slots.get(s as usize).copied())
+                            .and_then(|s| {
+                                self.inline_slots
+                                    .get(handle.index() as usize)
+                                    .and_then(|row| read_object_slot_parts(o, row, s))
+                            })
                             .unwrap_or_else(JsValue::undefined);
                         (
                             false,
                             o.shape,
-                            o.slots.len(),
+                            o.slot_len as usize,
                             o.frozen,
                             existing,
                             existing_desc,
@@ -1840,8 +1998,16 @@ impl Heap {
         }
         if existing_slot.is_none() && slot_count >= DICT_MODE_THRESHOLD {
             self.grow_accounting(VALUE_BYTES)?;
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-                convert_object_to_dict(o, shapes);
+            let idx = handle.index() as usize;
+            if self.fast_meta_enabled
+                && let Some(fm) = self.fast_meta.get_mut(idx)
+            {
+                *fm = FastSlotMeta::default();
+            }
+            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+                && let Some(row) = self.inline_slots.get_mut(idx)
+            {
+                convert_object_to_dict(o, row, shapes);
                 if let Some(dict) = o.dict.as_mut() {
                     let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
                     return Ok(idx as u32);
@@ -1855,8 +2021,16 @@ impl Heap {
                 if existing_slot.is_none() {
                     self.grow_accounting(VALUE_BYTES)?;
                 }
-                if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-                    convert_object_to_dict(o, shapes);
+                let idx = handle.index() as usize;
+                if self.fast_meta_enabled
+                    && let Some(fm) = self.fast_meta.get_mut(idx)
+                {
+                    *fm = FastSlotMeta::default();
+                }
+                if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+                    && let Some(row) = self.inline_slots.get_mut(idx)
+                {
+                    convert_object_to_dict(o, row, shapes);
                     if let Some(dict) = o.dict.as_mut() {
                         let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
                         return Ok(idx as u32);
@@ -1869,14 +2043,17 @@ impl Heap {
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+            && let Some(row) = self.inline_slots.get_mut(idx)
+        {
             o.shape = new_shape;
-            if o.slots.len() <= slot as usize {
-                o.slots.resize(slot as usize + 1, JsValue::undefined());
-            }
-            if let Some(s) = o.slots.get_mut(slot as usize) {
-                *s = stored_val;
-            }
+            write_object_slot_parts(o, row, slot, stored_val);
             if let Some(d) = stored_desc {
                 o.descriptors
                     .get_or_insert_with(|| Box::new(FxHashMap::default()))
@@ -1904,10 +2081,10 @@ impl Heap {
             return Some((val, desc.unwrap_or_else(PropertyDescriptor::data_default)));
         }
         let slot = shapes.lookup(o.shape, key)?;
-        let val = o
-            .slots
-            .get(slot as usize)
-            .copied()
+        let val = self
+            .inline_slots
+            .get(handle.index() as usize)
+            .and_then(|row| read_object_slot_parts(o, row, slot))
             .unwrap_or_else(JsValue::undefined);
         let desc = o
             .descriptors
@@ -1991,13 +2168,20 @@ impl Heap {
         {
             return Ok(false);
         }
+        let obj_idx = handle.index() as usize;
+        let inline_row = self
+            .inline_slots
+            .get(obj_idx)
+            .copied()
+            .unwrap_or([JsValue::undefined(); INLINE_PROP_SLOTS]);
         let entries: Vec<(String, JsValue, Option<PropertyDescriptor>)> = shapes
             .keys(o.shape)
             .iter()
             .enumerate()
             .filter(|(_, k)| k.as_ref() != key)
             .map(|(idx, k)| {
-                let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
+                let val = read_object_slot_parts(o, &inline_row, idx as u32)
+                    .unwrap_or_else(JsValue::undefined);
                 let desc = o
                     .descriptors
                     .as_ref()
@@ -2022,9 +2206,24 @@ impl Heap {
                 new_descs.insert(slot, d);
             }
         }
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(obj_idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(obj_idx)
+            && let Some(row) = self.inline_slots.get_mut(obj_idx)
+        {
+            *row = [JsValue::undefined(); INLINE_PROP_SLOTS];
             o.shape = new_shape;
-            o.slots = new_slots;
+            o.slot_len = new_slots.len() as u32;
+            let inline_count = new_slots.len().min(INLINE_PROP_SLOTS);
+            row[..inline_count].copy_from_slice(&new_slots[..inline_count]);
+            o.overflow = if new_slots.len() > INLINE_PROP_SLOTS {
+                Some(Box::new(new_slots.split_off(INLINE_PROP_SLOTS)))
+            } else {
+                None
+            };
             o.descriptors = if new_descs.is_empty() {
                 None
             } else {
@@ -2194,7 +2393,8 @@ impl Heap {
             return dict.get_value(key);
         }
         let slot = shapes.lookup(o.shape, key)?;
-        o.slots.get(slot as usize).copied()
+        let row = self.inline_slots.get(handle.index() as usize)?;
+        read_object_slot_parts(o, row, slot)
     }
 
     /// Runs tracing mark-sweep collection starting from `roots`.
@@ -2369,6 +2569,9 @@ impl Heap {
         for idx in 0..self.slots.len() {
             let is_marked = self.marks.get(idx).copied().unwrap_or(false);
             if !is_marked && let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
+                if let Some(islot) = self.inline_slots.get_mut(idx) {
+                    *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
+                }
                 if self.fast_meta_enabled
                     && let Some(fm) = self.fast_meta.get_mut(idx)
                 {
@@ -2417,16 +2620,29 @@ impl Heap {
             }
             *mark = true;
             if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
+                let inline_row = self.inline_slots.get(idx);
                 match obj {
                     HeapObject::WeakMap(_) => weak_maps.push(handle),
                     HeapObject::WeakSet(_) => weak_sets.push(handle),
                     HeapObject::WeakRef(_) => weak_refs.push(handle),
                     HeapObject::FinalizationRegistry(_) => {
                         finalizers.push(handle);
-                        Self::trace_object(obj, &self.upvalues, &mut self.upvalue_marks, worklist);
+                        Self::trace_object(
+                            obj,
+                            inline_row,
+                            &self.upvalues,
+                            &mut self.upvalue_marks,
+                            worklist,
+                        );
                     }
                     _ => {
-                        Self::trace_object(obj, &self.upvalues, &mut self.upvalue_marks, worklist);
+                        Self::trace_object(
+                            obj,
+                            inline_row,
+                            &self.upvalues,
+                            &mut self.upvalue_marks,
+                            worklist,
+                        );
                     }
                 }
             }
@@ -2435,6 +2651,7 @@ impl Heap {
 
     fn trace_object(
         obj: &HeapObject,
+        inline_row: Option<&[JsValue; INLINE_PROP_SLOTS]>,
         upvalues: &[Option<JsValue>],
         upvalue_marks: &mut [bool],
         worklist: &mut Vec<Handle>,
@@ -2521,9 +2738,19 @@ impl Heap {
                 if let Some(proto) = o.proto {
                     worklist.push(proto);
                 }
-                for val in &o.slots {
-                    if let Some(h) = val.as_handle() {
-                        worklist.push(h);
+                let inline_count = (o.slot_len as usize).min(INLINE_PROP_SLOTS);
+                if let Some(row) = inline_row {
+                    for val in &row[..inline_count] {
+                        if let Some(h) = val.as_handle() {
+                            worklist.push(h);
+                        }
+                    }
+                }
+                if let Some(ov) = &o.overflow {
+                    for val in ov.iter() {
+                        if let Some(h) = val.as_handle() {
+                            worklist.push(h);
+                        }
                     }
                 }
                 if let Some(descs) = &o.descriptors {
@@ -2820,5 +3047,78 @@ mod tests {
         // Calling enable_fast_meta again is a no-op.
         heap.enable_fast_meta();
         assert_eq!(heap.fast_meta.len(), heap.slots.len());
+    }
+
+    #[test]
+    fn heap_object_size_bounded() {
+        assert!(
+            std::mem::size_of::<HeapObject>() <= 96,
+            "HeapObject grew to {} bytes",
+            std::mem::size_of::<HeapObject>()
+        );
+    }
+
+    #[test]
+    fn inline_and_overflow_slots_survive_gc_and_realloc() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+        heap.enable_fast_meta();
+
+        let obj = heap.alloc_object(None).expect("alloc_object");
+        let kept_inline = heap.alloc_string("inline-kept").expect("alloc_string");
+        let kept_overflow = heap.alloc_string("overflow-kept").expect("alloc_string");
+
+        for (k, v) in [
+            ("a", kept_inline),
+            ("b", JsValue::from_int(2)),
+            ("c", JsValue::from_int(3)),
+            ("d", JsValue::from_int(4)),
+        ] {
+            let _ = heap.set_property(obj, k, v, &mut shapes).expect("set");
+        }
+        assert!(matches!(
+            heap.get(obj),
+            Some(HeapObject::Object(o)) if o.slot_len == 4 && o.overflow.is_none()
+        ));
+        let meta = heap.fast_meta[obj.index() as usize];
+        assert_eq!(meta.len, 4);
+        assert_eq!(meta.data_ptr, INLINE_SLOT_SENTINEL);
+
+        // Force inline_slots Vec reallocation with thousands of allocations.
+        for _ in 0..4096 {
+            let _ = heap.alloc_object(None).expect("alloc filler");
+        }
+        let _ = heap.collect_garbage(&[JsValue::from_handle(obj)]);
+        assert_eq!(heap.get_own_property(obj, "a", &shapes), Some(kept_inline));
+        if let Some(h) = kept_inline.as_handle() {
+            assert_eq!(heap.get_string(h), Some("inline-kept"));
+        }
+
+        // Grow from 4 -> 5+ properties, transitioning cleanly to overflow.
+        let _ = heap
+            .set_property(obj, "e", kept_overflow, &mut shapes)
+            .expect("set e");
+        let _ = heap
+            .set_property(obj, "f", JsValue::from_int(6), &mut shapes)
+            .expect("set f");
+        assert!(matches!(
+            heap.get(obj),
+            Some(HeapObject::Object(o))
+                if o.slot_len == 6 && o.overflow.as_ref().map(|v| v.len()) == Some(2)
+        ));
+        let meta = heap.fast_meta[obj.index() as usize];
+        assert_eq!(meta.len, 6);
+        assert_ne!(meta.data_ptr, INLINE_SLOT_SENTINEL);
+        assert!(!meta.data_ptr.is_null());
+
+        let _ = heap.collect_garbage(&[JsValue::from_handle(obj)]);
+        assert_eq!(heap.get_object_slot(obj, 0), Some(kept_inline));
+        assert_eq!(heap.get_object_slot(obj, 3), Some(JsValue::from_int(4)));
+        assert_eq!(heap.get_object_slot(obj, 4), Some(kept_overflow));
+        assert_eq!(heap.get_object_slot(obj, 5), Some(JsValue::from_int(6)));
+        assert!(heap.set_object_slot_in_place(obj, 1, JsValue::from_int(22)));
+        assert!(heap.set_object_slot_in_place(obj, 5, JsValue::from_int(66)));
+        assert_eq!(heap.get_object_slot(obj, 1), Some(JsValue::from_int(22)));
+        assert_eq!(heap.get_object_slot(obj, 5), Some(JsValue::from_int(66)));
     }
 }

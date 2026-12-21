@@ -90,6 +90,8 @@ pub struct JitContext {
     pub fast_meta_ptr: *const FastSlotMeta,
     /// Number of entries in `fast_meta_ptr`.
     pub fast_meta_len: usize,
+    /// Base pointer to the heap's parallel `inline_slots` slab (`[u64; 4]` per object).
+    pub inline_slots_ptr: *mut u64,
     /// Pointer to `Vm::global_epoch`.
     pub global_epoch_ptr: *const u64,
     /// Pointer to `Vm::proto_epoch`.
@@ -287,6 +289,7 @@ fn with_ctx_vm_rooted<R>(
     let vm = unsafe { &mut *vm_ptr };
     let res = f(vm, frame_idx, proto_id);
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    let inline_slots_ptr = vm.heap.inline_slots_raw();
     let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
     let dt_ptr = vm.jit_direct_targets.as_ptr();
     let dt_len = vm.jit_direct_targets.len();
@@ -298,6 +301,7 @@ fn with_ctx_vm_rooted<R>(
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
+        (*ctx).inline_slots_ptr = inline_slots_ptr;
         (*ctx).global_ics_ptr = gic_ptr;
         (*ctx).global_ics_len = gic_len;
         (*ctx).direct_targets_ptr = dt_ptr;
@@ -977,6 +981,7 @@ pub extern "C" fn jit_resume_child(
                 JsValue::from_bits(child_this_bits),
             );
             let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+            let inline_slots_ptr = vm.heap.inline_slots_raw();
             // SAFETY: `parent_ctx` is valid and exclusively accessed.
             let parent_proto_id = unsafe { (*parent_ctx).proto_id };
             let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
@@ -989,6 +994,7 @@ pub extern "C" fn jit_resume_child(
                 (*parent_ctx).fuel = vm.fuel;
                 (*parent_ctx).fast_meta_ptr = fm_ptr;
                 (*parent_ctx).fast_meta_len = fm_len;
+                (*parent_ctx).inline_slots_ptr = inline_slots_ptr;
                 (*parent_ctx).global_ics_ptr = gic_ptr;
                 (*parent_ctx).global_ics_len = gic_len;
                 (*parent_ctx).direct_targets_ptr = dt_ptr;
@@ -1192,11 +1198,13 @@ pub extern "C" fn jit_string_slice(
         do_slice(vm)
     };
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    let inline_slots_ptr = vm.heap.inline_slots_raw();
     let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
     let rs_cap = vm.reg_stack.len();
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
+        (*ctx).inline_slots_ptr = inline_slots_ptr;
         (*ctx).reg_stack_base_ptr = rs_base;
         (*ctx).reg_stack_cap = rs_cap;
         let base = (*ctx).reg_base;

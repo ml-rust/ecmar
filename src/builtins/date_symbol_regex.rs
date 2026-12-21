@@ -242,7 +242,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         arc
     };
 
-    let h = vm.heap.alloc(HeapObject::RegExp(JsRegExp {
+    let h = vm.heap.alloc(HeapObject::RegExp(Box::new(JsRegExp {
         source: cache_key.0,
         flags,
         ignore_case,
@@ -252,7 +252,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         sticky,
         last_index: 0,
         regex,
-    }))?;
+    })))?;
     Ok(JsValue::from_handle(h))
 }
 

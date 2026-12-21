@@ -752,7 +752,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 Some(HeapObject::Object(sobj))
                     if sobj.dict.is_none() && sobj.descriptors.is_none() =>
                 {
-                    Some((sobj.shape, sobj.slots.len()))
+                    Some((sobj.shape, sobj.slot_len as usize))
                 }
                 _ => None,
             }
@@ -762,15 +762,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 Some(HeapObject::Object(tobj)) if tobj.shape == ShapeId::ROOT
             );
             if target_is_empty {
-                let slots = match vm.heap.get(src_h) {
-                    Some(HeapObject::Object(sobj)) => sobj.slots.clone(),
-                    _ => continue,
-                };
-                if let Some(HeapObject::Object(tobj)) = vm.heap.get_mut(target_h) {
-                    tobj.shape = src_shape;
-                    tobj.slots = slots;
-                }
-                vm.heap.refresh_fast_meta(target_h);
+                vm.heap.clone_object_slots_into(src_h, target_h, src_shape);
                 continue;
             }
             for slot_idx in 0..src_len {
@@ -781,7 +773,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             .keys(sobj.shape)
                             .get(slot_idx)
                             .map(|k| k.to_string());
-                        let v = sobj.slots.get(slot_idx).copied();
+                        let v = vm.heap.get_object_slot(src_h, slot_idx as u32);
                         k.zip(v)
                     }
                     _ => None,

@@ -489,10 +489,9 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                     {
                         return PropLookup::Accessor { getter, setter };
                     }
-                    let val = o
-                        .slots
-                        .get(slot as usize)
-                        .copied()
+                    let val = vm
+                        .heap
+                        .get_object_slot(h, slot)
                         .unwrap_or_else(JsValue::undefined);
                     return PropLookup::Data(val);
                 }

@@ -338,12 +338,14 @@ fn array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     data.try_reserve_exact(byte_len)
         .map_err(|_| EcmaError::OutOfMemory)?;
     data.resize(byte_len, 0);
-    let h = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data,
-        max_byte_length,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let h = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data,
+            max_byte_length,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -408,12 +410,14 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     } else {
         data.resize(new_len, 0);
     }
-    let out = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let out = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data,
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     Ok(JsValue::from_handle(out))
 }
 
@@ -442,12 +446,14 @@ fn alloc_backed_typed_array(
     data.try_reserve_exact(byte_len)
         .map_err(|_| EcmaError::OutOfMemory)?;
     data.resize(byte_len, 0);
-    let buf_handle = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let buf_handle = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data,
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind,
         buffer: buf_handle,

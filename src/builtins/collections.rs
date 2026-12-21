@@ -2,7 +2,7 @@
 
 use crate::builtins::iterator::collect_iterable;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{CollectionKeyRef, HeapObject, JsMap, JsSet};
+use crate::heap::{CollectionKeyRef, HeapObject, JsSet};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -441,7 +441,7 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn map_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = vm.heap.alloc(HeapObject::Map(JsMap::default()))?;
+    let h = vm.heap.alloc(HeapObject::Map(Box::default()))?;
     let map_val = JsValue::from_handle(h);
     if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
         let root_mark = vm.save_roots();
@@ -679,7 +679,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 }
             }
         }
-        let h = vm.heap.alloc(HeapObject::Set(set))?;
+        let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
         Ok(JsValue::from_handle(h))
     })?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
@@ -726,7 +726,7 @@ fn other_set_from_arg(vm: &mut Vm, arg: Option<&JsValue>) -> EcmaResult<JsSet> {
     if let Some(h) = v.as_handle()
         && let Some(HeapObject::Set(s)) = vm.heap.get(h)
     {
-        return Ok(s.clone());
+        return Ok((**s).clone());
     }
     let items = collect_iterable(vm, v)?;
     Ok(build_set_from_items(vm, &items))
@@ -758,7 +758,7 @@ fn set_intersection(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -772,7 +772,7 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -795,7 +795,7 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             set.insert_new_with_key(lookup.to_owned_key(), v);
         }
     }
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 

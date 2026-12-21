@@ -245,12 +245,12 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 "FinalizationRegistry cleanup callback must be a function".into(),
             ));
         }
-        let h = vm
-            .heap
-            .alloc(HeapObject::FinalizationRegistry(JsFinalizationRegistry {
+        let h = vm.heap.alloc(HeapObject::FinalizationRegistry(Box::new(
+            JsFinalizationRegistry {
                 callback,
                 entries: Vec::new(),
-            }))?;
+            },
+        )))?;
         Ok(JsValue::from_handle(h))
     })?;
     attach_proto_and_ctor(vm, ctor, proto)?;

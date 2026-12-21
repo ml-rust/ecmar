@@ -1784,6 +1784,7 @@ impl Vm {
         };
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let inline_slots_ptr = self.heap.inline_slots_raw();
         self.ensure_jit_reg_headroom();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
@@ -1818,6 +1819,7 @@ impl Vm {
             this_bits,
             fast_meta_ptr,
             fast_meta_len,
+            inline_slots_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
@@ -2109,6 +2111,7 @@ impl Vm {
         self.ensure_jit_reg_headroom();
         self.heap.enable_fast_meta();
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let inline_slots_ptr = self.heap.inline_slots_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
@@ -2142,6 +2145,7 @@ impl Vm {
             this_bits: this_val.to_bits(),
             fast_meta_ptr,
             fast_meta_len,
+            inline_slots_ptr,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,

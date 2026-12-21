@@ -430,7 +430,7 @@ impl Vm {
                 state: crate::heap::GeneratorState::SuspendedStart,
                 is_async,
             };
-            let gh = self.heap.alloc(HeapObject::Generator(gen_obj))?;
+            let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
             return Ok(JsValue::from_handle(gh));
         }
 
