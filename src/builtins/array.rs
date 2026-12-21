@@ -216,6 +216,43 @@ fn array_handle(vm: &Vm, this: JsValue) -> Option<Handle> {
     }
 }
 
+#[inline]
+fn dense_array_handle(vm: &Vm, this: JsValue) -> Option<Handle> {
+    let h = array_handle(vm, this)?;
+    if vm.array_props.contains_key(&h) {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+#[inline]
+fn dense_array_len(vm: &Vm, h: Handle) -> Option<usize> {
+    match vm.heap.get(h) {
+        Some(HeapObject::Array(a)) => Some(a.len()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn dense_array_slot(vm: &Vm, h: Handle, idx: usize) -> Option<JsValue> {
+    match vm.heap.get(h) {
+        Some(HeapObject::Array(a)) => a.get(idx).copied(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn read_array_hole(vm: &mut Vm, this: JsValue, idx: usize) -> EcmaResult<Option<JsValue>> {
+    let idx_val = JsValue::from_int(idx as i32);
+    if !vm.has_property(this, idx_val) {
+        return Ok(None);
+    }
+    let key = idx.to_string();
+    vm.get_proto_property(vm.array_proto(), this, &key)
+        .map(Some)
+}
+
 fn require_object_like(this: JsValue) -> EcmaResult<()> {
     if this.is_nullish() {
         return Err(EcmaError::TypeError(
@@ -402,11 +439,37 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            let mut out = vec![JsValue::empty(); len];
+            for (i, slot) in out.iter_mut().enumerate().take(len) {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let mapped = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                vm.push_root(mapped);
+                *slot = mapped;
+            }
+            vm.heap.alloc_array(out).map(JsValue::from_handle)
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cb);
@@ -438,11 +501,39 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 }
 
 fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.filter requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            let mut out = Vec::new();
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                vm.push_root(elem);
+                let keep = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                if vm.is_truthy(keep) {
+                    out.push(elem);
+                }
+            }
+            vm.heap.alloc_array(out).map(JsValue::from_handle)
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cb);
@@ -475,11 +566,63 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.reduce requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            let (mut acc, start) = if let Some(init) = args.get(1).copied() {
+                (init, 0)
+            } else {
+                let mut found = None;
+                for i in 0..len {
+                    match dense_array_slot(vm, h, i) {
+                        None => break,
+                        Some(raw) if raw.is_empty() => {
+                            if let Some(v) = read_array_hole(vm, this, i)? {
+                                found = Some((i, v));
+                                break;
+                            }
+                        }
+                        Some(raw) => {
+                            found = Some((i, raw));
+                            break;
+                        }
+                    }
+                }
+                if let Some((idx, first)) = found {
+                    (first, idx + 1)
+                } else {
+                    return Err(EcmaError::TypeError(
+                        "Reduce of empty array with no initial value".into(),
+                    ));
+                }
+            };
+            vm.push_root(acc);
+            for i in start..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                acc = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[acc, elem, JsValue::from_int(i as i32), this],
+                )?;
+                vm.push_root(acc);
+            }
+            Ok(acc)
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let (mut acc, start) = if let Some(init) = args.get(1).copied() {
         (init, 0)
     } else if let Some((idx, &first)) = elems.iter().enumerate().find(|(_, e)| !e.is_empty()) {
@@ -518,11 +661,63 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.reduceRight requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            let (mut acc, start_exclusive) = if let Some(init) = args.get(1).copied() {
+                (init, len)
+            } else {
+                let mut found = None;
+                for i in (0..len).rev() {
+                    match dense_array_slot(vm, h, i) {
+                        None => continue,
+                        Some(raw) if raw.is_empty() => {
+                            if let Some(v) = read_array_hole(vm, this, i)? {
+                                found = Some((i, v));
+                                break;
+                            }
+                        }
+                        Some(raw) => {
+                            found = Some((i, raw));
+                            break;
+                        }
+                    }
+                }
+                if let Some((idx, last)) = found {
+                    (last, idx)
+                } else {
+                    return Err(EcmaError::TypeError(
+                        "Reduce of empty array with no initial value".into(),
+                    ));
+                }
+            };
+            vm.push_root(acc);
+            for i in (0..start_exclusive).rev() {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => continue,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                acc = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[acc, elem, JsValue::from_int(i as i32), this],
+                )?;
+                vm.push_root(acc);
+            }
+            Ok(acc)
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let (mut acc, start_exclusive) = if let Some(init) = args.get(1).copied() {
         (init, elems.len())
     } else if let Some((idx, &last)) = elems.iter().enumerate().rev().find(|(_, e)| !e.is_empty()) {
@@ -562,11 +757,34 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.forEach requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let _ = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+            }
+            Ok(JsValue::undefined())
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cb);
@@ -591,11 +809,8 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = this.as_handle()
-        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
-    {
-        let len = elems.len();
-        let elems = elems.clone();
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
         let start = args
             .first()
             .filter(|v| !v.is_undefined())
@@ -607,7 +822,10 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             .map(|v| resolve_idx(vm.to_number(*v), len))
             .unwrap_or(len);
         let sliced = if start < end {
-            elems[start..end].to_vec()
+            match vm.heap.get(h) {
+                Some(HeapObject::Array(elems)) => elems[start..end].to_vec(),
+                _ => Vec::new(),
+            }
         } else {
             Vec::new()
         };
@@ -669,8 +887,20 @@ fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        for i in 0..len {
+            let Some(e) = dense_array_slot(vm, h, i) else {
+                break;
+            };
+            if vm.same_value_zero(e.or_undefined(), needle) {
+                return Ok(JsValue::from_bool(true));
+            }
+        }
+        return Ok(JsValue::from_bool(false));
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let found = elems
         .iter()
         .any(|e| vm.same_value_zero(e.or_undefined(), needle));
@@ -678,8 +908,20 @@ fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        for i in 0..len {
+            let Some(e) = dense_array_slot(vm, h, i) else {
+                break;
+            };
+            if !e.is_empty() && vm.strict_eq(e, needle) {
+                return Ok(JsValue::from_int(i as i32));
+            }
+        }
+        return Ok(JsValue::from_int(-1));
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     let pos = elems
         .iter()
         .position(|e| !e.is_empty() && vm.strict_eq(*e, needle))
@@ -689,11 +931,43 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len_usize = dense_array_len(vm, h).unwrap_or(0);
+        if len_usize == 0 {
+            return Ok(JsValue::from_int(-1));
+        }
+        let len = len_usize as isize;
+        let start = if let Some(from) = args.get(1).copied() {
+            let n = vm.to_number(from);
+            if n.is_nan() || n == 0.0 {
+                0
+            } else if n.is_infinite() {
+                if n > 0.0 { len - 1 } else { -1 }
+            } else {
+                let i = n.trunc() as isize;
+                if i >= 0 { i.min(len - 1) } else { len + i }
+            }
+        } else {
+            len - 1
+        };
+        if start < 0 {
+            return Ok(JsValue::from_int(-1));
+        }
+        for i in (0..=start as usize).rev() {
+            if let Some(e) = dense_array_slot(vm, h, i)
+                && !e.is_empty()
+                && vm.strict_eq(e, needle)
+            {
+                return Ok(JsValue::from_int(i as i32));
+            }
+        }
+        return Ok(JsValue::from_int(-1));
+    }
     let (_, elems) = read_array_like(vm, this)?;
     if elems.is_empty() {
         return Ok(JsValue::from_int(-1));
     }
-    let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     let len = elems.len() as isize;
     let start = if let Some(from) = args.get(1).copied() {
         let n = vm.to_number(from);
@@ -720,11 +994,35 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.find requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => JsValue::undefined(),
+                    Some(raw) if raw.is_empty() => {
+                        read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined)
+                    }
+                    Some(raw) => raw,
+                };
+                vm.push_root(elem);
+                let ok = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                if vm.is_truthy(ok) {
+                    return Ok(elem);
+                }
+            }
+            Ok(JsValue::undefined())
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     for (i, e) in elems.iter().enumerate() {
         if e.is_empty() {
             continue;
@@ -742,11 +1040,34 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.findIndex requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => JsValue::undefined(),
+                    Some(raw) if raw.is_empty() => {
+                        read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined)
+                    }
+                    Some(raw) => raw,
+                };
+                let ok = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                if vm.is_truthy(ok) {
+                    return Ok(JsValue::from_int(i as i32));
+                }
+            }
+            Ok(JsValue::from_int(-1))
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     for (i, e) in elems.iter().enumerate() {
         let ok = vm.call_value(
             cb,
@@ -799,11 +1120,37 @@ fn arr_find_last_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.some requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let ok = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                if vm.is_truthy(ok) {
+                    return Ok(JsValue::from_bool(true));
+                }
+            }
+            Ok(JsValue::from_bool(false))
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     for (i, e) in elems.iter().enumerate() {
         if e.is_empty() {
             continue;
@@ -821,11 +1168,37 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.every requires a callback".into()))?;
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        return vm.with_temp_roots(&[this, cb], |vm| {
+            for i in 0..len {
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let ok = vm.call_value(
+                    cb,
+                    JsValue::undefined(),
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                if !vm.is_truthy(ok) {
+                    return Ok(JsValue::from_bool(false));
+                }
+            }
+            Ok(JsValue::from_bool(true))
+        });
+    }
+    let (_, elems) = read_array_like(vm, this)?;
     for (i, e) in elems.iter().enumerate() {
         if e.is_empty() {
             continue;
@@ -843,6 +1216,35 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        let start = args
+            .first()
+            .filter(|v| !v.is_undefined())
+            .map(|v| resolve_idx(vm.to_number(*v), len))
+            .unwrap_or(0);
+        let del_count = match args.get(1) {
+            None => len.saturating_sub(start),
+            Some(v) => {
+                let n = vm.to_number(*v);
+                if n <= 0.0 || n.is_nan() {
+                    0
+                } else {
+                    (n.trunc() as usize).min(len.saturating_sub(start))
+                }
+            }
+        };
+        let items = if args.len() > 2 { &args[2..] } else { &[] };
+        let removed: Vec<JsValue> = if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            a.splice(start..start + del_count, items.iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        vm.heap.refresh_fast_meta(h);
+        let out = vm.heap.alloc_array(removed)?;
+        return Ok(JsValue::from_handle(out));
+    }
     let (opt_h, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
     let start = args
@@ -908,23 +1310,94 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     Ok(JsValue::from_handle(out))
 }
 
-fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> EcmaResult<()> {
-    if let Some(cmp_fn) = cmp {
-        for i in 1..elems.len() {
+fn merge_sort_with_cmp(
+    vm: &mut Vm,
+    slice: &mut [JsValue],
+    scratch: &mut [JsValue],
+    cmp_fn: JsValue,
+) -> EcmaResult<()> {
+    let len = slice.len();
+    if len <= 16 {
+        for i in 1..len {
             let mut j = i;
             while j > 0 {
-                let res = vm.call_value(cmp_fn, JsValue::undefined(), &[elems[j - 1], elems[j]])?;
+                let res = vm.call_value(cmp_fn, JsValue::undefined(), &[slice[j - 1], slice[j]])?;
                 if vm.to_number(res) > 0.0 {
-                    elems.swap(j - 1, j);
+                    slice.swap(j - 1, j);
                     j -= 1;
                 } else {
                     break;
                 }
             }
         }
-    } else {
-        elems.sort_by_key(|a| vm.format_value(*a));
+        return Ok(());
     }
+    let mid = len / 2;
+    merge_sort_with_cmp(vm, &mut slice[..mid], &mut scratch[..mid], cmp_fn)?;
+    merge_sort_with_cmp(vm, &mut slice[mid..], &mut scratch[mid..], cmp_fn)?;
+    let mut i = 0usize;
+    let mut j = mid;
+    let mut k = 0usize;
+    while i < mid && j < len {
+        let res = vm.call_value(cmp_fn, JsValue::undefined(), &[slice[i], slice[j]])?;
+        if vm.to_number(res) > 0.0 {
+            scratch[k] = slice[j];
+            j += 1;
+        } else {
+            scratch[k] = slice[i];
+            i += 1;
+        }
+        k += 1;
+    }
+    if i < mid {
+        scratch[k..k + (mid - i)].copy_from_slice(&slice[i..mid]);
+    }
+    if j < len {
+        scratch[k..k + (len - j)].copy_from_slice(&slice[j..len]);
+    }
+    slice.copy_from_slice(&scratch[..len]);
+    Ok(())
+}
+
+fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> EcmaResult<()> {
+    let mut defined = Vec::with_capacity(elems.len());
+    let mut undef_count = 0usize;
+    let mut hole_count = 0usize;
+    for &v in elems.iter() {
+        if v.is_empty() {
+            hole_count += 1;
+        } else if v.is_undefined() {
+            undef_count += 1;
+        } else {
+            defined.push(v);
+        }
+    }
+    if let Some(cmp_fn) = cmp {
+        let mark = vm.save_roots();
+        vm.push_root(cmp_fn);
+        for &v in &defined {
+            vm.push_root(v);
+        }
+        let mut scratch = if defined.len() > 16 {
+            vec![JsValue::undefined(); defined.len()]
+        } else {
+            Vec::new()
+        };
+        let res = merge_sort_with_cmp(vm, &mut defined, &mut scratch, cmp_fn);
+        vm.restore_roots(mark);
+        res?;
+    } else {
+        let mut keyed: Vec<(String, JsValue)> =
+            defined.iter().map(|&v| (vm.format_value(v), v)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slot, (_, v)) in defined.iter_mut().zip(keyed) {
+            *slot = v;
+        }
+    }
+    let def_len = defined.len();
+    elems[..def_len].copy_from_slice(&defined);
+    elems[def_len..def_len + undef_count].fill(JsValue::undefined());
+    elems[def_len + undef_count..def_len + undef_count + hole_count].fill(JsValue::empty());
     Ok(())
 }
 
@@ -1355,5 +1828,99 @@ mod tests {
             )
             .expect("eval after gc");
         assert_eq!(after_gc.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn array_sort_stable_merge_and_partition() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                // Stability across >= 32 elements with comparator merge sort
+                const items = [];
+                for (let i = 0; i < 40; i++) {
+                    items.push({ k: i % 5, id: i });
+                }
+                items.sort((a, b) => a.k - b.k);
+                let stableOk = true;
+                for (let i = 1; i < items.length; i++) {
+                    if (items[i].k < items[i - 1].k) stableOk = false;
+                    if (items[i].k === items[i - 1].k && items[i].id < items[i - 1].id) stableOk = false;
+                }
+
+                // Partition [defined] ++ [undefined] ++ [holes] for comparator sort
+                const sparseCmp = [3, 0, undefined, 1, 0, 2, undefined];
+                delete sparseCmp[1];
+                delete sparseCmp[4];
+                sparseCmp.sort((a, b) => a - b);
+                const cmpPartOk = sparseCmp.length === 7
+                    && sparseCmp[0] === 1 && sparseCmp[1] === 2 && sparseCmp[2] === 3
+                    && sparseCmp[3] === undefined && sparseCmp[4] === undefined
+                    && (3 in sparseCmp) && (4 in sparseCmp)
+                    && !(5 in sparseCmp) && !(6 in sparseCmp);
+
+                // Partition [defined] ++ [undefined] ++ [holes] for default ToString sort
+                const sparseDef = [10, 0, undefined, 2, 0, 1, undefined];
+                delete sparseDef[1];
+                delete sparseDef[4];
+                sparseDef.sort();
+                const defPartOk = sparseDef.length === 7
+                    && sparseDef[0] === 1 && sparseDef[1] === 10 && sparseDef[2] === 2
+                    && sparseDef[3] === undefined && sparseDef[4] === undefined
+                    && (3 in sparseDef) && (4 in sparseDef)
+                    && !(5 in sparseDef) && !(6 in sparseDef);
+
+                // Comparator throw propagates cleanly
+                let threw = false;
+                try {
+                    [3, 1, 2].sort(() => { throw new RangeError("boom"); });
+                } catch (e) {
+                    threw = e instanceof RangeError;
+                }
+
+                stableOk && cmpPartOk && defPartOk && threw;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn array_hof_inherited_hole_and_mutation() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                Array.prototype[1] = 42;
+                let protoOk = false;
+                try {
+                    const sparse = [10, 0, 30];
+                    delete sparse[1];
+                    const mapped = sparse.map(x => x + 1);
+                    const sum = sparse.reduce((a, b) => a + b, 0);
+                    const found = sparse.find(x => x === 42);
+                    const foundIdx = sparse.findIndex(x => x === 42);
+                    protoOk = mapped[0] === 11 && mapped[1] === 43 && mapped[2] === 31
+                        && sum === 82
+                        && found === 42
+                        && foundIdx === 1;
+                } finally {
+                    delete Array.prototype[1];
+                }
+
+                // Callback shrinking this.length must not visit deleted trailing elements
+                const shrink = [1, 2, 3, 4];
+                const seen = [];
+                shrink.forEach((v, i, a) => {
+                    seen.push(v);
+                    if (i === 0) a.length = 2;
+                });
+                const shrinkOk = seen.length === 2 && seen[0] === 1 && seen[1] === 2;
+
+                protoOk && shrinkOk;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
     }
 }

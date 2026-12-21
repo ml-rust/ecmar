@@ -333,6 +333,9 @@ fn is_callable(val: JsValue) -> bool {
 }
 
 fn expand_replacement(template: &str, full_match: &str, captures: &[Option<String>]) -> String {
+    if !template.contains('$') {
+        return template.to_owned();
+    }
     let mut out = String::with_capacity(template.len());
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0;
@@ -397,11 +400,15 @@ fn replace_with_regex_plain(
         let abs_start = pos + m0.start();
         let abs_end = pos + m0.end();
         out.push_str(&s[pos..abs_start]);
-        let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-        for i in 1..caps.len() {
-            groups.push(caps.get(i).map(|m| m.as_str().to_owned()));
+        if !rep_str.contains('$') {
+            out.push_str(rep_str);
+        } else {
+            let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+            for i in 1..caps.len() {
+                groups.push(caps.get(i).map(|m| m.as_str().to_owned()));
+            }
+            out.push_str(&expand_replacement(rep_str, m0.as_str(), &groups));
         }
-        out.push_str(&expand_replacement(rep_str, m0.as_str(), &groups));
         replaced_any = true;
         if abs_start == abs_end {
             if abs_end >= s.len() {
@@ -1378,5 +1385,17 @@ mod tests {
         // Each "a,b,c,d,e," (10 bytes): a=97, b=98, c=99, d=100, e=101, 5 commas=5*44=220 -> sum = 715
         // 10000 * 715 = 7_150_000
         assert_eq!(eval_str(src), "7150000:a,b,c,d,e,:6:99996");
+    }
+
+    #[test]
+    fn string_replace_plain_and_dollar_patterns() {
+        let src = r#"
+            const a = "foo123bar456".replace(/\d+/g, "X");
+            const b = "a-1 b-2".replace(/([a-z])-(\d)/g, "$2:$1");
+            const c = "hi".replace(/hi/, "$$[$&]");
+            const d = "foo123".replace(/(\d+)/, "[$1/$2]");
+            [a, b, c, d].join("|")
+        "#;
+        assert_eq!(eval_str(src), "fooXbarX|1:a 2:b|$[hi]|foo[123/]");
     }
 }

@@ -253,10 +253,11 @@ impl CallFrame {
 /// lazy legacy static getters (`RegExp.lastMatch`, `RegExp.leftContext`, `RegExp.$1`..`$9`, etc.).
 #[derive(Debug, Clone)]
 pub(crate) struct LastRegExpMatch {
-    pub(crate) input: String,
+    pub(crate) input: Handle,
     pub(crate) start: usize,
     pub(crate) end: usize,
-    pub(crate) groups: Vec<Option<(usize, usize)>>,
+    pub(crate) groups: [Option<(usize, usize)>; 10],
+    pub(crate) last_paren: Option<(usize, usize)>,
 }
 
 /// `#[repr(C)]` entry in the epoch-gated `GetGlobal` inline cache.
@@ -589,16 +590,18 @@ impl Vm {
     /// Records the most recent successful `RegExp` match for lazy static getters.
     pub(crate) fn record_regexp_match(
         &mut self,
-        input: String,
+        input: Handle,
         start: usize,
         end: usize,
-        groups: Vec<Option<(usize, usize)>>,
+        groups: [Option<(usize, usize)>; 10],
+        last_paren: Option<(usize, usize)>,
     ) {
         self.last_regexp_match = Some(LastRegExpMatch {
             input,
             start,
             end,
             groups,
+            last_paren,
         });
     }
 
@@ -955,7 +958,6 @@ impl Vm {
     }
 
     /// Temporarily roots `roots` for the duration of `f`, restoring the root stack on return.
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn with_temp_roots<R>(
         &mut self,
@@ -1140,6 +1142,9 @@ impl Vm {
             for s in proto_strs.iter().copied().flatten() {
                 roots.push(JsValue::from_handle(s));
             }
+        }
+        if let Some(m) = &self.last_regexp_match {
+            roots.push(JsValue::from_handle(m.input));
         }
         if let Some(exc) = self.pending_exception {
             roots.push(exc);

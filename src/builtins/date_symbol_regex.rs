@@ -660,15 +660,23 @@ pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> Vec<Option<(usize, usize)>> {
-    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-    for idx in 1..caps.len() {
-        groups.push(
-            caps.get(idx)
-                .map(|m| (match_offset + m.start(), match_offset + m.end())),
-        );
+type CaptureSpan = (usize, usize);
+type CaptureGroupsResult = ([Option<CaptureSpan>; 10], Option<CaptureSpan>);
+
+fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> CaptureGroupsResult {
+    let mut groups = [None; 10];
+    for (slot, idx) in groups.iter_mut().zip(1..caps.len()) {
+        *slot = caps
+            .get(idx)
+            .map(|m| (match_offset + m.start(), match_offset + m.end()));
     }
-    groups
+    let last_paren = if caps.len() > 1 {
+        caps.get(caps.len() - 1)
+            .map(|m| (match_offset + m.start(), match_offset + m.end()))
+    } else {
+        None
+    };
+    (groups, last_paren)
 }
 
 fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -691,7 +699,13 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         Some(vm.to_js_string(arg0)?)
     };
 
-    type RegexStatics = (usize, usize, Vec<Option<(usize, usize)>>, Option<String>);
+    type RegexStatics = (
+        usize,
+        usize,
+        [Option<(usize, usize)>; 10],
+        Option<(usize, usize)>,
+    );
+    #[allow(clippy::large_enum_variant)]
     enum TestOutcome {
         TooLong,
         BacktrackLimit,
@@ -716,13 +730,8 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             match regex.try_captures(input) {
                 Ok(Some(caps)) => {
                     let statics = caps.get(0).map(|m0| {
-                        let groups = capture_groups(&caps, 0);
-                        let copy = if owned_input.is_none() {
-                            Some(input.to_owned())
-                        } else {
-                            None
-                        };
-                        (m0.start(), m0.end(), groups, copy)
+                        let (groups, last_paren) = capture_groups(&caps, 0);
+                        (m0.start(), m0.end(), groups, last_paren)
                     });
                     TestOutcome::Match {
                         statics,
@@ -746,12 +755,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     Some(m) if !sticky || m.start() == 0 => {
                         let abs_start = start + m.start();
                         let abs_end = start + m.end();
-                        let groups = capture_groups(&caps, start);
-                        let copy = if owned_input.is_none() {
-                            Some(input.to_owned())
-                        } else {
-                            None
-                        };
+                        let (groups, last_paren) = capture_groups(&caps, start);
                         let next = if abs_start == abs_end && global {
                             if abs_end == input.len() {
                                 input.len().saturating_add(1)
@@ -762,7 +766,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             abs_end
                         };
                         TestOutcome::Match {
-                            statics: Some((abs_start, abs_end, groups, copy)),
+                            statics: Some((abs_start, abs_end, groups, last_paren)),
                             next_last_index: Some(next),
                         }
                     }
@@ -800,9 +804,15 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             statics,
             next_last_index,
         } => {
-            if let Some((abs_start, abs_end, groups, copy)) = statics {
-                let record_input = copy.or(owned_input).unwrap_or_default();
-                vm.record_regexp_match(record_input, abs_start, abs_end, groups);
+            if let Some((abs_start, abs_end, groups, last_paren)) = statics {
+                let input_val = if is_str_handle {
+                    arg0
+                } else {
+                    vm.heap.alloc_string(owned_input.as_deref().unwrap_or(""))?
+                };
+                if let Some(ih) = input_val.as_handle() {
+                    vm.record_regexp_match(ih, abs_start, abs_end, groups, last_paren);
+                }
             }
             if let Some(next) = next_last_index {
                 set_last_index(vm, h, next);
@@ -832,7 +842,13 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         Some(vm.to_js_string(arg0)?)
     };
 
-    type ExecStatics = (usize, usize, Vec<Option<(usize, usize)>>, Option<String>);
+    type ExecStatics = (
+        usize,
+        usize,
+        [Option<(usize, usize)>; 10],
+        Option<(usize, usize)>,
+    );
+    #[allow(clippy::large_enum_variant)]
     enum ExecOutcome {
         TooLong,
         BacktrackLimit,
@@ -870,12 +886,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         } else {
                             let abs_start = start + m0.start();
                             let abs_end = start + m0.end();
-                            let groups = capture_groups(&caps, start);
-                            let copy = if owned_input.is_none() {
-                                Some(input.to_owned())
-                            } else {
-                                None
-                            };
+                            let (groups, last_paren) = capture_groups(&caps, start);
                             let mut group_strs = Vec::with_capacity(caps.len());
                             for idx in 0..caps.len() {
                                 group_strs.push(caps.get(idx).map(|m| m.as_str().to_owned()));
@@ -895,7 +906,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             };
                             ExecOutcome::Match {
                                 abs_start,
-                                statics: Some((abs_start, abs_end, groups, copy)),
+                                statics: Some((abs_start, abs_end, groups, last_paren)),
                                 group_strs,
                                 next_last_index,
                             }
@@ -969,9 +980,10 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         vm.heap.alloc_string(owned_input.as_deref().unwrap_or(""))?
     };
-    if let Some((a_start, a_end, groups, copy)) = statics {
-        let record_input = copy.or(owned_input).unwrap_or_default();
-        vm.record_regexp_match(record_input, a_start, a_end, groups);
+    if let Some((a_start, a_end, groups, last_paren)) = statics
+        && let Some(ih) = input_val.as_handle()
+    {
+        vm.record_regexp_match(ih, a_start, a_end, groups, last_paren);
     }
     vm.set_property(arr_val, "index", index_val)?;
     vm.set_property(arr_val, "input", input_val)?;
@@ -989,7 +1001,11 @@ fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
     let s = vm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| m.input.get(m.start..m.end))
+        .and_then(|m| {
+            vm.heap
+                .as_str(JsValue::from_handle(m.input))
+                .and_then(|input| input.get(m.start..m.end))
+        })
         .unwrap_or("")
         .to_owned();
     vm.heap.alloc_string(s)
@@ -1003,7 +1019,11 @@ fn regexp_static_left_context(
     let s = vm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| m.input.get(..m.start))
+        .and_then(|m| {
+            vm.heap
+                .as_str(JsValue::from_handle(m.input))
+                .and_then(|input| input.get(..m.start))
+        })
         .unwrap_or("")
         .to_owned();
     vm.heap.alloc_string(s)
@@ -1017,20 +1037,21 @@ fn regexp_static_right_context(
     let s = vm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| m.input.get(m.end..))
+        .and_then(|m| {
+            vm.heap
+                .as_str(JsValue::from_handle(m.input))
+                .and_then(|input| input.get(m.end..))
+        })
         .unwrap_or("")
         .to_owned();
     vm.heap.alloc_string(s)
 }
 
 fn regexp_static_input(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = vm
-        .last_regexp_match
-        .as_ref()
-        .map(|m| m.input.as_str())
-        .unwrap_or("")
-        .to_owned();
-    vm.heap.alloc_string(s)
+    if let Some(m) = &vm.last_regexp_match {
+        return Ok(JsValue::from_handle(m.input));
+    }
+    vm.heap.alloc_string("")
 }
 
 fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1038,11 +1059,10 @@ fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
         .last_regexp_match
         .as_ref()
         .and_then(|m| {
-            m.groups
-                .last()
-                .copied()
-                .flatten()
-                .and_then(|(a, b)| m.input.get(a..b))
+            let (a, b) = m.last_paren?;
+            vm.heap
+                .as_str(JsValue::from_handle(m.input))
+                .and_then(|input| input.get(a..b))
         })
         .unwrap_or("")
         .to_owned();
@@ -1058,11 +1078,10 @@ fn regexp_static_group<const N: usize>(
         .last_regexp_match
         .as_ref()
         .and_then(|m| {
-            m.groups
-                .get(N - 1)
-                .copied()
-                .flatten()
-                .and_then(|(a, b)| m.input.get(a..b))
+            let (a, b) = m.groups.get(N - 1).copied().flatten()?;
+            vm.heap
+                .as_str(JsValue::from_handle(m.input))
+                .and_then(|input| input.get(a..b))
         })
         .unwrap_or("")
         .to_owned();
@@ -1118,5 +1137,61 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(realm.format_value(res), "true");
+    }
+
+    #[test]
+    fn regexp_lazy_static_captures_survive_gc() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                const re = /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/;
+                re.test({ toString() { return "xxabcdefghijyy"; } });
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+        let _ = realm.collect_garbage();
+        let after_test = realm
+            .eval(
+                r#"
+                for (let i = 0; i < 64; i++) { const tmp = { k: i, s: "noise" + i }; }
+                RegExp.input === "xxabcdefghijyy"
+                    && RegExp.lastMatch === "abcdefghij"
+                    && RegExp.leftContext === "xx"
+                    && RegExp.rightContext === "yy"
+                    && RegExp.lastParen === "j"
+                    && RegExp.$1 === "a"
+                    && RegExp.$2 === "b"
+                    && RegExp.$9 === "i";
+                "#,
+            )
+            .expect("eval after test gc");
+        assert_eq!(after_test.as_bool(), Some(true));
+
+        let ok2 = realm
+            .eval(
+                r#"
+                const re2 = /(1)(2)(3)(4)(5)(6)(7)(8)(9)(0)/;
+                const m = re2.exec(1234567890);
+                m !== null && m[0] === "1234567890";
+                "#,
+            )
+            .expect("eval exec");
+        assert_eq!(ok2.as_bool(), Some(true));
+        let _ = realm.collect_garbage();
+        let after_exec = realm
+            .eval(
+                r#"
+                for (let i = 0; i < 64; i++) { const tmp = { k: i, s: "pad" + i }; }
+                RegExp.input === "1234567890"
+                    && RegExp.lastMatch === "1234567890"
+                    && RegExp.lastParen === "0"
+                    && RegExp.$1 === "1"
+                    && RegExp.$9 === "9";
+                "#,
+            )
+            .expect("eval after exec gc");
+        assert_eq!(after_exec.as_bool(), Some(true));
     }
 }

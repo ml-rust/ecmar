@@ -1574,6 +1574,33 @@ impl Vm {
         };
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_delete_property(self, h, key),
+            HeapKind::Array => {
+                let name = self.to_property_key(key).into_owned();
+                if name == "length" {
+                    return Ok(false);
+                }
+                if let Ok(idx) = name.parse::<usize>()
+                    && idx.to_string() == name
+                {
+                    if let Some(HeapObject::Array(a)) = self.heap.get_mut(h)
+                        && idx < a.len()
+                    {
+                        a[idx] = JsValue::empty();
+                    }
+                    self.heap.refresh_fast_meta(h);
+                    return Ok(true);
+                }
+                if let Some(bag) = self.array_props.get(&h).copied() {
+                    let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
+                    if deleted
+                        && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.is_prototype)
+                    {
+                        self.bump_proto_epoch();
+                    }
+                    return Ok(deleted);
+                }
+                Ok(true)
+            }
             HeapKind::Object => {
                 let k = self.to_property_key(key).into_owned();
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;

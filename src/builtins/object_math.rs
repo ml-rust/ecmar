@@ -3,6 +3,7 @@
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
+use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{ConsoleEntry, ConsoleLevel, Vm};
 
@@ -681,15 +682,106 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::from_handle(out))
 }
 
+fn has_inherited_accessor(vm: &Vm, start: Handle, key: &str) -> bool {
+    let mut cur = match vm.heap.get(start) {
+        Some(HeapObject::Object(o)) => o.proto,
+        _ => None,
+    };
+    let mut guard = 0usize;
+    while let Some(h) = cur {
+        if guard > 64 {
+            break;
+        }
+        guard += 1;
+        if let Some(desc) = vm.heap.get_property_descriptor(h, key, &vm.shapes) {
+            return matches!(desc.1.kind, PropertyKind::Accessor { .. });
+        }
+        cur = match vm.heap.get(h) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => None,
+        };
+    }
+    false
+}
+
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if !target.as_handle().is_some_and(is_object_like_handle) {
+    let Some(target_h) = target.as_handle().filter(|h| is_object_like_handle(*h)) else {
         return Ok(target);
-    }
+    };
     for src in args.iter().skip(1) {
         let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
             continue;
         };
+        let target_is_plain = {
+            let op = vm.object_proto;
+            match vm.heap.get(target_h) {
+                Some(HeapObject::Object(tobj))
+                    if tobj.dict.is_none()
+                        && tobj.descriptors.is_none()
+                        && tobj.extensible
+                        && !tobj.is_prototype
+                        && tobj.proto == op =>
+                {
+                    op.is_some_and(|p| {
+                        matches!(
+                            vm.heap.get(p),
+                            Some(HeapObject::Object(pobj))
+                                if pobj.descriptors.is_none()
+                                    && pobj.dict.is_none()
+                                    && pobj.proto.is_none()
+                        )
+                    })
+                }
+                _ => false,
+            }
+        };
+        if target_is_plain
+            && let Some((src_shape, src_len)) = match vm.heap.get(src_h) {
+                Some(HeapObject::Object(sobj))
+                    if sobj.dict.is_none() && sobj.descriptors.is_none() =>
+                {
+                    Some((sobj.shape, sobj.slots.len()))
+                }
+                _ => None,
+            }
+        {
+            let target_is_empty = matches!(
+                vm.heap.get(target_h),
+                Some(HeapObject::Object(tobj)) if tobj.shape == ShapeId::ROOT
+            );
+            if target_is_empty {
+                let slots = match vm.heap.get(src_h) {
+                    Some(HeapObject::Object(sobj)) => sobj.slots.clone(),
+                    _ => continue,
+                };
+                if let Some(HeapObject::Object(tobj)) = vm.heap.get_mut(target_h) {
+                    tobj.shape = src_shape;
+                    tobj.slots = slots;
+                }
+                vm.heap.refresh_fast_meta(target_h);
+                continue;
+            }
+            for slot_idx in 0..src_len {
+                let Some((key, val)) = (match vm.heap.get(src_h) {
+                    Some(HeapObject::Object(sobj)) => {
+                        let k = vm
+                            .shapes
+                            .get(sobj.shape)
+                            .and_then(|s| s.keys().get(slot_idx))
+                            .cloned();
+                        let v = sobj.slots.get(slot_idx).copied();
+                        k.zip(v)
+                    }
+                    _ => None,
+                }) else {
+                    break;
+                };
+                let _ = vm.heap.set_property(target_h, &key, val, &mut vm.shapes)?;
+            }
+            vm.heap.refresh_fast_meta(target_h);
+            continue;
+        }
         let keys = if src_h.kind() == HeapKind::Proxy {
             crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
         } else {
@@ -697,6 +789,16 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         };
         for k in keys {
             let v = vm.get_property(*src, &k)?;
+            if target_h.kind() == HeapKind::Object
+                && let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
+                && (!tobj.extensible || tobj.frozen)
+                && vm.heap.get_own_property(target_h, &k, &vm.shapes).is_none()
+                && !has_inherited_accessor(vm, target_h, &k)
+            {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot add property {k}, object is not extensible"
+                )));
+            }
             vm.set_property(target, &k, v)?;
         }
     }
@@ -2276,6 +2378,53 @@ mod tests {
                     && descB.enumerable === false
                     && forInKeys.length === 2 && forInKeys[0] === "a" && forInKeys[1] === "c"
                     && spread.a === 1 && !("b" in spread) && spread.c === 3;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn object_assign_guards_setters_and_non_extensible() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                // Fast-path clone: Object.assign({}, src)
+                const src = { a: 1, b: 2, c: 3 };
+                const cloned = Object.assign({}, src);
+                const cloneOk = cloned.a === 1 && cloned.b === 2 && cloned.c === 3 && cloned !== src;
+
+                // Non-empty plain target fast path
+                const dest = { x: 10, b: 99 };
+                Object.assign(dest, src);
+                const mergeOk = dest.x === 10 && dest.a === 1 && dest.b === 2 && dest.c === 3;
+
+                // Setter on target must fire (not be bypassed)
+                let setterVal = null;
+                const withSetter = {
+                    set a(v) { setterVal = v; }
+                };
+                Object.assign(withSetter, { a: 42 });
+                const setterOk = setterVal === 42;
+
+                // Setter on target prototype must fire
+                let protoSetterVal = null;
+                const proto = { set a(v) { protoSetterVal = v; } };
+                const child = Object.create(proto);
+                Object.assign(child, { a: 77 });
+                const protoSetterOk = protoSetterVal === 77;
+
+                // Non-extensible target must throw TypeError on new key
+                const sealed = Object.preventExtensions({ existing: 1 });
+                let threw = false;
+                try {
+                    Object.assign(sealed, { added: 2 });
+                } catch (e) {
+                    threw = e instanceof TypeError;
+                }
+
+                cloneOk && mergeOk && setterOk && protoSetterOk && threw;
                 "#,
             )
             .expect("eval");
