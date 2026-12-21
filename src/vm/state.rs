@@ -119,6 +119,11 @@ pub(crate) enum NativeCallable {
         ctor: HostMethodFn,
         prototype: Handle,
     },
+    Bound {
+        target: JsValue,
+        this_arg: JsValue,
+        bound_args: Vec<JsValue>,
+    },
 }
 
 /// Queued microtask job executed in FIFO order by `drain_microtasks`.
@@ -261,6 +266,8 @@ pub struct Vm {
     pub(crate) host_states: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
     /// Cached `Object.prototype` handle.
     pub(crate) object_proto: Option<Handle>,
+    /// Cached `Function.prototype` handle.
+    pub(crate) function_proto: Option<Handle>,
     /// Cached `Array.prototype` handle.
     pub(crate) array_proto: Option<Handle>,
     /// Cached `String.prototype` handle.
@@ -371,6 +378,7 @@ impl Vm {
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
             object_proto: None,
+            function_proto: None,
             array_proto: None,
             string_proto: None,
             number_proto: None,
@@ -814,12 +822,27 @@ impl Vm {
             roots.push(JsValue::from_handle(*ns));
         }
         for native in &self.natives {
-            if let NativeCallable::HostCtor { prototype, .. } = native {
-                roots.push(JsValue::from_handle(*prototype));
+            match native {
+                NativeCallable::HostCtor { prototype, .. } => {
+                    roots.push(JsValue::from_handle(*prototype));
+                }
+                NativeCallable::Bound {
+                    target,
+                    this_arg,
+                    bound_args,
+                } => {
+                    roots.push(*target);
+                    roots.push(*this_arg);
+                    roots.extend(bound_args.iter().copied());
+                }
+                NativeCallable::Builtin(_)
+                | NativeCallable::Host(_)
+                | NativeCallable::HostMethod(_) => {}
             }
         }
         for proto in [
             self.object_proto,
+            self.function_proto,
             self.array_proto,
             self.string_proto,
             self.number_proto,

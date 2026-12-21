@@ -90,6 +90,21 @@ impl Vm {
                         self.restore_roots(root_mark);
                         r
                     }
+                    NativeCallable::Bound {
+                        target,
+                        this_arg,
+                        bound_args,
+                    } => {
+                        let t = *target;
+                        let this = *this_arg;
+                        let mut full_args = Vec::with_capacity(bound_args.len() + args.len());
+                        full_args.extend_from_slice(bound_args);
+                        full_args.extend_from_slice(args);
+                        if let Some(slot_back) = self.natives.get_mut(id) {
+                            *slot_back = callable;
+                        }
+                        return self.call_value(t, this, &full_args);
+                    }
                 };
                 if let Some(slot_back) = self.natives.get_mut(id) {
                     *slot_back = callable;

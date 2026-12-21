@@ -81,6 +81,10 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     let _ = vm
         .heap
         .set_property(ab_proto, "resize", resize_fn, &mut vm.shapes)?;
+    let slice_fn = vm.alloc_builtin(ab_slice)?;
+    let _ = vm
+        .heap
+        .set_property(ab_proto, "slice", slice_fn, &mut vm.shapes)?;
     vm.array_buffer_proto = Some(ab_proto);
     let ctor = vm.alloc_builtin(array_buffer_ctor)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
@@ -92,6 +96,10 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     vm.globals.insert("ArrayBuffer".into(), ctor);
 
     let sab_proto = vm.heap.alloc_object(vm.object_proto)?;
+    let sab_slice_fn = vm.alloc_builtin(ab_slice)?;
+    let _ = vm
+        .heap
+        .set_property(sab_proto, "slice", sab_slice_fn, &mut vm.shapes)?;
     vm.shared_array_buffer_proto = Some(sab_proto);
     let sab_ctor = vm.alloc_builtin(shared_array_buffer_ctor)?;
     if let Some(nid) = sab_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
@@ -359,6 +367,44 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     Ok(JsValue::undefined())
 }
 
+fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
+    };
+    let byte_len = match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => b.data.len(),
+        Some(HeapObject::SharedArrayBuffer(b)) => b.len(),
+        _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
+    };
+    let start = args
+        .first()
+        .filter(|v| !v.is_undefined())
+        .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
+        .unwrap_or(0);
+    let end = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
+        .unwrap_or(byte_len);
+    let new_len = end.saturating_sub(start);
+    vm.heap.check_budget(new_len.saturating_add(32))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(new_len)
+        .map_err(|_| EcmaError::OutOfMemory)?;
+    if let Some(src) = vm.heap.buffer_bytes(h)
+        && let Some(slice) = src.get(start..start + new_len)
+    {
+        data.extend_from_slice(slice);
+    } else {
+        data.resize(new_len, 0);
+    }
+    let out = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
+        data,
+        max_byte_length: None,
+    }))?;
+    Ok(JsValue::from_handle(out))
+}
+
 fn shared_array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let byte_len = parse_byte_length(vm, args.first().copied())?;
     vm.heap.check_budget(byte_len.saturating_add(32))?;
@@ -484,8 +530,11 @@ fn require_ta(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, JsTypedArray)> {
 }
 
 fn resolve_rel_idx(n: f64, len: usize) -> usize {
-    if !n.is_finite() || n == 0.0 {
+    if n.is_nan() || n == 0.0 {
         return 0;
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() { len } else { 0 };
     }
     let ilen = len as isize;
     let i = n.trunc() as isize;

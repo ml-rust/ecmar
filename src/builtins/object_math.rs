@@ -41,6 +41,98 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
+    let fn_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    let call_fn = vm.alloc_builtin(fn_call)?;
+    let apply_fn = vm.alloc_builtin(fn_apply)?;
+    let bind_fn = vm.alloc_builtin(fn_bind)?;
+    let _ = vm
+        .heap
+        .set_property(fn_proto, "call", call_fn, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(fn_proto, "apply", apply_fn, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(fn_proto, "bind", bind_fn, &mut vm.shapes)?;
+    vm.function_proto = Some(fn_proto);
+    Ok(())
+}
+
+fn check_fn_receiver(this: JsValue) -> EcmaResult<()> {
+    let is_callable = this.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+        )
+    });
+    if !is_callable {
+        return Err(EcmaError::TypeError("Value is not a function".into()));
+    }
+    Ok(())
+}
+
+fn fn_call(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_fn_receiver(this)?;
+    let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+    vm.call_value(this, this_arg, call_args)
+}
+
+fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_fn_receiver(this)?;
+    let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let arg_list: Vec<JsValue> = match args.get(1).copied() {
+        None => Vec::new(),
+        Some(v) if v.is_nullish() => Vec::new(),
+        Some(v) => {
+            if let Some(h) = v.as_handle() {
+                match vm.heap.get(h) {
+                    Some(HeapObject::Array(a)) => a.clone(),
+                    Some(HeapObject::TypedArray(ta)) => {
+                        let len = ta.length;
+                        let mut items = Vec::with_capacity(len);
+                        for i in 0..len {
+                            if let Some(e) = crate::builtins::typed_array_get(&vm.heap, h, i) {
+                                items.push(e);
+                            }
+                        }
+                        items
+                    }
+                    _ => {
+                        return Err(EcmaError::TypeError(
+                            "CreateListFromArrayLike called on non-object".into(),
+                        ));
+                    }
+                }
+            } else {
+                return Err(EcmaError::TypeError(
+                    "CreateListFromArrayLike called on non-object".into(),
+                ));
+            }
+        }
+    };
+    vm.call_value(this, this_arg, &arg_list)
+}
+
+fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_fn_receiver(this)?;
+    let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let bound_args = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::Bound {
+        target: this,
+        this_arg,
+        bound_args,
+    });
+    let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    Ok(JsValue::from_handle(h))
+}
+
 fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
     match h.kind() {
         HeapKind::Object => match vm.heap.get(h) {
@@ -68,7 +160,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => vm.iterator_proto,
-        HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
+        HeapKind::Function | HeapKind::NativeFn => vm.function_proto.or(vm.object_proto),
+        HeapKind::Proxy => vm.object_proto,
     }
 }
 

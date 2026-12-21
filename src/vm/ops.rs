@@ -362,11 +362,13 @@ impl Vm {
                 self.get_proto_property(proto, obj, name)
             }
             HeapKind::Function => {
-                if name == "prototype"
-                    && let Some(HeapObject::Function(f)) = self.heap.get(handle)
-                    && let Some(proto) = f.prototype
-                {
-                    return Ok(JsValue::from_handle(proto));
+                if name == "prototype" {
+                    if let Some(HeapObject::Function(f)) = self.heap.get(handle)
+                        && let Some(proto) = f.prototype
+                    {
+                        return Ok(JsValue::from_handle(proto));
+                    }
+                    return Ok(JsValue::undefined());
                 }
                 if let Some(HeapObject::Function(f)) = self.heap.get(handle)
                     && let Some(props) = f.props
@@ -374,22 +376,34 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.object_proto, obj, name)
+                self.get_proto_property(self.function_proto.or(self.object_proto), obj, name)
             }
             HeapKind::NativeFn => {
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
-                    if name == "prototype"
-                        && let Some(NativeCallable::HostCtor { prototype, .. }) =
+                    if name == "prototype" {
+                        if let Some(NativeCallable::HostCtor { prototype, .. }) =
                             self.natives.get(nid as usize)
-                    {
-                        return Ok(JsValue::from_handle(*prototype));
+                        {
+                            return Ok(JsValue::from_handle(*prototype));
+                        }
+                        if let Some(bag) = self.native_props.get(&nid).copied()
+                            && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                        {
+                            return Ok(val);
+                        }
+                        return Ok(JsValue::undefined());
                     }
-                    if let Some(bag) = self.native_props.get(&nid).copied() {
-                        return self.get_prop_ic(JsValue::from_handle(bag), name, u32::MAX, 0);
+                    if let Some(bag) = self.native_props.get(&nid).copied()
+                        && let Some(val) = self.heap.get_own_property(bag, name, &self.shapes)
+                    {
+                        return Ok(val);
                     }
                 }
-                Ok(JsValue::undefined())
+                if name == "prototype" {
+                    return Ok(JsValue::undefined());
+                }
+                self.get_proto_property(self.function_proto.or(self.object_proto), obj, name)
             }
         }
     }

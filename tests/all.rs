@@ -2355,3 +2355,41 @@ fn string_and_number_prototype_methods() -> EcmaResult<()> {
     assert_eq!(realm.format_value(out), "ff|00|1.5|0.5|axy|ababab|ell|65|3");
     Ok(())
 }
+
+#[test]
+fn array_buffer_slice_and_function_proto_methods() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            let buf = new ArrayBuffer(8);
+            let view = new Uint8Array(buf);
+            view.set([10, 20, 30, 40, 50, 60, 70, 80]);
+            let sliced = buf.slice(2, 6);
+            let sv = new Uint8Array(sliced);
+
+            let sab = new SharedArrayBuffer(6);
+            let sabSliced = sab.slice(-3, -1);
+
+            let obj = { base: 100 };
+            function add(a, b) {
+                return this.base + a + (b || 0);
+            }
+            let bound = add.bind(obj, 10);
+
+            [
+                sliced.byteLength,
+                sv[0],
+                sv[3],
+                buf.slice(-2).byteLength,
+                buf.slice(0, Infinity).byteLength,
+                sabSliced.byteLength,
+                String.fromCharCode.apply(null, [65, 88, 80]),
+                add.call(obj, 5),
+                add.apply(obj, [5, 7]),
+                bound(2),
+            ].join("|");
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "4|30|60|2|8|2|AXP|105|112|112");
+    Ok(())
+}

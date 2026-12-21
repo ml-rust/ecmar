@@ -75,6 +75,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     }
 
     object_math::install_object(vm, obj_proto)?;
+    object_math::install_function(vm, obj_proto)?;
     object_math::install_math(vm, obj_proto)?;
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;
