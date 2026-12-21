@@ -3,6 +3,7 @@
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
     FinalizationEntry, HeapObject, JsFinalizationRegistry, JsWeakMap, JsWeakRef, JsWeakSet,
+    WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -66,7 +67,7 @@ fn wm_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         return Ok(JsValue::undefined());
     };
     let found = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.iter().find(|(k, _)| *k == kh).map(|(_, v)| *v),
+        Some(HeapObject::WeakMap(wm)) => wm.entries.get(&kh).copied(),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
     Ok(found.unwrap_or_else(JsValue::undefined))
@@ -81,19 +82,15 @@ fn wm_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         "Invalid value used as WeakMap key",
     )?;
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let existing = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.iter().position(|(k, _)| *k == kh),
+    let exists = match vm.heap.get(h) {
+        Some(HeapObject::WeakMap(wm)) => wm.entries.contains_key(&kh),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
-    if existing.is_none() {
-        vm.heap.grow_accounting(16)?;
+    if !exists {
+        vm.heap.grow_accounting(WEAK_MAP_ENTRY_BYTES)?;
     }
     if let Some(HeapObject::WeakMap(wm)) = vm.heap.get_mut(h) {
-        if let Some(i) = existing {
-            wm.entries[i].1 = val;
-        } else {
-            wm.entries.push((kh, val));
-        }
+        wm.entries.insert(kh, val);
     }
     Ok(this)
 }
@@ -106,7 +103,7 @@ fn wm_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         return Ok(JsValue::from_bool(false));
     };
     let has = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.iter().any(|(k, _)| *k == kh),
+        Some(HeapObject::WeakMap(wm)) => wm.entries.contains_key(&kh),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
     Ok(JsValue::from_bool(has))
@@ -119,19 +116,14 @@ fn wm_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let pos = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.iter().position(|(k, _)| *k == kh),
+    let removed = match vm.heap.get_mut(h) {
+        Some(HeapObject::WeakMap(wm)) => wm.entries.remove(&kh).is_some(),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
-    if let Some(i) = pos {
-        if let Some(HeapObject::WeakMap(wm)) = vm.heap.get_mut(h) {
-            wm.entries.remove(i);
-        }
-        vm.heap.shrink_accounting(16);
-        Ok(JsValue::from_bool(true))
-    } else {
-        Ok(JsValue::from_bool(false))
+    if removed {
+        vm.heap.shrink_accounting(WEAK_MAP_ENTRY_BYTES);
     }
+    Ok(JsValue::from_bool(removed))
 }
 
 fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
@@ -163,9 +155,9 @@ fn ws_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         _ => return Err(EcmaError::TypeError("Expected WeakSet receiver".into())),
     };
     if !exists {
-        vm.heap.grow_accounting(8)?;
+        vm.heap.grow_accounting(WEAK_SET_ENTRY_BYTES)?;
         if let Some(HeapObject::WeakSet(ws)) = vm.heap.get_mut(h) {
-            ws.entries.push(kh);
+            ws.entries.insert(kh);
         }
     }
     Ok(this)
@@ -192,19 +184,14 @@ fn ws_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let pos = match vm.heap.get(h) {
-        Some(HeapObject::WeakSet(ws)) => ws.entries.iter().position(|k| *k == kh),
+    let removed = match vm.heap.get_mut(h) {
+        Some(HeapObject::WeakSet(ws)) => ws.entries.remove(&kh),
         _ => return Err(EcmaError::TypeError("Expected WeakSet receiver".into())),
     };
-    if let Some(i) = pos {
-        if let Some(HeapObject::WeakSet(ws)) = vm.heap.get_mut(h) {
-            ws.entries.remove(i);
-        }
-        vm.heap.shrink_accounting(8);
-        Ok(JsValue::from_bool(true))
-    } else {
-        Ok(JsValue::from_bool(false))
+    if removed {
+        vm.heap.shrink_accounting(WEAK_SET_ENTRY_BYTES);
     }
+    Ok(JsValue::from_bool(removed))
 }
 
 fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
@@ -346,4 +333,154 @@ fn fr_unregister(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     };
     vm.heap.shrink_accounting(removed.saturating_mul(24));
     Ok(JsValue::from_bool(removed > 0))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    #[test]
+    fn weak_map_and_weak_set_large_scale_and_gc_reclamation() {
+        const TOTAL: usize = 5500;
+        const KEEP: usize = 200;
+
+        let mut vm = Vm::new(VmConfig::default());
+        let wm_h = vm
+            .heap
+            .alloc(HeapObject::WeakMap(JsWeakMap::default()))
+            .expect("alloc weak map");
+        let wm = JsValue::from_handle(wm_h);
+        vm.globals.insert("wm".into(), wm);
+
+        let ws_h = vm
+            .heap
+            .alloc(HeapObject::WeakSet(JsWeakSet::default()))
+            .expect("alloc weak set");
+        let ws = JsValue::from_handle(ws_h);
+        vm.globals.insert("ws".into(), ws);
+
+        let mut kept_keys = Vec::with_capacity(KEEP);
+        let mut kept_vals = Vec::with_capacity(KEEP);
+        let mut dead_val_ref = None;
+
+        for i in 0..TOTAL {
+            let key_h = vm.heap.alloc_object(None).expect("alloc key");
+            let key = JsValue::from_handle(key_h);
+            let val_h = vm.heap.alloc_object(None).expect("alloc val");
+            let val = JsValue::from_handle(val_h);
+
+            wm_set(&mut vm, wm, &[key, val]).expect("wm set");
+            ws_add(&mut vm, ws, &[key]).expect("ws add");
+
+            if i < KEEP {
+                vm.globals.insert(format!("k{i}"), key);
+                kept_keys.push(key_h);
+                kept_vals.push(val_h);
+            } else if i == KEEP {
+                let wr_h = vm
+                    .heap
+                    .alloc(HeapObject::WeakRef(JsWeakRef {
+                        target: Some(val_h),
+                    }))
+                    .expect("alloc weak ref");
+                vm.globals
+                    .insert("deadValRef".into(), JsValue::from_handle(wr_h));
+                dead_val_ref = Some(wr_h);
+            }
+        }
+
+        // Overwrite and delete one kept entry before GC, then re-insert to verify O(1) mutation.
+        let sample_key = JsValue::from_handle(kept_keys[0]);
+        let sample_val = JsValue::from_handle(kept_vals[0]);
+        assert_eq!(
+            wm_has(&mut vm, wm, &[sample_key]).expect("wm has"),
+            JsValue::from_bool(true)
+        );
+        assert_eq!(
+            wm_get(&mut vm, wm, &[sample_key]).expect("wm get"),
+            sample_val
+        );
+        assert_eq!(
+            ws_has(&mut vm, ws, &[sample_key]).expect("ws has"),
+            JsValue::from_bool(true)
+        );
+
+        let replacement_h = vm.heap.alloc_object(None).expect("alloc replacement");
+        let replacement = JsValue::from_handle(replacement_h);
+        wm_set(&mut vm, wm, &[sample_key, replacement]).expect("wm overwrite");
+        assert_eq!(
+            wm_get(&mut vm, wm, &[sample_key]).expect("wm get overwritten"),
+            replacement
+        );
+        assert_eq!(
+            wm_delete(&mut vm, wm, &[sample_key]).expect("wm delete"),
+            JsValue::from_bool(true)
+        );
+        assert_eq!(
+            wm_delete(&mut vm, wm, &[sample_key]).expect("wm delete miss"),
+            JsValue::from_bool(false)
+        );
+        assert_eq!(
+            wm_has(&mut vm, wm, &[sample_key]).expect("wm has after delete"),
+            JsValue::from_bool(false)
+        );
+        wm_set(&mut vm, wm, &[sample_key, sample_val]).expect("wm reinsert");
+
+        let pre_wm_len = match vm.heap.get(wm_h) {
+            Some(HeapObject::WeakMap(m)) => m.entries.len(),
+            _ => panic!("expected WeakMap"),
+        };
+        let pre_ws_len = match vm.heap.get(ws_h) {
+            Some(HeapObject::WeakSet(s)) => s.entries.len(),
+            _ => panic!("expected WeakSet"),
+        };
+        assert_eq!(pre_wm_len, TOTAL);
+        assert_eq!(pre_ws_len, TOTAL);
+
+        let reclaimed = vm.collect_garbage();
+        assert!(
+            reclaimed > 0,
+            "expected GC to reclaim unreachable weak entries"
+        );
+
+        let post_wm_len = match vm.heap.get(wm_h) {
+            Some(HeapObject::WeakMap(m)) => m.entries.len(),
+            _ => panic!("expected WeakMap"),
+        };
+        let post_ws_len = match vm.heap.get(ws_h) {
+            Some(HeapObject::WeakSet(s)) => s.entries.len(),
+            _ => panic!("expected WeakSet"),
+        };
+        assert_eq!(post_wm_len, KEEP);
+        assert_eq!(post_ws_len, KEEP);
+
+        // Ephemeron check: values mapped from live keys stay alive.
+        for (&kh, &vh) in kept_keys.iter().zip(kept_vals.iter()) {
+            let k = JsValue::from_handle(kh);
+            let v = JsValue::from_handle(vh);
+            assert_eq!(
+                wm_has(&mut vm, wm, &[k]).expect("live wm has"),
+                JsValue::from_bool(true)
+            );
+            assert_eq!(wm_get(&mut vm, wm, &[k]).expect("live wm get"), v);
+            assert!(
+                vm.heap.get(vh).is_some(),
+                "ephemeron value must remain alive"
+            );
+            assert_eq!(
+                ws_has(&mut vm, ws, &[k]).expect("live ws has"),
+                JsValue::from_bool(true)
+            );
+        }
+
+        // Unreachable key's value was not kept alive by the WeakMap.
+        let wr_h = dead_val_ref.expect("weak ref created");
+        assert!(
+            wr_deref(&mut vm, JsValue::from_handle(wr_h), &[])
+                .expect("deref")
+                .is_undefined()
+        );
+    }
 }

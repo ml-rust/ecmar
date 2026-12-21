@@ -361,6 +361,8 @@ pub struct Vm {
     pub(crate) template_cache: HashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
+    /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
+    pub(crate) regex_cache: HashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -453,6 +455,7 @@ impl Vm {
             array_props: HashMap::new(),
             template_cache: HashMap::new(),
             last_regexp_match: None,
+            regex_cache: HashMap::new(),
             pending_exception: None,
             async_continuations: HashMap::new(),
             next_async_id: 1,

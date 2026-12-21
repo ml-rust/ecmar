@@ -36,7 +36,7 @@
 //!   slot count bounds pause duration without requiring a concurrent write
 //!   barrier.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
@@ -51,6 +51,12 @@ const VALUE_BYTES: usize = 8;
 
 /// Estimated base overhead charged per heap allocation.
 const HEADER_BYTES: usize = 32;
+
+/// Estimated bytes charged per `WeakMap` entry (key handle + value + hash bucket overhead).
+pub(crate) const WEAK_MAP_ENTRY_BYTES: usize = 24;
+
+/// Estimated bytes charged per `WeakSet` entry (key handle + hash bucket overhead).
+pub(crate) const WEAK_SET_ENTRY_BYTES: usize = 16;
 
 /// Identifier referencing a native or host-registered function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -803,14 +809,14 @@ pub struct JsProxy {
 #[derive(Debug, Clone, Default)]
 pub struct JsWeakMap {
     /// Weak key handle and associated value pairs.
-    pub entries: Vec<(Handle, JsValue)>,
+    pub entries: HashMap<Handle, JsValue>,
 }
 
 /// ECMAScript `WeakSet` holding weak object values.
 #[derive(Debug, Clone, Default)]
 pub struct JsWeakSet {
     /// Weak object handles.
-    pub entries: Vec<Handle>,
+    pub entries: HashSet<Handle>,
 }
 
 /// ECMAScript `WeakRef` holding a weak reference to an object.
@@ -1059,8 +1065,8 @@ impl HeapObject {
                 Self::RegExp(re) => re.source.len().saturating_add(re.flags.len()),
                 Self::Generator(g) => g.regs.len().saturating_mul(VALUE_BYTES),
                 Self::Proxy(_) => 24,
-                Self::WeakMap(wm) => wm.entries.len().saturating_mul(VALUE_BYTES * 2),
-                Self::WeakSet(ws) => ws.entries.len().saturating_mul(VALUE_BYTES),
+                Self::WeakMap(wm) => wm.entries.len().saturating_mul(WEAK_MAP_ENTRY_BYTES),
+                Self::WeakSet(ws) => ws.entries.len().saturating_mul(WEAK_SET_ENTRY_BYTES),
                 Self::WeakRef(_) => 8,
                 Self::FinalizationRegistry(fr) => fr.entries.len().saturating_mul(24),
                 Self::BigInt(_) => 16,
@@ -2028,7 +2034,7 @@ impl Heap {
             for &wm_h in &weak_maps {
                 let idx = wm_h.index() as usize;
                 if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get(idx) {
-                    for &(key_h, val) in &wm.entries {
+                    for (&key_h, &val) in &wm.entries {
                         if self
                             .marks
                             .get(key_h.index() as usize)
@@ -2085,9 +2091,10 @@ impl Heap {
                 let before_len = wm.entries.len();
                 let marks = &self.marks;
                 wm.entries
-                    .retain(|(k, _)| marks.get(k.index() as usize).copied().unwrap_or(false));
-                weak_reclaimed =
-                    weak_reclaimed.saturating_add(before_len.saturating_sub(wm.entries.len()) * 16);
+                    .retain(|k, _| marks.get(k.index() as usize).copied().unwrap_or(false));
+                weak_reclaimed = weak_reclaimed.saturating_add(
+                    before_len.saturating_sub(wm.entries.len()) * WEAK_MAP_ENTRY_BYTES,
+                );
             }
         }
         for ws_h in weak_sets {
@@ -2096,8 +2103,9 @@ impl Heap {
                 let marks = &self.marks;
                 ws.entries
                     .retain(|k| marks.get(k.index() as usize).copied().unwrap_or(false));
-                weak_reclaimed =
-                    weak_reclaimed.saturating_add(before_len.saturating_sub(ws.entries.len()) * 8);
+                weak_reclaimed = weak_reclaimed.saturating_add(
+                    before_len.saturating_sub(ws.entries.len()) * WEAK_SET_ENTRY_BYTES,
+                );
             }
         }
         for fr_h in finalizers {

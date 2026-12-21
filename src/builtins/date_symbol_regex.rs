@@ -28,6 +28,9 @@ const REGEX_NEST_LIMIT: u32 = 128;
 /// Maximum backtracking steps allowed for backreference patterns.
 const REGEX_BACKTRACK_LIMIT: u64 = 50_000;
 
+/// Maximum number of compiled `RegExp` entries retained in [`Vm::regex_cache`].
+const REGEX_CACHE_LIMIT: usize = 512;
+
 /// Installs the global `Symbol` function, well-known symbols, registry, and prototype methods.
 pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let to_string_fn = vm.alloc_builtin(symbol_to_string)?;
@@ -203,17 +206,26 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
     }
     let (ignore_case, multiline, dot_all, global, sticky) = parse_flags(raw_flags)?;
     let flags = format_flags(global, ignore_case, multiline, dot_all, sticky);
-    let effective = build_effective_pattern(source, ignore_case, multiline, dot_all);
-
-    let compiled = RegexBuilder::new(&effective)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .nest_limit(REGEX_NEST_LIMIT)
-        .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-        .build()
-        .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
+    let cache_key = (source.to_owned(), flags.clone());
+    let regex = if let Some(cached) = vm.regex_cache.get(&cache_key) {
+        Arc::clone(cached)
+    } else {
+        let effective = build_effective_pattern(source, ignore_case, multiline, dot_all);
+        let compiled = RegexBuilder::new(&effective)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .nest_limit(REGEX_NEST_LIMIT)
+            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+            .build()
+            .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
+        let arc = Arc::new(compiled);
+        if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
+            vm.regex_cache.insert(cache_key.clone(), Arc::clone(&arc));
+        }
+        arc
+    };
 
     let h = vm.heap.alloc(HeapObject::RegExp(JsRegExp {
-        source: source.to_owned(),
+        source: cache_key.0,
         flags,
         ignore_case,
         multiline,
@@ -221,7 +233,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         global,
         sticky,
         last_index: 0,
-        regex: Arc::new(compiled),
+        regex,
     }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -648,6 +660,17 @@ pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> Vec<Option<(usize, usize)>> {
+    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+    for idx in 1..caps.len() {
+        groups.push(
+            caps.get(idx)
+                .map(|m| (match_offset + m.start(), match_offset + m.end())),
+        );
+    }
+    groups
+}
+
 fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
@@ -658,69 +681,133 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let input = vm.to_js_string(args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    if input.len() > MAX_INPUT_BYTES {
-        return Err(EcmaError::RangeError(
-            "RegExp input exceeds maximum allowed length".into(),
-        ));
+    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let is_str_handle = arg0
+        .as_handle()
+        .is_some_and(|ah| ah.kind() == crate::value::HeapKind::String);
+    let owned_input = if is_str_handle {
+        None
+    } else {
+        Some(vm.to_js_string(arg0)?)
+    };
+
+    type RegexStatics = (usize, usize, Vec<Option<(usize, usize)>>, Option<String>);
+    enum TestOutcome {
+        TooLong,
+        BacktrackLimit,
+        NoMatch {
+            reset_last_index: bool,
+        },
+        Match {
+            statics: Option<RegexStatics>,
+            next_last_index: Option<usize>,
+        },
     }
 
     let stateful = global || sticky;
-    if !stateful {
-        return match regex.try_captures(&input) {
-            Ok(Some(caps)) => {
-                if let Some(m0) = caps.get(0) {
-                    update_regexp_statics(vm, &input, m0.start(), m0.end(), 0, &caps);
-                }
-                Ok(JsValue::from_bool(true))
-            }
-            Ok(None) => Ok(JsValue::from_bool(false)),
-            Err(_) => Err(EcmaError::RangeError(
-                "RegExp backtracking limit exceeded".into(),
-            )),
+    let outcome = {
+        let input: &str = match owned_input.as_deref() {
+            Some(s) => s,
+            None => vm.heap.as_str(arg0).unwrap_or(""),
         };
-    }
-
-    if last_index > input.len() {
-        set_last_index(vm, h, 0);
-        return Ok(JsValue::from_bool(false));
-    }
-    let start = ceil_char_boundary(&input, last_index);
-    let slice = &input[start..];
-    match regex.try_captures(slice) {
-        Ok(Some(caps)) => {
-            let Some(m) = caps.get(0) else {
-                set_last_index(vm, h, 0);
-                return Ok(JsValue::from_bool(false));
-            };
-            if sticky && m.start() != 0 {
-                set_last_index(vm, h, 0);
-                return Ok(JsValue::from_bool(false));
-            }
-            let abs_start = start + m.start();
-            let abs_end = start + m.end();
-            update_regexp_statics(vm, &input, abs_start, abs_end, start, &caps);
-            let next = if abs_start == abs_end && global {
-                if abs_end == input.len() {
-                    input.len().saturating_add(1)
-                } else {
-                    ceil_char_boundary(&input, abs_end.saturating_add(1))
+        if input.len() > MAX_INPUT_BYTES {
+            TestOutcome::TooLong
+        } else if !stateful {
+            match regex.try_captures(input) {
+                Ok(Some(caps)) => {
+                    let statics = caps.get(0).map(|m0| {
+                        let groups = capture_groups(&caps, 0);
+                        let copy = if owned_input.is_none() {
+                            Some(input.to_owned())
+                        } else {
+                            None
+                        };
+                        (m0.start(), m0.end(), groups, copy)
+                    });
+                    TestOutcome::Match {
+                        statics,
+                        next_last_index: None,
+                    }
                 }
-            } else {
-                abs_end
-            };
-            set_last_index(vm, h, next);
-            Ok(JsValue::from_bool(true))
+                Ok(None) => TestOutcome::NoMatch {
+                    reset_last_index: false,
+                },
+                Err(_) => TestOutcome::BacktrackLimit,
+            }
+        } else if last_index > input.len() {
+            TestOutcome::NoMatch {
+                reset_last_index: true,
+            }
+        } else {
+            let start = ceil_char_boundary(input, last_index);
+            let slice = &input[start..];
+            match regex.try_captures(slice) {
+                Ok(Some(caps)) => match caps.get(0) {
+                    Some(m) if !sticky || m.start() == 0 => {
+                        let abs_start = start + m.start();
+                        let abs_end = start + m.end();
+                        let groups = capture_groups(&caps, start);
+                        let copy = if owned_input.is_none() {
+                            Some(input.to_owned())
+                        } else {
+                            None
+                        };
+                        let next = if abs_start == abs_end && global {
+                            if abs_end == input.len() {
+                                input.len().saturating_add(1)
+                            } else {
+                                ceil_char_boundary(input, abs_end.saturating_add(1))
+                            }
+                        } else {
+                            abs_end
+                        };
+                        TestOutcome::Match {
+                            statics: Some((abs_start, abs_end, groups, copy)),
+                            next_last_index: Some(next),
+                        }
+                    }
+                    _ => TestOutcome::NoMatch {
+                        reset_last_index: true,
+                    },
+                },
+                Ok(None) => TestOutcome::NoMatch {
+                    reset_last_index: true,
+                },
+                Err(_) => TestOutcome::BacktrackLimit,
+            }
         }
-        Ok(None) => {
-            set_last_index(vm, h, 0);
-            Ok(JsValue::from_bool(false))
-        }
-        Err(_) => {
-            set_last_index(vm, h, 0);
+    };
+
+    match outcome {
+        TestOutcome::TooLong => Err(EcmaError::RangeError(
+            "RegExp input exceeds maximum allowed length".into(),
+        )),
+        TestOutcome::BacktrackLimit => {
+            if stateful {
+                set_last_index(vm, h, 0);
+            }
             Err(EcmaError::RangeError(
                 "RegExp backtracking limit exceeded".into(),
             ))
+        }
+        TestOutcome::NoMatch { reset_last_index } => {
+            if reset_last_index {
+                set_last_index(vm, h, 0);
+            }
+            Ok(JsValue::from_bool(false))
+        }
+        TestOutcome::Match {
+            statics,
+            next_last_index,
+        } => {
+            if let Some((abs_start, abs_end, groups, copy)) = statics {
+                let record_input = copy.or(owned_input).unwrap_or_default();
+                vm.record_regexp_match(record_input, abs_start, abs_end, groups);
+            }
+            if let Some(next) = next_last_index {
+                set_last_index(vm, h, next);
+            }
+            Ok(JsValue::from_bool(true))
         }
     }
 }
@@ -735,33 +822,116 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let input = vm.to_js_string(args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    if input.len() > MAX_INPUT_BYTES {
-        return Err(EcmaError::RangeError(
-            "RegExp input exceeds maximum allowed length".into(),
-        ));
+    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let is_str_handle = arg0
+        .as_handle()
+        .is_some_and(|ah| ah.kind() == crate::value::HeapKind::String);
+    let owned_input = if is_str_handle {
+        None
+    } else {
+        Some(vm.to_js_string(arg0)?)
+    };
+
+    type ExecStatics = (usize, usize, Vec<Option<(usize, usize)>>, Option<String>);
+    enum ExecOutcome {
+        TooLong,
+        BacktrackLimit,
+        NoMatch,
+        Match {
+            abs_start: usize,
+            statics: Option<ExecStatics>,
+            group_strs: Vec<Option<String>>,
+            next_last_index: Option<usize>,
+        },
     }
 
     let stateful = global || sticky;
-    let start = if stateful {
-        if last_index > input.len() {
-            set_last_index(vm, h, 0);
-            return Ok(JsValue::null());
+    let outcome = {
+        let input: &str = match owned_input.as_deref() {
+            Some(s) => s,
+            None => vm.heap.as_str(arg0).unwrap_or(""),
+        };
+        if input.len() > MAX_INPUT_BYTES {
+            ExecOutcome::TooLong
+        } else if stateful && last_index > input.len() {
+            ExecOutcome::NoMatch
+        } else {
+            let start = if stateful {
+                ceil_char_boundary(input, last_index)
+            } else {
+                0
+            };
+            let slice = &input[start..];
+            match regex.try_captures(slice) {
+                Ok(Some(caps)) => {
+                    if let Some(m0) = caps.get(0) {
+                        if sticky && m0.start() != 0 {
+                            ExecOutcome::NoMatch
+                        } else {
+                            let abs_start = start + m0.start();
+                            let abs_end = start + m0.end();
+                            let groups = capture_groups(&caps, start);
+                            let copy = if owned_input.is_none() {
+                                Some(input.to_owned())
+                            } else {
+                                None
+                            };
+                            let mut group_strs = Vec::with_capacity(caps.len());
+                            for idx in 0..caps.len() {
+                                group_strs.push(caps.get(idx).map(|m| m.as_str().to_owned()));
+                            }
+                            let next_last_index = if stateful {
+                                Some(if abs_start == abs_end && global {
+                                    if abs_end == input.len() {
+                                        input.len().saturating_add(1)
+                                    } else {
+                                        ceil_char_boundary(input, abs_end.saturating_add(1))
+                                    }
+                                } else {
+                                    abs_end
+                                })
+                            } else {
+                                None
+                            };
+                            ExecOutcome::Match {
+                                abs_start,
+                                statics: Some((abs_start, abs_end, groups, copy)),
+                                group_strs,
+                                next_last_index,
+                            }
+                        }
+                    } else {
+                        let mut group_strs = Vec::with_capacity(caps.len());
+                        for idx in 0..caps.len() {
+                            group_strs.push(caps.get(idx).map(|m| m.as_str().to_owned()));
+                        }
+                        ExecOutcome::Match {
+                            abs_start: start,
+                            statics: None,
+                            group_strs,
+                            next_last_index: None,
+                        }
+                    }
+                }
+                Ok(None) => ExecOutcome::NoMatch,
+                Err(_) => ExecOutcome::BacktrackLimit,
+            }
         }
-        ceil_char_boundary(&input, last_index)
-    } else {
-        0
     };
-    let slice = &input[start..];
-    let caps = match regex.try_captures(slice) {
-        Ok(Some(c)) => c,
-        Ok(None) => {
+
+    let (abs_start, statics, group_strs, next_last_index) = match outcome {
+        ExecOutcome::TooLong => {
+            return Err(EcmaError::RangeError(
+                "RegExp input exceeds maximum allowed length".into(),
+            ));
+        }
+        ExecOutcome::NoMatch => {
             if stateful {
                 set_last_index(vm, h, 0);
             }
             return Ok(JsValue::null());
         }
-        Err(_) => {
+        ExecOutcome::BacktrackLimit => {
             if stateful {
                 set_last_index(vm, h, 0);
             }
@@ -769,40 +939,22 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 "RegExp backtracking limit exceeded".into(),
             ));
         }
+        ExecOutcome::Match {
+            abs_start,
+            statics,
+            group_strs,
+            next_last_index,
+        } => (abs_start, statics, group_strs, next_last_index),
     };
 
-    let abs_start = match caps.get(0) {
-        Some(m0) => {
-            if sticky && m0.start() != 0 {
-                set_last_index(vm, h, 0);
-                return Ok(JsValue::null());
-            }
-            let a_start = start + m0.start();
-            let a_end = start + m0.end();
-            update_regexp_statics(vm, &input, a_start, a_end, start, &caps);
-            a_start
-        }
-        None => start,
-    };
-
-    if stateful && let Some(m0) = caps.get(0) {
-        let abs_end = start + m0.end();
-        let next = if abs_start == abs_end && global {
-            if abs_end == input.len() {
-                input.len().saturating_add(1)
-            } else {
-                ceil_char_boundary(&input, abs_end.saturating_add(1))
-            }
-        } else {
-            abs_end
-        };
+    if let Some(next) = next_last_index {
         set_last_index(vm, h, next);
     }
 
-    let mut items = Vec::with_capacity(caps.len());
-    for i in 0..caps.len() {
-        let val = match caps.get(i) {
-            Some(m) => vm.heap.alloc_string(m.as_str())?,
+    let mut items = Vec::with_capacity(group_strs.len());
+    for g in group_strs {
+        let val = match g {
+            Some(s) => vm.heap.alloc_string(s)?,
             None => JsValue::undefined(),
         };
         items.push(val);
@@ -812,7 +964,15 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let index_val = i32::try_from(abs_start)
         .map(JsValue::from_int)
         .unwrap_or_else(|_| JsValue::from_f64(abs_start as f64));
-    let input_val = vm.heap.alloc_string(&input)?;
+    let input_val = if is_str_handle {
+        arg0
+    } else {
+        vm.heap.alloc_string(owned_input.as_deref().unwrap_or(""))?
+    };
+    if let Some((a_start, a_end, groups, copy)) = statics {
+        let record_input = copy.or(owned_input).unwrap_or_default();
+        vm.record_regexp_match(record_input, a_start, a_end, groups);
+    }
     vm.set_property(arr_val, "index", index_val)?;
     vm.set_property(arr_val, "input", input_val)?;
     vm.set_property(arr_val, "groups", JsValue::undefined())?;
@@ -823,24 +983,6 @@ fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {
     if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(handle) {
         re.last_index = next;
     }
-}
-
-fn update_regexp_statics(
-    vm: &mut Vm,
-    input: &str,
-    abs_start: usize,
-    abs_end: usize,
-    match_offset: usize,
-    caps: &regexr::Captures<'_>,
-) {
-    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-    for idx in 1..caps.len() {
-        groups.push(
-            caps.get(idx)
-                .map(|m| (match_offset + m.start(), match_offset + m.end())),
-        );
-    }
-    vm.record_regexp_match(input.to_owned(), abs_start, abs_end, groups);
 }
 
 fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -944,6 +1086,34 @@ mod tests {
                 const t = re.test(obj);
                 const r2 = new RegExp({ toString() { return "^abc$"; } }, { toString() { return "i"; } });
                 Boolean(m) && m[0] === " >-,.0f" && m[1] === " " && m[2] === ">" && m[3] === "-" && m[10] === "f" && t && r2.test("ABC");
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(realm.format_value(res), "true");
+    }
+
+    #[test]
+    fn regexp_literal_loop_hits_cache_with_independent_last_index() {
+        let mut realm = Realm::new().expect("create realm");
+        let res = realm
+            .eval(
+                r#"
+                let total = 0;
+                let independent = true;
+                for (let i = 0; i < 10000; i++) {
+                    const re = /(\d+)/g;
+                    if (re.lastIndex !== 0) {
+                        independent = false;
+                    }
+                    const m1 = re.exec("a12b34");
+                    const idxAfterFirst = re.lastIndex;
+                    const m2 = re.exec("a12b34");
+                    if (!m1 || !m2 || m1[1] !== "12" || m2[1] !== "34" || idxAfterFirst !== 3) {
+                        independent = false;
+                    }
+                    total += Number(m1[1]) + Number(m2[1]);
+                }
+                independent && total === 460000;
                 "#,
             )
             .expect("eval");

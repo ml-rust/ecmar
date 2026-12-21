@@ -368,19 +368,12 @@ fn expand_replacement(template: &str, full_match: &str, captures: &[Option<Strin
     out
 }
 
-fn replace_with_regex(
-    vm: &mut Vm,
+fn replace_with_regex_plain(
     s: &str,
     regex: &regexr::Regex,
     global: bool,
-    rep_arg: JsValue,
-) -> EcmaResult<JsValue> {
-    let rep_is_fn = is_callable(rep_arg);
-    let rep_str = if rep_is_fn {
-        String::new()
-    } else {
-        vm.format_value(rep_arg)
-    };
+    rep_str: &str,
+) -> EcmaResult<String> {
     let mut out = String::with_capacity(s.len());
     let mut pos = 0usize;
     let mut replaced_any = false;
@@ -404,26 +397,79 @@ fn replace_with_regex(
         let abs_start = pos + m0.start();
         let abs_end = pos + m0.end();
         out.push_str(&s[pos..abs_start]);
-        if rep_is_fn {
-            let mut call_args = Vec::with_capacity(caps.len() + 1);
-            for i in 0..caps.len() {
-                let v = match caps.get(i) {
-                    Some(m) => vm.heap.alloc_string(m.as_str())?,
-                    None => JsValue::undefined(),
-                };
-                call_args.push(v);
-            }
-            let char_idx = s[..abs_start].chars().count();
-            call_args.push(JsValue::from_int(char_idx as i32));
-            let res = vm.call_value(rep_arg, JsValue::undefined(), &call_args)?;
-            out.push_str(&vm.format_value(res));
-        } else {
-            let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-            for i in 1..caps.len() {
-                groups.push(caps.get(i).map(|m| m.as_str().to_owned()));
-            }
-            out.push_str(&expand_replacement(&rep_str, m0.as_str(), &groups));
+        let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+        for i in 1..caps.len() {
+            groups.push(caps.get(i).map(|m| m.as_str().to_owned()));
         }
+        out.push_str(&expand_replacement(rep_str, m0.as_str(), &groups));
+        replaced_any = true;
+        if abs_start == abs_end {
+            if abs_end >= s.len() {
+                pos = s.len();
+                break;
+            }
+            let next = ceil_char_boundary(s, abs_end.saturating_add(1));
+            out.push_str(&s[abs_end..next]);
+            pos = next;
+        } else {
+            pos = abs_end;
+        }
+    }
+    out.push_str(&s[pos..]);
+    Ok(out)
+}
+
+fn replace_with_regex_fn(
+    vm: &mut Vm,
+    s: &str,
+    is_ascii: bool,
+    regex: &regexr::Regex,
+    global: bool,
+    rep_arg: JsValue,
+) -> EcmaResult<JsValue> {
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    let mut replaced_any = false;
+    let mut last_char_byte = 0usize;
+    let mut last_char_idx = 0usize;
+    loop {
+        if replaced_any && !global {
+            break;
+        }
+        let slice = &s[pos..];
+        let caps = match regex.try_captures(slice) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(EcmaError::RangeError(
+                    "RegExp backtracking limit exceeded".into(),
+                ));
+            }
+        };
+        let Some(m0) = caps.get(0) else {
+            break;
+        };
+        let abs_start = pos + m0.start();
+        let abs_end = pos + m0.end();
+        out.push_str(&s[pos..abs_start]);
+        let mut call_args = Vec::with_capacity(caps.len() + 1);
+        for i in 0..caps.len() {
+            let v = match caps.get(i) {
+                Some(m) => vm.heap.alloc_string(m.as_str())?,
+                None => JsValue::undefined(),
+            };
+            call_args.push(v);
+        }
+        let char_idx = if is_ascii {
+            abs_start
+        } else {
+            last_char_idx += s[last_char_byte..abs_start].chars().count();
+            last_char_byte = abs_start;
+            last_char_idx
+        };
+        call_args.push(JsValue::from_int(char_idx as i32));
+        let res = vm.call_value(rep_arg, JsValue::undefined(), &call_args)?;
+        out.push_str(&vm.format_value(res));
         replaced_any = true;
         if abs_start == abs_end {
             if abs_end >= s.len() {
@@ -442,20 +488,40 @@ fn replace_with_regex(
 }
 
 fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = receiver_str(vm, this)?;
+    ensure_string_receiver(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
         if global {
             set_regexp_last_index(vm, handle, 0);
         }
-        return replace_with_regex(vm, &s, &regex, global, rep_arg);
+        if is_callable(rep_arg) {
+            let (s, is_ascii) = {
+                let (s, a) = receiver_str_info(vm, this)?;
+                (s.to_owned(), a)
+            };
+            return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
+        }
+        let rep_str = vm.format_value(rep_arg);
+        let out = {
+            let (s, _) = receiver_str_info(vm, this)?;
+            replace_with_regex_plain(s, &regex, global, &rep_str)?
+        };
+        return vm.heap.alloc_string(out);
     }
     let needle = vm.format_value(search);
     if is_callable(rep_arg) {
+        let (s, is_ascii) = {
+            let (s, a) = receiver_str_info(vm, this)?;
+            (s.to_owned(), a)
+        };
         if let Some(pos) = s.find(&needle) {
             let m_val = vm.heap.alloc_string(&needle)?;
-            let char_idx = s[..pos].chars().count() as i32;
+            let char_idx = if is_ascii {
+                pos
+            } else {
+                s[..pos].chars().count()
+            } as i32;
             let src_val = vm.heap.alloc_string(&s)?;
             let res = vm.call_value(
                 rep_arg,
@@ -471,12 +537,15 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return vm.heap.alloc_string(s);
     }
     let replacement = vm.format_value(rep_arg);
-    let out = s.replacen(&needle, &replacement, 1);
+    let out = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        s.replacen(&needle, &replacement, 1)
+    };
     vm.heap.alloc_string(out)
 }
 
 fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = receiver_str(vm, this)?;
+    ensure_string_receiver(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
@@ -486,10 +555,26 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             ));
         }
         set_regexp_last_index(vm, handle, 0);
-        return replace_with_regex(vm, &s, &regex, true, rep_arg);
+        if is_callable(rep_arg) {
+            let (s, is_ascii) = {
+                let (s, a) = receiver_str_info(vm, this)?;
+                (s.to_owned(), a)
+            };
+            return replace_with_regex_fn(vm, &s, is_ascii, &regex, true, rep_arg);
+        }
+        let rep_str = vm.format_value(rep_arg);
+        let out = {
+            let (s, _) = receiver_str_info(vm, this)?;
+            replace_with_regex_plain(s, &regex, true, &rep_str)?
+        };
+        return vm.heap.alloc_string(out);
     }
     let needle = vm.format_value(search);
     if is_callable(rep_arg) {
+        let (s, is_ascii) = {
+            let (s, a) = receiver_str_info(vm, this)?;
+            (s.to_owned(), a)
+        };
         let mut out = String::with_capacity(s.len());
         let src_val = vm.heap.alloc_string(&s)?;
         if needle.is_empty() {
@@ -514,11 +599,19 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             return vm.heap.alloc_string(out);
         }
         let mut pos = 0usize;
+        let mut last_char_byte = 0usize;
+        let mut last_char_idx = 0usize;
         while let Some(rel) = s[pos..].find(&needle) {
             let abs = pos + rel;
             out.push_str(&s[pos..abs]);
             let m_val = vm.heap.alloc_string(&needle)?;
-            let char_idx = s[..abs].chars().count() as i32;
+            let char_idx = if is_ascii {
+                abs
+            } else {
+                last_char_idx += s[last_char_byte..abs].chars().count();
+                last_char_byte = abs;
+                last_char_idx
+            } as i32;
             let res = vm.call_value(
                 rep_arg,
                 JsValue::undefined(),
@@ -531,61 +624,84 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return vm.heap.alloc_string(out);
     }
     let replacement = vm.format_value(rep_arg);
-    let out = s.replace(&needle, &replacement);
+    let out = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        s.replace(&needle, &replacement)
+    };
     vm.heap.alloc_string(out)
 }
 
 fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = receiver_str(vm, this)?;
+    ensure_string_receiver(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some((regex, global, _, handle)) = extract_regexp(vm, arg) {
         if global {
             set_regexp_last_index(vm, handle, 0);
-            let mut results = Vec::new();
-            let mut pos = 0usize;
-            loop {
-                let slice = &s[pos..];
-                match regex.try_find(slice) {
-                    Ok(Some(m)) => {
-                        let abs_start = pos + m.start();
-                        let abs_end = pos + m.end();
-                        results.push(vm.heap.alloc_string(m.as_str())?);
-                        if abs_start == abs_end {
-                            if abs_end >= s.len() {
-                                break;
+            let matched = {
+                let (s, _) = receiver_str_info(vm, this)?;
+                let mut results = Vec::new();
+                let mut pos = 0usize;
+                loop {
+                    let slice = &s[pos..];
+                    match regex.try_find(slice) {
+                        Ok(Some(m)) => {
+                            let abs_start = pos + m.start();
+                            let abs_end = pos + m.end();
+                            results.push(m.as_str().to_owned());
+                            if abs_start == abs_end {
+                                if abs_end >= s.len() {
+                                    break;
+                                }
+                                pos = ceil_char_boundary(s, abs_end.saturating_add(1));
+                            } else {
+                                pos = abs_end;
                             }
-                            pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
-                        } else {
-                            pos = abs_end;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(EcmaError::RangeError(
+                                "RegExp backtracking limit exceeded".into(),
+                            ));
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => {
-                        return Err(EcmaError::RangeError(
-                            "RegExp backtracking limit exceeded".into(),
-                        ));
-                    }
                 }
-            }
-            if results.is_empty() {
+                results
+            };
+            if matched.is_empty() {
                 return Ok(JsValue::null());
+            }
+            let mut results = Vec::with_capacity(matched.len());
+            for m in matched {
+                results.push(vm.heap.alloc_string(m)?);
             }
             let h = vm.heap.alloc_array(results)?;
             return Ok(JsValue::from_handle(h));
         }
-        let caps = match regex.try_captures(&s) {
-            Ok(Some(c)) => c,
-            Ok(None) => return Ok(JsValue::null()),
-            Err(_) => {
-                return Err(EcmaError::RangeError(
-                    "RegExp backtracking limit exceeded".into(),
-                ));
+        let matched = {
+            let (s, _) = receiver_str_info(vm, this)?;
+            match regex.try_captures(s) {
+                Ok(Some(caps)) => {
+                    let mut items = Vec::with_capacity(caps.len());
+                    for i in 0..caps.len() {
+                        items.push(caps.get(i).map(|m| m.as_str().to_owned()));
+                    }
+                    Some(items)
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    return Err(EcmaError::RangeError(
+                        "RegExp backtracking limit exceeded".into(),
+                    ));
+                }
             }
         };
-        let mut items = Vec::with_capacity(caps.len());
-        for i in 0..caps.len() {
-            let v = match caps.get(i) {
-                Some(m) => vm.heap.alloc_string(m.as_str())?,
+        let Some(matched_items) = matched else {
+            return Ok(JsValue::null());
+        };
+        let mut items = Vec::with_capacity(matched_items.len());
+        for m in matched_items {
+            let v = match m {
+                Some(text) => vm.heap.alloc_string(text)?,
                 None => JsValue::undefined(),
             };
             items.push(v);
@@ -593,9 +709,17 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let h = vm.heap.alloc_array(items)?;
         return Ok(JsValue::from_handle(h));
     }
-    let needle = vm.format_value(arg);
-    if s.contains(&needle) {
-        let v = vm.heap.alloc_string(needle)?;
+    let matched = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        let needle = value_as_cow(vm, arg);
+        if s.contains(needle.as_ref()) {
+            Some(needle.into_owned())
+        } else {
+            None
+        }
+    };
+    if let Some(m) = matched {
+        let v = vm.heap.alloc_string(m)?;
         let h = vm.heap.alloc_array(vec![v])?;
         Ok(JsValue::from_handle(h))
     } else {
@@ -604,7 +728,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = receiver_str(vm, this)?;
+    ensure_string_receiver(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let Some((regex, global, _, _)) = extract_regexp(vm, arg) else {
         return Err(EcmaError::TypeError(
@@ -616,54 +740,70 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "String.prototype.matchAll called with a non-global RegExp".into(),
         ));
     }
-    let mut all_matches = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let slice = &s[pos..];
-        let caps = match regex.try_captures(slice) {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(_) => {
-                return Err(EcmaError::RangeError(
-                    "RegExp backtracking limit exceeded".into(),
-                ));
+    let raw_matches = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        let mut all = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let slice = &s[pos..];
+            let caps = match regex.try_captures(slice) {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(EcmaError::RangeError(
+                        "RegExp backtracking limit exceeded".into(),
+                    ));
+                }
+            };
+            let Some(m0) = caps.get(0) else {
+                break;
+            };
+            let abs_start = pos + m0.start();
+            let abs_end = pos + m0.end();
+            let mut items = Vec::with_capacity(caps.len());
+            for i in 0..caps.len() {
+                items.push(caps.get(i).map(|m| m.as_str().to_owned()));
             }
-        };
-        let Some(m0) = caps.get(0) else {
-            break;
-        };
-        let abs_start = pos + m0.start();
-        let abs_end = pos + m0.end();
-        let mut items = Vec::with_capacity(caps.len());
-        for i in 0..caps.len() {
-            let v = match caps.get(i) {
-                Some(m) => vm.heap.alloc_string(m.as_str())?,
+            all.push(items);
+            if abs_start == abs_end {
+                if abs_end >= s.len() {
+                    break;
+                }
+                pos = ceil_char_boundary(s, abs_end.saturating_add(1));
+            } else {
+                pos = abs_end;
+            }
+        }
+        all
+    };
+    let mut all_matches = Vec::with_capacity(raw_matches.len());
+    for raw_items in raw_matches {
+        let mut items = Vec::with_capacity(raw_items.len());
+        for m in raw_items {
+            let v = match m {
+                Some(text) => vm.heap.alloc_string(text)?,
                 None => JsValue::undefined(),
             };
             items.push(v);
         }
         let arr_h = vm.heap.alloc_array(items)?;
         all_matches.push(JsValue::from_handle(arr_h));
-        if abs_start == abs_end {
-            if abs_end >= s.len() {
-                break;
-            }
-            pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
-        } else {
-            pos = abs_end;
-        }
     }
     let out_h = vm.heap.alloc_array(all_matches)?;
     Ok(JsValue::from_handle(out_h))
 }
 
 fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = receiver_str(vm, this)?;
+    let (s, is_ascii) = receiver_str_info(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some((regex, _, _, _)) = extract_regexp(vm, arg) {
-        return match regex.try_find(&s) {
+        return match regex.try_find(s) {
             Ok(Some(m)) => {
-                let char_idx = s[..m.start()].chars().count() as i32;
+                let char_idx = if is_ascii {
+                    m.start()
+                } else {
+                    s[..m.start()].chars().count()
+                } as i32;
                 Ok(JsValue::from_int(char_idx))
             }
             Ok(None) => Ok(JsValue::from_int(-1)),
@@ -672,10 +812,16 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             )),
         };
     }
-    let needle = vm.format_value(arg);
+    let needle = value_as_cow(vm, arg);
     let idx = s
-        .find(&needle)
-        .map(|i| s[..i].chars().count() as i32)
+        .find(needle.as_ref())
+        .map(|i| {
+            if is_ascii {
+                i as i32
+            } else {
+                s[..i].chars().count() as i32
+            }
+        })
         .unwrap_or(-1);
     Ok(JsValue::from_int(idx))
 }
