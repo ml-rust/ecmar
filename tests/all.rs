@@ -2753,3 +2753,46 @@ fn array_length_truncate_unicode_prop_aliases_concise_method_and_named_class_exp
     assert_eq!(realm.format_value(out), "0|2:false||true||42||true");
     Ok(())
 }
+
+#[test]
+fn native_class_extends_array_to_number_split_boundary_and_per_iter_loop_closure() -> EcmaResult<()>
+{
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // 1. Extending a native constructor preserves prototype chain (WebComponents HTMLElement)
+            class MyErr extends Error {
+                tag() { return "err:ok"; }
+            }
+            const me = new MyErr("boom");
+            const extOk = `${me instanceof Error}|${me instanceof MyErr}|${me.tag()}`;
+
+            // 2. Single-element Array -> Number coercion (Svelte `3 & t.$$.dirty`)
+            const arrNumOk = `${3 & [-1]}|${3 & [2]}|${+[]}|${+["7"]}`;
+
+            // 3. String.prototype.split(regex) preserves word boundaries across full string (TipTap ProseMirror)
+            const splitOk = "inline*".split(/\s*(?=\b|\W|$)/).join("|");
+
+            // 4. Per-iteration lexical closures in for..of (script & fn) and for (let ...) (CodeMirror)
+            const ofFns = [];
+            for (let p of [10, 20, 30]) {
+                ofFns.push(() => p);
+            }
+            function makeForFns() {
+                const forFns = [];
+                for (let i = 0; i < 3; i++) {
+                    forFns.push(() => i);
+                }
+                return forFns;
+            }
+            const loopOk = `${ofFns.map(f => f()).join(",")}|${makeForFns().map(f => f()).join(",")}`;
+
+            `${extOk}||${arrNumOk}||${splitOk}||${loopOk}`;
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|true|err:ok||3|2|0|7||inline|*||10,20,30|0,1,2"
+    );
+    Ok(())
+}

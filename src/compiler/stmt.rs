@@ -727,7 +727,7 @@ impl Compiler {
 
         for desc in upvalue_descs {
             if let UpvalueDesc::Local(reg) = desc {
-                self.emit_box_local(reg)?;
+                self.cur_mut()?.mark_boxed_reg(reg);
             }
         }
         self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
@@ -1158,6 +1158,21 @@ impl Compiler {
             None => {}
         }
 
+        let loop_let_regs: Vec<u16> =
+            if matches!(init, Some(ForInit::Vars(VarKind::Let | VarKind::Const, _)))
+                && !self.cur()?.is_script
+            {
+                let depth = self.cur()?.scope_depth;
+                self.cur()?
+                    .locals
+                    .iter()
+                    .filter(|l| l.depth == depth)
+                    .map(|l| l.reg)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         let loop_start = self.cur()?.code.len() as u32;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
@@ -1179,6 +1194,18 @@ impl Compiler {
 
         self.compile_stmt(body)?;
         let update_start = self.cur()?.code.len() as u32;
+        if !loop_let_regs.is_empty() {
+            let captured: Vec<u16> = self
+                .cur()?
+                .locals
+                .iter()
+                .filter(|l| l.is_captured && loop_let_regs.contains(&l.reg))
+                .map(|l| l.reg)
+                .collect();
+            for reg in captured {
+                self.emit_box_local(reg)?;
+            }
+        }
         if let Some(u) = update {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
@@ -1231,7 +1258,7 @@ impl Compiler {
         let val_ic = self.cur_mut()?.add_ic()?;
 
         let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
-            if !self.cur()?.is_script {
+            if !self.cur()?.is_script || k != VarKind::Var {
                 if k == VarKind::Var {
                     let frame_idx = self.funcs.len().saturating_sub(1);
                     if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
@@ -1280,7 +1307,12 @@ impl Compiler {
         });
 
         let val_reg = match item_reg {
-            Some(r) => r,
+            Some(r) => {
+                if matches!(kind, Some(VarKind::Let | VarKind::Const)) {
+                    self.emit_box_local(r)?;
+                }
+                r
+            }
             None => self.alloc_temp()?,
         };
         self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -1355,7 +1387,7 @@ impl Compiler {
         });
 
         let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
-            if !self.cur()?.is_script {
+            if !self.cur()?.is_script || k != VarKind::Var {
                 if k == VarKind::Var {
                     let frame_idx = self.funcs.len().saturating_sub(1);
                     if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
@@ -1393,7 +1425,12 @@ impl Compiler {
         });
 
         let val_reg = match item_reg {
-            Some(r) => r,
+            Some(r) => {
+                if matches!(kind, Some(VarKind::Let | VarKind::Const)) {
+                    self.emit_box_local(r)?;
+                }
+                r
+            }
             None => self.alloc_temp()?,
         };
         self.cur_mut()?.emit(OpCode::GetIndex {

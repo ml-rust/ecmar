@@ -82,24 +82,18 @@ impl Vm {
         Ok(())
     }
 
-    /// Executes `OpCode::BoxLocal`.
+    /// Executes `OpCode::BoxLocal`, always allocating a fresh upvalue cell.
     pub(crate) fn exec_box_local(&mut self, frame_idx: usize, reg: u16) -> EcmaResult<()> {
-        let existing = self
-            .frames
-            .get(frame_idx)
-            .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
-        if existing.is_none() {
-            let val = self.read_reg(frame_idx, reg);
-            let uv = self.heap.alloc_upvalue(val)?;
-            if let Some(f) = self.frames.get_mut(frame_idx) {
-                if f.boxed.len() <= reg as usize {
-                    f.boxed.resize(reg as usize + 1, None);
-                }
-                if let Some(slot) = f.boxed.get_mut(reg as usize) {
-                    *slot = Some(uv);
-                }
-                f.has_boxed = true;
+        let val = self.read_reg(frame_idx, reg);
+        let uv = self.heap.alloc_upvalue(val)?;
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            if f.boxed.len() <= reg as usize {
+                f.boxed.resize(reg as usize + 1, None);
             }
+            if let Some(slot) = f.boxed.get_mut(reg as usize) {
+                *slot = Some(uv);
+            }
+            f.has_boxed = true;
         }
         Ok(())
     }
@@ -367,16 +361,18 @@ impl Vm {
         let sub_v = self.read_reg(frame_idx, sub_ctor);
         let sup_v = self.read_reg(frame_idx, super_ctor);
         if let (Some(sub_h), Some(sup_h)) = (sub_v.as_handle(), sup_v.as_handle()) {
-            let (sub_proto, sup_proto) = (
-                match self.heap.get(sub_h) {
-                    Some(HeapObject::Function(f)) => f.prototype,
-                    _ => None,
-                },
-                match self.heap.get(sup_h) {
-                    Some(HeapObject::Function(f)) => f.prototype,
-                    _ => None,
-                },
-            );
+            let sub_proto = match self.heap.get(sub_h) {
+                Some(HeapObject::Function(f)) => f.prototype,
+                _ => None,
+            };
+            let sup_proto = match self.heap.get(sup_h) {
+                Some(HeapObject::Function(f)) => f.prototype,
+                Some(HeapObject::NativeFn(_)) => self
+                    .get_property(sup_v, "prototype")
+                    .ok()
+                    .and_then(|v| v.as_handle()),
+                _ => None,
+            };
             if let (Some(sp), Some(supp)) = (sub_proto, sup_proto)
                 && let Some(HeapObject::Object(o)) = self.heap.get_mut(sp)
             {
@@ -674,13 +670,28 @@ impl Vm {
         for desc in descs {
             match desc {
                 UpvalueDesc::Local(reg) => {
-                    if let Some(uv) = self
+                    let existing = self
                         .frames
                         .get(frame_idx)
-                        .and_then(|f| f.boxed.get(reg as usize).copied().flatten())
-                    {
-                        captured.push(uv);
-                    }
+                        .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
+                    let uv = match existing {
+                        Some(uv) => uv,
+                        None => {
+                            let val = self.read_reg(frame_idx, reg);
+                            let uv = self.heap.alloc_upvalue(val)?;
+                            if let Some(f) = self.frames.get_mut(frame_idx) {
+                                if f.boxed.len() <= reg as usize {
+                                    f.boxed.resize(reg as usize + 1, None);
+                                }
+                                if let Some(slot) = f.boxed.get_mut(reg as usize) {
+                                    *slot = Some(uv);
+                                }
+                                f.has_boxed = true;
+                            }
+                            uv
+                        }
+                    };
+                    captured.push(uv);
                 }
                 UpvalueDesc::Upvalue(uv_idx) => {
                     if let Some(uv) = self

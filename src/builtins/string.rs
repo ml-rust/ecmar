@@ -144,48 +144,24 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             if let Some((regex, _, _, _)) = extract_regexp(vm, *sep_val) {
                 let mut out = Vec::new();
                 let mut last_end = 0usize;
-                let mut pos = 0usize;
-                loop {
-                    let slice = &s[pos..];
-                    match regex.try_captures(slice) {
-                        Ok(Some(caps)) => {
-                            let Some(m0) = caps.get(0) else {
-                                break;
-                            };
-                            let abs_start = pos + m0.start();
-                            let abs_end = pos + m0.end();
-                            if abs_start == abs_end && (abs_end == last_end || abs_end == s.len()) {
-                                if abs_end >= s.len() {
-                                    break;
-                                }
-                                pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
-                                continue;
-                            }
-                            out.push(s[last_end..abs_start].to_owned());
-                            for i in 1..caps.len() {
-                                out.push(
-                                    caps.get(i)
-                                        .map(|m| m.as_str().to_owned())
-                                        .unwrap_or_default(),
-                                );
-                            }
-                            last_end = abs_end;
-                            if abs_start == abs_end {
-                                if abs_end >= s.len() {
-                                    break;
-                                }
-                                pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
-                            } else {
-                                pos = abs_end;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            return Err(EcmaError::RangeError(
-                                "RegExp backtracking limit exceeded".into(),
-                            ));
-                        }
+                for caps in regex.captures_iter(&s) {
+                    let Some(m0) = caps.get(0) else {
+                        break;
+                    };
+                    let abs_start = m0.start();
+                    let abs_end = m0.end();
+                    if abs_start == abs_end && (abs_end == last_end || abs_end == s.len()) {
+                        continue;
                     }
+                    out.push(s[last_end..abs_start].to_owned());
+                    for i in 1..caps.len() {
+                        out.push(
+                            caps.get(i)
+                                .map(|m| m.as_str().to_owned())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    last_end = abs_end;
                 }
                 out.push(s[last_end..].to_owned());
                 out
