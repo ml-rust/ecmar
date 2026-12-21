@@ -84,6 +84,10 @@ pub struct JitHelpers {
     pub new_object: extern "C" fn(*mut JitContext) -> u64,
     /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
     pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
+    /// Evaluates non-numeric ECMAScript `+` (string concatenation, BigInt, coercion).
+    pub add_slow: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
+    pub exec_single_op: extern "C" fn(*mut JitContext, u32) -> i32,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -106,6 +110,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     typeof_val: jit_typeof_val,
     new_object: jit_new_object,
     new_array: jit_new_array,
+    add_slow: jit_add_slow,
+    exec_single_op: jit_exec_single_op,
 };
 
 #[inline]
@@ -502,4 +508,94 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
             Ok(JsValue::from_handle(h).to_bits())
         },
     )
+}
+
+/// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
+pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let va = JsValue::from_bits(a_bits);
+            let vb = JsValue::from_bits(b_bits);
+            let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                if let Some(sum) = ia.checked_add(ib) {
+                    JsValue::from_int(sum)
+                } else {
+                    JsValue::from_f64(f64::from(ia) + f64::from(ib))
+                }
+            } else if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
+                vm.heap.alloc_bigint(ba.wrapping_add(bb))?
+            } else if va.is_string() || vb.is_string() {
+                let sa = vm.to_js_string(va)?;
+                let sb = vm.to_js_string(vb)?;
+                vm.heap.alloc_string(format!("{sa}{sb}"))?
+            } else if vm.heap.as_bigint(va).is_some() || vm.heap.as_bigint(vb).is_some() {
+                return Err(EcmaError::TypeError(
+                    "Cannot mix BigInt and other types".into(),
+                ));
+            } else {
+                Vm::number_to_value(vm.to_number(va) + vm.to_number(vb))
+            };
+            Ok(res.to_bits())
+        },
+    )
+}
+
+/// Executes a single bytecode instruction at `pc` via `Vm::exec_one`, syncing non-boxed registers.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
+    let (regs_ptr, reg_count, saved_fuel) =
+        unsafe { ((*ctx).regs_ptr, (*ctx).reg_count, (*ctx).fuel) };
+    with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
+        let Some(op) = vm
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.code.get(pc as usize))
+            .copied()
+        else {
+            return Ok(0);
+        };
+        if !regs_ptr.is_null()
+            && reg_count > 0
+            && let Some(frame) = vm.frames.get_mut(frame_idx)
+        {
+            let n = reg_count.min(frame.regs.len());
+            // SAFETY: `regs_ptr` points to `reg_count` initialized `u64` slots flushed by the JIT.
+            let raw = unsafe { slice::from_raw_parts(regs_ptr, n) };
+            for (r, &bits) in raw.iter().enumerate() {
+                let is_boxed = frame.has_boxed && matches!(frame.boxed.get(r), Some(Some(_)));
+                if !is_boxed && let Some(slot) = frame.regs.get_mut(r) {
+                    *slot = JsValue::from_bits(bits);
+                }
+            }
+            frame.ip = pc as usize + 1;
+        }
+        vm.fuel = saved_fuel;
+        let exec_res = vm.exec_one(frame_idx, proto_id, op);
+        // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
+        unsafe {
+            (*ctx).fuel = vm.fuel;
+        }
+        exec_res?;
+        if !regs_ptr.is_null()
+            && reg_count > 0
+            && let Some(frame) = vm.frames.get(frame_idx)
+        {
+            let n = reg_count.min(frame.regs.len());
+            // SAFETY: `regs_ptr` points to `reg_count` writable `u64` slots owned by the caller.
+            let raw = unsafe { slice::from_raw_parts_mut(regs_ptr, n) };
+            for (r, out) in raw.iter_mut().enumerate() {
+                let is_boxed = frame.has_boxed && matches!(frame.boxed.get(r), Some(Some(_)));
+                if !is_boxed && let Some(val) = frame.regs.get(r) {
+                    *out = val.to_bits();
+                }
+            }
+        }
+        Ok(0)
+    })
 }

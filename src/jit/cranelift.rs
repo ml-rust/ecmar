@@ -344,6 +344,82 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         OpCode::JumpIfNullish { val, target } | OpCode::JumpIfUndef { val, target } => {
             valid_reg(val) && valid_target(target)
         }
+        // Single-opcode fallback trampolines (non-branching, non-try/catch, non-generator).
+        OpCode::In { dst, a, b }
+        | OpCode::Instanceof { dst, a, b }
+        | OpCode::Pow { dst, a, b }
+        | OpCode::DeleteProp {
+            dst,
+            obj: a,
+            key: b,
+        }
+        | OpCode::ObjectRest {
+            dst,
+            src: a,
+            exclude_arr: b,
+        }
+        | OpCode::CallSpread {
+            dst,
+            callee: a,
+            args_arr: b,
+        }
+        | OpCode::NewSpread {
+            dst,
+            callee: a,
+            args_arr: b,
+        }
+        | OpCode::IteratorNext {
+            dst,
+            iter: a,
+            val: b,
+        } => valid_reg(dst) && valid_reg(a) && valid_reg(b),
+        OpCode::CallMethodSpread {
+            dst,
+            this_reg,
+            callee,
+            args_arr,
+        } => valid_reg(dst) && valid_reg(this_reg) && valid_reg(callee) && valid_reg(args_arr),
+        OpCode::New {
+            dst,
+            callee,
+            base,
+            argc,
+        } => {
+            valid_reg(dst)
+                && valid_reg(callee)
+                && (usize::from(base) + usize::from(argc) <= reg_count)
+        }
+        OpCode::ObjectKeys { dst, obj }
+        | OpCode::ArraySlice { dst, arr: obj, .. }
+        | OpCode::GetIterator { dst, src: obj, .. } => valid_reg(dst) && valid_reg(obj),
+        OpCode::MakeClosure { dst, .. }
+        | OpCode::NewRegExp { dst, .. }
+        | OpCode::LoadNewTarget { dst }
+        | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::CloseLocal { reg: dst }
+        | OpCode::Throw { src: dst } => valid_reg(dst),
+        OpCode::ThrowTypeError { .. } => true,
+        OpCode::ArrayPush { arr, val }
+        | OpCode::ArraySpread { arr, src: val }
+        | OpCode::ObjectSpread { dst: arr, src: val }
+        | OpCode::InheritClass {
+            sub_ctor: arr,
+            super_ctor: val,
+        }
+        | OpCode::SetPrivate { obj: arr, val, .. }
+        | OpCode::InitPrivate { obj: arr, val, .. } => valid_reg(arr) && valid_reg(val),
+        OpCode::GetPrivate { dst, obj, .. } | OpCode::HasPrivate { dst, obj, .. } => {
+            valid_reg(dst) && valid_reg(obj)
+        }
+        OpCode::AttachMethod { ctor, func, .. } | OpCode::AttachAccessor { ctor, func, .. } => {
+            valid_reg(ctor) && valid_reg(func)
+        }
+        OpCode::AttachMethodKey {
+            ctor, key, func, ..
+        }
+        | OpCode::AttachAccessorKey {
+            ctor, key, func, ..
+        } => valid_reg(ctor) && valid_reg(key) && valid_reg(func),
         _ => false,
     }
 }
@@ -394,6 +470,8 @@ struct HelperSigs {
     typeof_val: SigRef,
     new_object: SigRef,
     new_array: SigRef,
+    add_slow: SigRef,
+    exec_single_op: SigRef,
 }
 
 impl HelperSigs {
@@ -441,6 +519,8 @@ impl HelperSigs {
             typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
             new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
+            add_slow: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            exec_single_op: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
         }
     }
 }
@@ -1074,8 +1154,76 @@ fn emit_op(
             builder.ins().return_(&[status]);
             Some(true)
         }
+        OpCode::In { dst, .. }
+        | OpCode::Instanceof { dst, .. }
+        | OpCode::ObjectKeys { dst, .. }
+        | OpCode::MakeClosure { dst, .. }
+        | OpCode::New { dst, .. }
+        | OpCode::NewRegExp { dst, .. }
+        | OpCode::DeleteProp { dst, .. }
+        | OpCode::ArraySlice { dst, .. }
+        | OpCode::ObjectRest { dst, .. }
+        | OpCode::Pow { dst, .. }
+        | OpCode::LoadNewTarget { dst }
+        | OpCode::CallSpread { dst, .. }
+        | OpCode::CallMethodSpread { dst, .. }
+        | OpCode::NewSpread { dst, .. }
+        | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::GetPrivate { dst, .. }
+        | OpCode::HasPrivate { dst, .. }
+        | OpCode::GetIterator { dst, .. }
+        | OpCode::IteratorNext { dst, .. } => {
+            emit_single_op_fallback(builder, state, pc, Some(dst))
+        }
+        OpCode::CloseLocal { .. }
+        | OpCode::ArrayPush { .. }
+        | OpCode::ArraySpread { .. }
+        | OpCode::ObjectSpread { .. }
+        | OpCode::Throw { .. }
+        | OpCode::ThrowTypeError { .. }
+        | OpCode::AttachMethod { .. }
+        | OpCode::AttachMethodKey { .. }
+        | OpCode::AttachAccessor { .. }
+        | OpCode::AttachAccessorKey { .. }
+        | OpCode::InheritClass { .. }
+        | OpCode::SetPrivate { .. }
+        | OpCode::InitPrivate { .. } => emit_single_op_fallback(builder, state, pc, None),
         _ => None,
     }
+}
+
+fn emit_single_op_fallback(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst_opt: Option<u16>,
+) -> Option<bool> {
+    state.emit_flush_regs(builder);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, exec_single_op));
+    let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+    let _ = builder
+        .ins()
+        .call_indirect(state.sigs.exec_single_op, fn_ptr, &[state.ctx_ptr, pc_v]);
+    state.check_helper_error(builder, pc + 1);
+    if let Some(dst) = dst_opt
+        && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
+    {
+        let regs_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        let val = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            regs_ptr,
+            (usize::from(dst) * 8) as i32,
+        );
+        let var = *state.val_vars.get(dst as usize)?;
+        builder.def_var(var, val);
+    }
+    Some(false)
 }
 
 fn emit_load_const(
@@ -1842,6 +1990,31 @@ fn emit_arith(
     }
 
     builder.switch_to_block(float_blk);
+    if matches!(kind, ArithKind::Add) {
+        let both_num = {
+            let na = state.is_number(builder, a);
+            let nb = state.is_number(builder, b);
+            builder.ins().band(na, nb)
+        };
+        let num_add_blk = builder.create_block();
+        let slow_add_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(both_num, num_add_blk, &[], slow_add_blk, &[]);
+
+        builder.switch_to_block(slow_add_blk);
+        state.emit_flush_regs(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, add_slow));
+        let inst = builder
+            .ins()
+            .call_indirect(state.sigs.add_slow, fn_ptr, &[state.ctx_ptr, a, b]);
+        let slow_res = *builder.inst_results(inst).first()?;
+        state.check_helper_error(builder, pc + 1);
+        builder.def_var(state.tmp_i64, slow_res);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(num_add_blk);
+    }
     state.unbox_number_to_var(builder, a, state.tmp_f64_a, pc);
     state.unbox_number_to_var(builder, b, state.tmp_f64_b, pc);
     let fa = builder.use_var(state.tmp_f64_a);
@@ -2354,6 +2527,7 @@ mod tests {
 
     fn run_proto(proto: FunctionProto, args: &[JsValue], this_val: JsValue) -> (Vm, JitOutcome) {
         let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
         let proto_id = vm.protos.len() as u32;
         let reg_count = proto.reg_count as usize;
         vm.protos.push(proto.clone());
@@ -2724,6 +2898,7 @@ mod tests {
         use crate::ic::PropertyIc;
 
         let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
         let o1_h = vm.heap.alloc_object(None).expect("alloc o1");
         let o1 = JsValue::from_handle(o1_h);
         vm.set_prop_ic(o1, "x", JsValue::from_int(10), 0, 0).ok();
@@ -2823,6 +2998,7 @@ mod tests {
     #[test]
     fn jit_array_index_fast_path_and_fallbacks() {
         let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
         let arr_h = vm
             .heap
             .alloc_array(vec![
@@ -2911,5 +3087,122 @@ mod tests {
             exec_on_vm(&mut vm, &get_fn, get_id, 3, &[arr, JsValue::from_int(1)]),
             JitOutcome::Value(JsValue::undefined().to_bits())
         );
+    }
+
+    #[test]
+    fn jit_single_op_fallback_and_add_slow() {
+        // Test "x" in obj, obj instanceof Object, ObjectKeys, new Array(3),
+        // string concatenation ("a" + 1), and MakeClosure in one eligible proto.
+        let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
+        let obj_ctor = vm
+            .globals
+            .get("Object")
+            .copied()
+            .expect("global Object constructor");
+        let arr_ctor = vm
+            .globals
+            .get("Array")
+            .copied()
+            .expect("global Array constructor");
+        let obj_h = vm.heap.alloc_object(vm.object_proto).expect("alloc obj");
+        let obj = JsValue::from_handle(obj_h);
+        vm.set_property(obj, "x", JsValue::from_int(1))
+            .expect("set obj.x");
+
+        let child_proto = make_proto(
+            0,
+            1,
+            vec![
+                OpCode::LoadSmi { dst: 0, val: 9 },
+                OpCode::Return { src: 0 },
+            ],
+            Vec::new(),
+        );
+        let child_proto_id = vm.protos.len() as u32;
+        vm.protos.push(child_proto);
+
+        // Reg layout:
+        // r0 = obj, r1 = Object, r2 = Array, r3 = "x", r4 = 3, r5 = "a", r6 = 1
+        // r7 = in_res, r8 = inst_res, r9 = keys, r10 = new_arr, r11 = str_res, r12 = closure
+        let proto = make_proto(
+            3,
+            13,
+            vec![
+                OpCode::LoadConst { dst: 3, idx: 0 }, // "x"
+                OpCode::LoadSmi { dst: 4, val: 3 },
+                OpCode::LoadConst { dst: 5, idx: 1 }, // "a"
+                OpCode::LoadSmi { dst: 6, val: 1 },
+                OpCode::In { dst: 7, a: 3, b: 0 },
+                OpCode::Instanceof { dst: 8, a: 0, b: 1 },
+                OpCode::ObjectKeys { dst: 9, obj: 0 },
+                OpCode::New {
+                    dst: 10,
+                    callee: 2,
+                    base: 4,
+                    argc: 1,
+                },
+                OpCode::Add {
+                    dst: 11,
+                    a: 5,
+                    b: 6,
+                },
+                OpCode::MakeClosure {
+                    dst: 12,
+                    proto_id: child_proto_id,
+                },
+                OpCode::NewArray {
+                    dst: 0,
+                    start: 7,
+                    count: 6,
+                },
+                OpCode::Return { src: 0 },
+            ],
+            vec![
+                Constant::String("x".to_owned()),
+                Constant::String("a".to_owned()),
+            ],
+        );
+
+        let compiler = JitCompiler::new().expect("host JIT compiler");
+        assert!(
+            is_eligible(&proto),
+            "expected fallback + add_slow proto to be JIT-eligible"
+        );
+        let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
+        let proto_id = vm.protos.len() as u32;
+        vm.protos.push(proto);
+
+        let outcome = exec_on_vm(&mut vm, &compiled, proto_id, 13, &[obj, obj_ctor, arr_ctor]);
+        let JitOutcome::Value(bits) = outcome else {
+            panic!("expected value outcome, got {outcome:?}");
+        };
+        let out_h = JsValue::from_bits(bits).as_handle().expect("result array");
+        let elems = match vm.heap.get(out_h) {
+            Some(HeapObject::Array(a)) => a.clone(),
+            other => panic!("expected array, got {other:?}"),
+        };
+        assert_eq!(elems.len(), 6);
+        assert_eq!(elems[0].to_bits(), JsValue::from_bool(true).to_bits()); // "x" in obj
+        assert_eq!(elems[1].to_bits(), JsValue::from_bool(true).to_bits()); // obj instanceof Object
+        let keys_h = elems[2].as_handle().expect("keys array");
+        match vm.heap.get(keys_h) {
+            Some(HeapObject::Array(k)) => {
+                assert_eq!(k.len(), 1);
+                assert_eq!(vm.heap.as_str(k[0]), Some("x"));
+            }
+            other => panic!("expected keys array, got {other:?}"),
+        }
+        let arr_h = elems[3].as_handle().expect("new Array(3)");
+        match vm.heap.get(arr_h) {
+            Some(HeapObject::Array(a)) => assert_eq!(a.len(), 3),
+            other => panic!("expected Array(3), got {other:?}"),
+        }
+        assert_eq!(vm.heap.as_str(elems[4]), Some("a1")); // "a" + 1
+        let closure_val = elems[5];
+        let closure_res = vm
+            .call_value(closure_val, JsValue::undefined(), &[])
+            .expect("call closure");
+        assert_eq!(closure_res.to_bits(), JsValue::from_int(9).to_bits());
     }
 }

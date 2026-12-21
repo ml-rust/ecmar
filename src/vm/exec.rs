@@ -1791,7 +1791,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn exec_one(
+    pub(crate) fn exec_one(
         &mut self,
         frame_idx: usize,
         proto_id: u32,
