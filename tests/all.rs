@@ -3040,3 +3040,83 @@ fn async_for_of_preserves_const_binding_across_awaits() -> EcmaResult<()> {
     assert_eq!(realm.format_value(recorded), "a,b,c,d");
     Ok(())
 }
+
+#[test]
+fn array_prototype_methods_work_on_array_like_objects() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const results = [];
+
+            // push
+            const p = { 0: 'a', 1: 'b', length: 2 };
+            const pLen = Array.prototype.push.call(p, 'c', 'd');
+            results.push(pLen === 4 && p.length === 4 && p[2] === 'c' && p[3] === 'd');
+
+            // pop
+            const po = { 0: 'a', 1: 'b', length: 2 };
+            const popped = Array.prototype.pop.call(po);
+            results.push(popped === 'b' && po.length === 1 && !('1' in po));
+
+            // shift
+            const sh = { 0: 'a', 1: 'b', 2: 'c', length: 3 };
+            const shifted = Array.prototype.shift.call(sh);
+            results.push(shifted === 'a' && sh.length === 2 && sh[0] === 'b' && sh[1] === 'c' && !('2' in sh));
+
+            // unshift
+            const us = { 0: 'a', 1: 'b', length: 2 };
+            const usLen = Array.prototype.unshift.call(us, 'x', 'y');
+            results.push(usLen === 4 && us.length === 4 && us[0] === 'x' && us[1] === 'y' && us[2] === 'a' && us[3] === 'b');
+
+            // splice (grow and shrink)
+            const sp = { 0: 'a', 1: 'b', 2: 'c', length: 3 };
+            const removed = Array.prototype.splice.call(sp, 1, 1, 'x', 'y');
+            results.push(removed.join(',') === 'b' && sp.length === 4 && sp[0] === 'a' && sp[1] === 'x' && sp[2] === 'y' && sp[3] === 'c');
+            const spShrink = { 0: 'a', 1: 'b', 2: 'c', length: 3 };
+            const rem2 = Array.prototype.splice.call(spShrink, 1, 2);
+            results.push(rem2.join(',') === 'b,c' && spShrink.length === 1 && spShrink[0] === 'a' && !('1' in spShrink) && !('2' in spShrink));
+
+            // join
+            const jn = { 0: 'a', 1: 'b', length: 2 };
+            results.push(Array.prototype.join.call(jn, '-') === 'a-b');
+
+            // indexOf
+            const io = { 0: 'a', 1: 'b', length: 2 };
+            results.push(Array.prototype.indexOf.call(io, 'b') === 1 && Array.prototype.indexOf.call(io, 'z') === -1);
+
+            // forEach
+            const fe = { 0: 'a', 1: 'b', length: 2 };
+            const seen = [];
+            Array.prototype.forEach.call(fe, (v, i) => seen.push(i + ':' + v));
+            results.push(seen.join(',') === '0:a,1:b');
+
+            // map
+            const mp = { 0: 'a', 1: 'b', length: 2 };
+            results.push(Array.prototype.map.call(mp, v => v.toUpperCase()).join(',') === 'A,B');
+
+            // filter
+            const fl = { 0: 'a', 1: 'b', 2: 'a', length: 3 };
+            results.push(Array.prototype.filter.call(fl, v => v === 'a').join(',') === 'a,a');
+
+            // reduce
+            const rd = { 0: 'a', 1: 'b', length: 2 };
+            results.push(Array.prototype.reduce.call(rd, (acc, v) => acc + v, '') === 'ab');
+
+            // reverse
+            const rv = { 0: 'a', 1: 'b', 2: 'c', length: 3 };
+            const rvRet = Array.prototype.reverse.call(rv);
+            results.push(rvRet === rv && rv[0] === 'c' && rv[1] === 'b' && rv[2] === 'a');
+
+            // concat
+            const cc = { 0: 'a', 1: 'b', length: 2 };
+            results.push(Array.prototype.concat.call(cc, ['c', 'd']).join(',') === 'a,b,c,d');
+
+            results.join(',')
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true,true,true,true,true,true,true,true,true,true,true,true,true,true"
+    );
+    Ok(())
+}

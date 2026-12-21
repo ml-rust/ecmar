@@ -178,14 +178,61 @@ fn array_from_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::from_handle(promise))
 }
 
-fn clone_elements(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, Vec<JsValue>)> {
-    let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError("Expected array receiver".into()));
-    };
+fn array_handle(vm: &Vm, this: JsValue) -> Option<Handle> {
+    let h = this.as_handle()?;
     match vm.heap.get(h) {
-        Some(HeapObject::Array(elems)) => Ok((h, elems.clone())),
-        _ => Err(EcmaError::TypeError("Expected array receiver".into())),
+        Some(HeapObject::Array(_)) => Some(h),
+        _ => None,
     }
+}
+
+fn require_object_like(this: JsValue) -> EcmaResult<()> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn to_length(vm: &mut Vm, this: JsValue) -> EcmaResult<usize> {
+    let len_val = vm.get_property(this, "length")?;
+    let raw = vm.to_number(len_val);
+    if !raw.is_finite() || raw <= 0.0 {
+        Ok(0)
+    } else {
+        Ok((raw.trunc() as usize).min(65_535))
+    }
+}
+
+fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
+    if let Some(h) = array_handle(vm, this)
+        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
+    {
+        return Ok((Some(h), elems.clone()));
+    }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let mut elems = Vec::with_capacity(len);
+    for i in 0..len {
+        let key = JsValue::from_int(i as i32);
+        if vm.has_property(this, key) {
+            elems.push(vm.get_index(this, key)?);
+        } else {
+            elems.push(JsValue::empty());
+        }
+    }
+    Ok((None, elems))
+}
+
+fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) -> EcmaResult<()> {
+    let key = JsValue::from_int(idx as i32);
+    if val.is_empty() {
+        let _ = vm.delete_property(obj, key)?;
+    } else {
+        vm.set_index(obj, key, val)?;
+    }
+    Ok(())
 }
 
 fn resolve_idx(n: f64, len: usize) -> usize {
@@ -199,67 +246,133 @@ fn resolve_idx(n: f64, len: usize) -> usize {
 }
 
 fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
-    vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-    let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-        elems.extend_from_slice(args);
-        elems.len()
-    } else {
-        0
-    };
+    if let Some(h) = array_handle(vm, this) {
+        vm.heap.grow_accounting(args.len().saturating_mul(8))?;
+        let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            elems.extend_from_slice(args);
+            elems.len()
+        } else {
+            0
+        };
+        return Ok(JsValue::from_int(len as i32));
+    }
+    require_object_like(this)?;
+    let mut len = to_length(vm, this)?;
+    for arg in args {
+        vm.set_index(this, JsValue::from_int(len as i32), *arg)?;
+        len += 1;
+    }
+    vm.set_property(this, "length", JsValue::from_int(len as i32))?;
     Ok(JsValue::from_int(len as i32))
 }
 
 fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
-    let popped = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-        elems.pop()
-    } else {
-        None
-    };
-    if let Some(val) = popped {
-        vm.heap.shrink_accounting(8);
-        Ok(val.or_undefined())
-    } else {
-        Ok(JsValue::undefined())
+    if let Some(h) = array_handle(vm, this) {
+        let popped = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            elems.pop()
+        } else {
+            None
+        };
+        return if let Some(val) = popped {
+            vm.heap.shrink_accounting(8);
+            Ok(val.or_undefined())
+        } else {
+            Ok(JsValue::undefined())
+        };
     }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    if len == 0 {
+        vm.set_property(this, "length", JsValue::from_int(0))?;
+        return Ok(JsValue::undefined());
+    }
+    let new_len = len - 1;
+    let key = JsValue::from_int(new_len as i32);
+    let val = vm.get_index(this, key)?;
+    let _ = vm.delete_property(this, key)?;
+    vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
+    Ok(val.or_undefined())
 }
 
 fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
-    vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-    let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-        if !args.is_empty() {
-            elems.splice(0..0, args.iter().copied());
+    if let Some(h) = array_handle(vm, this) {
+        vm.heap.grow_accounting(args.len().saturating_mul(8))?;
+        let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            if !args.is_empty() {
+                elems.splice(0..0, args.iter().copied());
+            }
+            elems.len()
+        } else {
+            0
+        };
+        return Ok(JsValue::from_int(len as i32));
+    }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let arg_count = args.len();
+    if arg_count > 0 {
+        for k in (0..len).rev() {
+            let from = JsValue::from_int(k as i32);
+            let to = JsValue::from_int((k + arg_count) as i32);
+            if vm.has_property(this, from) {
+                let val = vm.get_index(this, from)?;
+                vm.set_index(this, to, val)?;
+            } else {
+                let _ = vm.delete_property(this, to)?;
+            }
         }
-        elems.len()
-    } else {
-        0
-    };
-    Ok(JsValue::from_int(len as i32))
+        for (j, arg) in args.iter().enumerate() {
+            vm.set_index(this, JsValue::from_int(j as i32), *arg)?;
+        }
+    }
+    let new_len = len + arg_count;
+    vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
+    Ok(JsValue::from_int(new_len as i32))
 }
 
 fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
-    let shifted = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-        if elems.is_empty() {
-            None
+    if let Some(h) = array_handle(vm, this) {
+        let shifted = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            if elems.is_empty() {
+                None
+            } else {
+                Some(elems.remove(0))
+            }
         } else {
-            Some(elems.remove(0))
-        }
-    } else {
-        None
-    };
-    if let Some(val) = shifted {
-        vm.heap.shrink_accounting(8);
-        Ok(val.or_undefined())
-    } else {
-        Ok(JsValue::undefined())
+            None
+        };
+        return if let Some(val) = shifted {
+            vm.heap.shrink_accounting(8);
+            Ok(val.or_undefined())
+        } else {
+            Ok(JsValue::undefined())
+        };
     }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    if len == 0 {
+        vm.set_property(this, "length", JsValue::from_int(0))?;
+        return Ok(JsValue::undefined());
+    }
+    let first = vm.get_index(this, JsValue::from_int(0))?;
+    for k in 1..len {
+        let from = JsValue::from_int(k as i32);
+        let to = JsValue::from_int((k - 1) as i32);
+        if vm.has_property(this, from) {
+            let val = vm.get_index(this, from)?;
+            vm.set_index(this, to, val)?;
+        } else {
+            let _ = vm.delete_property(this, to)?;
+        }
+    }
+    let new_len = len - 1;
+    let _ = vm.delete_property(this, JsValue::from_int(new_len as i32))?;
+    vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
+    Ok(first.or_undefined())
 }
 
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -295,7 +408,7 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 }
 
 fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -332,7 +445,7 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -375,7 +488,7 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -419,7 +532,7 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -505,7 +618,7 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let sep = match args.first().filter(|v| !v.is_undefined()) {
         Some(v) => vm.to_js_string(*v)?,
         None => ",".into(),
@@ -526,7 +639,7 @@ fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     let found = elems
         .iter()
@@ -535,7 +648,7 @@ fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     let pos = elems
         .iter()
@@ -546,7 +659,7 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     if elems.is_empty() {
         return Ok(JsValue::from_int(-1));
     }
@@ -577,7 +690,7 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -599,7 +712,7 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -618,7 +731,7 @@ fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn arr_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -637,7 +750,7 @@ fn arr_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn arr_find_last_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -656,7 +769,7 @@ fn arr_find_last_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -678,7 +791,7 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -700,7 +813,7 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, mut elems) = clone_elements(vm, this)?;
+    let (opt_h, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
     let start = args
         .first()
@@ -722,15 +835,26 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let removed: Vec<JsValue> = elems
         .splice(start..start + del_count, items.iter().copied())
         .collect();
-    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-        *a = elems;
+    if let Some(h) = opt_h {
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            *a = elems;
+        }
+    } else {
+        let new_len = elems.len();
+        for (i, val) in elems.iter().enumerate().skip(start) {
+            write_array_like_slot(vm, this, i, *val)?;
+        }
+        for i in new_len..len {
+            let _ = vm.delete_property(this, JsValue::from_int(i as i32))?;
+        }
+        vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
     }
     let out = vm.heap.alloc_array(removed)?;
     Ok(JsValue::from_handle(out))
 }
 
 fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = clone_elements(vm, this)?;
+    let (_, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
     let start = args
         .first()
@@ -775,17 +899,23 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
 }
 
 fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, mut elems) = clone_elements(vm, this)?;
+    let (opt_h, mut elems) = read_array_like(vm, this)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     sort_elements(vm, &mut elems, cmp)?;
-    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-        *a = elems;
+    if let Some(h) = opt_h {
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            *a = elems;
+        }
+    } else {
+        for (i, val) in elems.iter().enumerate() {
+            write_array_like_slot(vm, this, i, *val)?;
+        }
     }
     Ok(this)
 }
 
 fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = clone_elements(vm, this)?;
+    let (_, mut elems) = read_array_like(vm, this)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     sort_elements(vm, &mut elems, cmp)?;
     let out = vm.heap.alloc_array(elems)?;
@@ -793,22 +923,59 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
-    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-        a.reverse();
+    if let Some(h) = array_handle(vm, this) {
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            a.reverse();
+        }
+        return Ok(this);
+    }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let middle = len / 2;
+    for lower in 0..middle {
+        let upper = len - lower - 1;
+        let lower_key = JsValue::from_int(lower as i32);
+        let upper_key = JsValue::from_int(upper as i32);
+        let lower_exists = vm.has_property(this, lower_key);
+        let lower_val = if lower_exists {
+            vm.get_index(this, lower_key)?
+        } else {
+            JsValue::empty()
+        };
+        let upper_exists = vm.has_property(this, upper_key);
+        let upper_val = if upper_exists {
+            vm.get_index(this, upper_key)?
+        } else {
+            JsValue::empty()
+        };
+        match (lower_exists, upper_exists) {
+            (true, true) => {
+                vm.set_index(this, lower_key, upper_val)?;
+                vm.set_index(this, upper_key, lower_val)?;
+            }
+            (false, true) => {
+                vm.set_index(this, lower_key, upper_val)?;
+                let _ = vm.delete_property(this, upper_key)?;
+            }
+            (true, false) => {
+                let _ = vm.delete_property(this, lower_key)?;
+                vm.set_index(this, upper_key, lower_val)?;
+            }
+            (false, false) => {}
+        }
     }
     Ok(this)
 }
 
 fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = clone_elements(vm, this)?;
+    let (_, mut elems) = read_array_like(vm, this)?;
     elems.reverse();
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
 }
 
 fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = clone_elements(vm, this)?;
+    let (_, mut elems) = read_array_like(vm, this)?;
     let raw = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let ilen = elems.len() as isize;
     let i = raw.trunc() as isize;
@@ -822,7 +989,7 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut out) = clone_elements(vm, this)?;
+    let (_, mut out) = read_array_like(vm, this)?;
     for arg in args {
         if let Some(h) = arg.as_handle()
             && let Some(HeapObject::Array(a)) = vm.heap.get(h)
@@ -854,7 +1021,7 @@ fn flatten_recursive(vm: &Vm, elems: &[JsValue], depth: usize, out: &mut Vec<JsV
 }
 
 fn arr_flat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let depth = match args.first().copied() {
         None => 1usize,
         Some(v) if v.is_undefined() => 1usize,
@@ -876,7 +1043,7 @@ fn arr_flat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let cb = args
         .first()
         .copied()
@@ -904,7 +1071,7 @@ fn arr_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let raw = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let ilen = elems.len() as isize;
     let i = raw.trunc() as isize;
@@ -916,8 +1083,31 @@ fn arr_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
 }
 
 fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, mut elems) = clone_elements(vm, this)?;
-    let len = elems.len();
+    if let Some(h) = array_handle(vm, this) {
+        let len = match vm.heap.get(h) {
+            Some(HeapObject::Array(a)) => a.len(),
+            _ => 0,
+        };
+        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+        let start = args
+            .get(1)
+            .filter(|v| !v.is_undefined())
+            .map(|v| resolve_idx(vm.to_number(*v), len))
+            .unwrap_or(0);
+        let end = args
+            .get(2)
+            .filter(|v| !v.is_undefined())
+            .map(|v| resolve_idx(vm.to_number(*v), len))
+            .unwrap_or(len);
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            for slot in a.iter_mut().take(end).skip(start) {
+                *slot = val;
+            }
+        }
+        return Ok(this);
+    }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let start = args
         .get(1)
@@ -929,17 +1119,14 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         .filter(|v| !v.is_undefined())
         .map(|v| resolve_idx(vm.to_number(*v), len))
         .unwrap_or(len);
-    for slot in elems.iter_mut().take(end).skip(start) {
-        *slot = val;
-    }
-    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-        *a = elems;
+    for i in start..end {
+        vm.set_index(this, JsValue::from_int(i as i32), val)?;
     }
     Ok(this)
 }
 
 fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, mut elems) = clone_elements(vm, this)?;
+    let (opt_h, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
     let target = resolve_idx(
         vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined)),
@@ -959,14 +1146,20 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     for (i, v) in copied.into_iter().enumerate() {
         elems[target + i] = v;
     }
-    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-        *a = elems;
+    if let Some(h) = opt_h {
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            *a = elems;
+        }
+    } else {
+        for (i, &val) in elems.iter().enumerate().skip(target).take(count) {
+            write_array_like_slot(vm, this, i, val)?;
+        }
     }
     Ok(this)
 }
 
 fn arr_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let mut pairs = Vec::with_capacity(elems.len());
     for (i, e) in elems.into_iter().enumerate() {
         let pair = vm
@@ -985,7 +1178,7 @@ fn arr_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = clone_elements(vm, this)?;
+    let (_, elems) = read_array_like(vm, this)?;
     let keys: Vec<JsValue> = (0..elems.len())
         .map(|i| JsValue::from_int(i as i32))
         .collect();
@@ -1000,9 +1193,18 @@ fn arr_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, _) = clone_elements(vm, this)?;
+    let arr = match array_handle(vm, this) {
+        Some(h) => h,
+        None => {
+            let (_, elems) = read_array_like(vm, this)?;
+            vm.heap.alloc_array(elems)?
+        }
+    };
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array { array: h, index: 0 },
+        source: IteratorSource::Array {
+            array: arr,
+            index: 0,
+        },
     }))?;
     Ok(JsValue::from_handle(it))
 }
