@@ -282,18 +282,14 @@ fn regexp_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let source = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
-    let raw_flags = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
+    let source = match args.first().copied().filter(|v| !v.is_undefined()) {
+        Some(v) => vm.to_js_string(v)?,
+        None => String::new(),
+    };
+    let raw_flags = match args.get(1).copied().filter(|v| !v.is_undefined()) {
+        Some(v) => vm.to_js_string(v)?,
+        None => String::new(),
+    };
     alloc_regexp(vm, &source, &raw_flags)
 }
 
@@ -662,7 +658,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let input = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let input = vm.to_js_string(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     if input.len() > MAX_INPUT_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp input exceeds maximum allowed length".into(),
@@ -739,7 +735,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let input = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let input = vm.to_js_string(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     if input.len() > MAX_INPUT_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp input exceeds maximum allowed length".into(),
@@ -929,4 +925,28 @@ fn regexp_static_group<const N: usize>(
         .unwrap_or("")
         .to_owned();
     vm.heap.alloc_string(s)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::Realm;
+
+    #[test]
+    fn regexp_exec_and_test_invoke_to_string_on_objects() {
+        let mut realm = Realm::new().expect("create realm");
+        let res = realm
+            .eval(
+                r#"
+                const obj = { toString() { return " >-,.0f"; } };
+                const re = /^(?:(.)?([<>=^]))?([+\-( ])?([$#])?(0)?(\d+)?(,)?(\.\d+)?(~)?([a-z%])?$/i;
+                const m = re.exec(obj);
+                const t = re.test(obj);
+                const r2 = new RegExp({ toString() { return "^abc$"; } }, { toString() { return "i"; } });
+                Boolean(m) && m[0] === " >-,.0f" && m[1] === " " && m[2] === ">" && m[3] === "-" && m[10] === "f" && t && r2.test("ABC");
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(realm.format_value(res), "true");
+    }
 }
