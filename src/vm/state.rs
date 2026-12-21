@@ -275,6 +275,8 @@ pub struct Vm {
     pub(crate) symbol_proto: Option<Handle>,
     /// Cached `TypedArray.prototype` handle.
     pub(crate) typed_array_proto: Option<Handle>,
+    /// Cached per-kind `TypedArray` subclass prototypes indexed by `TypedArrayKind as usize`.
+    pub(crate) typed_array_protos: [Option<Handle>; 12],
     /// Cached `RegExp.prototype` handle.
     pub(crate) regexp_proto: Option<Handle>,
     /// Cached `Error.prototype` handle.
@@ -374,6 +376,7 @@ impl Vm {
             set_proto: None,
             symbol_proto: None,
             typed_array_proto: None,
+            typed_array_protos: [None; 12],
             regexp_proto: None,
             error_proto: None,
             generator_proto: None,
@@ -506,6 +509,16 @@ impl Vm {
     /// Sets or overwrites a global binding by name.
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
         self.globals.insert(name.into(), value);
+    }
+
+    /// Records `val` as the active thrown exception and returns an [`EcmaError::Thrown`]
+    /// preserving `.name` and `.message` for JS `catch` blocks.
+    pub fn throw_value(&mut self, val: JsValue) -> EcmaError {
+        self.pending_exception = Some(val);
+        EcmaError::Thrown(
+            crate::builtins::format_error_object(self, val)
+                .unwrap_or_else(|| self.format_value(val)),
+        )
     }
 
     /// Returns the cached `Object.prototype` handle for this VM.
@@ -829,6 +842,9 @@ impl Vm {
         .into_iter()
         .flatten()
         {
+            roots.push(JsValue::from_handle(proto));
+        }
+        for proto in self.typed_array_protos.iter().copied().flatten() {
             roots.push(JsValue::from_handle(proto));
         }
         for sym in self.symbol_registry.values() {

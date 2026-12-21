@@ -649,7 +649,14 @@ impl Compiler {
             | AssignOp::Sub
             | AssignOp::Mul
             | AssignOp::Div
-            | AssignOp::Mod => None,
+            | AssignOp::Mod
+            | AssignOp::Pow
+            | AssignOp::BitAnd
+            | AssignOp::BitOr
+            | AssignOp::BitXor
+            | AssignOp::Shl
+            | AssignOp::Shr
+            | AssignOp::UShr => None,
         };
         if let Some(j_skip) = j_skip {
             self.compile_expr(value, dst)?;
@@ -705,6 +712,41 @@ impl Compiler {
                 b: rhs,
             },
             AssignOp::Mod => OpCode::Mod {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::Pow => OpCode::Pow {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::BitAnd => OpCode::BitAnd {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::BitOr => OpCode::BitOr {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::BitXor => OpCode::BitXor {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::Shl => OpCode::Shl {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::Shr => OpCode::Shr {
+                dst,
+                a: old,
+                b: rhs,
+            },
+            AssignOp::UShr => OpCode::UShr {
                 dst,
                 a: old,
                 b: rhs,

@@ -597,9 +597,30 @@ impl Vm {
             OpCode::ArraySpread { arr, src } => {
                 let a = self.read_reg(frame_idx, arr);
                 let s = self.read_reg(frame_idx, src);
-                let items = match s.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => vec.clone(),
-                    _ => Vec::new(),
+                let items = match s.as_handle() {
+                    Some(sh) => match sh.kind() {
+                        HeapKind::Array => match self.heap.get(sh) {
+                            Some(HeapObject::Array(vec)) => vec.clone(),
+                            _ => Vec::new(),
+                        },
+                        HeapKind::TypedArray => {
+                            let len = match self.heap.get(sh) {
+                                Some(HeapObject::TypedArray(ta)) => ta.length,
+                                _ => 0,
+                            };
+                            let mut out = Vec::with_capacity(len);
+                            for i in 0..len {
+                                if let Some(v) =
+                                    crate::builtins::typed_array_get_mut(&mut self.heap, sh, i)
+                                {
+                                    out.push(v);
+                                }
+                            }
+                            out
+                        }
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
                 };
                 if let Some(h) = a.as_handle() {
                     self.heap.grow_accounting(items.len().saturating_mul(8))?;

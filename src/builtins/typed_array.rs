@@ -83,11 +83,23 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         .set_property(ab_proto, "resize", resize_fn, &mut vm.shapes)?;
     vm.array_buffer_proto = Some(ab_proto);
     let ctor = vm.alloc_builtin(array_buffer_ctor)?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(ab_proto))?;
+    }
     vm.globals.insert("ArrayBuffer".into(), ctor);
 
     let sab_proto = vm.heap.alloc_object(vm.object_proto)?;
     vm.shared_array_buffer_proto = Some(sab_proto);
     let sab_ctor = vm.alloc_builtin(shared_array_buffer_ctor)?;
+    if let Some(nid) = sab_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(sab_proto))?;
+    }
     vm.globals.insert("SharedArrayBuffer".into(), sab_ctor);
     Ok(())
 }
@@ -116,46 +128,58 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
 
-    let ctors: [(&str, crate::vm::BuiltinFn); 12] = [
-        ("Int8Array", |vm, _, a| {
+    let ctors: [(&str, TypedArrayKind, crate::vm::BuiltinFn); 12] = [
+        ("Int8Array", TypedArrayKind::Int8, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Int8, a)
         }),
-        ("Uint8Array", |vm, _, a| {
+        ("Uint8Array", TypedArrayKind::Uint8, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Uint8, a)
         }),
-        ("Uint8ClampedArray", |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Uint8Clamped, a)
-        }),
-        ("Int16Array", |vm, _, a| {
+        (
+            "Uint8ClampedArray",
+            TypedArrayKind::Uint8Clamped,
+            |vm, _, a| construct_typed_array(vm, TypedArrayKind::Uint8Clamped, a),
+        ),
+        ("Int16Array", TypedArrayKind::Int16, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Int16, a)
         }),
-        ("Uint16Array", |vm, _, a| {
+        ("Uint16Array", TypedArrayKind::Uint16, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Uint16, a)
         }),
-        ("Int32Array", |vm, _, a| {
+        ("Int32Array", TypedArrayKind::Int32, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Int32, a)
         }),
-        ("Uint32Array", |vm, _, a| {
+        ("Uint32Array", TypedArrayKind::Uint32, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Uint32, a)
         }),
-        ("Float16Array", |vm, _, a| {
+        ("Float16Array", TypedArrayKind::Float16, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Float16, a)
         }),
-        ("Float32Array", |vm, _, a| {
+        ("Float32Array", TypedArrayKind::Float32, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Float32, a)
         }),
-        ("Float64Array", |vm, _, a| {
+        ("Float64Array", TypedArrayKind::Float64, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::Float64, a)
         }),
-        ("BigInt64Array", |vm, _, a| {
+        ("BigInt64Array", TypedArrayKind::BigInt64, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::BigInt64, a)
         }),
-        ("BigUint64Array", |vm, _, a| {
+        ("BigUint64Array", TypedArrayKind::BigUint64, |vm, _, a| {
             construct_typed_array(vm, TypedArrayKind::BigUint64, a)
         }),
     ];
-    for (name, f) in ctors {
+    for (name, kind, f) in ctors {
+        let ctor_proto = vm.heap.alloc_object(Some(proto))?;
+        if let Some(slot) = vm.typed_array_protos.get_mut(kind as usize) {
+            *slot = Some(ctor_proto);
+        }
         let ctor = vm.alloc_builtin(f)?;
+        if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        }) {
+            vm.set_native_prop(nid, "prototype", JsValue::from_handle(ctor_proto))?;
+        }
         vm.globals.insert(name.into(), ctor);
     }
     Ok(())
@@ -234,6 +258,12 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     }
     vm.data_view_proto = Some(dv_proto);
     let dv_ctor = vm.alloc_builtin(data_view_ctor)?;
+    if let Some(nid) = dv_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(dv_proto))?;
+    }
     vm.globals.insert("DataView".into(), dv_ctor);
 
     let atomics = vm.heap.alloc_object(Some(object_proto))?;

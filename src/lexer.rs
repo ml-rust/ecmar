@@ -180,6 +180,20 @@ pub enum TokenKind {
     SlashEq,
     /// `%=`
     PercentEq,
+    /// `**=`
+    StarStarEq,
+    /// `&=`
+    AmpEq,
+    /// `|=`
+    PipeEq,
+    /// `^=`
+    CaretEq,
+    /// `<<=`
+    ShlEq,
+    /// `>>=`
+    ShrEq,
+    /// `>>>=`
+    UShrEq,
     /// `&&=`
     AndAndEq,
     /// `||=`
@@ -826,7 +840,27 @@ impl<'a> Lexer<'a> {
             ('>', Some('>'), Some('>')) => {
                 self.advance();
                 self.advance();
-                TokenKind::UShr
+                if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::UShrEq
+                } else {
+                    TokenKind::UShr
+                }
+            }
+            ('<', Some('<'), Some('=')) => {
+                self.advance();
+                self.advance();
+                TokenKind::ShlEq
+            }
+            ('>', Some('>'), Some('=')) => {
+                self.advance();
+                self.advance();
+                TokenKind::ShrEq
+            }
+            ('*', Some('*'), Some('=')) => {
+                self.advance();
+                self.advance();
+                TokenKind::StarStarEq
             }
             ('&', Some('&'), Some('=')) => {
                 self.advance();
@@ -902,6 +936,18 @@ impl<'a> Lexer<'a> {
             ('%', Some('='), _) => {
                 self.advance();
                 TokenKind::PercentEq
+            }
+            ('&', Some('='), _) => {
+                self.advance();
+                TokenKind::AmpEq
+            }
+            ('|', Some('='), _) => {
+                self.advance();
+                TokenKind::PipeEq
+            }
+            ('^', Some('='), _) => {
+                self.advance();
+                TokenKind::CaretEq
             }
             ('&', Some('&'), _) => {
                 self.advance();
@@ -985,6 +1031,13 @@ fn token_allows_regex(kind: &TokenKind) -> bool {
             | TokenKind::StarEq
             | TokenKind::SlashEq
             | TokenKind::PercentEq
+            | TokenKind::StarStarEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::CaretEq
+            | TokenKind::ShlEq
+            | TokenKind::ShrEq
+            | TokenKind::UShrEq
             | TokenKind::AndAndEq
             | TokenKind::OrOrEq
             | TokenKind::NullishEq

@@ -434,6 +434,20 @@ pub enum AssignOp {
     Div,
     /// `%=`
     Mod,
+    /// `**=`
+    Pow,
+    /// `&=`
+    BitAnd,
+    /// `|=`
+    BitOr,
+    /// `^=`
+    BitXor,
+    /// `<<=`
+    Shl,
+    /// `>>=`
+    Shr,
+    /// `>>>=`
+    UShr,
     /// `&&=`
     And,
     /// `||=`

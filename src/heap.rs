@@ -382,6 +382,13 @@ pub enum IteratorSource {
         /// Next element index.
         index: usize,
     },
+    /// Iterates elements of a `TypedArray`.
+    TypedArray {
+        /// Backing typed array handle.
+        array: Handle,
+        /// Next element index.
+        index: usize,
+    },
     /// Iterates Unicode scalar values of a `String`.
     String {
         /// Source string text.
@@ -1494,47 +1501,49 @@ impl Heap {
                     }
                 }
             }
-            HeapObject::Iterator(it) => match &it.source {
-                IteratorSource::Wrapped(v) => {
-                    if let Some(h) = v.as_handle() {
-                        worklist.push_back(h);
+            HeapObject::Iterator(it) => {
+                match &it.source {
+                    IteratorSource::Wrapped(v) => {
+                        if let Some(h) = v.as_handle() {
+                            worklist.push_back(h);
+                        }
+                    }
+                    IteratorSource::Array { array, .. }
+                    | IteratorSource::TypedArray { array, .. } => worklist.push_back(*array),
+                    IteratorSource::String { .. } => {}
+                    IteratorSource::Map { map, .. } => worklist.push_back(*map),
+                    IteratorSource::Set { set, .. } => worklist.push_back(*set),
+                    IteratorSource::MapOp {
+                        source, callback, ..
+                    }
+                    | IteratorSource::FilterOp {
+                        source, callback, ..
+                    } => {
+                        worklist.push_back(*source);
+                        if let Some(h) = callback.as_handle() {
+                            worklist.push_back(h);
+                        }
+                    }
+                    IteratorSource::TakeOp { source, .. }
+                    | IteratorSource::DropOp { source, .. } => worklist.push_back(*source),
+                    IteratorSource::FlatMapOp {
+                        source,
+                        callback,
+                        inner,
+                        ..
+                    } => {
+                        worklist.push_back(*source);
+                        if let Some(h) = callback.as_handle() {
+                            worklist.push_back(h);
+                        }
+                        if let Some(v) = inner
+                            && let Some(h) = v.as_handle()
+                        {
+                            worklist.push_back(h);
+                        }
                     }
                 }
-                IteratorSource::Array { array, .. } => worklist.push_back(*array),
-                IteratorSource::String { .. } => {}
-                IteratorSource::Map { map, .. } => worklist.push_back(*map),
-                IteratorSource::Set { set, .. } => worklist.push_back(*set),
-                IteratorSource::MapOp {
-                    source, callback, ..
-                }
-                | IteratorSource::FilterOp {
-                    source, callback, ..
-                } => {
-                    worklist.push_back(*source);
-                    if let Some(h) = callback.as_handle() {
-                        worklist.push_back(h);
-                    }
-                }
-                IteratorSource::TakeOp { source, .. } | IteratorSource::DropOp { source, .. } => {
-                    worklist.push_back(*source)
-                }
-                IteratorSource::FlatMapOp {
-                    source,
-                    callback,
-                    inner,
-                    ..
-                } => {
-                    worklist.push_back(*source);
-                    if let Some(h) = callback.as_handle() {
-                        worklist.push_back(h);
-                    }
-                    if let Some(v) = inner
-                        && let Some(h) = v.as_handle()
-                    {
-                        worklist.push_back(h);
-                    }
-                }
-            },
+            }
             HeapObject::Object(o) => {
                 if let Some(proto) = o.proto {
                     worklist.push_back(proto);

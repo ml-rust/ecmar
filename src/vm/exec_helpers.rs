@@ -498,6 +498,11 @@ impl Vm {
             Some(HeapObject::Function(f)) => f.prototype,
             Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
                 Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
+                Some(NativeCallable::Builtin(_)) => self
+                    .native_props
+                    .get(&id.0)
+                    .and_then(|bag| self.heap.get_own_property(*bag, "prototype", &self.shapes))
+                    .and_then(|v| v.as_handle()),
                 _ => None,
             },
             _ => None,
@@ -507,6 +512,15 @@ impl Vm {
         };
         let mut cur = match self.heap.get(ih) {
             Some(HeapObject::Object(o)) => o.proto,
+            Some(HeapObject::ArrayBuffer(_)) => self.array_buffer_proto,
+            Some(HeapObject::SharedArrayBuffer(_)) => self.shared_array_buffer_proto,
+            Some(HeapObject::DataView(_)) => self.data_view_proto,
+            Some(HeapObject::TypedArray(ta)) => self
+                .typed_array_protos
+                .get(ta.kind as usize)
+                .copied()
+                .flatten()
+                .or(self.typed_array_proto),
             _ => None,
         };
         let mut guard = 0usize;
@@ -987,7 +1001,7 @@ impl Vm {
                 }
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
-            HeapKind::Array | HeapKind::String => {
+            HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
                 let iter = self.heap.alloc_object(self.object_proto)?;
                 let _ = self
                     .heap
@@ -1039,23 +1053,37 @@ impl Vm {
                 .get_own_property(ih, "__ecmar_iter_idx", &self.shapes)
                 .and_then(|v| v.as_int())
                 .unwrap_or(0) as usize;
-            let (elem, done) = match src_v.as_handle().and_then(|h| self.heap.get(h)) {
-                Some(HeapObject::Array(arr)) => {
-                    if idx < arr.len() {
-                        (arr[idx], false)
-                    } else {
-                        (JsValue::undefined(), true)
+            let (elem, done) = match src_v.as_handle() {
+                Some(src_h) => match self.heap.get(src_h) {
+                    Some(HeapObject::Array(arr)) => {
+                        if idx < arr.len() {
+                            (arr[idx], false)
+                        } else {
+                            (JsValue::undefined(), true)
+                        }
                     }
-                }
-                Some(HeapObject::String(s)) => {
-                    if let Some(ch) = s.chars().nth(idx) {
-                        let ch_s = self.heap.alloc_string(ch.to_string())?;
-                        (ch_s, false)
-                    } else {
-                        (JsValue::undefined(), true)
+                    Some(HeapObject::String(s)) => {
+                        if let Some(ch) = s.chars().nth(idx) {
+                            let ch_s = self.heap.alloc_string(ch.to_string())?;
+                            (ch_s, false)
+                        } else {
+                            (JsValue::undefined(), true)
+                        }
                     }
-                }
-                _ => (JsValue::undefined(), true),
+                    Some(HeapObject::TypedArray(ta)) => {
+                        let len = ta.length;
+                        if idx < len {
+                            let v =
+                                crate::builtins::typed_array_get_mut(&mut self.heap, src_h, idx)
+                                    .unwrap_or_else(JsValue::undefined);
+                            (v, false)
+                        } else {
+                            (JsValue::undefined(), true)
+                        }
+                    }
+                    _ => (JsValue::undefined(), true),
+                },
+                None => (JsValue::undefined(), true),
             };
             if !done {
                 let _ = self.heap.set_property(

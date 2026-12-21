@@ -59,6 +59,7 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
     }
     let source = match h.kind() {
         HeapKind::Array => IteratorSource::Array { array: h, index: 0 },
+        HeapKind::TypedArray => IteratorSource::TypedArray { array: h, index: 0 },
         HeapKind::String => {
             let text = match vm.heap.get(h) {
                 Some(HeapObject::String(s)) => s.clone(),
@@ -119,6 +120,25 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
             if let Some(v) = elem {
                 if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
                     it.source = IteratorSource::Array {
+                        array,
+                        index: index + 1,
+                    };
+                }
+                Ok(Some(v))
+            } else {
+                Ok(None)
+            }
+        }
+        IteratorSource::TypedArray { array, index } => {
+            let len = match vm.heap.get(array) {
+                Some(HeapObject::TypedArray(ta)) => ta.length,
+                _ => 0,
+            };
+            if index < len {
+                let v = crate::builtins::typed_array_get_mut(&mut vm.heap, array, index)
+                    .unwrap_or_else(JsValue::undefined);
+                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                    it.source = IteratorSource::TypedArray {
                         array,
                         index: index + 1,
                     };
