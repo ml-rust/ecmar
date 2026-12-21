@@ -778,9 +778,9 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     Some(HeapObject::Object(sobj)) => {
                         let k = vm
                             .shapes
-                            .get(sobj.shape)
-                            .and_then(|s| s.keys().get(slot_idx))
-                            .cloned();
+                            .keys(sobj.shape)
+                            .get(slot_idx)
+                            .map(|k| k.to_string());
                         let v = sobj.slots.get(slot_idx).copied();
                         k.zip(v)
                     }
@@ -1067,15 +1067,11 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .collect()
             } else {
                 vm.shapes
-                    .get(o.shape)
-                    .map(|s| {
-                        s.keys()
-                            .iter()
-                            .filter(|k| !Vm::is_symbol_key(k))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                    .keys(o.shape)
+                    .iter()
+                    .filter(|k| !Vm::is_symbol_key(k))
+                    .map(|k| k.to_string())
+                    .collect()
             }
         }
         Some(HeapObject::Array(a)) => {
@@ -1105,13 +1101,14 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                                     .collect::<Vec<_>>(),
                             )
                         } else {
-                            vm.shapes.get(o.shape).map(|s| {
-                                s.keys()
+                            Some(
+                                vm.shapes
+                                    .keys(o.shape)
                                     .iter()
                                     .filter(|k| !Vm::is_symbol_key(k))
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            })
+                                    .map(|k| k.to_string())
+                                    .collect::<Vec<_>>(),
+                            )
                         }
                     }
                     _ => None,

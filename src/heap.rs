@@ -190,8 +190,8 @@ fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
         return;
     }
     let mut dict = Box::new(DictProperties::default());
-    if let Some(shape) = shapes.get(o.shape) {
-        let keys = shape.keys();
+    let keys = shapes.keys(o.shape);
+    if !keys.is_empty() {
         dict.entries.reserve(keys.len());
         dict.index.reserve(keys.len());
         for (idx, k) in keys.iter().enumerate() {
@@ -201,8 +201,9 @@ fn convert_object_to_dict(o: &mut JsObject, shapes: &ShapeTable) {
                 .as_ref()
                 .and_then(|d| d.get(&(idx as u32)).copied());
             let pos = dict.entries.len();
-            dict.index.insert(k.clone(), pos);
-            dict.entries.push((k.clone(), val, desc));
+            let ks = k.to_string();
+            dict.index.insert(ks.clone(), pos);
+            dict.entries.push((ks, val, desc));
         }
     }
     o.shape = ShapeId::ROOT;
@@ -1991,23 +1992,19 @@ impl Heap {
             return Ok(false);
         }
         let entries: Vec<(String, JsValue, Option<PropertyDescriptor>)> = shapes
-            .get(o.shape)
-            .map(|s| {
-                s.keys()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, k)| k.as_str() != key)
-                    .map(|(idx, k)| {
-                        let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
-                        let desc = o
-                            .descriptors
-                            .as_ref()
-                            .and_then(|d| d.get(&(idx as u32)).copied());
-                        (k.clone(), val, desc)
-                    })
-                    .collect()
+            .keys(o.shape)
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.as_ref() != key)
+            .map(|(idx, k)| {
+                let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
+                let desc = o
+                    .descriptors
+                    .as_ref()
+                    .and_then(|d| d.get(&(idx as u32)).copied());
+                (k.to_string(), val, desc)
             })
-            .unwrap_or_default();
+            .collect();
 
         let mut new_shape = ShapeId::ROOT;
         let mut new_slots = Vec::with_capacity(entries.len());

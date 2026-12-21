@@ -1465,22 +1465,18 @@ impl Vm {
                         .collect()
                 } else {
                     self.shapes
-                        .get(o.shape)
-                        .map(|s| {
-                            s.keys()
-                                .iter()
-                                .enumerate()
-                                .filter(|(idx, k)| {
-                                    !k.starts_with(SYMBOL_KEY_PREFIX)
-                                        && o.descriptors
-                                            .as_ref()
-                                            .and_then(|d| d.get(&(*idx as u32)))
-                                            .is_none_or(|desc| desc.attrs.enumerable)
-                                })
-                                .map(|(_, k)| k.clone())
-                                .collect()
+                        .keys(o.shape)
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, k)| {
+                            !k.starts_with(SYMBOL_KEY_PREFIX)
+                                && o.descriptors
+                                    .as_ref()
+                                    .and_then(|d| d.get(&(*idx as u32)))
+                                    .is_none_or(|desc| desc.attrs.enumerable)
                         })
-                        .unwrap_or_default()
+                        .map(|(_, k)| k.to_string())
+                        .collect()
                 }
             }
             Some(HeapObject::Array(a)) => (0..a.len()).map(|i| i.to_string()).collect(),

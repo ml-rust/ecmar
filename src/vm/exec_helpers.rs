@@ -1909,10 +1909,7 @@ impl Vm {
                 if o.dict.is_some() {
                     return false;
                 }
-                let proto_slot = self
-                    .shapes
-                    .get(o.shape)
-                    .and_then(|s| s.slot_of("__proto__"));
+                let proto_slot = self.shapes.slot_of(o.shape, "__proto__");
                 o.descriptors.as_ref().is_none_or(|d| {
                     d.iter().all(|(&slot, desc)| {
                         Some(slot) == proto_slot
