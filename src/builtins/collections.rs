@@ -408,12 +408,16 @@ fn promise_any(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 5] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 9] = [
         ("set", map_set),
         ("get", map_get),
         ("has", map_has),
         ("delete", map_delete),
         ("clear", map_clear),
+        ("forEach", map_for_each),
+        ("keys", map_keys),
+        ("values", map_values),
+        ("entries", map_entries),
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
@@ -531,12 +535,80 @@ fn map_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
     Ok(JsValue::undefined())
 }
 
+fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let entries = match this.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Map(m)) => m.entries.clone(),
+        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cb);
+    vm.push_root(this_arg);
+    for (k, v) in entries {
+        vm.push_root(k);
+        vm.push_root(v);
+        let res = vm.call_value(cb, this_arg, &[v, k, this]);
+        if let Err(err) = res {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    }
+    vm.restore_roots(root_mark);
+    Ok(JsValue::undefined())
+}
+
+fn map_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Map(m)) => m.entries.iter().map(|(k, _)| *k).collect(),
+        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
+    };
+    let arr = vm.heap.alloc_array(vals)?;
+    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
+        source: crate::heap::IteratorSource::Array {
+            array: arr,
+            index: 0,
+        },
+    }))?;
+    Ok(JsValue::from_handle(it))
+}
+
+fn map_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Map(m)) => m.entries.iter().map(|(_, v)| *v).collect(),
+        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
+    };
+    let arr = vm.heap.alloc_array(vals)?;
+    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
+        source: crate::heap::IteratorSource::Array {
+            array: arr,
+            index: 0,
+        },
+    }))?;
+    Ok(JsValue::from_handle(it))
+}
+
+fn map_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Map) else {
+        return Err(EcmaError::TypeError("Expected Map receiver".into()));
+    };
+    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
+        source: crate::heap::IteratorSource::Map { map: h, index: 0 },
+    }))?;
+    Ok(JsValue::from_handle(it))
+}
+
 pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 11] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 15] = [
         ("add", set_add),
         ("has", set_has),
         ("delete", set_delete),
         ("clear", set_clear),
+        ("forEach", set_for_each),
+        ("keys", set_values),
+        ("values", set_values),
+        ("entries", set_entries),
         ("union", set_union),
         ("intersection", set_intersection),
         ("difference", set_difference),
@@ -744,4 +816,57 @@ fn set_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
         vm.heap.shrink_accounting(len.saturating_mul(8));
     }
     Ok(JsValue::undefined())
+}
+
+fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let entries = match this.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Set(s)) => s.entries.clone(),
+        _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cb);
+    vm.push_root(this_arg);
+    for v in entries {
+        vm.push_root(v);
+        let res = vm.call_value(cb, this_arg, &[v, v, this]);
+        if let Err(err) = res {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    }
+    vm.restore_roots(root_mark);
+    Ok(JsValue::undefined())
+}
+
+fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Set) else {
+        return Err(EcmaError::TypeError("Expected Set receiver".into()));
+    };
+    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
+        source: crate::heap::IteratorSource::Set { set: h, index: 0 },
+    }))?;
+    Ok(JsValue::from_handle(it))
+}
+
+fn set_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Set(s)) => s.entries.clone(),
+        _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
+    };
+    let mut pairs = Vec::with_capacity(vals.len());
+    for v in vals {
+        let pair = vm.heap.alloc_array(vec![v, v])?;
+        pairs.push(JsValue::from_handle(pair));
+    }
+    let arr = vm.heap.alloc_array(pairs)?;
+    let it = vm.heap.alloc(HeapObject::Iterator(crate::heap::JsIterator {
+        source: crate::heap::IteratorSource::Array {
+            array: arr,
+            index: 0,
+        },
+    }))?;
+    Ok(JsValue::from_handle(it))
 }
