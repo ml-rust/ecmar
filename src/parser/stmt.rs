@@ -565,13 +565,24 @@ impl Parser {
                     body,
                 });
             }
-            let init = if self.eat(&TokenKind::Eq) {
+            let mut decls = Vec::new();
+            let first_init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
             } else {
                 None
             };
+            decls.push((pattern, first_init));
+            while self.eat(&TokenKind::Comma) {
+                let next_pat = self.parse_pattern()?;
+                let next_init = if self.eat(&TokenKind::Eq) {
+                    Some(self.parse_assign_expr()?)
+                } else {
+                    None
+                };
+                decls.push((next_pat, next_init));
+            }
             self.expect(&TokenKind::Semi)?;
-            return self.parse_for_tail(Some(ForInit::Var(var_kind, pattern, init)));
+            return self.parse_for_tail(Some(ForInit::Vars(var_kind, decls)));
         }
         if let TokenKind::Ident(_) = self.peek()
             && matches!(self.peek_at(1), TokenKind::Of | TokenKind::In)

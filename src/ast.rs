@@ -170,8 +170,8 @@ pub struct TryStmt {
 /// For-loop initializer.
 #[derive(Debug, Clone)]
 pub enum ForInit {
-    /// Variable declaration (`let i = 0` or `let [a, b] = pair`).
-    Var(VarKind, Pattern, Option<Expr>),
+    /// Variable declaration(s) (`let i = 0, n = 10` or `let [a, b] = pair`).
+    Vars(VarKind, Vec<(Pattern, Option<Expr>)>),
     /// Arbitrary expression (`i = 0`).
     Expr(Expr),
 }

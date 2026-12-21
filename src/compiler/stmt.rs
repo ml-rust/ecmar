@@ -1011,8 +1011,10 @@ impl Compiler {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         self.push_scope()?;
         match init {
-            Some(ForInit::Var(kind, pattern, init_expr)) => {
-                self.compile_var_decl(*kind, pattern, init_expr.as_ref())?;
+            Some(ForInit::Vars(kind, decls)) => {
+                for (pattern, init_expr) in decls {
+                    self.compile_var_decl(*kind, pattern, init_expr.as_ref())?;
+                }
             }
             Some(ForInit::Expr(e)) => {
                 self.with_saved_regs(|c| {
