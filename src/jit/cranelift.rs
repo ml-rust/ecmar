@@ -137,6 +137,8 @@ impl CompiledNativeFn {
 /// Cranelift compiler targeting the host architecture.
 pub struct JitCompiler {
     isa: Arc<dyn TargetIsa>,
+    ctx: Context,
+    fb_ctx: FunctionBuilderContext,
 }
 
 impl std::fmt::Debug for JitCompiler {
@@ -155,17 +157,21 @@ impl JitCompiler {
             .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
         let mut flag_builder = settings::builder();
         flag_builder
-            .set("opt_level", "none")
+            .set("opt_level", "speed")
             .map_err(|err| format!("failed to configure Cranelift opt_level: {err}"))?;
         let flags = settings::Flags::new(flag_builder);
         let isa = isa_builder
             .finish(flags)
             .map_err(|err| format!("failed to initialize Cranelift ISA for {triple}: {err}"))?;
-        Ok(Self { isa })
+        Ok(Self {
+            isa,
+            ctx: Context::new(),
+            fb_ctx: FunctionBuilderContext::new(),
+        })
     }
 
     /// Compiles `proto` into native machine code if every opcode is eligible.
-    pub fn compile(&self, proto: &FunctionProto) -> Option<CompiledNativeFn> {
+    pub fn compile(&mut self, proto: &FunctionProto) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
         }
@@ -175,7 +181,7 @@ impl JitCompiler {
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
     /// (for locals lazily captured by `OpCode::MakeClosure`).
     pub fn compile_with_boxed(
-        &self,
+        &mut self,
         proto: &FunctionProto,
         extra_boxed: &[u16],
     ) -> Option<CompiledNativeFn> {
@@ -197,7 +203,7 @@ impl JitCompiler {
     ///
     /// `initial_boxed` lists registers already backed by heap upvalue cells in the active frame.
     pub fn compile_osr(
-        &self,
+        &mut self,
         proto: &FunctionProto,
         entry_pc: u32,
         initial_boxed: &[u16],
@@ -217,36 +223,43 @@ impl JitCompiler {
     }
 
     fn emit_machine_code(
-        &self,
+        &mut self,
         proto: &FunctionProto,
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
     ) -> Option<Vec<u8>> {
-        let mut ctx = Context::new();
+        self.ctx.clear();
         let ptr_ty = self.isa.pointer_type();
         let call_conv = self.isa.frontend_config().default_call_conv;
         let mut signature = Signature::new(call_conv);
         signature.params.push(AbiParam::new(ptr_ty)); // ctx: *mut JitContext
         signature.returns.push(AbiParam::new(types::I32));
-        ctx.func.signature = signature;
+        self.ctx.func.signature = signature;
 
-        let mut fb_ctx = FunctionBuilderContext::new();
-        {
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-            build_ir(
+        let built = {
+            let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
+            let built = build_ir(
                 &mut builder,
                 proto,
                 osr_entry,
                 boxed_regs,
                 ptr_ty,
                 call_conv,
-            )?;
-            builder.seal_all_blocks();
-            builder.finalize(self.isa.frontend_config());
+            )
+            .is_some();
+            if built {
+                builder.seal_all_blocks();
+                builder.finalize(self.isa.frontend_config());
+            }
+            built
+        };
+        if !built {
+            self.fb_ctx = FunctionBuilderContext::new();
+            return None;
         }
 
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-        let compiled = ctx.compile(self.isa.as_ref(), &mut trap_sink).ok()?;
+        let compiled = self.ctx.compile(self.isa.as_ref(), &mut trap_sink).ok()?;
         Some(compiled.code_buffer().to_vec())
     }
 }
@@ -267,6 +280,7 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     }
     let mut has_loop_back = false;
     let mut single_op_count = 0usize;
+    let mut call_ops = 0usize;
     for op in &proto.code {
         if !is_op_supported(*op, proto, reg_count, code_len) {
             return false;
@@ -276,9 +290,12 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
         }
         if is_single_op_fallback(*op) {
             single_op_count += 1;
+        } else if matches!(*op, OpCode::Call { .. } | OpCode::CallMethod { .. }) {
+            call_ops += 1;
         }
     }
-    has_loop_back || single_op_count == 0 || single_op_count * 3 <= code_len
+    let trampoline_ops = call_ops + single_op_count;
+    has_loop_back || (trampoline_ops * 2 < code_len && !(call_ops > 0 && code_len < 8))
 }
 
 fn is_single_op_fallback(op: OpCode) -> bool {
@@ -2665,7 +2682,7 @@ mod tests {
         vm.frames
             .push(CallFrame::new(proto_id, proto.reg_count, None, this_val));
 
-        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
         assert!(is_eligible(&proto), "expected proto to be JIT-eligible");
         let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
 
@@ -3083,7 +3100,7 @@ mod tests {
         );
         set_proto.ics.push(ic);
 
-        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
         let get_fn = compiler.compile(&get_proto).expect("compile get_prop");
         let set_fn = compiler.compile(&set_proto).expect("compile set_prop");
 
@@ -3177,7 +3194,7 @@ mod tests {
             Vec::new(),
         );
 
-        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
         let get_fn = compiler.compile(&get_proto).expect("compile get_index");
         let set_fn = compiler.compile(&set_proto).expect("compile set_index");
 
@@ -3308,7 +3325,7 @@ mod tests {
             ],
         );
 
-        let compiler = JitCompiler::new().expect("host JIT compiler");
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
         assert!(
             is_eligible(&proto),
             "expected fallback + add_slow proto to be JIT-eligible"
@@ -3348,5 +3365,47 @@ mod tests {
             .call_value(closure_val, JsValue::undefined(), &[])
             .expect("call closure");
         assert_eq!(closure_res.to_bits(), JsValue::from_int(9).to_bits());
+    }
+
+    #[test]
+    fn profitability_gate_skips_short_call_heavy_and_allows_loops() {
+        let short_call = make_proto(
+            0,
+            2,
+            vec![
+                OpCode::Call {
+                    dst: 0,
+                    callee: 1,
+                    base: 1,
+                    argc: 0,
+                },
+                OpCode::Return { src: 0 },
+            ],
+            Vec::new(),
+        );
+        assert!(
+            !is_eligible(&short_call),
+            "short non-loop call-heavy function should be ineligible"
+        );
+
+        let loop_fn = make_proto(
+            0,
+            2,
+            vec![
+                OpCode::Call {
+                    dst: 0,
+                    callee: 1,
+                    base: 1,
+                    argc: 0,
+                },
+                OpCode::LoopBack { target: 0 },
+                OpCode::Return { src: 0 },
+            ],
+            Vec::new(),
+        );
+        assert!(
+            is_eligible(&loop_fn),
+            "loop function should remain eligible"
+        );
     }
 }

@@ -1578,14 +1578,14 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
-                let Some(compiler) = self.jit_compiler.as_ref() else {
+                let mut osr_boxed = boxed.to_vec();
+                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let Some(compiler) = self.jit_compiler.as_mut() else {
                     return OsrOutcome::Skip;
                 };
                 let Some(proto) = self.protos.get(proto_id as usize) else {
                     return OsrOutcome::Skip;
                 };
-                let mut osr_boxed = boxed.to_vec();
-                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
                 let compiled = compiler
                     .compile_osr(proto, target, &osr_boxed)
                     .map(std::sync::Arc::new);
@@ -1619,13 +1619,13 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
-                let Some(compiler) = self.jit_compiler.as_ref() else {
+                let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let Some(compiler) = self.jit_compiler.as_mut() else {
                     return OsrOutcome::Skip;
                 };
                 let Some(proto) = self.protos.get(proto_id as usize) else {
                     return OsrOutcome::Skip;
                 };
-                let osr_boxed = self.collect_captured_local_regs(proto_id);
                 let compiled = compiler
                     .compile_osr(proto, target, &osr_boxed)
                     .map(std::sync::Arc::new);
@@ -1756,7 +1756,7 @@ impl Vm {
             return;
         }
         let extra_boxed = self.collect_captured_local_regs(proto_id);
-        let Some(compiler) = self.jit_compiler.as_ref() else {
+        let Some(compiler) = self.jit_compiler.as_mut() else {
             return;
         };
         let Some(proto) = self.protos.get(idx) else {

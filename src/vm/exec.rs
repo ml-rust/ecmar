@@ -497,7 +497,7 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let (crossed, is_hot) = {
+        let (jit_crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
@@ -506,10 +506,14 @@ impl Vm {
             if crossed && optimize_proto(proto, &captured_locals) {
                 self.stats.tier1_compilations += 1;
             }
-            (crossed, proto.hotness >= self.hot_threshold)
+            #[cfg(feature = "jit")]
+            let jit_crossed = proto.hotness == self.jit_threshold;
+            #[cfg(not(feature = "jit"))]
+            let jit_crossed = false;
+            (jit_crossed, proto.hotness >= self.hot_threshold)
         };
         #[cfg(feature = "jit")]
-        if crossed {
+        if jit_crossed {
             self.maybe_compile_native_jit(proto_id);
         }
         #[cfg(feature = "jit")]
@@ -522,7 +526,7 @@ impl Vm {
             return false;
         }
         #[cfg(not(feature = "jit"))]
-        let _ = crossed;
+        let _ = jit_crossed;
         is_hot
     }
 

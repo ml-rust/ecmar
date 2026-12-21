@@ -300,6 +300,9 @@ pub struct Vm {
     pub fuel: u64,
     /// Tier-1 promotion threshold.
     pub hot_threshold: u32,
+    /// Native Cranelift JIT compilation threshold.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_threshold: u32,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
@@ -475,6 +478,8 @@ impl Vm {
             stats: VmStats::default(),
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
+            #[cfg(feature = "jit")]
+            jit_threshold: config.hot_threshold.saturating_mul(4),
             max_call_depth: config.max_call_depth,
             proxy_depth: 0,
             watchdog: config.watchdog,
