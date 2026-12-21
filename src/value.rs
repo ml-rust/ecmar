@@ -9,7 +9,7 @@
 //!   - `TAG_BOOL` (2): boolean in bit 0.
 //!   - `TAG_NULL` (3): `null`.
 //!   - `TAG_UNDEFINED` (4): `undefined`.
-//!   - `TAG_HANDLE` (5): 4-bit [`HeapKind`] in bits 32..=35 and `u32` slot index in bits 0..=31.
+//!   - `TAG_HANDLE` (5): 8-bit [`HeapKind`] in bits 32..=39 and `u32` slot index in bits 0..=31.
 
 /// Canonical positive quiet `NaN`.
 const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
@@ -62,12 +62,30 @@ pub enum HeapKind {
     RegExp = 11,
     /// ECMAScript generator or async generator object.
     Generator = 12,
+    /// ECMAScript `Proxy` object.
+    Proxy = 13,
+    /// ECMAScript `WeakMap` collection.
+    WeakMap = 14,
+    /// ECMAScript `WeakSet` collection.
+    WeakSet = 15,
+    /// ECMAScript `WeakRef` handle wrapper.
+    WeakRef = 16,
+    /// ECMAScript `FinalizationRegistry` cleanup registry.
+    FinalizationRegistry = 17,
+    /// ECMAScript `BigInt` primitive value stored on the heap.
+    BigInt = 18,
+    /// ECMAScript `DataView` over an `ArrayBuffer` or `SharedArrayBuffer`.
+    DataView = 19,
+    /// ECMAScript `SharedArrayBuffer`.
+    SharedArrayBuffer = 20,
+    /// ECMAScript `Iterator` helper object.
+    Iterator = 21,
 }
 
 impl HeapKind {
-    /// Decodes a 4-bit tag into a [`HeapKind`].
+    /// Decodes an 8-bit tag into a [`HeapKind`].
     fn from_bits(bits: u64) -> Option<Self> {
-        match bits & 0x0f {
+        match bits & 0xff {
             0 => Some(Self::String),
             1 => Some(Self::Object),
             2 => Some(Self::Array),
@@ -81,6 +99,15 @@ impl HeapKind {
             10 => Some(Self::TypedArray),
             11 => Some(Self::RegExp),
             12 => Some(Self::Generator),
+            13 => Some(Self::Proxy),
+            14 => Some(Self::WeakMap),
+            15 => Some(Self::WeakSet),
+            16 => Some(Self::WeakRef),
+            17 => Some(Self::FinalizationRegistry),
+            18 => Some(Self::BigInt),
+            19 => Some(Self::DataView),
+            20 => Some(Self::SharedArrayBuffer),
+            21 => Some(Self::Iterator),
             _ => None,
         }
     }

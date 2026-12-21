@@ -26,9 +26,13 @@ impl Realm {
     }
 
     /// Creates a new realm using the supplied [`VmConfig`].
-    pub fn with_config(config: VmConfig) -> EcmaResult<Self> {
+    pub fn with_config(mut config: VmConfig) -> EcmaResult<Self> {
+        let user_limit = config.max_heap_bytes;
+        config.max_heap_bytes = usize::MAX;
         let mut vm = Vm::new(config);
         install_builtins(&mut vm)?;
+        let cap = vm.heap.live_bytes().saturating_add(user_limit);
+        vm.heap.set_max_heap_bytes(cap);
         Ok(Self { vm })
     }
 

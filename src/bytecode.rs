@@ -16,6 +16,8 @@ pub enum Tier {
 pub enum Constant {
     /// IEEE-754 floating-point literal.
     Number(f64),
+    /// Arbitrary/128-bit integer literal (`BigInt`).
+    BigInt(i128),
     /// String literal or property/identifier name.
     String(String),
 }
@@ -725,6 +727,15 @@ pub enum OpCode {
         obj: u16,
         /// Prototype value register.
         proto: u16,
+    },
+    /// Deletes property `obj[key]`, storing the boolean outcome in `dst`.
+    DeleteProp {
+        /// Destination register receiving boolean outcome.
+        dst: u16,
+        /// Target object register.
+        obj: u16,
+        /// Property key register.
+        key: u16,
     },
     /// No-op emitted after superinstruction fusion.
     Nop,

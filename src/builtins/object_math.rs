@@ -58,7 +58,16 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             Some(HeapObject::Generator(g)) if g.is_async => vm.async_generator_proto,
             _ => vm.generator_proto,
         },
-        HeapKind::ArrayBuffer | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
+        HeapKind::ArrayBuffer => vm.array_buffer_proto,
+        HeapKind::SharedArrayBuffer => vm.shared_array_buffer_proto,
+        HeapKind::DataView => vm.data_view_proto,
+        HeapKind::WeakMap => vm.weak_map_proto,
+        HeapKind::WeakSet => vm.weak_set_proto,
+        HeapKind::WeakRef => vm.weak_ref_proto,
+        HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
+        HeapKind::BigInt => vm.bigint_proto,
+        HeapKind::Iterator => vm.iterator_proto,
+        HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => vm.object_proto,
     }
 }
 
@@ -92,26 +101,91 @@ fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let math = vm.heap.alloc_object(Some(proto))?;
-    let methods: [(&str, crate::vm::BuiltinFn); 8] = [
+    let methods: [(&str, crate::vm::BuiltinFn); 34] = [
         ("floor", math_floor),
         ("ceil", math_ceil),
         ("round", math_round),
+        ("trunc", math_trunc),
+        ("sign", math_sign),
         ("abs", math_abs),
         ("min", math_min),
         ("max", math_max),
         ("sqrt", math_sqrt),
+        ("cbrt", math_cbrt),
         ("pow", math_pow),
+        ("exp", math_exp),
+        ("expm1", math_expm1),
+        ("log", math_log),
+        ("log2", math_log2),
+        ("log10", math_log10),
+        ("log1p", math_log1p),
+        ("sin", math_sin),
+        ("cos", math_cos),
+        ("tan", math_tan),
+        ("asin", math_asin),
+        ("acos", math_acos),
+        ("atan", math_atan),
+        ("atan2", math_atan2),
+        ("sinh", math_sinh),
+        ("cosh", math_cosh),
+        ("tanh", math_tanh),
+        ("clz32", math_clz32),
+        ("imul", math_imul),
+        ("fround", math_fround),
+        ("f16round", math_f16round),
+        ("hypot", math_hypot),
+        ("random", math_random),
+        ("acosh", |vm, _, a| {
+            Ok(Vm::number_to_value(
+                a.first()
+                    .map(|v| vm.to_number(*v))
+                    .unwrap_or(f64::NAN)
+                    .acosh(),
+            ))
+        }),
     ];
     for (name, f) in methods {
         let val = vm.alloc_builtin(f)?;
         let _ = vm.heap.set_property(math, name, val, &mut vm.shapes)?;
     }
-    let _ = vm.heap.set_property(
-        math,
-        "PI",
-        JsValue::from_f64(std::f64::consts::PI),
-        &mut vm.shapes,
-    )?;
+    let asinh_fn = vm.alloc_builtin(|vm, _, a| {
+        Ok(Vm::number_to_value(
+            a.first()
+                .map(|v| vm.to_number(*v))
+                .unwrap_or(f64::NAN)
+                .asinh(),
+        ))
+    })?;
+    let atanh_fn = vm.alloc_builtin(|vm, _, a| {
+        Ok(Vm::number_to_value(
+            a.first()
+                .map(|v| vm.to_number(*v))
+                .unwrap_or(f64::NAN)
+                .atanh(),
+        ))
+    })?;
+    let _ = vm
+        .heap
+        .set_property(math, "asinh", asinh_fn, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(math, "atanh", atanh_fn, &mut vm.shapes)?;
+
+    let constants: [(&str, f64); 8] = [
+        ("E", std::f64::consts::E),
+        ("LN10", std::f64::consts::LN_10),
+        ("LN2", std::f64::consts::LN_2),
+        ("LOG10E", std::f64::consts::LOG10_E),
+        ("LOG2E", std::f64::consts::LOG2_E),
+        ("PI", std::f64::consts::PI),
+        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ("SQRT2", std::f64::consts::SQRT_2),
+    ];
+    for (name, c) in constants {
+        let _ = vm
+            .heap
+            .set_property(math, name, JsValue::from_f64(c), &mut vm.shapes)?;
+    }
     vm.globals.insert("Math".into(), JsValue::from_handle(math));
     Ok(())
 }
@@ -148,7 +222,13 @@ fn console_emit(vm: &mut Vm, level: ConsoleLevel, args: &[JsValue]) -> EcmaResul
 
 fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let keys = vm.own_keys(target);
+    let keys = if let Some(h) = target.as_handle()
+        && h.kind() == HeapKind::Proxy
+    {
+        crate::builtins::proxy_own_keys(vm, h)?
+    } else {
+        vm.own_keys(target)
+    };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {
         vals.push(vm.heap.alloc_string(k)?);
@@ -568,7 +648,16 @@ fn obj_has_own(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 )
         }
         HeapKind::Map | HeapKind::Set => key == "size",
-        HeapKind::Promise => false,
+        HeapKind::Promise
+        | HeapKind::Proxy
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry
+        | HeapKind::BigInt
+        | HeapKind::DataView
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::Iterator => false,
     };
     Ok(JsValue::from_bool(has))
 }
@@ -630,4 +719,181 @@ fn math_max(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         }
     }
     Ok(Vm::number_to_value(best))
+}
+
+fn math_trunc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.trunc()))
+}
+
+fn math_sign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let r = if n.is_nan() || n == 0.0 {
+        n
+    } else if n > 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok(Vm::number_to_value(r))
+}
+
+fn math_cbrt(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.cbrt()))
+}
+
+fn math_exp(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.exp()))
+}
+
+fn math_expm1(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.exp_m1()))
+}
+
+fn math_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.ln()))
+}
+
+fn math_log2(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.log2()))
+}
+
+fn math_log10(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.log10()))
+}
+
+fn math_log1p(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.ln_1p()))
+}
+
+fn math_sin(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.sin()))
+}
+
+fn math_cos(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.cos()))
+}
+
+fn math_tan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.tan()))
+}
+
+fn math_asin(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.asin()))
+}
+
+fn math_acos(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.acos()))
+}
+
+fn math_atan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.atan()))
+}
+
+fn math_atan2(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let y = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let x = args.get(1).map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(y.atan2(x)))
+}
+
+fn math_sinh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.sinh()))
+}
+
+fn math_cosh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.cosh()))
+}
+
+fn math_tanh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(n.tanh()))
+}
+
+fn math_clz32(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let u = if !n.is_finite() || n == 0.0 {
+        0u32
+    } else {
+        n.trunc().rem_euclid(4_294_967_296.0) as u32
+    };
+    Ok(JsValue::from_int(u.leading_zeros() as i32))
+}
+
+fn math_imul(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let a = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let b = args.get(1).map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let ia = if !a.is_finite() || a == 0.0 {
+        0i32
+    } else {
+        (a.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
+    };
+    let ib = if !b.is_finite() || b == 0.0 {
+        0i32
+    } else {
+        (b.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
+    };
+    Ok(JsValue::from_int(ia.wrapping_mul(ib)))
+}
+
+fn math_fround(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    Ok(Vm::number_to_value(f64::from(n as f32)))
+}
+
+fn math_f16round(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let bits = crate::builtins::typed_array::f64_to_f16(n);
+    Ok(Vm::number_to_value(
+        crate::builtins::typed_array::f16_to_f64(bits),
+    ))
+}
+
+fn math_hypot(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mut sum = 0.0f64;
+    let mut has_inf = false;
+    let mut has_nan = false;
+    for a in args {
+        let n = vm.to_number(*a);
+        if n.is_infinite() {
+            has_inf = true;
+        } else if n.is_nan() {
+            has_nan = true;
+        } else {
+            sum = sum.hypot(n);
+        }
+    }
+    if has_inf {
+        Ok(JsValue::from_f64(f64::INFINITY))
+    } else if has_nan {
+        Ok(JsValue::from_f64(f64::NAN))
+    } else {
+        Ok(Vm::number_to_value(sum))
+    }
+}
+
+fn math_random(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let prev = STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut z = prev;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z = z ^ (z >> 31);
+    let frac = (z >> 11) as f64 / ((1u64 << 53) as f64);
+    Ok(JsValue::from_f64(frac))
 }

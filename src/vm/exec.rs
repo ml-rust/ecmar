@@ -97,6 +97,7 @@ impl Vm {
                 res
             }
             HeapKind::Function => self.call_js_function(handle, this_val, args),
+            HeapKind::Proxy => crate::builtins::proxy_apply(self, handle, this_val, args),
             _ => Err(EcmaError::TypeError("Value is not a function".into())),
         }
     }
@@ -226,7 +227,7 @@ impl Vm {
             .and_then(|p| p.constants.get(idx as usize))
             .and_then(|c| match c {
                 Constant::String(s) => Some(s.clone()),
-                Constant::Number(_) => None,
+                Constant::Number(_) | Constant::BigInt(_) => None,
             })
             .unwrap_or_default()
     }
@@ -460,6 +461,7 @@ impl Vm {
                     .cloned();
                 let val = match c {
                     Some(Constant::Number(n)) => JsValue::from_f64(n),
+                    Some(Constant::BigInt(n)) => self.heap.alloc_bigint(n)?,
                     Some(Constant::String(s)) => self.heap.alloc_string(s)?,
                     None => JsValue::undefined(),
                 };
@@ -696,7 +698,13 @@ impl Vm {
             }
             OpCode::ObjectKeys { dst, obj } => {
                 let o = self.read_reg(frame_idx, obj);
-                let keys = self.own_keys(o);
+                let keys = if let Some(h) = o.as_handle()
+                    && h.kind() == HeapKind::Proxy
+                {
+                    crate::builtins::proxy_own_keys(self, h)?
+                } else {
+                    self.own_keys(o)
+                };
                 let mut vals = Vec::with_capacity(keys.len());
                 for k in keys {
                     vals.push(self.heap.alloc_string(k)?);
@@ -729,39 +737,215 @@ impl Vm {
                 };
                 self.write_reg(frame_idx, dst, res);
             }
-            OpCode::Sub { dst, a, b } => self.exec_num_bin(frame_idx, dst, a, b, |x, y| x - y),
-            OpCode::Mul { dst, a, b } => self.exec_num_bin(frame_idx, dst, a, b, |x, y| x * y),
-            OpCode::Div { dst, a, b } => self.exec_num_bin(frame_idx, dst, a, b, |x, y| x / y),
-            OpCode::Mod { dst, a, b } => self.exec_num_bin(frame_idx, dst, a, b, |x, y| x % y),
-            OpCode::Pow { dst, a, b } => self.exec_num_bin(frame_idx, dst, a, b, f64::powf),
+            OpCode::Sub { dst, a, b } => {
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(ba.wrapping_sub(bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x - y);
+                    }
+                }
+            }
+            OpCode::Mul { dst, a, b } => {
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(ba.wrapping_mul(bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x * y);
+                    }
+                }
+            }
+            OpCode::Div { dst, a, b } => {
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        if bb == 0 {
+                            return Err(EcmaError::RangeError("Division by zero".into()));
+                        }
+                        let r = self.heap.alloc_bigint(ba.wrapping_div(bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x / y);
+                    }
+                }
+            }
+            OpCode::Mod { dst, a, b } => {
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        if bb == 0 {
+                            return Err(EcmaError::RangeError("Division by zero".into()));
+                        }
+                        let r = self.heap.alloc_bigint(ba.wrapping_rem(bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x % y);
+                    }
+                }
+            }
+            OpCode::Pow { dst, a, b } => {
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        if bb < 0 {
+                            return Err(EcmaError::RangeError("Exponent must be positive".into()));
+                        }
+                        let r = self.heap.alloc_bigint(ba.wrapping_pow(bb as u32))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        self.exec_num_bin(frame_idx, dst, a, b, f64::powf);
+                    }
+                }
+            }
             OpCode::BitAnd { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as i32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as i32;
-                self.write_reg(frame_idx, dst, JsValue::from_int(x & y));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(ba & bb)?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        let x = self.to_number(va) as i32;
+                        let y = self.to_number(vb) as i32;
+                        self.write_reg(frame_idx, dst, JsValue::from_int(x & y));
+                    }
+                }
             }
             OpCode::BitOr { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as i32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as i32;
-                self.write_reg(frame_idx, dst, JsValue::from_int(x | y));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(ba | bb)?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        let x = self.to_number(va) as i32;
+                        let y = self.to_number(vb) as i32;
+                        self.write_reg(frame_idx, dst, JsValue::from_int(x | y));
+                    }
+                }
             }
             OpCode::BitXor { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as i32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as i32;
-                self.write_reg(frame_idx, dst, JsValue::from_int(x ^ y));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(ba ^ bb)?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        let x = self.to_number(va) as i32;
+                        let y = self.to_number(vb) as i32;
+                        self.write_reg(frame_idx, dst, JsValue::from_int(x ^ y));
+                    }
+                }
             }
             OpCode::Shl { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as i32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as u32 & 31;
-                self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shl(y)));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(bigint_shl(ba, bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        let x = self.to_number(va) as i32;
+                        let y = self.to_number(vb) as u32 & 31;
+                        self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shl(y)));
+                    }
+                }
             }
             OpCode::Shr { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as i32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as u32 & 31;
-                self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shr(y)));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                    (Some(ba), Some(bb)) => {
+                        let r = self.heap.alloc_bigint(bigint_shr(ba, bb))?;
+                        self.write_reg(frame_idx, dst, r);
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EcmaError::TypeError(
+                            "Cannot mix BigInt and other types".into(),
+                        ));
+                    }
+                    (None, None) => {
+                        let x = self.to_number(va) as i32;
+                        let y = self.to_number(vb) as u32 & 31;
+                        self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shr(y)));
+                    }
+                }
             }
             OpCode::UShr { dst, a, b } => {
-                let x = self.to_number(self.read_reg(frame_idx, a)) as u32;
-                let y = self.to_number(self.read_reg(frame_idx, b)) as u32 & 31;
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
+                    return Err(EcmaError::TypeError(
+                        "BigInts have no unsigned right shift".into(),
+                    ));
+                }
+                let x = self.to_number(va) as u32;
+                let y = self.to_number(vb) as u32 & 31;
                 self.write_reg(
                     frame_idx,
                     dst,
@@ -789,28 +973,61 @@ impl Vm {
                 let vb = self.read_reg(frame_idx, b);
                 let lt = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
                     ia < ib
+                } else if let (Some(ba), Some(bb)) =
+                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
+                {
+                    ba < bb
                 } else {
                     self.to_number(va) < self.to_number(vb)
                 };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(lt));
             }
             OpCode::LtEq { dst, a, b } => {
-                let res = self.to_number(self.read_reg(frame_idx, a))
-                    <= self.to_number(self.read_reg(frame_idx, b));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let res = if let (Some(ba), Some(bb)) =
+                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
+                {
+                    ba <= bb
+                } else {
+                    self.to_number(va) <= self.to_number(vb)
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::Gt { dst, a, b } => {
-                let res = self.to_number(self.read_reg(frame_idx, a))
-                    > self.to_number(self.read_reg(frame_idx, b));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let res = if let (Some(ba), Some(bb)) =
+                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
+                {
+                    ba > bb
+                } else {
+                    self.to_number(va) > self.to_number(vb)
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::GtEq { dst, a, b } => {
-                let res = self.to_number(self.read_reg(frame_idx, a))
-                    >= self.to_number(self.read_reg(frame_idx, b));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let res = if let (Some(ba), Some(bb)) =
+                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
+                {
+                    ba >= bb
+                } else {
+                    self.to_number(va) >= self.to_number(vb)
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::In { dst, a, b } => {
-                let has = self.exec_in(frame_idx, dst, a, b);
+                let key = self.read_reg(frame_idx, a);
+                let obj = self.read_reg(frame_idx, b);
+                let has = if let Some(h) = obj.as_handle()
+                    && h.kind() == HeapKind::Proxy
+                {
+                    crate::builtins::proxy_has(self, h, key)?
+                } else {
+                    self.exec_in(frame_idx, dst, a, b)
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
             OpCode::Instanceof { dst, a, b } => {
@@ -820,11 +1037,23 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_bool(found));
             }
             OpCode::Neg { dst, src } => {
-                let v = -self.to_number(self.read_reg(frame_idx, src));
-                self.write_reg(frame_idx, dst, Self::number_to_value(v));
+                let val = self.read_reg(frame_idx, src);
+                if let Some(bi) = self.heap.as_bigint(val) {
+                    let r = self.heap.alloc_bigint(bi.wrapping_neg())?;
+                    self.write_reg(frame_idx, dst, r);
+                } else {
+                    let v = -self.to_number(val);
+                    self.write_reg(frame_idx, dst, Self::number_to_value(v));
+                }
             }
             OpCode::Pos { dst, src } => {
-                let v = self.to_number(self.read_reg(frame_idx, src));
+                let val = self.read_reg(frame_idx, src);
+                if self.heap.as_bigint(val).is_some() {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a BigInt value to a number".into(),
+                    ));
+                }
+                let v = self.to_number(val);
                 self.write_reg(frame_idx, dst, Self::number_to_value(v));
             }
             OpCode::Not { dst, src } => {
@@ -832,8 +1061,14 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_bool(b));
             }
             OpCode::BitNot { dst, src } => {
-                let v = !(self.to_number(self.read_reg(frame_idx, src)) as i32);
-                self.write_reg(frame_idx, dst, JsValue::from_int(v));
+                let val = self.read_reg(frame_idx, src);
+                if let Some(bi) = self.heap.as_bigint(val) {
+                    let r = self.heap.alloc_bigint(!bi)?;
+                    self.write_reg(frame_idx, dst, r);
+                } else {
+                    let v = !(self.to_number(val) as i32);
+                    self.write_reg(frame_idx, dst, JsValue::from_int(v));
+                }
             }
             OpCode::Typeof { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
@@ -962,7 +1197,43 @@ impl Vm {
             OpCode::DefineObjectProto { obj, proto } => {
                 self.exec_define_object_proto(frame_idx, obj, proto);
             }
+            OpCode::DeleteProp { dst, obj, key } => {
+                let o = self.read_reg(frame_idx, obj);
+                let k = self.read_reg(frame_idx, key);
+                let ok = self.delete_property(o, k)?;
+                self.write_reg(frame_idx, dst, JsValue::from_bool(ok));
+            }
         }
         Ok(None)
     }
+}
+
+/// Computes `ba << bb` for 128-bit `BigInt` values without mod-128 wrapping.
+#[inline]
+fn bigint_shl(ba: i128, bb: i128) -> i128 {
+    if bb < 0 {
+        let Some(pos) = bb.checked_neg() else {
+            return if ba < 0 { -1 } else { 0 };
+        };
+        return bigint_shr(ba, pos);
+    }
+    if bb >= 128 {
+        return 0;
+    }
+    ba.wrapping_shl(bb as u32)
+}
+
+/// Computes arithmetic `ba >> bb` for 128-bit `BigInt` values without mod-128 wrapping.
+#[inline]
+fn bigint_shr(ba: i128, bb: i128) -> i128 {
+    if bb < 0 {
+        let Some(pos) = bb.checked_neg() else {
+            return 0;
+        };
+        return bigint_shl(ba, pos);
+    }
+    if bb >= 128 {
+        return if ba < 0 { -1 } else { 0 };
+    }
+    ba.wrapping_shr(bb as u32)
 }

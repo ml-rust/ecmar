@@ -17,6 +17,8 @@ pub enum TokenKind {
     // Literals
     /// Numeric literal (integer or floating-point).
     Number(f64),
+    /// BigInt literal (e.g. `123n`, `0xffn`, `0b101n`, `0o77n`).
+    BigInt(i128),
     /// String literal content (unescaped).
     String(String),
     /// Template literal without interpolation: `` `hello` ``.
@@ -454,8 +456,7 @@ impl<'a> Lexer<'a> {
 
         if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
         {
-            let num = self.read_number()?;
-            let kind = TokenKind::Number(num);
+            let kind = self.read_number_or_bigint()?;
             self.regex_allowed = token_allows_regex(&kind);
             return Ok(Token { kind, span });
         }
@@ -648,22 +649,22 @@ impl<'a> Lexer<'a> {
         ))
     }
 
-    fn read_number(&mut self) -> EcmaResult<f64> {
+    fn read_number_or_bigint(&mut self) -> EcmaResult<TokenKind> {
         if self.peek() == Some('0') {
             if matches!(self.peek_at(1), Some('x' | 'X')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number(16);
+                return self.read_radix_number_or_bigint(16);
             }
             if matches!(self.peek_at(1), Some('b' | 'B')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number(2);
+                return self.read_radix_number_or_bigint(2);
             }
             if matches!(self.peek_at(1), Some('o' | 'O')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number(8);
+                return self.read_radix_number_or_bigint(8);
             }
         }
         let mut s = String::new();
@@ -676,6 +677,13 @@ impl<'a> Lexer<'a> {
             } else {
                 break;
             }
+        }
+        if self.peek() == Some('n') {
+            self.advance();
+            let val = s
+                .parse::<i128>()
+                .map_err(|_| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
+            return Ok(TokenKind::BigInt(val));
         }
         if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
             s.push('.');
@@ -709,11 +717,13 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        s.parse::<f64>()
-            .map_err(|_| EcmaError::SyntaxError(format!("Invalid number literal: {s}")))
+        let n = s
+            .parse::<f64>()
+            .map_err(|_| EcmaError::SyntaxError(format!("Invalid number literal: {s}")))?;
+        Ok(TokenKind::Number(n))
     }
 
-    fn read_radix_number(&mut self, radix: u32) -> EcmaResult<f64> {
+    fn read_radix_number_or_bigint(&mut self, radix: u32) -> EcmaResult<TokenKind> {
         let mut s = String::new();
         while let Some(c) = self.peek() {
             if c.is_digit(radix) {
@@ -725,9 +735,16 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        if self.peek() == Some('n') {
+            self.advance();
+            let val = i128::from_str_radix(&s, radix).map_err(|_| {
+                EcmaError::SyntaxError(format!("Invalid base-{radix} BigInt literal: {s}n"))
+            })?;
+            return Ok(TokenKind::BigInt(val));
+        }
         let val = u64::from_str_radix(&s, radix)
             .map_err(|_| EcmaError::SyntaxError(format!("Invalid base-{radix} literal: {s}")))?;
-        Ok(val as f64)
+        Ok(TokenKind::Number(val as f64))
     }
 
     fn read_ident_or_keyword(&mut self) -> TokenKind {

@@ -503,6 +503,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Number(n))
             }
+            TokenKind::BigInt(n) => {
+                self.advance();
+                Ok(Expr::BigInt(n))
+            }
             TokenKind::String(s) => {
                 self.advance();
                 Ok(Expr::String(s))

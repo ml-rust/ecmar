@@ -155,6 +155,17 @@ impl Vm {
                     self.restore_roots(root_mark);
                     step_res?;
                 }
+                Microtask::RunFinalizer {
+                    callback,
+                    held_value,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(callback);
+                    self.push_root(held_value);
+                    let step_res = self.call_value(callback, JsValue::undefined(), &[held_value]);
+                    self.restore_roots(root_mark);
+                    let _ = step_res?;
+                }
             }
         }
         Ok(())

@@ -27,7 +27,58 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let val = vm.alloc_builtin(f)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
+    let ctor = vm.alloc_builtin(string_ctor)?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(crate::heap::HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        let from_cc = vm.alloc_builtin(str_from_char_code)?;
+        let from_cp = vm.alloc_builtin(str_from_code_point)?;
+        vm.set_native_prop(nid, "fromCharCode", from_cc)?;
+        vm.set_native_prop(nid, "fromCodePoint", from_cp)?;
+        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    }
+    vm.globals.insert("String".into(), ctor);
     Ok(())
+}
+
+fn string_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(&val) = args.first() else {
+        return vm.heap.alloc_string(String::new());
+    };
+    let s = vm.format_value(val);
+    vm.heap.alloc_string(s)
+}
+
+fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let units: Vec<u16> = args
+        .iter()
+        .map(|&v| {
+            let n = vm.to_number(v);
+            if n.is_finite() {
+                (n.trunc() as i64) as u16
+            } else {
+                0
+            }
+        })
+        .collect();
+    let s = String::from_utf16_lossy(&units);
+    vm.heap.alloc_string(s)
+}
+
+fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mut out = String::with_capacity(args.len());
+    for &v in args {
+        let n = vm.to_number(v);
+        if !n.is_finite() || n.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&n) {
+            return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
+        }
+        let Some(ch) = char::from_u32(n as u32) else {
+            return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
+        };
+        out.push(ch);
+    }
+    vm.heap.alloc_string(out)
 }
 
 fn receiver_str(vm: &Vm, this: JsValue) -> EcmaResult<String> {

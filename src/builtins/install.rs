@@ -1,18 +1,22 @@
 //! Installs all built-in prototypes, constructors, and globals onto a [`Vm`].
 
 use crate::builtins::{
-    array, collections, date_symbol_regex, error_builtins, eval_fn, generator, json, object_math,
-    string, typed_array,
+    array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator,
+    iterator, json, object_math, proxy, string, typed_array, weak,
 };
 use crate::error::EcmaResult;
+use crate::heap::HeapObject;
 use crate::value::JsValue;
 use crate::vm::Vm;
 
-/// Installs `Object`, `Array`, `String`, `Math`, `JSON`, `Promise`, `Map`, `Set`,
-/// and `console` globals onto `vm`.
+/// Installs all standard ECMAScript built-ins onto `vm`.
 pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let obj_proto = vm.heap.alloc_object(None)?;
     vm.object_proto = Some(obj_proto);
+
+    let iter_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.iterator_proto = Some(iter_proto);
+    iterator::install(vm, iter_proto)?;
 
     let arr_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.array_proto = Some(arr_proto);
@@ -38,23 +42,33 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.symbol_proto = Some(symbol_proto);
     date_symbol_regex::install_symbol(vm, symbol_proto)?;
 
+    let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.bigint_proto = Some(bigint_proto);
+    bigint::install(vm, bigint_proto)?;
+
     let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.typed_array_proto = Some(typed_array_proto);
     typed_array::install_array_buffer(vm)?;
     typed_array::install_typed_arrays(vm, typed_array_proto)?;
+    typed_array::install_data_view_and_atomics(vm, obj_proto)?;
 
     let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.regexp_proto = Some(regexp_proto);
     date_symbol_regex::install_regexp(vm, regexp_proto)?;
 
-    date_symbol_regex::install_date(vm)?;
+    date::install(vm, obj_proto)?;
     error_builtins::install_errors(vm, obj_proto)?;
+    weak::install(vm, obj_proto)?;
+    proxy::install(vm, obj_proto)?;
 
-    let gen_proto = vm.heap.alloc_object(Some(obj_proto))?;
-    let async_gen_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    let gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
+    let async_gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     vm.generator_proto = Some(gen_proto);
     vm.async_generator_proto = Some(async_gen_proto);
     generator::install(vm, gen_proto, async_gen_proto)?;
+    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(gen_proto) {
+        o.proto = Some(iter_proto);
+    }
 
     object_math::install_object(vm, obj_proto)?;
     object_math::install_math(vm, obj_proto)?;

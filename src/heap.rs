@@ -38,6 +38,8 @@ pub struct JsObject {
     pub private_fields: Option<Box<HashMap<String, JsValue>>>,
     /// Whether this object has been frozen via `Object.freeze`.
     pub frozen: bool,
+    /// Whether new properties may be added to this object.
+    pub extensible: bool,
     /// Optional opaque Rust state attached by the embedder.
     pub host_data: Option<Box<dyn HostData>>,
 }
@@ -51,6 +53,7 @@ impl std::fmt::Debug for JsObject {
             .field("descriptors", &self.descriptors)
             .field("has_private_fields", &self.private_fields.is_some())
             .field("frozen", &self.frozen)
+            .field("extensible", &self.extensible)
             .field("has_host_data", &self.host_data.is_some())
             .finish()
     }
@@ -182,10 +185,30 @@ pub struct JsSymbol {
 /// Element layout for a typed array view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypedArrayKind {
+    /// Signed 8-bit integer elements (`Int8Array`).
+    Int8,
     /// Unsigned 8-bit integer elements (`Uint8Array`).
     Uint8,
+    /// Clamped unsigned 8-bit integer elements (`Uint8ClampedArray`).
+    Uint8Clamped,
+    /// Signed 16-bit integer elements (`Int16Array`).
+    Int16,
+    /// Unsigned 16-bit integer elements (`Uint16Array`).
+    Uint16,
+    /// Signed 32-bit integer elements (`Int32Array`).
+    Int32,
+    /// Unsigned 32-bit integer elements (`Uint32Array`).
+    Uint32,
+    /// IEEE-754 binary16 floating-point elements (`Float16Array`).
+    Float16,
     /// IEEE-754 32-bit floating-point elements (`Float32Array`).
     Float32,
+    /// IEEE-754 64-bit floating-point elements (`Float64Array`).
+    Float64,
+    /// Signed 64-bit integer elements (`BigInt64Array`).
+    BigInt64,
+    /// Unsigned 64-bit integer elements (`BigUint64Array`).
+    BigUint64,
 }
 
 impl TypedArrayKind {
@@ -193,23 +216,207 @@ impl TypedArrayKind {
     #[inline]
     pub const fn byte_width(self) -> usize {
         match self {
-            Self::Uint8 => 1,
-            Self::Float32 => 4,
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    /// Returns `true` if this typed array stores `BigInt` elements.
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    /// Returns the ECMAScript constructor name for this kind.
+    #[inline]
+    pub const fn ctor_name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
         }
     }
 }
 
-/// View over an [`HeapObject::ArrayBuffer`].
+/// Backing byte buffer for `ArrayBuffer` (optionally resizable).
+#[derive(Debug, Clone)]
+pub struct JsArrayBuffer {
+    /// Raw byte storage.
+    pub data: Vec<u8>,
+    /// Optional maximum byte length for resizable buffers.
+    pub max_byte_length: Option<usize>,
+}
+
+/// View over an [`HeapObject::ArrayBuffer`] or [`HeapObject::SharedArrayBuffer`].
 #[derive(Debug, Clone, Copy)]
 pub struct JsTypedArray {
-    /// Element interpretation (`Uint8` or `Float32`).
+    /// Element interpretation.
     pub kind: TypedArrayKind,
-    /// Backing `ArrayBuffer` heap handle.
+    /// Backing `ArrayBuffer` or `SharedArrayBuffer` heap handle.
     pub buffer: Handle,
     /// Byte offset into the backing buffer.
     pub byte_offset: usize,
     /// Number of elements exposed by this view.
     pub length: usize,
+}
+
+/// Unstructured byte view over an `ArrayBuffer` or `SharedArrayBuffer`.
+#[derive(Debug, Clone, Copy)]
+pub struct JsDataView {
+    /// Backing `ArrayBuffer` or `SharedArrayBuffer` heap handle.
+    pub buffer: Handle,
+    /// Byte offset into the backing buffer.
+    pub byte_offset: usize,
+    /// Number of bytes exposed by this view.
+    pub byte_length: usize,
+}
+
+/// ECMAScript `Proxy` wrapping a target and handler object.
+#[derive(Debug, Clone, Copy)]
+pub struct JsProxy {
+    /// Wrapped target object or function.
+    pub target: JsValue,
+    /// Handler object supplying trap functions.
+    pub handler: JsValue,
+    /// Whether this proxy has been revoked via `Proxy.revocable().revoke()`.
+    pub revoked: bool,
+}
+
+/// ECMAScript `WeakMap` holding weak object keys.
+#[derive(Debug, Clone, Default)]
+pub struct JsWeakMap {
+    /// Weak key handle and associated value pairs.
+    pub entries: Vec<(Handle, JsValue)>,
+}
+
+/// ECMAScript `WeakSet` holding weak object values.
+#[derive(Debug, Clone, Default)]
+pub struct JsWeakSet {
+    /// Weak object handles.
+    pub entries: Vec<Handle>,
+}
+
+/// ECMAScript `WeakRef` holding a weak reference to an object.
+#[derive(Debug, Clone, Copy)]
+pub struct JsWeakRef {
+    /// Target handle, cleared to `None` after the target is collected.
+    pub target: Option<Handle>,
+}
+
+/// Single registration record inside a [`JsFinalizationRegistry`].
+#[derive(Debug, Clone)]
+pub struct FinalizationEntry {
+    /// Weakly held target object.
+    pub target: Handle,
+    /// Held value passed to the cleanup callback after `target` is collected.
+    pub held_value: JsValue,
+    /// Optional weakly held unregister token.
+    pub token: Option<Handle>,
+}
+
+/// ECMAScript `FinalizationRegistry` tracking weakly held targets for cleanup.
+#[derive(Debug, Clone)]
+pub struct JsFinalizationRegistry {
+    /// Cleanup callback invoked with each collected target's `held_value`.
+    pub callback: JsValue,
+    /// Active registrations.
+    pub entries: Vec<FinalizationEntry>,
+}
+
+/// Backing state for a lazy [`JsIterator`] helper object.
+#[derive(Debug, Clone)]
+pub enum IteratorSource {
+    /// Delegates to a JS object with a `.next()` method or a generator handle.
+    Wrapped(JsValue),
+    /// Iterates elements of an `Array`.
+    Array {
+        /// Backing array handle.
+        array: Handle,
+        /// Next element index.
+        index: usize,
+    },
+    /// Iterates Unicode scalar values of a `String`.
+    String {
+        /// Source string text.
+        text: String,
+        /// Next character index.
+        index: usize,
+    },
+    /// Iterates `[key, value]` entries of a `Map`.
+    Map {
+        /// Backing map handle.
+        map: Handle,
+        /// Next entry index.
+        index: usize,
+    },
+    /// Iterates values of a `Set`.
+    Set {
+        /// Backing set handle.
+        set: Handle,
+        /// Next entry index.
+        index: usize,
+    },
+    /// Lazily maps each element yielded by `source`.
+    MapOp {
+        /// Upstream iterator handle.
+        source: Handle,
+        /// Mapping callback `(value, index) => mapped`.
+        callback: JsValue,
+        /// Current 0-based index counter.
+        index: usize,
+    },
+    /// Lazily filters elements yielded by `source`.
+    FilterOp {
+        /// Upstream iterator handle.
+        source: Handle,
+        /// Predicate callback `(value, index) => bool`.
+        callback: JsValue,
+        /// Current 0-based index counter.
+        index: usize,
+    },
+    /// Yields at most `remaining` elements from `source`.
+    TakeOp {
+        /// Upstream iterator handle.
+        source: Handle,
+        /// Remaining elements allowed.
+        remaining: usize,
+    },
+    /// Skips the first `remaining` elements from `source`.
+    DropOp {
+        /// Upstream iterator handle.
+        source: Handle,
+        /// Remaining elements to skip.
+        remaining: usize,
+    },
+    /// Lazily maps and flattens one level of iterables yielded by `source`.
+    FlatMapOp {
+        /// Upstream iterator handle.
+        source: Handle,
+        /// Mapping callback `(value, index) => iterable`.
+        callback: JsValue,
+        /// Current 0-based index counter.
+        index: usize,
+        /// Currently active inner iterator, if any.
+        inner: Option<JsValue>,
+    },
+}
+
+/// ECMAScript `Iterator` helper object.
+#[derive(Debug, Clone)]
+pub struct JsIterator {
+    /// Underlying source or lazy transform state.
+    pub source: IteratorSource,
 }
 
 /// ECMAScript `RegExp` object backed by a compiled `regexr::Regex`.
@@ -255,13 +462,31 @@ pub enum HeapObject {
     /// Unique symbol value.
     Symbol(JsSymbol),
     /// Raw byte buffer (`ArrayBuffer`).
-    ArrayBuffer(Vec<u8>),
-    /// Typed array view (`Uint8Array`, `Float32Array`).
+    ArrayBuffer(JsArrayBuffer),
+    /// Typed array view (`Int8Array`..`BigUint64Array`).
     TypedArray(JsTypedArray),
     /// Regular expression (`RegExp`).
     RegExp(JsRegExp),
     /// Generator or async generator object.
     Generator(JsGenerator),
+    /// ECMAScript `Proxy` object.
+    Proxy(JsProxy),
+    /// ECMAScript `WeakMap` collection.
+    WeakMap(JsWeakMap),
+    /// ECMAScript `WeakSet` collection.
+    WeakSet(JsWeakSet),
+    /// ECMAScript `WeakRef` handle wrapper.
+    WeakRef(JsWeakRef),
+    /// ECMAScript `FinalizationRegistry`.
+    FinalizationRegistry(JsFinalizationRegistry),
+    /// ECMAScript `BigInt` value.
+    BigInt(i128),
+    /// ECMAScript `DataView`.
+    DataView(JsDataView),
+    /// ECMAScript `SharedArrayBuffer`.
+    SharedArrayBuffer(Vec<u8>),
+    /// ECMAScript `Iterator` helper object.
+    Iterator(JsIterator),
 }
 
 impl HeapObject {
@@ -281,6 +506,15 @@ impl HeapObject {
             Self::TypedArray(_) => HeapKind::TypedArray,
             Self::RegExp(_) => HeapKind::RegExp,
             Self::Generator(_) => HeapKind::Generator,
+            Self::Proxy(_) => HeapKind::Proxy,
+            Self::WeakMap(_) => HeapKind::WeakMap,
+            Self::WeakSet(_) => HeapKind::WeakSet,
+            Self::WeakRef(_) => HeapKind::WeakRef,
+            Self::FinalizationRegistry(_) => HeapKind::FinalizationRegistry,
+            Self::BigInt(_) => HeapKind::BigInt,
+            Self::DataView(_) => HeapKind::DataView,
+            Self::SharedArrayBuffer(_) => HeapKind::SharedArrayBuffer,
+            Self::Iterator(_) => HeapKind::Iterator,
         }
     }
 
@@ -303,10 +537,19 @@ impl HeapObject {
                 Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
                 Self::Set(s) => s.entries.len().saturating_mul(VALUE_BYTES),
                 Self::Symbol(sym) => 8 + sym.description.as_ref().map_or(0, String::len),
-                Self::ArrayBuffer(buf) => buf.len(),
+                Self::ArrayBuffer(buf) => buf.data.len(),
                 Self::TypedArray(_) => 24,
                 Self::RegExp(re) => re.source.len().saturating_add(re.flags.len()),
                 Self::Generator(g) => g.regs.len().saturating_mul(VALUE_BYTES),
+                Self::Proxy(_) => 24,
+                Self::WeakMap(wm) => wm.entries.len().saturating_mul(VALUE_BYTES * 2),
+                Self::WeakSet(ws) => ws.entries.len().saturating_mul(VALUE_BYTES),
+                Self::WeakRef(_) => 8,
+                Self::FinalizationRegistry(fr) => fr.entries.len().saturating_mul(24),
+                Self::BigInt(_) => 16,
+                Self::DataView(_) => 24,
+                Self::SharedArrayBuffer(buf) => buf.len(),
+                Self::Iterator(_) => 32,
             }
     }
 }
@@ -357,6 +600,12 @@ impl Heap {
     #[inline]
     pub const fn max_heap_bytes(&self) -> usize {
         self.max_heap_bytes
+    }
+
+    /// Updates the maximum heap limit in bytes (used after realm bootstrap).
+    #[inline]
+    pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
+        self.max_heap_bytes = max_heap_bytes;
     }
 
     /// Returns the number of completed mark-sweep GC cycles.
@@ -440,6 +689,12 @@ impl Heap {
         Ok(JsValue::from_handle(handle))
     }
 
+    /// Allocates a `BigInt` object.
+    pub fn alloc_bigint(&mut self, n: i128) -> EcmaResult<JsValue> {
+        let handle = self.alloc(HeapObject::BigInt(n))?;
+        Ok(JsValue::from_handle(handle))
+    }
+
     /// Allocates an empty ordinary object with root shape.
     pub fn alloc_object(&mut self, proto: Option<Handle>) -> EcmaResult<Handle> {
         self.alloc(HeapObject::Object(JsObject {
@@ -449,6 +704,7 @@ impl Heap {
             descriptors: None,
             private_fields: None,
             frozen: false,
+            extensible: true,
             host_data: None,
         }))
     }
@@ -503,9 +759,42 @@ impl Heap {
         self.live_bytes = self.live_bytes.saturating_sub(delta);
     }
 
+    /// Returns the `BigInt` value if `value` is a `BigInt` handle.
+    #[inline]
+    pub fn as_bigint(&self, value: JsValue) -> Option<i128> {
+        let handle = value.as_handle()?;
+        if handle.kind() != HeapKind::BigInt {
+            return None;
+        }
+        match self.get(handle)? {
+            HeapObject::BigInt(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.
+    #[inline]
+    pub fn buffer_bytes(&self, handle: Handle) -> Option<&[u8]> {
+        match self.get(handle)? {
+            HeapObject::ArrayBuffer(b) => Some(b.data.as_slice()),
+            HeapObject::SharedArrayBuffer(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.
+    #[inline]
+    pub fn buffer_bytes_mut(&mut self, handle: Handle) -> Option<&mut [u8]> {
+        match self.get_mut(handle)? {
+            HeapObject::ArrayBuffer(b) => Some(b.data.as_mut_slice()),
+            HeapObject::SharedArrayBuffer(b) => Some(b.as_mut_slice()),
+            _ => None,
+        }
+    }
+
     /// Sets a named property on an ordinary object, transitioning its hidden class if needed.
     ///
-    /// Respects frozen objects and non-writable data descriptors by leaving the
+    /// Respects frozen, non-extensible objects and non-writable data descriptors by leaving the
     /// existing slot unchanged (sloppy-mode semantics).
     pub fn set_property(
         &mut self,
@@ -514,20 +803,28 @@ impl Heap {
         value: JsValue,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (shape, slot_count, frozen, existing_slot, writable) = match self.get(handle) {
-            Some(HeapObject::Object(o)) => {
-                let existing = shapes.lookup(o.shape, key);
-                let writable = existing
-                    .and_then(|s| o.descriptors.as_ref()?.get(&s))
-                    .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
-                (o.shape, o.slots.len(), o.frozen, existing, writable)
-            }
-            _ => {
-                return Err(EcmaError::TypeError(
-                    "Cannot set property on non-object".into(),
-                ));
-            }
-        };
+        let (shape, slot_count, frozen, extensible, existing_slot, writable) =
+            match self.get(handle) {
+                Some(HeapObject::Object(o)) => {
+                    let existing = shapes.lookup(o.shape, key);
+                    let writable = existing
+                        .and_then(|s| o.descriptors.as_ref()?.get(&s))
+                        .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
+                    (
+                        o.shape,
+                        o.slots.len(),
+                        o.frozen,
+                        o.extensible,
+                        existing,
+                        writable,
+                    )
+                }
+                _ => {
+                    return Err(EcmaError::TypeError(
+                        "Cannot set property on non-object".into(),
+                    ));
+                }
+            };
         if let Some(slot) = existing_slot {
             if !writable {
                 return Ok(slot);
@@ -542,7 +839,7 @@ impl Heap {
             }
             return Ok(slot);
         }
-        if frozen {
+        if frozen || !extensible {
             return Ok(0);
         }
         let (new_shape, slot, added) = shapes.try_transition(shape, key)?;
@@ -594,9 +891,9 @@ impl Heap {
                 ));
             }
         };
-        if existing_slot.is_none() && frozen {
+        if existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property '{key}': object is frozen"
+                "Cannot define property '{key}': object is not extensible"
             )));
         }
         if let Some(prev) = existing_desc
@@ -686,6 +983,90 @@ impl Heap {
         }
     }
 
+    /// Returns `true` if new properties can be added to `handle`.
+    pub fn is_extensible(&self, handle: Handle) -> bool {
+        match self.get(handle) {
+            Some(HeapObject::Object(o)) => !o.frozen && o.extensible,
+            _ => false,
+        }
+    }
+
+    /// Prevents new properties from being added to `handle`.
+    pub fn prevent_extensions(&mut self, handle: Handle) {
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.extensible = false;
+        }
+    }
+
+    /// Removes an own configurable property `key` from an ordinary object.
+    ///
+    /// Returns `true` if the property was absent or successfully removed,
+    /// `false` if the property exists and is non-configurable.
+    pub fn remove_property(
+        &mut self,
+        handle: Handle,
+        key: &str,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<bool> {
+        let Some(HeapObject::Object(o)) = self.get(handle) else {
+            return Ok(true);
+        };
+        let Some(target_slot) = shapes.lookup(o.shape, key) else {
+            return Ok(true);
+        };
+        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&target_slot))
+            && !desc.attrs.configurable
+        {
+            return Ok(false);
+        }
+        let entries: Vec<(String, JsValue, Option<PropertyDescriptor>)> = shapes
+            .get(o.shape)
+            .map(|s| {
+                s.keys()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| k.as_str() != key)
+                    .map(|(idx, k)| {
+                        let val = o.slots.get(idx).copied().unwrap_or_else(JsValue::undefined);
+                        let desc = o
+                            .descriptors
+                            .as_ref()
+                            .and_then(|d| d.get(&(idx as u32)).copied());
+                        (k.clone(), val, desc)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut new_shape = ShapeId::ROOT;
+        let mut new_slots = Vec::with_capacity(entries.len());
+        let mut new_descs = HashMap::new();
+        for (k, v, desc) in entries {
+            let (next, slot, _) = shapes.try_transition(new_shape, &k)?;
+            new_shape = next;
+            if new_slots.len() <= slot as usize {
+                new_slots.resize(slot as usize + 1, JsValue::undefined());
+            }
+            if let Some(s) = new_slots.get_mut(slot as usize) {
+                *s = v;
+            }
+            if let Some(d) = desc {
+                new_descs.insert(slot, d);
+            }
+        }
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.shape = new_shape;
+            o.slots = new_slots;
+            o.descriptors = if new_descs.is_empty() {
+                None
+            } else {
+                Some(Box::new(new_descs))
+            };
+        }
+        self.shrink_accounting(VALUE_BYTES);
+        Ok(true)
+    }
+
     /// Freezes an ordinary object (`Object.freeze`): forbids new properties and
     /// marks all existing own properties non-configurable (and data properties
     /// non-writable).
@@ -696,6 +1077,7 @@ impl Heap {
         };
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
             o.frozen = true;
+            o.extensible = false;
             if slot_count > 0 {
                 let descs = o
                     .descriptors
@@ -833,27 +1215,141 @@ impl Heap {
     ///
     /// Returns the number of heap bytes reclaimed.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
+        self.collect_garbage_with_finalizers(roots).0
+    }
+
+    /// Runs tracing mark-sweep collection, clears dead weak references, and returns
+    /// `(reclaimed_bytes, pending_finalizer_jobs)` where each job is `(callback, held_value)`.
+    pub(crate) fn collect_garbage_with_finalizers(
+        &mut self,
+        roots: &[JsValue],
+    ) -> (usize, Vec<(JsValue, JsValue)>) {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
         let mut worklist = VecDeque::new();
+        let mut weak_maps = Vec::new();
+        let mut weak_sets = Vec::new();
+        let mut weak_refs = Vec::new();
+        let mut finalizers = Vec::new();
+
         for root in roots {
             if let Some(handle) = root.as_handle() {
                 worklist.push_back(handle);
             }
         }
 
-        while let Some(handle) = worklist.pop_front() {
-            let idx = handle.index() as usize;
-            let Some(mark) = self.marks.get_mut(idx) else {
-                continue;
+        self.drain_mark_worklist(
+            &mut worklist,
+            &mut weak_maps,
+            &mut weak_sets,
+            &mut weak_refs,
+            &mut finalizers,
+        );
+
+        // Ephemeron fixed-point: for every reachable WeakMap, mark values whose keys are marked.
+        loop {
+            let mut newly_marked = false;
+            for &wm_h in &weak_maps {
+                let idx = wm_h.index() as usize;
+                if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get(idx) {
+                    for &(key_h, val) in &wm.entries {
+                        if self
+                            .marks
+                            .get(key_h.index() as usize)
+                            .copied()
+                            .unwrap_or(false)
+                            && let Some(val_h) = val.as_handle()
+                            && !self
+                                .marks
+                                .get(val_h.index() as usize)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            worklist.push_back(val_h);
+                            newly_marked = true;
+                        }
+                    }
+                }
+            }
+            if !newly_marked {
+                break;
+            }
+            self.drain_mark_worklist(
+                &mut worklist,
+                &mut weak_maps,
+                &mut weak_sets,
+                &mut weak_refs,
+                &mut finalizers,
+            );
+        }
+
+        // Clear dead weak entries and collect finalization jobs before sweeping.
+        let mut pending_finalizations = Vec::new();
+        for wr_h in weak_refs {
+            let target_dead = match self
+                .slots
+                .get(wr_h.index() as usize)
+                .and_then(Option::as_ref)
+            {
+                Some(HeapObject::WeakRef(wr)) => wr
+                    .target
+                    .is_some_and(|t| !self.marks.get(t.index() as usize).copied().unwrap_or(false)),
+                _ => false,
             };
-            if *mark {
-                continue;
+            if target_dead
+                && let Some(Some(HeapObject::WeakRef(wr))) =
+                    self.slots.get_mut(wr_h.index() as usize)
+            {
+                wr.target = None;
             }
-            *mark = true;
-            if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
-                Self::trace_object(obj, &self.upvalues, &mut self.upvalue_marks, &mut worklist);
+        }
+        let mut weak_reclaimed = 0usize;
+        for wm_h in weak_maps {
+            if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get_mut(wm_h.index() as usize) {
+                let before_len = wm.entries.len();
+                let marks = &self.marks;
+                wm.entries
+                    .retain(|(k, _)| marks.get(k.index() as usize).copied().unwrap_or(false));
+                weak_reclaimed =
+                    weak_reclaimed.saturating_add(before_len.saturating_sub(wm.entries.len()) * 16);
             }
+        }
+        for ws_h in weak_sets {
+            if let Some(Some(HeapObject::WeakSet(ws))) = self.slots.get_mut(ws_h.index() as usize) {
+                let before_len = ws.entries.len();
+                let marks = &self.marks;
+                ws.entries
+                    .retain(|k| marks.get(k.index() as usize).copied().unwrap_or(false));
+                weak_reclaimed =
+                    weak_reclaimed.saturating_add(before_len.saturating_sub(ws.entries.len()) * 8);
+            }
+        }
+        for fr_h in finalizers {
+            if let Some(Some(HeapObject::FinalizationRegistry(fr))) =
+                self.slots.get_mut(fr_h.index() as usize)
+            {
+                let before_len = fr.entries.len();
+                let callback = fr.callback;
+                let marks = &self.marks;
+                let mut alive = Vec::with_capacity(fr.entries.len());
+                for entry in fr.entries.drain(..) {
+                    if marks
+                        .get(entry.target.index() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        alive.push(entry);
+                    } else {
+                        pending_finalizations.push((callback, entry.held_value));
+                    }
+                }
+                fr.entries = alive;
+                weak_reclaimed =
+                    weak_reclaimed.saturating_add(before_len.saturating_sub(fr.entries.len()) * 24);
+            }
+        }
+        if weak_reclaimed > 0 {
+            self.shrink_accounting(weak_reclaimed);
         }
 
         let before = self.live_bytes;
@@ -884,7 +1380,41 @@ impl Heap {
 
         self.live_bytes = before.saturating_sub(reclaimed);
         self.gc_runs = self.gc_runs.saturating_add(1);
-        reclaimed
+        (reclaimed, pending_finalizations)
+    }
+
+    fn drain_mark_worklist(
+        &mut self,
+        worklist: &mut VecDeque<Handle>,
+        weak_maps: &mut Vec<Handle>,
+        weak_sets: &mut Vec<Handle>,
+        weak_refs: &mut Vec<Handle>,
+        finalizers: &mut Vec<Handle>,
+    ) {
+        while let Some(handle) = worklist.pop_front() {
+            let idx = handle.index() as usize;
+            let Some(mark) = self.marks.get_mut(idx) else {
+                continue;
+            };
+            if *mark {
+                continue;
+            }
+            *mark = true;
+            if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
+                match obj {
+                    HeapObject::WeakMap(_) => weak_maps.push(handle),
+                    HeapObject::WeakSet(_) => weak_sets.push(handle),
+                    HeapObject::WeakRef(_) => weak_refs.push(handle),
+                    HeapObject::FinalizationRegistry(_) => {
+                        finalizers.push(handle);
+                        Self::trace_object(obj, &self.upvalues, &mut self.upvalue_marks, worklist);
+                    }
+                    _ => {
+                        Self::trace_object(obj, &self.upvalues, &mut self.upvalue_marks, worklist);
+                    }
+                }
+            }
+        }
     }
 
     fn trace_object(
@@ -898,10 +1428,77 @@ impl Heap {
             | HeapObject::NativeFn(_)
             | HeapObject::Symbol(_)
             | HeapObject::ArrayBuffer(_)
-            | HeapObject::RegExp(_) => {}
+            | HeapObject::SharedArrayBuffer(_)
+            | HeapObject::BigInt(_)
+            | HeapObject::RegExp(_)
+            | HeapObject::WeakMap(_)
+            | HeapObject::WeakSet(_)
+            | HeapObject::WeakRef(_) => {}
             HeapObject::TypedArray(ta) => {
                 worklist.push_back(ta.buffer);
             }
+            HeapObject::DataView(dv) => {
+                worklist.push_back(dv.buffer);
+            }
+            HeapObject::Proxy(px) => {
+                if let Some(h) = px.target.as_handle() {
+                    worklist.push_back(h);
+                }
+                if let Some(h) = px.handler.as_handle() {
+                    worklist.push_back(h);
+                }
+            }
+            HeapObject::FinalizationRegistry(fr) => {
+                if let Some(h) = fr.callback.as_handle() {
+                    worklist.push_back(h);
+                }
+                for entry in &fr.entries {
+                    if let Some(h) = entry.held_value.as_handle() {
+                        worklist.push_back(h);
+                    }
+                }
+            }
+            HeapObject::Iterator(it) => match &it.source {
+                IteratorSource::Wrapped(v) => {
+                    if let Some(h) = v.as_handle() {
+                        worklist.push_back(h);
+                    }
+                }
+                IteratorSource::Array { array, .. } => worklist.push_back(*array),
+                IteratorSource::String { .. } => {}
+                IteratorSource::Map { map, .. } => worklist.push_back(*map),
+                IteratorSource::Set { set, .. } => worklist.push_back(*set),
+                IteratorSource::MapOp {
+                    source, callback, ..
+                }
+                | IteratorSource::FilterOp {
+                    source, callback, ..
+                } => {
+                    worklist.push_back(*source);
+                    if let Some(h) = callback.as_handle() {
+                        worklist.push_back(h);
+                    }
+                }
+                IteratorSource::TakeOp { source, .. } | IteratorSource::DropOp { source, .. } => {
+                    worklist.push_back(*source)
+                }
+                IteratorSource::FlatMapOp {
+                    source,
+                    callback,
+                    inner,
+                    ..
+                } => {
+                    worklist.push_back(*source);
+                    if let Some(h) = callback.as_handle() {
+                        worklist.push_back(h);
+                    }
+                    if let Some(v) = inner
+                        && let Some(h) = v.as_handle()
+                    {
+                        worklist.push_back(h);
+                    }
+                }
+            },
             HeapObject::Object(o) => {
                 if let Some(proto) = o.proto {
                     worklist.push_back(proto);

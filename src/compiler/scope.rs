@@ -415,6 +415,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         Expr::Await(_) => true,
         Expr::Function(_) | Expr::Class(_) => false,
         Expr::Number(_)
+        | Expr::BigInt(_)
         | Expr::String(_)
         | Expr::RegExp { .. }
         | Expr::Bool(_)

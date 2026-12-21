@@ -1,8 +1,7 @@
-//! `Date.now()`, `Symbol`, and `regexr`-backed `RegExp` built-ins.
+//! `Symbol` and `regexr`-backed `RegExp` built-ins.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use regexr::RegexBuilder;
 
@@ -29,27 +28,7 @@ const REGEX_NEST_LIMIT: u32 = 128;
 /// Maximum backtracking steps allowed for backreference patterns.
 const REGEX_BACKTRACK_LIMIT: u64 = 50_000;
 
-/// Installs the global `Date` object with `Date.now()`.
-pub(crate) fn install_date(vm: &mut Vm) -> EcmaResult<()> {
-    let date_obj = vm.heap.alloc_object(vm.object_proto)?;
-    let now_fn = vm.alloc_builtin(date_now)?;
-    let _ = vm
-        .heap
-        .set_property(date_obj, "now", now_fn, &mut vm.shapes)?;
-    vm.globals
-        .insert("Date".into(), JsValue::from_handle(date_obj));
-    Ok(())
-}
-
-fn date_now(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0);
-    Ok(JsValue::from_f64(ms))
-}
-
-/// Installs the global `Symbol` function and prototype methods.
+/// Installs the global `Symbol` function, well-known symbols, registry, and prototype methods.
 pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let to_string_fn = vm.alloc_builtin(symbol_to_string)?;
     let _ = vm
@@ -57,8 +36,68 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .set_property(proto, "toString", to_string_fn, &mut vm.shapes)?;
 
     let ctor = vm.alloc_builtin(symbol_ctor)?;
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        let well_known: [(&str, &str); 8] = [
+            ("iterator", "Symbol.iterator"),
+            ("asyncIterator", "Symbol.asyncIterator"),
+            ("toStringTag", "Symbol.toStringTag"),
+            ("toPrimitive", "Symbol.toPrimitive"),
+            ("species", "Symbol.species"),
+            ("hasInstance", "Symbol.hasInstance"),
+            ("dispose", "Symbol.dispose"),
+            ("asyncDispose", "Symbol.asyncDispose"),
+        ];
+        for (prop, desc) in well_known {
+            let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+            let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
+                id,
+                description: Some(desc.into()),
+            }))?;
+            vm.set_native_prop(nid, prop, JsValue::from_handle(h))?;
+        }
+        let for_fn = vm.alloc_builtin(symbol_for)?;
+        let key_for_fn = vm.alloc_builtin(symbol_key_for)?;
+        vm.set_native_prop(nid, "for", for_fn)?;
+        vm.set_native_prop(nid, "keyFor", key_for_fn)?;
+    }
     vm.globals.insert("Symbol".into(), ctor);
     Ok(())
+}
+
+fn symbol_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let key = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    if let Some(&existing) = vm.symbol_registry.get(&key) {
+        return Ok(JsValue::from_handle(existing));
+    }
+    let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+    let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
+        id,
+        description: Some(key.clone()),
+    }))?;
+    vm.symbol_registry.insert(key.clone(), h);
+    vm.symbol_reverse_registry.insert(id, key);
+    Ok(JsValue::from_handle(h))
+}
+
+fn symbol_key_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let Some(h) = val.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Symbol.keyFor requires a Symbol".into(),
+        ));
+    };
+    let Some(HeapObject::Symbol(sym)) = vm.heap.get(h) else {
+        return Err(EcmaError::TypeError(
+            "Symbol.keyFor requires a Symbol".into(),
+        ));
+    };
+    match vm.symbol_reverse_registry.get(&sym.id) {
+        Some(k) => vm.heap.alloc_string(k.clone()),
+        None => Ok(JsValue::undefined()),
+    }
 }
 
 fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

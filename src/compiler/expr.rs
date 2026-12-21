@@ -34,6 +34,11 @@ impl Compiler {
                 }
                 Ok(())
             }
+            Expr::BigInt(n) => {
+                let idx = self.cur_mut()?.add_const(Constant::BigInt(*n))?;
+                self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
+                Ok(())
+            }
             Expr::String(s) => {
                 let idx = self.cur_mut()?.add_string_const(s)?;
                 self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
@@ -437,6 +442,51 @@ impl Compiler {
                     .emit(OpCode::GetGlobal { dst: tmp, name_idx });
                 self.cur_mut()?.emit(OpCode::Typeof { dst, src: tmp });
                 return Ok(());
+            }
+        }
+        if op == UnaryOp::Delete {
+            match arg {
+                Expr::Member {
+                    object,
+                    property,
+                    optional: _,
+                } => {
+                    let obj_reg = self.alloc_temp()?;
+                    self.compile_expr(object, obj_reg)?;
+                    let key_reg = self.alloc_temp()?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
+                    self.cur_mut()?.emit(OpCode::LoadConst {
+                        dst: key_reg,
+                        idx: key_idx,
+                    });
+                    self.cur_mut()?.emit(OpCode::DeleteProp {
+                        dst,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    return Ok(());
+                }
+                Expr::Index {
+                    object,
+                    index,
+                    optional: _,
+                } => {
+                    let obj_reg = self.alloc_temp()?;
+                    self.compile_expr(object, obj_reg)?;
+                    let key_reg = self.alloc_temp()?;
+                    self.compile_expr(index, key_reg)?;
+                    self.cur_mut()?.emit(OpCode::DeleteProp {
+                        dst,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    return Ok(());
+                }
+                _ => {
+                    self.compile_expr(arg, dst)?;
+                    self.cur_mut()?.emit(OpCode::LoadBool { dst, val: true });
+                    return Ok(());
+                }
             }
         }
         self.compile_expr(arg, dst)?;

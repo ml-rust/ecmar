@@ -146,6 +146,13 @@ pub enum Microtask {
         /// `true` if resumed by fulfillment, `false` by rejection.
         is_fulfill: bool,
     },
+    /// Runs a `FinalizationRegistry` cleanup callback for a reclaimed target.
+    RunFinalizer {
+        /// Registered cleanup callback.
+        callback: JsValue,
+        /// Held value associated with the reclaimed target.
+        held_value: JsValue,
+    },
 }
 
 /// Outcome returned when a call frame exits the dispatch loop.
@@ -244,6 +251,8 @@ pub struct Vm {
     pub max_call_depth: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
     pub(crate) watchdog: Option<Box<dyn Fn() -> bool>>,
+    /// Current recursive `Proxy` trap dispatch depth.
+    pub(crate) proxy_depth: usize,
     /// Active call stack.
     pub(crate) frames: Vec<CallFrame>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
@@ -272,6 +281,30 @@ pub struct Vm {
     pub(crate) generator_proto: Option<Handle>,
     /// Cached `AsyncGenerator.prototype` handle.
     pub(crate) async_generator_proto: Option<Handle>,
+    /// Cached `WeakMap.prototype` handle.
+    pub(crate) weak_map_proto: Option<Handle>,
+    /// Cached `WeakSet.prototype` handle.
+    pub(crate) weak_set_proto: Option<Handle>,
+    /// Cached `WeakRef.prototype` handle.
+    pub(crate) weak_ref_proto: Option<Handle>,
+    /// Cached `FinalizationRegistry.prototype` handle.
+    pub(crate) finalization_registry_proto: Option<Handle>,
+    /// Cached `BigInt.prototype` handle.
+    pub(crate) bigint_proto: Option<Handle>,
+    /// Cached `DataView.prototype` handle.
+    pub(crate) data_view_proto: Option<Handle>,
+    /// Cached `ArrayBuffer.prototype` handle.
+    pub(crate) array_buffer_proto: Option<Handle>,
+    /// Cached `SharedArrayBuffer.prototype` handle.
+    pub(crate) shared_array_buffer_proto: Option<Handle>,
+    /// Cached `Iterator.prototype` handle.
+    pub(crate) iterator_proto: Option<Handle>,
+    /// Cached `Date.prototype` handle.
+    pub(crate) date_proto: Option<Handle>,
+    /// Global `Symbol.for(key)` registry.
+    pub(crate) symbol_registry: HashMap<String, Handle>,
+    /// Reverse map from `Symbol.id` to registry key for `Symbol.keyFor`.
+    pub(crate) symbol_reverse_registry: HashMap<u64, String>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
     pub(crate) error_protos: HashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
@@ -325,6 +358,7 @@ impl Vm {
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
             max_call_depth: config.max_call_depth,
+            proxy_depth: 0,
             watchdog: config.watchdog,
             frames: Vec::new(),
             temp_roots: Vec::new(),
@@ -340,6 +374,18 @@ impl Vm {
             error_proto: None,
             generator_proto: None,
             async_generator_proto: None,
+            weak_map_proto: None,
+            weak_set_proto: None,
+            weak_ref_proto: None,
+            finalization_registry_proto: None,
+            bigint_proto: None,
+            data_view_proto: None,
+            array_buffer_proto: None,
+            shared_array_buffer_proto: None,
+            iterator_proto: None,
+            date_proto: None,
+            symbol_registry: HashMap::new(),
+            symbol_reverse_registry: HashMap::new(),
             error_protos: HashMap::new(),
             native_props: HashMap::new(),
             pending_exception: None,
@@ -623,6 +669,13 @@ impl Vm {
                 Microtask::ResumeAsync { value, .. } => {
                     roots.push(*value);
                 }
+                Microtask::RunFinalizer {
+                    callback,
+                    held_value,
+                } => {
+                    roots.push(*callback);
+                    roots.push(*held_value);
+                }
             }
         }
         for cont in self.async_continuations.values() {
@@ -668,11 +721,24 @@ impl Vm {
             self.error_proto,
             self.generator_proto,
             self.async_generator_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.weak_ref_proto,
+            self.finalization_registry_proto,
+            self.bigint_proto,
+            self.data_view_proto,
+            self.array_buffer_proto,
+            self.shared_array_buffer_proto,
+            self.iterator_proto,
+            self.date_proto,
         ]
         .into_iter()
         .flatten()
         {
             roots.push(JsValue::from_handle(proto));
+        }
+        for sym in self.symbol_registry.values() {
+            roots.push(JsValue::from_handle(*sym));
         }
         for proto in self.error_protos.values() {
             roots.push(JsValue::from_handle(*proto));
@@ -691,7 +757,13 @@ impl Vm {
             }
         }
 
-        let reclaimed = self.heap.collect_garbage(&roots);
+        let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_finalizers(&roots);
+        for (callback, held_value) in pending_finalizers {
+            self.microtasks.push_back(Microtask::RunFinalizer {
+                callback,
+                held_value,
+            });
+        }
         self.stats.gc_runs = self.heap.gc_runs();
         reclaimed
     }
@@ -791,6 +863,15 @@ impl Vm {
                 }
                 Some(HeapObject::RegExp(re)) => format!("/{}/{}", re.source, re.flags),
                 Some(HeapObject::Generator(_)) => "[object Generator]".into(),
+                Some(HeapObject::Proxy(_)) => "[object Proxy]".into(),
+                Some(HeapObject::WeakMap(_)) => "[object WeakMap]".into(),
+                Some(HeapObject::WeakSet(_)) => "[object WeakSet]".into(),
+                Some(HeapObject::WeakRef(_)) => "[object WeakRef]".into(),
+                Some(HeapObject::FinalizationRegistry(_)) => "[object FinalizationRegistry]".into(),
+                Some(HeapObject::BigInt(n)) => n.to_string(),
+                Some(HeapObject::DataView(_)) => "[object DataView]".into(),
+                Some(HeapObject::SharedArrayBuffer(_)) => "[object SharedArrayBuffer]".into(),
+                Some(HeapObject::Iterator(_)) => "[object Iterator]".into(),
                 None => "undefined".into(),
             };
         }

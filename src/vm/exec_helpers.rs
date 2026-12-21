@@ -22,7 +22,15 @@ fn is_constructor_object_override(val: JsValue) -> bool {
                 | HeapKind::Promise
                 | HeapKind::TypedArray
                 | HeapKind::ArrayBuffer
+                | HeapKind::SharedArrayBuffer
+                | HeapKind::DataView
                 | HeapKind::Generator
+                | HeapKind::Proxy
+                | HeapKind::WeakMap
+                | HeapKind::WeakSet
+                | HeapKind::WeakRef
+                | HeapKind::FinalizationRegistry
+                | HeapKind::Iterator
         )
     })
 }
@@ -57,9 +65,15 @@ impl Vm {
             } else {
                 JsValue::from_f64(f64::from(ia) + f64::from(ib))
             }
+        } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+            self.heap.alloc_bigint(ba.wrapping_add(bb))?
         } else if va.is_string() || vb.is_string() {
             let s = format!("{}{}", self.format_value(va), self.format_value(vb));
             self.heap.alloc_string(s)?
+        } else if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
+            return Err(EcmaError::TypeError(
+                "Cannot mix BigInt and other types".into(),
+            ));
         } else {
             Self::number_to_value(self.to_number(va) + self.to_number(vb))
         };
@@ -382,11 +396,30 @@ impl Vm {
                 self.symbol_proto
             }
             HeapKind::ArrayBuffer => {
+                if key == "byteLength" || key == "maxByteLength" || key == "resizable" {
+                    return true;
+                }
+                self.array_buffer_proto.or(self.object_proto)
+            }
+            HeapKind::SharedArrayBuffer => {
                 if key == "byteLength" {
                     return true;
                 }
-                self.object_proto
+                self.shared_array_buffer_proto.or(self.object_proto)
             }
+            HeapKind::DataView => {
+                if matches!(key.as_str(), "buffer" | "byteOffset" | "byteLength") {
+                    return true;
+                }
+                self.data_view_proto.or(self.object_proto)
+            }
+            HeapKind::Proxy => return false,
+            HeapKind::WeakMap => self.weak_map_proto,
+            HeapKind::WeakSet => self.weak_set_proto,
+            HeapKind::WeakRef => self.weak_ref_proto,
+            HeapKind::FinalizationRegistry => self.finalization_registry_proto,
+            HeapKind::BigInt => self.bigint_proto,
+            HeapKind::Iterator => self.iterator_proto,
             HeapKind::TypedArray => {
                 if key == "length" || key == "byteLength" || key == "buffer" {
                     return true;
@@ -552,10 +585,13 @@ impl Vm {
     }
 
     /// Executes `OpCode::New`.
-    pub(super) fn exec_new(&mut self, ctor: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    pub(crate) fn exec_new(&mut self, ctor: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         let Some(ch) = ctor.as_handle() else {
             return Err(EcmaError::TypeError("Constructor is not callable".into()));
         };
+        if ch.kind() == HeapKind::Proxy {
+            return crate::builtins::proxy_construct(self, ch, args, ctor);
+        }
         if ch.kind() == HeapKind::NativeFn {
             let ctor_proto = match self.heap.get(ch) {
                 Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
@@ -924,8 +960,20 @@ impl Vm {
             return Err(EcmaError::TypeError("Value is not iterable".into()));
         };
         match h.kind() {
-            HeapKind::Generator => {
+            HeapKind::Generator | HeapKind::Iterator => {
                 self.write_reg(frame_idx, dst, val);
+                Ok(())
+            }
+            HeapKind::Map | HeapKind::Set => {
+                let source = if h.kind() == HeapKind::Map {
+                    crate::heap::IteratorSource::Map { map: h, index: 0 }
+                } else {
+                    crate::heap::IteratorSource::Set { set: h, index: 0 }
+                };
+                let it = self
+                    .heap
+                    .alloc(HeapObject::Iterator(crate::heap::JsIterator { source }))?;
+                self.write_reg(frame_idx, dst, JsValue::from_handle(it));
                 Ok(())
             }
             HeapKind::Object => {
@@ -973,6 +1021,12 @@ impl Vm {
         };
         if ih.kind() == HeapKind::Generator {
             let step = self.resume_generator(ih, input, None)?;
+            self.write_reg(frame_idx, dst, step);
+            return Ok(());
+        }
+        if ih.kind() == HeapKind::Iterator {
+            let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
+            let step = self.call_value(next_fn, iter_v, &[input])?;
             self.write_reg(frame_idx, dst, step);
             return Ok(());
         }

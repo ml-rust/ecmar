@@ -1663,3 +1663,378 @@ fn live_export_named_reassignment_async_gen_pending_await_and_module_octal() -> 
     assert!(matches!(err0, Err(EcmaError::SyntaxError(_))));
     Ok(())
 }
+
+#[test]
+fn promise_combinators_and_finally() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+            let out = [];
+            Promise.all([Promise.resolve(1), 2, Promise.resolve(3)])
+                .then((v) => out.push("all:" + v.join(",")));
+            Promise.race([Promise.resolve("fast"), Promise.resolve("slow")])
+                .then((v) => out.push("race:" + v));
+            Promise.allSettled([Promise.resolve(10), Promise.reject("e")])
+                .then((s) => out.push("settled:" + s[0].status + ":" + s[0].value + ":" + s[1].status + ":" + s[1].reason));
+            Promise.any([Promise.reject("a"), Promise.resolve("win")])
+                .then((v) => out.push("any:" + v));
+            Promise.any([Promise.reject("x"), Promise.reject("y")])
+                .catch((err) => out.push("anyErr:" + err.name + ":" + err.errors.join(",")));
+            const { promise, resolve } = Promise.withResolvers();
+            promise.finally(() => out.push("fin")).then((v) => out.push("wr:" + v));
+            resolve(42);
+        "#,
+    )?;
+    realm.drain_microtasks()?;
+    let joined = realm.eval("out.join('|')")?;
+    let text = realm.format_value(joined);
+    assert!(text.contains("all:1,2,3"));
+    assert!(text.contains("race:fast"));
+    assert!(text.contains("settled:fulfilled:10:rejected:e"));
+    assert!(text.contains("any:win"));
+    assert!(text.contains("anyErr:AggregateError:x,y"));
+    assert!(text.contains("fin"));
+    assert!(text.contains("wr:42"));
+    Ok(())
+}
+
+#[test]
+fn proxy_and_reflect_traps() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const log = [];
+            const target = { a: 1, b: 2 };
+            const p = new Proxy(target, {
+                get(t, k, r) {
+                    log.push("get:" + k);
+                    return Reflect.get(t, k, r) * 10;
+                },
+                set(t, k, v, r) {
+                    log.push("set:" + k);
+                    return Reflect.set(t, k, v, r);
+                },
+                has(t, k) {
+                    log.push("has:" + k);
+                    return Reflect.has(t, k);
+                },
+                deleteProperty(t, k) {
+                    log.push("del:" + k);
+                    return Reflect.deleteProperty(t, k);
+                },
+                ownKeys(t) {
+                    log.push("keys");
+                    return Reflect.ownKeys(t);
+                }
+            });
+            const v = p.a;
+            p.c = 3;
+            const hasB = "b" in p;
+            const delA = delete p.a;
+            const keys = Object.keys(p).join(",");
+
+            const fnP = new Proxy((x) => x + 1, {
+                apply(t, thisArg, args) {
+                    return Reflect.apply(t, thisArg, args) * 2;
+                }
+            });
+            const appRes = fnP(5);
+
+            function Box(n) { this.n = n; }
+            const boxP = new Proxy(Box, {
+                construct(t, args) {
+                    return Reflect.construct(t, [args[0] + 100]);
+                }
+            });
+            const boxed = new boxP(7);
+
+            const rev = Proxy.revocable({ x: 1 }, {});
+            const beforeRev = rev.proxy.x;
+            rev.revoke();
+            let revThrew = false;
+            try { rev.proxy.x; } catch (e) { revThrew = true; }
+
+            const ext = { k: 1 };
+            const extBefore = Reflect.isExtensible(ext);
+            Reflect.preventExtensions(ext);
+            const extAfter = Reflect.isExtensible(ext);
+
+            [v, hasB, delA, keys, appRes, boxed.n, beforeRev, revThrew, extBefore, extAfter, log.join("/")].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "10|true|true|b,c|12|107|1|true|true|false|get:a/set:c/has:b/del:a/keys"
+    );
+    Ok(())
+}
+
+#[test]
+fn symbols_well_known_and_global_registry() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const names = [
+                typeof Symbol.iterator,
+                typeof Symbol.asyncIterator,
+                typeof Symbol.toStringTag,
+                typeof Symbol.toPrimitive,
+                typeof Symbol.species,
+                typeof Symbol.hasInstance,
+                typeof Symbol.dispose,
+                typeof Symbol.asyncDispose
+            ].join(",");
+            const s1 = Symbol.for("shared");
+            const s2 = Symbol.for("shared");
+            const local = Symbol("local");
+            const eq = s1 === s2;
+            const k1 = Symbol.keyFor(s1);
+            const k2 = Symbol.keyFor(local);
+            names + "|" + eq + "|" + k1 + "|" + String(k2);
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "symbol,symbol,symbol,symbol,symbol,symbol,symbol,symbol|true|shared|undefined"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_es2025_methods_and_iterator_helpers() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const a = new Set([1, 2, 3]);
+            const b = new Set([2, 3, 4]);
+            const u = Iterator.from(a.union(b)).toArray().join(",");
+            const inter = Iterator.from(a.intersection(b)).toArray().join(",");
+            const diff = Iterator.from(a.difference(b)).toArray().join(",");
+            const sym = Iterator.from(a.symmetricDifference(b)).toArray().join(",");
+            const sub = new Set([1, 2]).isSubsetOf(a);
+            const sup = a.isSupersetOf(new Set([2, 3]));
+            const disj = a.isDisjointFrom(new Set([9, 10]));
+
+            const piped = Iterator.from([1, 2, 3, 4, 5, 6])
+                .drop(1)
+                .filter((x) => x % 2 === 0)
+                .map((x) => x * 10)
+                .take(2)
+                .toArray()
+                .join(",");
+            const flat = Iterator.from([1, 2]).flatMap((x) => [x, x * 2]).toArray().join(",");
+            const sum = Iterator.from([1, 2, 3, 4]).reduce((acc, x) => acc + x, 0);
+            const anyEven = Iterator.from([1, 3, 4]).some((x) => x % 2 === 0);
+            const allPos = Iterator.from([1, 2, 3]).every((x) => x > 0);
+            const found = Iterator.from([1, 5, 10]).find((x) => x > 4);
+            let fe = 0;
+            Iterator.from([2, 3]).forEach((x) => { fe += x; });
+
+            [u, inter, diff, sym, sub, sup, disj, piped, flat, sum, anyEven, allPos, found, fe].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "1,2,3,4|2,3|1|1,4|true|true|true|20,40|1,2,2,4|10|true|true|5|5"
+    );
+    Ok(())
+}
+
+#[test]
+fn weak_collections_and_gc_finalization() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+            const finalized = [];
+            const fr = new FinalizationRegistry((held) => finalized.push(held));
+            const wm = new WeakMap();
+            const ws = new WeakSet();
+            let wr;
+            let keep = { id: "keep" };
+            wm.set(keep, "keptVal");
+            ws.add(keep);
+            let keepRef = new WeakRef(keep);
+            {
+                let temp = { id: "temp" };
+                wm.set(temp, "gone");
+                ws.add(temp);
+                wr = new WeakRef(temp);
+                fr.register(temp, "cleaned");
+                temp = null;
+            }
+            const unregObj = { id: "u" };
+            const token = {};
+            fr.register(unregObj, "never", token);
+            const didUnreg = fr.unregister(token);
+        "#,
+    )?;
+    let _reclaimed = realm.collect_garbage();
+    realm.drain_microtasks()?;
+    let out = realm.eval(
+        r#"
+            [
+                wr.deref() === undefined,
+                keepRef.deref() === keep,
+                wm.get(keep),
+                ws.has(keep),
+                finalized.join(","),
+                didUnreg
+            ].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true|true|keptVal|true|cleaned|true"
+    );
+    Ok(())
+}
+
+#[test]
+fn bigint_literals_ops_and_helpers() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const a = 123n;
+            const h = 0xffn;
+            const b = 0b1010n;
+            const o = 0o77n;
+            const sum = a + 7n;
+            const prod = 1000000000000000000n * 1000000000000000000n;
+            const bits = (0b1100n & 0b1010n) | 0b0001n;
+            const ty = typeof a;
+            const hex = h.toString(16);
+            const parsed = BigInt("999999999999999999999");
+            const i8 = BigInt.asIntN(8, 255n);
+            const u8 = BigInt.asUintN(8, -1n);
+            [sum, prod, bits, b, o, ty, hex, parsed, i8, u8, 2n < 3n, 2n === 2n, 2n == 2].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "130|1000000000000000000000000000000000000|9|10|63|bigint|ff|999999999999999999999|-1|255|true|true|true"
+    );
+    Ok(())
+}
+
+#[test]
+fn typed_arrays_float16_dataview_resizable_ab_and_atomics() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const f16 = new Float16Array([1.5, -2.0, 0.5]);
+            const clamped = new Uint8ClampedArray([-5, 100, 300]);
+            const bi64 = new BigInt64Array([10n, -20n]);
+            const sub = f16.subarray(1, 3);
+            const mapped = new Int16Array([1, 2, 3]).map((x) => x * 2).join(",");
+
+            const rab = new ArrayBuffer(4, { maxByteLength: 16 });
+            const wasResizable = rab.resizable;
+            const maxLen = rab.maxByteLength;
+            rab.resize(8);
+            const newLen = rab.byteLength;
+
+            const dv = new DataView(rab);
+            dv.setInt16(0, 0x1234, false);
+            const be16 = dv.getInt16(0, false);
+            const le16 = dv.getInt16(0, true);
+            dv.setFloat16(2, 3.5, true);
+            const f16dv = dv.getFloat16(2, true);
+
+            const sab = new SharedArrayBuffer(16);
+            const i32 = new Int32Array(sab);
+            Atomics.store(i32, 0, 10);
+            const prevAdd = Atomics.add(i32, 0, 5);
+            const afterAdd = Atomics.load(i32, 0);
+            const casOld = Atomics.compareExchange(i32, 0, 15, 99);
+            const afterCas = Atomics.load(i32, 0);
+            const lf = Atomics.isLockFree(4);
+
+            [f16[0], sub[0], clamped[0], clamped[2], bi64[1], mapped, wasResizable, maxLen, newLen, be16, le16, f16dv, prevAdd, afterAdd, casOld, afterCas, lf].join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "1.5|-2|0|255|-20|2,4,6|true|16|8|4660|13330|3.5|10|15|15|99|true"
+    );
+    Ok(())
+}
+
+#[test]
+fn date_math_array_and_json_enhancements() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const d = new Date("2025-06-15T12:30:45.123Z");
+            const iso = d.toISOString();
+            const utcMs = Date.UTC(2025, 5, 15, 12, 30, 45, 123);
+            const sameTime = d.getTime() === utcMs;
+            d.setUTCFullYear(2030);
+            const nextY = d.getUTCFullYear();
+
+            const m = [
+                Math.trunc(-3.7),
+                Math.sign(-5),
+                Math.cbrt(27),
+                Math.clz32(1),
+                Math.imul(2, 3),
+                Math.hypot(3, 4),
+                Math.f16round(1.5),
+                Math.log2(8)
+            ].join(",");
+
+            const arr = [1, 2, 3, 4];
+            const fl = arr.findLast((x) => x < 4);
+            const ts = arr.toSpliced(1, 2, 9).join(",");
+            const orig = arr.join(",");
+            const tr = arr.toReversed().join(",");
+            const w = arr.with(0, 99).join(",");
+            const flatted = [1, [2, [3]]].flat(2).join(",");
+            const atLast = arr.at(-1);
+            const fromSet = Array.from(new Set([7, 8])).join(",");
+            const ofArr = Array.of(5, 6).join(",");
+
+            const revived = JSON.parse('{"a":1,"b":2}', (k, v) => k === "a" ? v * 10 : v);
+            const white = JSON.stringify({ a: 1, b: 2, c: 3 }, ["a", "c"]);
+            const pretty = JSON.stringify({ x: 1 }, null, 2);
+
+            let asyncFrom = "";
+            Array.fromAsync([Promise.resolve(1), 2, Promise.resolve(3)])
+                .then((res) => { asyncFrom = res.join(","); });
+
+            [iso, sameTime, nextY, m, fl, ts, orig, tr, w, flatted, atLast, fromSet, ofArr, revived.a, white, pretty.includes("\n  \"x\": 1")].join("|");
+        "#,
+    )?;
+    realm.drain_microtasks()?;
+    let async_from = realm.eval("asyncFrom")?;
+    assert_eq!(
+        realm.format_value(out),
+        "2025-06-15T12:30:45.123Z|true|2030|-3,-1,3,31,6,5,1.5,3|3|1,9,4|1,2,3,4|4,3,2,1|99,2,3,4|1,2,3|4|7,8|5,6|10|{\"a\":1,\"c\":3}|true"
+    );
+    assert_eq!(realm.format_value(async_from), "1,2,3");
+    Ok(())
+}
+
+#[test]
+fn review_regression_guards() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            let mixedBigInt = false;
+            try { 1n + 1; } catch (e) { mixedBigInt = e instanceof TypeError; }
+
+            let atomicsFloat = false;
+            try { Atomics.load(new Float32Array(2), 0); } catch (e) { atomicsFloat = e instanceof TypeError; }
+
+            const rev = Proxy.revocable({}, {});
+            rev.revoke();
+            let revokedExt = false;
+            try { Reflect.isExtensible(rev.proxy); } catch (e) { revokedExt = e instanceof TypeError; }
+
+            const fnJson = JSON.stringify(() => {}) === undefined;
+
+            [mixedBigInt, atomicsFloat, revokedExt, fnJson].join("|");
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true|true|true|true");
+    Ok(())
+}
