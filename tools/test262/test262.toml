@@ -1,0 +1,20 @@
+test262_repo = "https://github.com/tc39/test262.git"
+# Pin to a specific commit SHA for reproducible conformance runs (e.g. a 40-char hex hash).
+test262_commit = "3bdf15a6e251c469fea90cc613486b84272785a7"
+
+timeout_ms = 5000
+fuel = 10_000_000
+max_heap_bytes = 67_108_864
+
+unsupported_features = [
+    "ShadowRealm",
+    "decorators",
+    "Atomics.waitAsync",
+    "explicit-resource-management",
+    "source-phase-imports",
+    "import-defer",
+    "Float16Array",
+    "IsHTMLDDA",
+]
+
+skip_paths = []

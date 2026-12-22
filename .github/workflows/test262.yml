@@ -1,0 +1,65 @@
+name: Test262 Conformance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tools/test262/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test262:
+    runs-on: ubuntu-latest
+    env:
+      RUST_MIN_STACK: "33554432"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install stable --profile minimal
+
+      - name: Cache Test262 suite
+        uses: actions/cache@v4
+        with:
+          path: .cache/test262
+          key: test262-${{ hashFiles('tools/test262/test262.toml') }}
+
+      - name: Cache runner build
+        uses: actions/cache@v4
+        with:
+          path: tools/test262/target
+          key: test262-target-${{ runner.os }}-${{ hashFiles('tools/test262/Cargo.lock', 'tools/test262/Cargo.toml', 'Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            test262-target-${{ runner.os }}-
+
+      - name: Build Test262 runner
+        run: cargo build --manifest-path tools/test262/Cargo.toml --release
+
+      - name: Fetch Test262 suite
+        run: |
+          if [ ! -d .cache/test262/test ]; then
+            ./tools/test262/target/release/ecmar-test262 fetch
+          fi
+
+      - name: Run Test262 suite
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./tools/test262/target/release/ecmar-test262 run --filter language/statements/let --json-out test262-report.json
+          else
+            ./tools/test262/target/release/ecmar-test262 run --json-out test262-report.json
+          fi
+
+      - name: Upload Test262 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test262-report
+          path: test262-report.json
+          if-no-files-found: warn
