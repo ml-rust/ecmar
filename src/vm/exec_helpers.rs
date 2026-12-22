@@ -3994,4 +3994,57 @@ mod jit_deopt_tests {
         assert_eq!(patch_ok.as_bool(), Some(true));
         Ok(())
     }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_string_slice_length_fusion_and_inlined_smi_getter() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            function sliceLen(s, a, b) {
+                return s.slice(a, b).length;
+            }
+            const ascii = "abcdefghij";
+            const emoji = "a😀b😀c";
+            let sum = 0;
+            for (let i = 0; i < 600; i++) {
+                sum += sliceLen(ascii, 2, 7);
+                sum += sliceLen(ascii, -4, -1);
+                sum += sliceLen(ascii, 7, 2);
+                sum += sliceLen(ascii, -100, 100);
+                sum += sliceLen(emoji, 1, 6);
+            }
+            const expected = 600 * (5 + 3 + 0 + 10 + 5);
+            const origSlice = String.prototype.slice;
+            String.prototype.slice = function(a, b) {
+                return { length: 42 };
+            };
+            const patched = sliceLen(ascii, 0, 1);
+            String.prototype.slice = origSlice;
+
+            function Base(b, o) {
+                this.base = b;
+                this.off = o;
+            }
+            Object.defineProperty(Base.prototype, "val", {
+                get() {
+                    return (this.base + this.off) | 0;
+                },
+            });
+            const obj = new Base(100, 23);
+            let gsum = 0;
+            for (let i = 0; i < 600; i++) {
+                gsum += obj.val;
+            }
+            const ovf = new Base(0x7fffffff, 1);
+            const ovfVal = ovf.val;
+            (sum === expected ? 1 : 0)
+                | (patched === 42 ? 2 : 0)
+                | (gsum === 600 * 123 ? 4 : 0)
+                | (ovfVal === -2147483648 ? 8 : 0)
+            "#,
+        )?;
+        assert_eq!(ok.as_int(), Some(15));
+        Ok(())
+    }
 }

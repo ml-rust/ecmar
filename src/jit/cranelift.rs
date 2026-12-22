@@ -2384,6 +2384,65 @@ fn build_ir<'a>(
             .is_none()
             && idx + 1 < proto.code.len()
             && blocks.get(idx + 1).copied().flatten().is_none()
+            && let OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc: 2,
+                call_ic_idx,
+            } = proto.code[idx]
+            && let OpCode::GetPropIc {
+                dst: len_dst,
+                obj: prop_obj,
+                name_idx,
+                ic_idx,
+            } = proto.code[idx + 1]
+            && prop_obj == dst
+            && matches!(
+                proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target),
+                Some(crate::ic::CallTarget::NativeBuiltin {
+                    id: crate::ic::BuiltinId::StringSlice,
+                })
+            )
+            && matches!(
+                proto.constants.get(name_idx as usize),
+                Some(Constant::String(s)) if s.as_ref() == "length"
+            )
+            && dst < 64
+            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
+            && !state
+                .boxed_mask
+                .get(len_dst as usize)
+                .copied()
+                .unwrap_or(false)
+            && (dst == len_dst || (state.live_mask((idx + 2) as u32) & (1u64 << dst)) == 0)
+        {
+            block_terminated = emit_fused_string_slice_length(
+                builder,
+                &state,
+                idx as u32,
+                dst,
+                this_reg,
+                callee,
+                base,
+                call_ic_idx,
+                len_dst,
+                name_idx,
+                ic_idx,
+            )?;
+            idx += 2;
+            continue;
+        }
+        if state
+            .virtual_allocs
+            .deopt_rewind_pc
+            .get(idx)
+            .copied()
+            .flatten()
+            .is_none()
+            && idx + 1 < proto.code.len()
+            && blocks.get(idx + 1).copied().flatten().is_none()
             && let Some((dst, a, b, icc, fcc)) = num_cmp_parts(proto.code[idx])
             && let Some((cond, target, jump_on_true)) = branch_parts(proto.code[idx + 1])
             && cond == dst
@@ -3642,21 +3701,77 @@ fn emit_inlined_pure_callee(
             }
             OpCode::Add { dst, a, b } => {
                 let va = read_local(builder, a);
-                let fa = unbox_num_or_slow(builder, va);
                 let vb = read_local(builder, b);
+                let smi_a = state.is_int(builder, va);
+                let smi_b = state.is_int(builder, vb);
+                let both_smi = builder.ins().band(smi_a, smi_b);
+                let smi_blk = builder.create_block();
+                let float_blk = builder.create_block();
+                let join_blk = builder.create_block();
+                builder.append_block_param(join_blk, types::I64);
+                builder.ins().brif(both_smi, smi_blk, &[], float_blk, &[]);
+
+                builder.switch_to_block(smi_blk);
+                let ia = builder.ins().ireduce(types::I32, va);
+                let ib = builder.ins().ireduce(types::I32, vb);
+                let (res, ovf) = builder.ins().sadd_overflow(ia, ib);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(ovf, float_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let boxed_i = box_i32(builder, res);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(boxed_i)]);
+
+                builder.switch_to_block(float_blk);
+                let fa = unbox_num_or_slow(builder, va);
                 let fb = unbox_num_or_slow(builder, vb);
-                let res = builder.ins().fadd(fa, fb);
-                let boxed = box_f64(builder, res);
-                write_local(builder, dst, boxed);
+                let fres = builder.ins().fadd(fa, fb);
+                let boxed_f = box_f64(builder, fres);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(boxed_f)]);
+
+                builder.switch_to_block(join_blk);
+                let out_v = builder.block_params(join_blk)[0];
+                write_local(builder, dst, out_v);
             }
             OpCode::Sub { dst, a, b } => {
                 let va = read_local(builder, a);
-                let fa = unbox_num_or_slow(builder, va);
                 let vb = read_local(builder, b);
+                let smi_a = state.is_int(builder, va);
+                let smi_b = state.is_int(builder, vb);
+                let both_smi = builder.ins().band(smi_a, smi_b);
+                let smi_blk = builder.create_block();
+                let float_blk = builder.create_block();
+                let join_blk = builder.create_block();
+                builder.append_block_param(join_blk, types::I64);
+                builder.ins().brif(both_smi, smi_blk, &[], float_blk, &[]);
+
+                builder.switch_to_block(smi_blk);
+                let ia = builder.ins().ireduce(types::I32, va);
+                let ib = builder.ins().ireduce(types::I32, vb);
+                let (res, ovf) = builder.ins().ssub_overflow(ia, ib);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(ovf, float_blk, &[], ok_blk, &[]);
+                builder.switch_to_block(ok_blk);
+                let boxed_i = box_i32(builder, res);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(boxed_i)]);
+
+                builder.switch_to_block(float_blk);
+                let fa = unbox_num_or_slow(builder, va);
                 let fb = unbox_num_or_slow(builder, vb);
-                let res = builder.ins().fsub(fa, fb);
-                let boxed = box_f64(builder, res);
-                write_local(builder, dst, boxed);
+                let fres = builder.ins().fsub(fa, fb);
+                let boxed_f = box_f64(builder, fres);
+                builder
+                    .ins()
+                    .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(boxed_f)]);
+
+                builder.switch_to_block(join_blk);
+                let out_v = builder.block_params(join_blk)[0];
+                write_local(builder, dst, out_v);
             }
             OpCode::Mul { dst, a, b } => {
                 let va = read_local(builder, a);
@@ -5838,6 +5953,178 @@ fn emit_set_index(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    Some(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fused_string_slice_length(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    this_reg: u16,
+    callee: u16,
+    base: u16,
+    call_ic_idx: u16,
+    len_dst: u16,
+    name_idx: u16,
+    ic_idx: u16,
+) -> Option<bool> {
+    let callee_v = state.read_reg(builder, callee, pc)?;
+    let this_v = state.read_reg(builder, this_reg, pc)?;
+    let arg0_v = state.read_reg(builder, base, pc)?;
+    let arg1_v = state.read_reg(builder, base + 1, pc)?;
+
+    let fast_meta_blk = builder.create_block();
+    let fast_calc_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+
+    // Guard callee == ctx.builtin_fn_bits[BuiltinId::StringSlice] && != 0.
+    let b_off = (offset_of!(JitContext, builtin_fn_bits)
+        + crate::ic::BuiltinId::StringSlice.index() * 8) as i32;
+    let expected_bits =
+        builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state.ctx_ptr, b_off);
+    let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_bits, 0);
+    let callee_eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_bits);
+    let callee_ok = builder.ins().band(nonzero, callee_eq);
+
+    // Guard this is a string handle and both slice indices are TAG_INT Smis.
+    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+    let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+    let is_str = builder.ins().icmp(IntCC::Equal, prefix, want_str);
+    let s0 = state.is_int(builder, arg0_v);
+    let s1 = state.is_int(builder, arg1_v);
+    let smis_ok = builder.ins().band(s0, s1);
+    let pre_ok = builder.ins().band(callee_ok, is_str);
+    let pre_ok = builder.ins().band(pre_ok, smis_ok);
+    builder
+        .ins()
+        .brif(pre_ok, fast_meta_blk, &[], slow_blk, &[]);
+
+    // Guard slot_idx < fast_meta_len and meta.shape_or_tag == FAST_META_STRING.
+    builder.switch_to_block(fast_meta_blk);
+    let slot_idx = builder.ins().ireduce(types::I32, this_v);
+    let fm_len = builder.use_var(state.fast_meta_len_var);
+    let fm_len_i32 = builder.ins().ireduce(types::I32, fm_len);
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, slot_idx, fm_len_i32);
+    let check_tag_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(in_bounds, check_tag_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_tag_blk);
+    let fm_base = builder.use_var(state.fast_meta_ptr_var);
+    let slot_ext = builder.ins().uextend(types::I64, slot_idx);
+    let meta_off = builder
+        .ins()
+        .imul_imm_s(slot_ext, size_of::<FastSlotMeta>() as i64);
+    let meta_ptr = builder.ins().iadd(fm_base, meta_off);
+    let tag = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        meta_ptr,
+        offset_of!(FastSlotMeta, shape_or_tag) as i32,
+    );
+    let want_tag = builder
+        .ins()
+        .iconst(types::I32, i64::from(FAST_META_STRING));
+    let is_fast_str = builder.ins().icmp(IntCC::Equal, tag, want_tag);
+    let len_u32 = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        meta_ptr,
+        offset_of!(FastSlotMeta, len) as i32,
+    );
+    let max_i32 = builder.ins().iconst(types::I32, i64::from(i32::MAX));
+    let len_fits_i32 = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, len_u32, max_i32);
+    let fast_ok = builder.ins().band(is_fast_str, len_fits_i32);
+    builder
+        .ins()
+        .brif(fast_ok, fast_calc_blk, &[], slow_blk, &[]);
+
+    // Fast path: compute clamped UTF-16 slice length in i64 (overflow-free), no C call.
+    builder.switch_to_block(fast_calc_blk);
+    let len64 = builder.ins().uextend(types::I64, len_u32);
+    let start_i32 = builder.ins().ireduce(types::I32, arg0_v);
+    let end_i32 = builder.ins().ireduce(types::I32, arg1_v);
+    let start64 = builder.ins().sextend(types::I64, start_i32);
+    let end64 = builder.ins().sextend(types::I64, end_i32);
+    let zero64 = builder.ins().iconst(types::I64, 0);
+
+    let s_neg_raw = builder.ins().iadd(len64, start64);
+    let s_neg = builder.ins().smax(s_neg_raw, zero64);
+    let s_pos = builder.ins().smin(start64, len64);
+    let s_is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, start64, 0);
+    let s_clamped = builder.ins().select(s_is_neg, s_neg, s_pos);
+
+    let e_neg_raw = builder.ins().iadd(len64, end64);
+    let e_neg = builder.ins().smax(e_neg_raw, zero64);
+    let e_pos = builder.ins().smin(end64, len64);
+    let e_is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, end64, 0);
+    let e_clamped = builder.ins().select(e_is_neg, e_neg, e_pos);
+
+    let diff64 = builder.ins().isub(e_clamped, s_clamped);
+    let res64 = builder.ins().smax(diff64, zero64);
+    let res32 = builder.ins().ireduce(types::I32, res64);
+    let res_ext = builder.ins().uextend(types::I64, res32);
+    let tag_int = builder.ins().iconst(types::I64, TAG_INT);
+    let boxed_len = builder.ins().bor(res_ext, tag_int);
+    builder.def_var(state.tmp_i64, boxed_len);
+    builder.ins().jump(done_blk, &[]);
+
+    // Slow fallback: execute normal CallMethod(pc) then JitHelpers::get_prop(pc + 1).
+    builder.switch_to_block(slow_blk);
+    let args_ptr = {
+        let slot = state.args_slot?;
+        let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+        builder.ins().store(MemFlagsData::trusted(), arg0_v, ptr, 0);
+        builder.ins().store(MemFlagsData::trusted(), arg1_v, ptr, 8);
+        ptr
+    };
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
+    let call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+    let argc_v = builder.ins().iconst(types::I32, i64::from(2u16));
+    let call_ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+    let call_inst = builder.ins().call_indirect(
+        state.sigs.call,
+        call_fn,
+        &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, call_ic_v],
+    );
+    let sliced_val = *builder.inst_results(call_inst).first()?;
+    state.reload_fuel(builder);
+    state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
+
+    // Get `.length` on the returned value via JitHelpers::get_prop.
+    state.write_reg(builder, dst, sliced_val, pc + 1)?;
+    state.emit_flush_regs(builder, state.live_mask(pc + 1));
+    state.flush_fuel(builder);
+    let prop_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
+    let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+    let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+    let prop_inst = builder.ins().call_indirect(
+        state.sigs.get_prop,
+        prop_fn,
+        &[state.ctx_ptr, sliced_val, name_v, ic_v],
+    );
+    let slow_len = *builder.inst_results(prop_inst).first()?;
+    state.reload_fuel(builder);
+    state.check_helper_error(builder, pc + 2);
+    state.reload_fast_meta(builder);
+    builder.def_var(state.tmp_i64, slow_len);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(done_blk);
+    let merged_val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, len_dst, merged_val, pc + 2)?;
     Some(false)
 }
 

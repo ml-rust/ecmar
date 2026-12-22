@@ -1433,56 +1433,58 @@ pub extern "C" fn jit_string_slice(
     if h.kind() != crate::value::HeapKind::String {
         return fallback;
     }
-    let Some((_, is_ascii)) = vm.heap.flatten_string_info(h) else {
+    let Some((flat, is_ascii)) = vm.heap.flatten_string_info(h) else {
         return fallback;
     };
     if !is_ascii {
         return fallback;
     }
-    let do_slice = |vm: &mut crate::vm::Vm| -> Option<u64> {
-        let (s, true) = vm.heap.flatten_string_info(h)? else {
-            return None;
-        };
-        let len = s.len() as i64;
-        let s_idx = if start < 0 {
-            (len + i64::from(start)).max(0) as usize
-        } else {
-            i64::from(start).min(len) as usize
-        };
-        let e_idx = if end < 0 {
-            (len + i64::from(end)).max(0) as usize
-        } else {
-            i64::from(end).min(len) as usize
-        };
+    let len = flat.len() as i64;
+    let s_idx = if start < 0 {
+        (len + i64::from(start)).max(0) as usize
+    } else {
+        i64::from(start).min(len) as usize
+    };
+    let e_idx = if end < 0 {
+        (len + i64::from(end)).max(0) as usize
+    } else {
+        i64::from(end).min(len) as usize
+    };
+    let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+    let did_gc = vm.heap.should_collect();
+    let res = if did_gc {
+        let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {
+            vm.collect_garbage_auto();
+            Ok(vm
+                .heap
+                .alloc_sliced_string(h, s_idx, e_idx)
+                .ok()
+                .map(|new_h| JsValue::from_handle(new_h).to_bits()))
+        });
+        out.ok().flatten()
+    } else {
         vm.heap
             .alloc_sliced_string(h, s_idx, e_idx)
             .ok()
             .map(|new_h| JsValue::from_handle(new_h).to_bits())
     };
-    let res = if vm.heap.should_collect() {
-        let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {
-            vm.collect_garbage_auto();
-            Ok(do_slice(vm))
-        });
-        out.ok().flatten()
-    } else {
-        do_slice(vm)
-    };
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
-    let inline_slots_ptr = vm.heap.inline_slots_raw();
-    let slot_gen_ptr = vm.heap.slot_gen_raw();
-    let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
-    let rs_cap = vm.reg_stack.len();
-    unsafe {
-        (*ctx).fast_meta_ptr = fm_ptr;
-        (*ctx).fast_meta_len = fm_len;
-        (*ctx).inline_slots_ptr = inline_slots_ptr;
-        (*ctx).slot_gen_ptr = slot_gen_ptr;
-        (*ctx).reg_stack_base_ptr = rs_base;
-        (*ctx).reg_stack_cap = rs_cap;
-        let base = (*ctx).reg_base;
-        if base <= rs_cap {
-            (*ctx).regs_ptr = rs_base.add(base);
+    if did_gc || fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+        let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
+        let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+        let rs_cap = vm.reg_stack.len();
+        unsafe {
+            (*ctx).fast_meta_ptr = fm_ptr;
+            (*ctx).fast_meta_len = fm_len;
+            (*ctx).inline_slots_ptr = inline_slots_ptr;
+            (*ctx).slot_gen_ptr = slot_gen_ptr;
+            (*ctx).reg_stack_base_ptr = rs_base;
+            (*ctx).reg_stack_cap = rs_cap;
+            let base = (*ctx).reg_base;
+            if base <= rs_cap {
+                (*ctx).regs_ptr = rs_base.add(base);
+            }
         }
     }
     res.unwrap_or(fallback)
