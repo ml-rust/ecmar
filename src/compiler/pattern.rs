@@ -121,6 +121,7 @@ impl Compiler {
         arr_reg: u16,
         kind: Option<VarKind>,
     ) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
         let iter_reg = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::GetIterator {
             dst: iter_reg,
@@ -135,11 +136,19 @@ impl Compiler {
         let undef_reg = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
         let step_reg = self.alloc_temp()?;
+        let step_done_reg = self.alloc_temp()?;
         let elem_reg = self.alloc_temp()?;
+        let catch_reg = self.alloc_temp()?;
         let done_name = self.cur_mut()?.add_string_const("done")?;
         let done_ic = self.cur_mut()?.add_ic()?;
         let val_name = self.cur_mut()?.add_string_const("value")?;
         let val_ic = self.cur_mut()?.add_ic()?;
+
+        let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg,
+            finally_target: u32::MAX,
+        });
 
         let mut has_rest = false;
         for elem in elems {
@@ -159,19 +168,23 @@ impl Compiler {
                     target: 0,
                 });
                 let loop_start = self.cur()?.code.len() as u32;
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: done_reg,
+                    val: true,
+                });
                 self.cur_mut()?.emit(OpCode::IteratorNext {
                     dst: step_reg,
                     iter: iter_reg,
                     val: undef_reg,
                 });
                 self.cur_mut()?.emit(OpCode::GetPropIc {
-                    dst: done_reg,
+                    dst: step_done_reg,
                     obj: step_reg,
                     name_idx: done_name,
                     ic_idx: done_ic,
                 });
                 let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                    cond: done_reg,
+                    cond: step_done_reg,
                     target: 0,
                 });
                 self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -179,6 +192,10 @@ impl Compiler {
                     obj: step_reg,
                     name_idx: val_name,
                     ic_idx: val_ic,
+                });
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: done_reg,
+                    val: false,
                 });
                 self.cur_mut()?.emit(OpCode::ArrayPush {
                     arr: rest_reg,
@@ -197,19 +214,32 @@ impl Compiler {
                     cond: done_reg,
                     target: 0,
                 });
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: done_reg,
+                    val: true,
+                });
                 self.cur_mut()?.emit(OpCode::IteratorNext {
                     dst: step_reg,
                     iter: iter_reg,
                     val: undef_reg,
                 });
                 self.cur_mut()?.emit(OpCode::GetPropIc {
-                    dst: done_reg,
+                    dst: step_done_reg,
                     obj: step_reg,
                     name_idx: done_name,
                     ic_idx: done_ic,
                 });
+                let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: step_done_reg,
+                    target: 0,
+                });
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: done_reg,
+                    val: false,
+                });
                 let end = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_skip, end);
+                self.cur_mut()?.patch_jump(j_done, end);
                 continue;
             };
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: elem_reg });
@@ -217,19 +247,23 @@ impl Compiler {
                 cond: done_reg,
                 target: 0,
             });
+            self.cur_mut()?.emit(OpCode::LoadBool {
+                dst: done_reg,
+                val: true,
+            });
             self.cur_mut()?.emit(OpCode::IteratorNext {
                 dst: step_reg,
                 iter: iter_reg,
                 val: undef_reg,
             });
             self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst: done_reg,
+                dst: step_done_reg,
                 obj: step_reg,
                 name_idx: done_name,
                 ic_idx: done_ic,
             });
             let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: done_reg,
+                cond: step_done_reg,
                 target: 0,
             });
             self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -237,6 +271,10 @@ impl Compiler {
                 obj: step_reg,
                 name_idx: val_name,
                 ic_idx: val_ic,
+            });
+            self.cur_mut()?.emit(OpCode::LoadBool {
+                dst: done_reg,
+                val: false,
             });
             let step_end = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_skip, step_end);
@@ -251,37 +289,10 @@ impl Compiler {
             self.emit_bind_pattern(pat, elem_reg, kind)?;
         }
 
-        if !has_rest {
-            let j_already_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: done_reg,
-                target: 0,
-            });
-            let ret_reg = self.alloc_temp()?;
-            let ret_name = self.cur_mut()?.add_string_const("return")?;
-            let ret_ic = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst: ret_reg,
-                obj: iter_reg,
-                name_idx: ret_name,
-                ic_idx: ret_ic,
-            });
-            let j_no_return = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                val: ret_reg,
-                target: 0,
-            });
-            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-            self.cur_mut()?.emit(OpCode::CallMethod {
-                dst: step_reg,
-                this_reg: iter_reg,
-                callee: ret_reg,
-                base: 0,
-                argc: 0,
-                call_ic_idx,
-            });
-            let close_end = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_already_done, close_end);
-            self.cur_mut()?.patch_jump(j_no_return, close_end);
-        }
+        self.emit_array_iter_close_handlers(
+            push_idx, iter_reg, done_reg, step_reg, catch_reg, has_rest,
+        )?;
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 

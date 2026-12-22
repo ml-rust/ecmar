@@ -272,6 +272,8 @@ pub struct Token {
     pub kind: TokenKind,
     /// Source line and column.
     pub span: Span,
+    /// Whether a string literal token contained an escape sequence or line continuation.
+    pub has_escape: bool,
 }
 
 /// Stateful UTF-8 ECMAScript lexer.
@@ -466,6 +468,7 @@ impl<'a> Lexer<'a> {
             return Ok(Token {
                 kind: TokenKind::Eof,
                 span,
+                has_escape: false,
             });
         };
         self.line_start = false;
@@ -478,14 +481,22 @@ impl<'a> Lexer<'a> {
                 let kind = self.read_template_chunk(false)?;
                 self.regex_allowed = token_allows_regex(&kind);
                 self.after_dot = false;
-                return Ok(Token { kind, span });
+                return Ok(Token {
+                    kind,
+                    span,
+                    has_escape: false,
+                });
             }
             *depth -= 1;
             self.advance();
             let kind = TokenKind::RBrace;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if ch == '{' {
@@ -496,7 +507,11 @@ impl<'a> Lexer<'a> {
             let kind = TokenKind::LBrace;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if ch == '`' {
@@ -504,22 +519,34 @@ impl<'a> Lexer<'a> {
             let kind = self.read_template_chunk(true)?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if ch == '\'' || ch == '"' {
-            let s = self.read_string(ch)?;
+            let (s, has_escape) = self.read_string(ch)?;
             let kind = TokenKind::String(s);
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape,
+            });
         }
 
         if ch == '/' && self.regex_allowed && !matches!(self.peek_at(1), Some('/' | '*')) {
             let kind = self.read_regexp()?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if ch == '#'
@@ -543,7 +570,11 @@ impl<'a> Lexer<'a> {
             let kind = TokenKind::PrivateIdent(s);
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
@@ -551,20 +582,32 @@ impl<'a> Lexer<'a> {
             let kind = self.read_number_or_bigint()?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
             let kind = self.read_ident_or_keyword()?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
-            return Ok(Token { kind, span });
+            return Ok(Token {
+                kind,
+                span,
+                has_escape: false,
+            });
         }
 
         let kind = self.read_punct_or_op()?;
         self.regex_allowed = token_allows_regex(&kind);
         self.after_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
-        Ok(Token { kind, span })
+        Ok(Token {
+            kind,
+            span,
+            has_escape: false,
+        })
     }
 
     fn read_regexp(&mut self) -> EcmaResult<TokenKind> {
@@ -748,14 +791,16 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
 
-    fn read_string(&mut self, quote: char) -> EcmaResult<String> {
+    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool)> {
         self.advance();
         let mut out = String::new();
+        let mut has_escape = false;
         while let Some(ch) = self.advance() {
             if ch == quote {
-                return Ok(out);
+                return Ok((out, has_escape));
             }
             if ch == '\\' {
+                has_escape = true;
                 out.push(self.read_escape()?);
             } else {
                 out.push(ch);

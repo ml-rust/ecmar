@@ -61,6 +61,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
 
     let gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
     vm.heap.mark_as_prototype(gen_fn_proto);
+    vm.generator_fn_proto = Some(gen_fn_proto);
     let _ = vm.heap.define_property(
         gen_fn_proto,
         "prototype",
@@ -83,6 +84,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
 
     let async_gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
     vm.heap.mark_as_prototype(async_gen_fn_proto);
+    vm.async_generator_fn_proto = Some(async_gen_fn_proto);
     let _ = vm.heap.define_property(
         async_gen_fn_proto,
         "prototype",

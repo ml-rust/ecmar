@@ -2,7 +2,7 @@
 
 use crate::builtins::generator::make_iter_result;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, IteratorSource, JsIterator};
+use crate::heap::{ArrayIterKind, HeapObject, IteratorSource, JsIterator};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -250,6 +250,83 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
             } else {
                 Ok(None)
             }
+        }
+        IteratorSource::ArrayLike {
+            target,
+            next_index,
+            kind,
+            exhausted,
+        } => {
+            if exhausted {
+                return Ok(None);
+            }
+            let len = if let Some(h) = target.as_handle()
+                && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
+            {
+                let ta = *ta;
+                let detached = matches!(
+                    vm.heap.get(ta.buffer),
+                    Some(HeapObject::ArrayBuffer(b)) if b.detached
+                );
+                if detached {
+                    return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+                }
+                let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) else {
+                    return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+                };
+                let width = ta.kind.byte_width();
+                let Some(end) = ta
+                    .length
+                    .checked_mul(width)
+                    .and_then(|byte_len| ta.byte_offset.checked_add(byte_len))
+                else {
+                    return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+                };
+                if end > buf_len {
+                    return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+                }
+                ta.length
+            } else {
+                let len_val = vm.get_property(target, "length")?;
+                let raw = vm.to_number_checked(len_val)?;
+                if raw.is_nan() || raw <= 0.0 {
+                    0
+                } else if raw >= 9_007_199_254_740_991.0 {
+                    9_007_199_254_740_991
+                } else {
+                    raw.trunc() as usize
+                }
+            };
+            if next_index >= len {
+                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                    it.source = IteratorSource::ArrayLike {
+                        target: JsValue::undefined(),
+                        next_index,
+                        kind,
+                        exhausted: true,
+                    };
+                }
+                return Ok(None);
+            }
+            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                it.source = IteratorSource::ArrayLike {
+                    target,
+                    next_index: next_index + 1,
+                    kind,
+                    exhausted: false,
+                };
+            }
+            let idx_val = Vm::number_to_value(next_index as f64);
+            let out = match kind {
+                ArrayIterKind::Keys => idx_val,
+                ArrayIterKind::Values => vm.get_index(target, idx_val)?,
+                ArrayIterKind::Entries => {
+                    let elem = vm.get_index(target, idx_val)?;
+                    let pair = vm.heap.alloc_array(vec![idx_val, elem])?;
+                    JsValue::from_handle(pair)
+                }
+            };
+            Ok(Some(out))
         }
         IteratorSource::String { text, index } => {
             if let Some(ch) = text.chars().nth(index) {
@@ -817,6 +894,7 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
                 iterator_close_value(vm, JsValue::from_handle(source))?;
             }
             IteratorSource::Array { .. }
+            | IteratorSource::ArrayLike { .. }
             | IteratorSource::TypedArray { .. }
             | IteratorSource::String { .. }
             | IteratorSource::Map { .. }

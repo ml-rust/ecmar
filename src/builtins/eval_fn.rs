@@ -2,8 +2,8 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
-use crate::property::{PropertyAttributes, PropertyDescriptor};
-use crate::value::{HeapKind, JsValue};
+use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
 
 /// Installs global `eval` and `Function` onto `vm`.
@@ -92,7 +92,15 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     ) {
         return Ok(JsValue::from_bool(false));
     }
-    let proto_val = vm.get_property(c, "prototype")?;
+    let proto_val = if let Some(ch) = c.as_handle()
+        && let Some(HeapObject::Function(f)) = vm.heap.get(ch)
+        && let Some(bag) = f.props
+        && let Some(res) = read_own_prop_with_getter(vm, bag, "prototype", c)?
+    {
+        res
+    } else {
+        vm.get_property(c, "prototype")?
+    };
     let Some(target_proto) = proto_val.as_handle().filter(|h| {
         !matches!(
             h.kind(),
@@ -104,27 +112,37 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         ));
     };
     for _ in 0..256 {
-        let next = match vm.heap.get(cur_h) {
-            Some(HeapObject::Object(o)) => o.proto,
-            Some(HeapObject::Array(_)) => vm.array_proto,
-            Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto),
-            Some(HeapObject::NativeFn(id)) => {
-                vm.native_protos.get(&id.0).copied().or(vm.function_proto)
+        let next = if cur_h.kind() == HeapKind::Proxy {
+            let p_val = crate::builtins::proxy::proxy_get_prototype_of(vm, cur_h)?;
+            p_val.as_handle().filter(|h| {
+                !matches!(
+                    h.kind(),
+                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                )
+            })
+        } else {
+            match vm.heap.get(cur_h) {
+                Some(HeapObject::Object(o)) => o.proto,
+                Some(HeapObject::Array(_)) => vm.array_proto,
+                Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto),
+                Some(HeapObject::NativeFn(id)) => {
+                    vm.native_protos.get(&id.0).copied().or(vm.function_proto)
+                }
+                Some(HeapObject::Map(_)) => vm.map_proto,
+                Some(HeapObject::Set(_)) => vm.set_proto,
+                Some(HeapObject::RegExp(_)) => vm.regexp_proto,
+                Some(HeapObject::Promise(_)) => vm.promise_proto,
+                Some(HeapObject::ArrayBuffer(_)) => vm.array_buffer_proto,
+                Some(HeapObject::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
+                Some(HeapObject::DataView(_)) => vm.data_view_proto,
+                Some(HeapObject::TypedArray(ta)) => vm
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(vm.typed_array_proto),
+                _ => None,
             }
-            Some(HeapObject::Map(_)) => vm.map_proto,
-            Some(HeapObject::Set(_)) => vm.set_proto,
-            Some(HeapObject::RegExp(_)) => vm.regexp_proto,
-            Some(HeapObject::Promise(_)) => vm.promise_proto,
-            Some(HeapObject::ArrayBuffer(_)) => vm.array_buffer_proto,
-            Some(HeapObject::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
-            Some(HeapObject::DataView(_)) => vm.data_view_proto,
-            Some(HeapObject::TypedArray(ta)) => vm
-                .typed_array_protos
-                .get(ta.kind as usize)
-                .copied()
-                .flatten()
-                .or(vm.typed_array_proto),
-            _ => None,
         };
         let Some(p) = next else {
             return Ok(JsValue::from_bool(false));
@@ -135,6 +153,54 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         cur_h = p;
     }
     Ok(JsValue::from_bool(false))
+}
+
+/// Reads an own property directly from `bag`, invoking any accessor getter with `receiver`.
+fn read_own_prop_with_getter(
+    vm: &mut Vm,
+    bag: Handle,
+    name: &str,
+    receiver: JsValue,
+) -> EcmaResult<Option<JsValue>> {
+    let (val, getter) = match vm.heap.get(bag) {
+        Some(HeapObject::Object(o)) => {
+            if let Some(dict) = o.dict.as_ref() {
+                let Some(idx) = dict.get_index(name) else {
+                    return Ok(None);
+                };
+                if let Some((_, v, desc_opt)) = dict.entries.get(idx) {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, .. } = desc.kind
+                    {
+                        (None, Some(getter))
+                    } else {
+                        (Some(*v), None)
+                    }
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                let Some(slot) = vm.shapes.lookup(o.shape, name) else {
+                    return Ok(None);
+                };
+                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                    && let PropertyKind::Accessor { getter, .. } = desc.kind
+                {
+                    (None, Some(getter))
+                } else {
+                    (vm.heap.get_object_slot(bag, slot), None)
+                }
+            }
+        }
+        _ => return Ok(None),
+    };
+    if let Some(getter_opt) = getter {
+        return match getter_opt {
+            Some(g) => Ok(Some(vm.call_value(g, receiver, &[])?)),
+            None => Ok(Some(JsValue::undefined())),
+        };
+    }
+    Ok(Some(val.unwrap_or_else(JsValue::undefined)))
 }
 
 /// Implements global `eval(source)`.

@@ -612,8 +612,12 @@ pub struct Vm {
     pub(crate) error_proto: Option<Handle>,
     /// Cached `Generator.prototype` handle.
     pub(crate) generator_proto: Option<Handle>,
+    /// Cached `GeneratorFunction.prototype` handle.
+    pub(crate) generator_fn_proto: Option<Handle>,
     /// Cached `AsyncGenerator.prototype` handle.
     pub(crate) async_generator_proto: Option<Handle>,
+    /// Cached `AsyncGeneratorFunction.prototype` handle.
+    pub(crate) async_generator_fn_proto: Option<Handle>,
     /// Cached `WeakMap.prototype` handle.
     pub(crate) weak_map_proto: Option<Handle>,
     /// Cached `WeakSet.prototype` handle.
@@ -909,7 +913,9 @@ impl Vm {
             regexp_proto: None,
             error_proto: None,
             generator_proto: None,
+            generator_fn_proto: None,
             async_generator_proto: None,
+            async_generator_fn_proto: None,
             weak_map_proto: None,
             weak_set_proto: None,
             weak_ref_proto: None,
@@ -2173,7 +2179,9 @@ impl Vm {
             self.regexp_proto,
             self.error_proto,
             self.generator_proto,
+            self.generator_fn_proto,
             self.async_generator_proto,
+            self.async_generator_fn_proto,
             self.weak_map_proto,
             self.weak_set_proto,
             self.weak_ref_proto,

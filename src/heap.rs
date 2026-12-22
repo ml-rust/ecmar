@@ -1128,6 +1128,17 @@ pub struct JsFinalizationRegistry {
     pub entries: Vec<FinalizationEntry>,
 }
 
+/// Output shape produced by a lazy `%ArrayIterator%`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayIterKind {
+    /// Yields numeric indices (`Array.prototype.keys`).
+    Keys,
+    /// Yields element values (`Array.prototype.values`).
+    Values,
+    /// Yields `[index, value]` pairs (`Array.prototype.entries`).
+    Entries,
+}
+
 /// Backing state for a lazy [`JsIterator`] helper object.
 #[derive(Debug, Clone)]
 pub enum IteratorSource {
@@ -1139,6 +1150,17 @@ pub enum IteratorSource {
         array: Handle,
         /// Next element index.
         index: usize,
+    },
+    /// Lazily iterates an array-like target per ES2024 `CreateArrayIterator`.
+    ArrayLike {
+        /// Target value (`[[IteratedArrayLike]]`).
+        target: JsValue,
+        /// Next element index (`[[ArrayLikeNextIndex]]`).
+        next_index: usize,
+        /// Kind of item yielded on each step (`[[ArrayLikeIterationKind]]`).
+        kind: ArrayIterKind,
+        /// Whether iteration has completed (`[[IteratedArrayLike]]` is `undefined`).
+        exhausted: bool,
     },
     /// Iterates elements of a `TypedArray`.
     TypedArray {
@@ -4157,6 +4179,13 @@ impl Heap {
                     }
                     IteratorSource::Array { array, .. }
                     | IteratorSource::TypedArray { array, .. } => worklist.push(*array),
+                    IteratorSource::ArrayLike {
+                        target, exhausted, ..
+                    } => {
+                        if !*exhausted && let Some(h) = target.as_handle() {
+                            worklist.push(h);
+                        }
+                    }
                     IteratorSource::String { .. } => {}
                     IteratorSource::Map { map, .. } => worklist.push(*map),
                     IteratorSource::Set { set, .. } => worklist.push(*set),

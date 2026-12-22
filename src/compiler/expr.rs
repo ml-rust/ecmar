@@ -1182,11 +1182,124 @@ impl Compiler {
             }
         }
 
+        self.emit_array_iter_close_handlers(
+            push_idx, iter_reg, done_reg, step_reg, catch_reg, has_rest,
+        )?;
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
+    /// Emits `IteratorClose` with object-result validation when `done_reg` is false.
+    fn emit_iter_close_checked(
+        &mut self,
+        iter_reg: u16,
+        done_reg: u16,
+        step_reg: u16,
+        ret_name: u16,
+    ) -> EcmaResult<()> {
+        let saved = self.cur()?.next_reg;
+        let j_already_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+        let ret_reg = self.alloc_temp()?;
+        let ret_ic = self.cur_mut()?.add_ic()?;
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: ret_reg,
+            obj: iter_reg,
+            name_idx: ret_name,
+            ic_idx: ret_ic,
+        });
+        let j_no_return = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: ret_reg,
+            target: 0,
+        });
+        let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+        self.cur_mut()?.emit(OpCode::CallMethod {
+            dst: step_reg,
+            this_reg: iter_reg,
+            callee: ret_reg,
+            base: 0,
+            argc: 0,
+            call_ic_idx,
+        });
+        let j_ret_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: step_reg,
+            target: 0,
+        });
+        let typeof_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::Typeof {
+            dst: typeof_reg,
+            src: step_reg,
+        });
+        let type_str_reg = self.alloc_temp()?;
+        let obj_str_idx = self.cur_mut()?.add_string_const("object")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: type_str_reg,
+            idx: obj_str_idx,
+        });
+        let is_type_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_type_reg,
+            a: typeof_reg,
+            b: type_str_reg,
+        });
+        let j_is_obj = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: is_type_reg,
+            target: 0,
+        });
+        let fn_str_idx = self.cur_mut()?.add_string_const("function")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: type_str_reg,
+            idx: fn_str_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_type_reg,
+            a: typeof_reg,
+            b: type_str_reg,
+        });
+        let j_is_fn = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: is_type_reg,
+            target: 0,
+        });
+        let not_obj_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_ret_nullish, not_obj_pc);
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Iterator result is not an object")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let close_end = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_is_obj, close_end);
+        self.cur_mut()?.patch_jump(j_is_fn, close_end);
+        self.cur_mut()?.patch_jump(j_already_done, close_end);
+        self.cur_mut()?.patch_jump(j_no_return, close_end);
+        self.cur_mut()?.restore_regs(saved);
+        Ok(())
+    }
+
+    /// Emits normal, abrupt-throw, and generator-return (`finally`) close
+    /// handlers for an array destructuring iterator guarded by `push_idx`.
+    pub(super) fn emit_array_iter_close_handlers(
+        &mut self,
+        push_idx: usize,
+        iter_reg: u16,
+        done_reg: u16,
+        step_reg: u16,
+        catch_reg: u16,
+        has_rest: bool,
+    ) -> EcmaResult<()> {
+        let ret_name = self.cur_mut()?.add_string_const("return")?;
+
         // Normal exit from the elements loop.
         self.cur_mut()?.emit(OpCode::PopTry);
-        let j_after_catch = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        if !has_rest {
+            self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
+        }
+        let j_after_all = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
 
-        // Abrupt exit: close iterator if not done, preserving the original error.
+        // Abrupt throw exit: pop the finally handler pushed by handle_exception,
+        // close iterator if not done (swallowing errors so original throw wins),
+        // then rethrow.
         let catch_target = self.cur()?.code.len() as u32;
         if let Some(OpCode::PushTry {
             catch_target: ct, ..
@@ -1194,12 +1307,12 @@ impl Compiler {
         {
             *ct = catch_target;
         }
+        self.cur_mut()?.emit(OpCode::PopTry);
         let j_rethrow_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
             cond: done_reg,
             target: 0,
         });
         let ret_reg = self.alloc_temp()?;
-        let ret_name = self.cur_mut()?.add_string_const("return")?;
         let ret_ic = self.cur_mut()?.add_ic()?;
         let ignore_reg = self.alloc_temp()?;
         let inner_push = self.cur_mut()?.emit(OpCode::PushTry {
@@ -1239,88 +1352,21 @@ impl Compiler {
         self.cur_mut()?.patch_jump(j_rethrow_done, rethrow_pc);
         self.cur_mut()?.emit(OpCode::Throw { src: catch_reg });
 
-        let after_catch = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_after_catch, after_catch);
-
-        if !has_rest {
-            let j_already_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: done_reg,
-                target: 0,
-            });
-            let norm_ret_reg = self.alloc_temp()?;
-            let norm_ret_ic = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst: norm_ret_reg,
-                obj: iter_reg,
-                name_idx: ret_name,
-                ic_idx: norm_ret_ic,
-            });
-            let j_no_return = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                val: norm_ret_reg,
-                target: 0,
-            });
-            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-            self.cur_mut()?.emit(OpCode::CallMethod {
-                dst: step_reg,
-                this_reg: iter_reg,
-                callee: norm_ret_reg,
-                base: 0,
-                argc: 0,
-                call_ic_idx,
-            });
-            let j_ret_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                val: step_reg,
-                target: 0,
-            });
-            let typeof_reg = self.alloc_temp()?;
-            self.cur_mut()?.emit(OpCode::Typeof {
-                dst: typeof_reg,
-                src: step_reg,
-            });
-            let type_str_reg = self.alloc_temp()?;
-            let obj_str_idx = self.cur_mut()?.add_string_const("object")?;
-            self.cur_mut()?.emit(OpCode::LoadConst {
-                dst: type_str_reg,
-                idx: obj_str_idx,
-            });
-            let is_type_reg = self.alloc_temp()?;
-            self.cur_mut()?.emit(OpCode::StrictEq {
-                dst: is_type_reg,
-                a: typeof_reg,
-                b: type_str_reg,
-            });
-            let j_is_obj = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: is_type_reg,
-                target: 0,
-            });
-            let fn_str_idx = self.cur_mut()?.add_string_const("function")?;
-            self.cur_mut()?.emit(OpCode::LoadConst {
-                dst: type_str_reg,
-                idx: fn_str_idx,
-            });
-            self.cur_mut()?.emit(OpCode::StrictEq {
-                dst: is_type_reg,
-                a: typeof_reg,
-                b: type_str_reg,
-            });
-            let j_is_fn = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: is_type_reg,
-                target: 0,
-            });
-            let not_obj_pc = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_ret_nullish, not_obj_pc);
-            let msg_idx = self
-                .cur_mut()?
-                .add_string_const("Iterator result is not an object")?;
-            self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-            let close_end = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_is_obj, close_end);
-            self.cur_mut()?.patch_jump(j_is_fn, close_end);
-            self.cur_mut()?.patch_jump(j_already_done, close_end);
-            self.cur_mut()?.patch_jump(j_no_return, close_end);
+        // Generator `return()` exit (`GEN_RETURN_SENTINEL`): close iterator if
+        // not done; any error from `return` getter, call, or non-object result
+        // overrides the return completion per ES2024 7.4.6.
+        let finally_target = self.cur()?.code.len() as u32;
+        if let Some(OpCode::PushTry {
+            finally_target: ft, ..
+        }) = self.cur_mut()?.code.get_mut(push_idx)
+        {
+            *ft = finally_target;
         }
+        self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
+        self.cur_mut()?.emit(OpCode::EndFinally { finally_target });
 
-        self.cur_mut()?.restore_regs(saved_regs);
+        let after_all = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_after_all, after_all);
         Ok(())
     }
 

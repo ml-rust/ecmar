@@ -80,6 +80,9 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     weak::install(vm, obj_proto)?;
     proxy::install(vm, obj_proto)?;
 
+    object_math::install_object(vm, obj_proto)?;
+    object_math::install_function(vm, obj_proto)?;
+
     let gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     let async_gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     vm.heap.mark_as_prototype(gen_proto);
@@ -90,9 +93,6 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     if let Some(HeapObject::Object(o)) = vm.heap.get_mut(gen_proto) {
         o.proto = Some(iter_proto);
     }
-
-    object_math::install_object(vm, obj_proto)?;
-    object_math::install_function(vm, obj_proto)?;
     object_math::install_math(vm, obj_proto)?;
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;

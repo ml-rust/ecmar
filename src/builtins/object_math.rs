@@ -325,14 +325,22 @@ fn obj_proto_property_is_enumerable(
             .heap
             .get_property_descriptor(h, &key, &vm.shapes)
             .is_some_and(|(_, d)| d.attrs.enumerable),
-        HeapKind::Array => key
-            .parse::<usize>()
-            .ok()
-            .zip(match vm.heap.get(h) {
-                Some(HeapObject::Array(a)) => Some(a.len()),
-                _ => None,
-            })
-            .is_some_and(|(idx, len)| idx < len),
+        HeapKind::Array => {
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                && let Some((_, d)) = vm.heap.get_property_descriptor(bag, &key, &vm.shapes)
+            {
+                d.attrs.enumerable
+            } else {
+                key.parse::<usize>()
+                    .ok()
+                    .zip(match vm.heap.get(h) {
+                        Some(HeapObject::Array(a)) => Some(a.len()),
+                        _ => None,
+                    })
+                    .is_some_and(|(idx, len)| idx < len)
+            }
+        }
         HeapKind::String => key
             .parse::<usize>()
             .ok()

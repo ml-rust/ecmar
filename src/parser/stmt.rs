@@ -253,24 +253,62 @@ impl Parser {
         parser.parse_program(true)
     }
 
+    fn process_directive_stmt(
+        &mut self,
+        start_pos: usize,
+        stmt: &mut Stmt,
+        stmts: &mut [Stmt],
+        in_directive_prologue: &mut bool,
+        escaped_directive_indices: &mut Vec<usize>,
+    ) {
+        if !*in_directive_prologue {
+            return;
+        }
+        match stmt {
+            Stmt::Expr(Expr::String(s)) if s == "use strict" => {
+                let start_tok = self.tokens.get(start_pos);
+                let is_string_tok =
+                    start_tok.is_some_and(|t| matches!(t.kind, TokenKind::String(_)));
+                let has_escape = start_tok.is_some_and(|t| t.has_escape);
+                if is_string_tok && !has_escape {
+                    self.is_strict = true;
+                    for idx in escaped_directive_indices.drain(..) {
+                        if let Some(slot) = stmts.get_mut(idx) {
+                            *slot = Stmt::Expr(Expr::String(String::new()));
+                        }
+                    }
+                } else {
+                    if is_string_tok {
+                        escaped_directive_indices.push(stmts.len());
+                    } else {
+                        *in_directive_prologue = false;
+                    }
+                    let inner = std::mem::take(s);
+                    *stmt = Stmt::Expr(Expr::Sequence(vec![Expr::String(inner)]));
+                }
+            }
+            Stmt::Expr(Expr::String(_)) => {}
+            _ => *in_directive_prologue = false,
+        }
+    }
+
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
         self.is_module = is_module;
         self.is_strict = is_module;
         let mut body = Vec::new();
         let mut in_directive_prologue = true;
+        let mut escaped_directive_indices = Vec::new();
         while !self.is_eof() {
-            let stmt = self.parse_stmt()?;
-            if in_directive_prologue {
-                match &stmt {
-                    Stmt::Expr(Expr::String(s)) => {
-                        if s == "use strict" {
-                            self.is_strict = true;
-                        }
-                    }
-                    _ => in_directive_prologue = false,
-                }
-            }
+            let start_pos = self.pos;
+            let mut stmt = self.parse_stmt()?;
+            self.process_directive_stmt(
+                start_pos,
+                &mut stmt,
+                &mut body,
+                &mut in_directive_prologue,
+                &mut escaped_directive_indices,
+            );
             body.push(stmt);
         }
         if is_module {
@@ -566,18 +604,17 @@ impl Parser {
             p.expect(&TokenKind::LBrace)?;
             let mut stmts = Vec::new();
             let mut in_directive_prologue = true;
+            let mut escaped_directive_indices = Vec::new();
             while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                let stmt = p.parse_stmt()?;
-                if in_directive_prologue {
-                    match &stmt {
-                        Stmt::Expr(Expr::String(s)) => {
-                            if s == "use strict" {
-                                p.is_strict = true;
-                            }
-                        }
-                        _ => in_directive_prologue = false,
-                    }
-                }
+                let start_pos = p.pos;
+                let mut stmt = p.parse_stmt()?;
+                p.process_directive_stmt(
+                    start_pos,
+                    &mut stmt,
+                    &mut stmts,
+                    &mut in_directive_prologue,
+                    &mut escaped_directive_indices,
+                );
                 stmts.push(stmt);
             }
             p.expect(&TokenKind::RBrace)?;

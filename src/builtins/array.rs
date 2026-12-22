@@ -2,7 +2,7 @@
 
 use crate::builtins::iterator::collect_iterable;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, IteratorSource, JsIterator, PromiseState};
+use crate::heap::{ArrayIterKind, HeapObject, IteratorSource, JsIterator, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -2614,51 +2614,39 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn arr_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
-    let mut pairs = Vec::with_capacity(elems.len());
-    for (i, e) in elems.into_iter().enumerate() {
-        let pair = vm
-            .heap
-            .alloc_array(vec![JsValue::from_int(i as i32), e.or_undefined()])?;
-        pairs.push(JsValue::from_handle(pair));
-    }
-    let arr = vm.heap.alloc_array(pairs)?;
+    require_object_like(this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array {
-            array: arr,
-            index: 0,
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Entries,
+            exhausted: false,
         },
     }))?;
     Ok(JsValue::from_handle(it))
 }
 
 fn arr_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
-    let keys: Vec<JsValue> = (0..elems.len())
-        .map(|i| JsValue::from_int(i as i32))
-        .collect();
-    let arr = vm.heap.alloc_array(keys)?;
+    require_object_like(this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array {
-            array: arr,
-            index: 0,
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Keys,
+            exhausted: false,
         },
     }))?;
     Ok(JsValue::from_handle(it))
 }
 
 fn arr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let arr = match array_handle(vm, this) {
-        Some(h) => h,
-        None => {
-            let (_, elems) = read_array_like(vm, this)?;
-            vm.heap.alloc_array(elems)?
-        }
-    };
+    require_object_like(this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array {
-            array: arr,
-            index: 0,
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Values,
+            exhausted: false,
         },
     }))?;
     Ok(JsValue::from_handle(it))

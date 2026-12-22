@@ -1967,7 +1967,44 @@ impl Vm {
                         .collect()
                 }
             }
-            Some(HeapObject::Array(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
+            Some(HeapObject::Array(a)) => {
+                let bag = if self.array_props_len > 0 {
+                    match self.array_props.get(&handle).copied() {
+                        Some(ArrayPropBag::Obj(bag)) => Some(bag),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let mut keys = Vec::new();
+                for (i, v) in a.iter().enumerate() {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let k = i.to_string();
+                    if let Some(bag) = bag
+                        && let Some((_, d)) =
+                            self.heap.get_property_descriptor(bag, &k, &self.shapes)
+                        && !d.attrs.enumerable
+                    {
+                        continue;
+                    }
+                    keys.push(k);
+                }
+                if let Some(bag) = bag {
+                    for k in self.own_keys(JsValue::from_handle(bag)) {
+                        if !k.starts_with(SYMBOL_KEY_PREFIX)
+                            && k != "length"
+                            && !k
+                                .parse::<usize>()
+                                .is_ok_and(|i| i < a.len() && !a[i].is_empty())
+                        {
+                            keys.push(k);
+                        }
+                    }
+                }
+                keys
+            }
             Some(HeapObject::Function(f)) => f
                 .props
                 .map(|p| self.own_keys(JsValue::from_handle(p)))
