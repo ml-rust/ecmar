@@ -1357,6 +1357,17 @@ impl Vm {
             roots.extend(frame.with_stack.iter().copied());
             roots.push(frame.this_val);
             roots.push(frame.new_target);
+            if let Some(ap) = frame.async_promise {
+                roots.push(JsValue::from_handle(ap));
+            }
+            if let Some(g) = frame.generator {
+                roots.push(JsValue::from_handle(g));
+            }
+            for (_, _, exc) in &frame.pending_throws {
+                if let Some(v) = exc {
+                    roots.push(*v);
+                }
+            }
             for uv in frame.boxed.iter().flatten() {
                 if let Some(uvs) = root_upvalues.as_deref_mut() {
                     uvs.push(*uv);

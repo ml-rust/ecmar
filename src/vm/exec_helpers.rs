@@ -1096,82 +1096,92 @@ impl Vm {
         let Some(cont) = self.async_continuations.remove(&continuation_id) else {
             return Ok(());
         };
-        let gen_handle = cont.generator;
-        let frame_idx = self.push_frame_with_regs(cont.frame, &cont.regs)?;
-        if is_fulfill {
-            self.write_reg(frame_idx, cont.dst, value);
-        } else {
-            self.pending_exception = Some(value);
-            let err = EcmaError::Thrown(
-                crate::builtins::format_error_object(self, value)
-                    .unwrap_or_else(|| self.format_value(value)),
-            );
-            let handled = match self.handle_exception(frame_idx, &err) {
-                Ok(h) => h,
-                Err(e) => {
-                    self.pop_frame();
-                    return Err(e);
-                }
-            };
-            if !handled {
-                self.pop_frame();
-                if let Some(gh) = gen_handle {
-                    self.complete_generator(gh);
-                }
-                self.reject_promise(cont.result_promise, value);
-                return Ok(());
-            }
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(cont.result_promise));
+        self.push_root(value);
+        if let Some(gh) = cont.generator {
+            self.push_root(JsValue::from_handle(gh));
         }
-
-        let res = self.run_frame_loop(frame_idx);
-        let saved_regs =
-            if matches!(res, Ok(FrameExit::SuspendedYield { .. })) && gen_handle.is_some() {
-                self.frame_regs(frame_idx).to_vec()
+        let body_res = (|| -> EcmaResult<()> {
+            let gen_handle = cont.generator;
+            let frame_idx = self.push_frame_with_regs(cont.frame, &cont.regs)?;
+            if is_fulfill {
+                self.write_reg(frame_idx, cont.dst, value);
             } else {
-                Vec::new()
-            };
-        let saved = self.pop_frame();
-        match res {
-            Ok(FrameExit::Return(val)) => {
-                if let Some(gh) = gen_handle {
-                    self.complete_generator(gh);
-                    let step = crate::builtins::make_iter_result(self, val, true)?;
-                    self.fulfill_promise(cont.result_promise, step);
-                } else {
-                    self.fulfill_promise(cont.result_promise, val);
-                }
-            }
-            Ok(FrameExit::SuspendedAsync(_)) => {
-                if let Some(gh) = gen_handle
-                    && let Some(HeapObject::Generator(g)) = self.heap.get_mut(gh)
-                {
-                    g.state = GeneratorState::SuspendedYield;
-                }
-            }
-            Ok(FrameExit::SuspendedYield { value: yval, dst }) => {
-                if let Some(gh) = gen_handle {
-                    if let Some(f) = saved {
-                        self.save_generator_frame(gh, f, saved_regs, dst);
+                self.pending_exception = Some(value);
+                let err = EcmaError::Thrown(
+                    crate::builtins::format_error_object(self, value)
+                        .unwrap_or_else(|| self.format_value(value)),
+                );
+                let handled = match self.handle_exception(frame_idx, &err) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.pop_frame();
+                        return Err(e);
                     }
-                    let step = crate::builtins::make_iter_result(self, yval, false)?;
-                    self.fulfill_promise(cont.result_promise, step);
-                } else {
-                    self.fulfill_promise(cont.result_promise, yval);
-                }
-            }
-            Err(err) => {
-                if let Some(gh) = gen_handle {
-                    self.complete_generator(gh);
-                }
-                let reason = if let Some(exc) = self.pending_exception.take() {
-                    exc
-                } else {
-                    self.error_to_js_value(&err)?
                 };
-                self.reject_promise(cont.result_promise, reason);
+                if !handled {
+                    self.pop_frame();
+                    if let Some(gh) = gen_handle {
+                        self.complete_generator(gh);
+                    }
+                    self.reject_promise(cont.result_promise, value);
+                    return Ok(());
+                }
             }
-        }
-        Ok(())
+
+            let res = self.run_frame_loop(frame_idx);
+            let saved_regs =
+                if matches!(res, Ok(FrameExit::SuspendedYield { .. })) && gen_handle.is_some() {
+                    self.frame_regs(frame_idx).to_vec()
+                } else {
+                    Vec::new()
+                };
+            let saved = self.pop_frame();
+            match res {
+                Ok(FrameExit::Return(val)) => {
+                    if let Some(gh) = gen_handle {
+                        self.complete_generator(gh);
+                        let step = crate::builtins::make_iter_result(self, val, true)?;
+                        self.fulfill_promise(cont.result_promise, step);
+                    } else {
+                        self.fulfill_promise(cont.result_promise, val);
+                    }
+                }
+                Ok(FrameExit::SuspendedAsync(_)) => {
+                    if let Some(gh) = gen_handle
+                        && let Some(HeapObject::Generator(g)) = self.heap.get_mut(gh)
+                    {
+                        g.state = GeneratorState::SuspendedYield;
+                    }
+                }
+                Ok(FrameExit::SuspendedYield { value: yval, dst }) => {
+                    if let Some(gh) = gen_handle {
+                        if let Some(f) = saved {
+                            self.save_generator_frame(gh, f, saved_regs, dst);
+                        }
+                        let step = crate::builtins::make_iter_result(self, yval, false)?;
+                        self.fulfill_promise(cont.result_promise, step);
+                    } else {
+                        self.fulfill_promise(cont.result_promise, yval);
+                    }
+                }
+                Err(err) => {
+                    if let Some(gh) = gen_handle {
+                        self.complete_generator(gh);
+                    }
+                    let reason = if let Some(exc) = self.pending_exception.take() {
+                        exc
+                    } else {
+                        self.error_to_js_value(&err)?
+                    };
+                    self.reject_promise(cont.result_promise, reason);
+                }
+            }
+            Ok(())
+        })();
+        self.restore_roots(root_mark);
+        body_res
     }
 
     /// Resumes a sync or async generator via `.next(val)` or `.throw(err)`.
@@ -1182,148 +1192,159 @@ impl Vm {
         input: JsValue,
         throw_val: Option<JsValue>,
     ) -> EcmaResult<JsValue> {
-        let (snapshot, was_start) = match self.heap.get_mut(gen_h) {
-            Some(HeapObject::Generator(g)) => match g.state {
-                GeneratorState::Completed => {
-                    let is_async = g.is_async;
-                    if let Some(err_v) = throw_val {
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(gen_h));
+        self.push_root(input);
+        if let Some(err_v) = throw_val {
+            self.push_root(err_v);
+        }
+        let body_res = (|| -> EcmaResult<JsValue> {
+            let (snapshot, was_start) = match self.heap.get_mut(gen_h) {
+                Some(HeapObject::Generator(g)) => match g.state {
+                    GeneratorState::Completed => {
+                        let is_async = g.is_async;
+                        if let Some(err_v) = throw_val {
+                            if is_async {
+                                let p = self.heap.alloc_promise()?;
+                                self.reject_promise(p, err_v);
+                                return Ok(JsValue::from_handle(p));
+                            }
+                            self.pending_exception = Some(err_v);
+                            return Err(EcmaError::Thrown(self.format_value(err_v)));
+                        }
+                        let res =
+                            crate::builtins::make_iter_result(self, JsValue::undefined(), true)?;
                         if is_async {
                             let p = self.heap.alloc_promise()?;
-                            self.reject_promise(p, err_v);
+                            self.fulfill_promise(p, res);
                             return Ok(JsValue::from_handle(p));
                         }
-                        self.pending_exception = Some(err_v);
-                        return Err(EcmaError::Thrown(self.format_value(err_v)));
+                        return Ok(res);
                     }
-                    let res = crate::builtins::make_iter_result(self, JsValue::undefined(), true)?;
-                    if is_async {
-                        let p = self.heap.alloc_promise()?;
-                        self.fulfill_promise(p, res);
+                    GeneratorState::Executing => {
+                        return Err(EcmaError::TypeError(
+                            "Generator is already executing".into(),
+                        ));
+                    }
+                    st => {
+                        let was_start = st == GeneratorState::SuspendedStart;
+                        g.state = GeneratorState::Executing;
+                        (g.clone(), was_start)
+                    }
+                },
+                _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
+            };
+
+            let mut frame = CallFrame::new(
+                snapshot.proto_id,
+                0,
+                snapshot.regs.len(),
+                snapshot.upvalues,
+                snapshot.this_val,
+            );
+            frame.ip = snapshot.ip;
+            frame.boxed = snapshot.boxed;
+            frame.has_boxed = snapshot.has_boxed;
+            frame.try_stack = snapshot
+                .try_stack
+                .into_iter()
+                .map(|(catch_target, catch_reg, finally_target)| TryHandler {
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                    with_depth: 0,
+                })
+                .collect();
+            let async_promise = if snapshot.is_async {
+                let p = self.heap.alloc_promise()?;
+                frame.async_promise = Some(p);
+                Some(p)
+            } else {
+                None
+            };
+            frame.generator = Some(gen_h);
+
+            let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
+            if let Some(err_v) = throw_val {
+                self.pending_exception = Some(err_v);
+                let err = EcmaError::Thrown(
+                    crate::builtins::format_error_object(self, err_v)
+                        .unwrap_or_else(|| self.format_value(err_v)),
+                );
+                let handled = match self.handle_exception(frame_idx, &err) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.pop_frame();
+                        return Err(e);
+                    }
+                };
+                if !handled {
+                    self.pop_frame();
+                    self.complete_generator(gen_h);
+                    if let Some(p) = async_promise {
+                        self.reject_promise(p, err_v);
                         return Ok(JsValue::from_handle(p));
                     }
-                    return Ok(res);
+                    return Err(err);
                 }
-                GeneratorState::Executing => {
-                    return Err(EcmaError::TypeError(
-                        "Generator is already executing".into(),
-                    ));
-                }
-                st => {
-                    let was_start = st == GeneratorState::SuspendedStart;
-                    g.state = GeneratorState::Executing;
-                    (g.clone(), was_start)
-                }
-            },
-            _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
-        };
+            } else if !was_start {
+                self.write_reg(frame_idx, snapshot.yield_dst, input);
+            }
 
-        let mut frame = CallFrame::new(
-            snapshot.proto_id,
-            0,
-            snapshot.regs.len(),
-            snapshot.upvalues,
-            snapshot.this_val,
-        );
-        frame.ip = snapshot.ip;
-        frame.boxed = snapshot.boxed;
-        frame.has_boxed = snapshot.has_boxed;
-        frame.try_stack = snapshot
-            .try_stack
-            .into_iter()
-            .map(|(catch_target, catch_reg, finally_target)| TryHandler {
-                catch_target,
-                catch_reg,
-                finally_target,
-                with_depth: 0,
-            })
-            .collect();
-        let async_promise = if snapshot.is_async {
-            let p = self.heap.alloc_promise()?;
-            frame.async_promise = Some(p);
-            Some(p)
-        } else {
-            None
-        };
-        frame.generator = Some(gen_h);
-
-        let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
-        if let Some(err_v) = throw_val {
-            self.pending_exception = Some(err_v);
-            let err = EcmaError::Thrown(
-                crate::builtins::format_error_object(self, err_v)
-                    .unwrap_or_else(|| self.format_value(err_v)),
-            );
-            let handled = match self.handle_exception(frame_idx, &err) {
-                Ok(h) => h,
-                Err(e) => {
-                    self.pop_frame();
-                    return Err(e);
-                }
+            let res = self.run_frame_loop(frame_idx);
+            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
+                self.frame_regs(frame_idx).to_vec()
+            } else {
+                Vec::new()
             };
-            if !handled {
-                self.pop_frame();
-                self.complete_generator(gen_h);
-                if let Some(p) = async_promise {
-                    self.reject_promise(p, err_v);
-                    return Ok(JsValue::from_handle(p));
-                }
-                return Err(err);
-            }
-        } else if !was_start {
-            self.write_reg(frame_idx, snapshot.yield_dst, input);
-        }
-
-        let res = self.run_frame_loop(frame_idx);
-        let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
-            self.frame_regs(frame_idx).to_vec()
-        } else {
-            Vec::new()
-        };
-        let saved = self.pop_frame();
-        match res {
-            Ok(FrameExit::SuspendedYield { value, dst }) => {
-                if let Some(f) = saved {
-                    self.save_generator_frame(gen_h, f, saved_regs, dst);
-                }
-                let step = crate::builtins::make_iter_result(self, value, false)?;
-                if let Some(p) = async_promise {
-                    self.fulfill_promise(p, step);
-                    Ok(JsValue::from_handle(p))
-                } else {
-                    Ok(step)
-                }
-            }
-            Ok(FrameExit::Return(val)) => {
-                self.complete_generator(gen_h);
-                let step = crate::builtins::make_iter_result(self, val, true)?;
-                if let Some(p) = async_promise {
-                    self.fulfill_promise(p, step);
-                    Ok(JsValue::from_handle(p))
-                } else {
-                    Ok(step)
-                }
-            }
-            Ok(FrameExit::SuspendedAsync(p)) => {
-                if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
-                    g.state = GeneratorState::SuspendedYield;
-                }
-                Ok(JsValue::from_handle(p))
-            }
-            Err(err) => {
-                self.complete_generator(gen_h);
-                if let Some(p) = async_promise {
-                    let reason = if let Some(exc) = self.pending_exception.take() {
-                        exc
+            let saved = self.pop_frame();
+            match res {
+                Ok(FrameExit::SuspendedYield { value, dst }) => {
+                    if let Some(f) = saved {
+                        self.save_generator_frame(gen_h, f, saved_regs, dst);
+                    }
+                    let step = crate::builtins::make_iter_result(self, value, false)?;
+                    if let Some(p) = async_promise {
+                        self.fulfill_promise(p, step);
+                        Ok(JsValue::from_handle(p))
                     } else {
-                        self.error_to_js_value(&err)?
-                    };
-                    self.reject_promise(p, reason);
+                        Ok(step)
+                    }
+                }
+                Ok(FrameExit::Return(val)) => {
+                    self.complete_generator(gen_h);
+                    let step = crate::builtins::make_iter_result(self, val, true)?;
+                    if let Some(p) = async_promise {
+                        self.fulfill_promise(p, step);
+                        Ok(JsValue::from_handle(p))
+                    } else {
+                        Ok(step)
+                    }
+                }
+                Ok(FrameExit::SuspendedAsync(p)) => {
+                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                        g.state = GeneratorState::SuspendedYield;
+                    }
                     Ok(JsValue::from_handle(p))
-                } else {
-                    Err(err)
+                }
+                Err(err) => {
+                    self.complete_generator(gen_h);
+                    if let Some(p) = async_promise {
+                        let reason = if let Some(exc) = self.pending_exception.take() {
+                            exc
+                        } else {
+                            self.error_to_js_value(&err)?
+                        };
+                        self.reject_promise(p, reason);
+                        Ok(JsValue::from_handle(p))
+                    } else {
+                        Err(err)
+                    }
                 }
             }
-        }
+        })();
+        self.restore_roots(root_mark);
+        body_res
     }
 
     /// Looks up and invokes `[Symbol.asyncIterator]` (when `is_async`) or `[Symbol.iterator]`

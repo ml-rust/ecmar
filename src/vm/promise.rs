@@ -373,50 +373,63 @@ impl Vm {
         is_fulfill: bool,
     ) -> EcmaResult<()> {
         match handler {
-            Some(cb) => match self.call_value(cb, JsValue::undefined(), &[value]) {
-                Ok(out) => {
-                    if let Some(h) = out.as_handle()
-                        && h.kind() == HeapKind::Promise
-                    {
-                        let inner_state = match self.heap.get(h) {
-                            Some(HeapObject::Promise(p)) => p.state.clone(),
-                            _ => PromiseState::Fulfilled(JsValue::undefined()),
-                        };
-                        match inner_state {
-                            PromiseState::Fulfilled(v) => {
-                                self.fulfill_promise(result_promise, v);
-                            }
-                            PromiseState::Rejected(r) => {
-                                self.reject_promise(result_promise, r);
-                            }
-                            PromiseState::Pending => {
-                                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
-                                    p.reactions.push(PromiseReaction::Then {
-                                        result_promise,
-                                        on_fulfilled: None,
-                                        on_rejected: None,
-                                    });
+            Some(cb) => {
+                let saved = self.save_roots();
+                self.push_root(JsValue::from_handle(result_promise));
+                self.push_root(cb);
+                self.push_root(value);
+                let call_res = self.call_value(cb, JsValue::undefined(), &[value]);
+                let result = match call_res {
+                    Ok(out) => {
+                        if let Some(h) = out.as_handle()
+                            && h.kind() == HeapKind::Promise
+                        {
+                            let inner_state = match self.heap.get(h) {
+                                Some(HeapObject::Promise(p)) => p.state.clone(),
+                                _ => PromiseState::Fulfilled(JsValue::undefined()),
+                            };
+                            match inner_state {
+                                PromiseState::Fulfilled(v) => {
+                                    self.fulfill_promise(result_promise, v);
+                                }
+                                PromiseState::Rejected(r) => {
+                                    self.reject_promise(result_promise, r);
+                                }
+                                PromiseState::Pending => {
+                                    if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
+                                        p.reactions.push(PromiseReaction::Then {
+                                            result_promise,
+                                            on_fulfilled: None,
+                                            on_rejected: None,
+                                        });
+                                    }
                                 }
                             }
+                        } else {
+                            self.fulfill_promise(result_promise, out);
                         }
-                    } else {
-                        self.fulfill_promise(result_promise, out);
+                        Ok(())
                     }
-                }
-                Err(err) => {
-                    let reason = self.heap.alloc_string(err.to_string())?;
-                    self.reject_promise(result_promise, reason);
-                }
-            },
+                    Err(err) => match self.heap.alloc_string(err.to_string()) {
+                        Ok(reason) => {
+                            self.reject_promise(result_promise, reason);
+                            Ok(())
+                        }
+                        Err(alloc_err) => Err(alloc_err),
+                    },
+                };
+                self.restore_roots(saved);
+                result
+            }
             None => {
                 if is_fulfill {
                     self.fulfill_promise(result_promise, value);
                 } else {
                     self.reject_promise(result_promise, value);
                 }
+                Ok(())
             }
         }
-        Ok(())
     }
 }
 
@@ -472,6 +485,80 @@ mod tests {
             realm.vm().heap.native_fn_roots_len(),
             0,
             "expected native_fn_roots to be swept after resolver is unreachable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn async_and_then_chain_root_result_promise_across_minor_gc()
+    -> Result<(), crate::error::EcmaError> {
+        let mut realm = crate::Realm::with_config(crate::VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..crate::VmConfig::default()
+        })?;
+        realm.eval(
+            r#"
+            globalThis.asyncOut = undefined;
+            globalThis.thenOut = undefined;
+            const p = Promise.resolve(42);
+            async function fetchData() {
+                const x = await p;
+                for (let i = 0; i < 8000; i++) {
+                    globalThis._junk = { a: i, b: "payload_" + i };
+                }
+                globalThis._junk = null;
+                return x + 1;
+            }
+            fetchData().then((v) => {
+                globalThis.asyncOut = v;
+            });
+            Promise.resolve(10)
+                .then((v) => {
+                    for (let i = 0; i < 8000; i++) {
+                        globalThis._junk = { a: i, b: "payload_" + i };
+                    }
+                    globalThis._junk = null;
+                    return v + 5;
+                })
+                .then((v) => {
+                    globalThis.thenOut = v;
+                });
+            "#,
+        )?;
+        realm.vm_mut().drain_microtasks()?;
+        assert!(
+            realm.vm().heap.minor_gc_runs() > 0,
+            "expected minor GC to run during microtask allocation churn"
+        );
+        assert_eq!(realm.eval("globalThis.asyncOut;")?, JsValue::from_int(43));
+        assert_eq!(realm.eval("globalThis.thenOut;")?, JsValue::from_int(15));
+
+        realm.eval(
+            r#"
+            globalThis.suspendedAsyncOut = undefined;
+            const pending = new Promise(r => {
+                globalThis.fireAsync = () => r(100);
+            });
+            async function waitPending() {
+                const v = await pending;
+                for (let i = 0; i < 8000; i++) {
+                    globalThis._junk = { a: i, b: "payload_" + i };
+                }
+                globalThis._junk = null;
+                return v + 7;
+            }
+            waitPending().then((v) => {
+                globalThis.suspendedAsyncOut = v;
+            });
+            globalThis.fireAsync();
+            "#,
+        )?;
+        let gc_before_pending = realm.vm().heap.minor_gc_runs();
+        realm.vm_mut().drain_microtasks()?;
+        assert!(realm.vm().heap.minor_gc_runs() > gc_before_pending);
+        assert_eq!(
+            realm.eval("globalThis.suspendedAsyncOut;")?,
+            JsValue::from_int(107)
         );
         Ok(())
     }
