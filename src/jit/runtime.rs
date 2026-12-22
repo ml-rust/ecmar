@@ -2021,13 +2021,13 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
         let regex_ptr = std::ptr::from_ref(re.regex.as_ref()) as usize;
         let (has_spans, spans_len, raw_spans) = match spans {
             Some(sl) if sl.len() <= 8 => {
-                let mut arr = [crate::vm::OptCaptureSpan::NONE; 8];
+                let mut arr: [Option<(usize, usize)>; 8] = [None; 8];
                 for (i, sp) in sl.iter().enumerate() {
                     arr[i] = *sp;
                 }
                 (true, sl.len() as u8, arr)
             }
-            _ => (false, 0, [crate::vm::OptCaptureSpan::NONE; 8]),
+            _ => (false, 0, [None; 8]),
         };
         let need_arc = !vm.last_regexp_match.as_ref().is_some_and(|m| {
             m.pending_regex
@@ -2250,10 +2250,7 @@ pub extern "C" fn jit_string_replace(
                     && s.is_ascii()
                     && rep.is_ascii()
                 {
-                    let m0 = hit.spans[0];
-                    if m0.is_some() {
-                        let m0_start = m0.start as usize;
-                        let m0_end = m0.end as usize;
+                    if let Some((m0_start, m0_end)) = hit.spans[0] {
                         let s_bytes = s.as_bytes();
                         let r_bytes = rep.as_bytes();
                         if m0_start <= m0_end && m0_end <= s_bytes.len() {
@@ -2279,10 +2276,7 @@ pub extern "C" fn jit_string_replace(
                                     {
                                         let idx = (d - b'0') as usize;
                                         if idx < hit.spans_len as usize {
-                                            let sp = hit.spans[idx];
-                                            if sp.is_some() {
-                                                let sp_s = sp.start as usize;
-                                                let sp_e = sp.end as usize;
+                                            if let Some((sp_s, sp_e)) = hit.spans[idx] {
                                                 if sp_s <= sp_e && sp_e <= s_bytes.len() {
                                                     let len = sp_e - sp_s;
                                                     if out_len + len <= buf.len() {
