@@ -2653,9 +2653,9 @@ fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
         }
         Expr::Class(c) => class_contains(c, check),
         Expr::Await(arg) => matches!(check, InitCheck::AwaitExpr) || expr_contains(arg, check),
-        Expr::Unary { arg, .. } | Expr::Update { target: arg, .. } | Expr::DynamicImport(arg) => {
-            expr_contains(arg, check)
-        }
+        Expr::Unary { arg, .. }
+        | Expr::Update { target: arg, .. }
+        | Expr::DynamicImport { spec: arg, .. } => expr_contains(arg, check),
         Expr::Yield { arg, .. } => {
             matches!(check, InitCheck::YieldExpr)
                 || arg.as_ref().is_some_and(|a| expr_contains(a, check))
@@ -3093,7 +3093,7 @@ fn validate_private_names_expr<'a>(
         Expr::Unary { arg, .. }
         | Expr::Update { target: arg, .. }
         | Expr::Await(arg)
-        | Expr::DynamicImport(arg) => validate_private_names_expr(arg, scopes),
+        | Expr::DynamicImport { spec: arg, .. } => validate_private_names_expr(arg, scopes),
         Expr::Yield { arg, .. } => {
             if let Some(a) = arg {
                 validate_private_names_expr(a, scopes)?;

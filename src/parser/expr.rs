@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{
-    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ObjectProp, Param, Pattern, Stmt, UnaryOp,
+    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ImportPhase, ObjectProp, Param, Pattern,
+    Stmt, UnaryOp,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Token, TokenKind};
@@ -977,7 +978,12 @@ impl Parser {
                             "Expected '(' after 'import.{prop}'"
                         )));
                     }
-                    return self.parse_import_call_args();
+                    let phase = if prop == "source" {
+                        ImportPhase::Source
+                    } else {
+                        ImportPhase::Defer
+                    };
+                    return self.parse_import_call_args(phase);
                 }
                 if prop != "meta" || prop_has_escape {
                     return Err(EcmaError::SyntaxError(format!(
@@ -993,7 +999,7 @@ impl Parser {
             }
             TokenKind::Import if matches!(self.peek_at(1), TokenKind::LParen) => {
                 self.advance();
-                self.parse_import_call_args()
+                self.parse_import_call_args(ImportPhase::Evaluation)
             }
             TokenKind::Ident(s) => {
                 self.validate_ident_ref(&s)?;
@@ -1331,7 +1337,7 @@ impl Parser {
         }
     }
 
-    fn parse_import_call_args(&mut self) -> EcmaResult<Expr> {
+    fn parse_import_call_args(&mut self, phase: ImportPhase) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LParen)?;
         if matches!(self.peek(), TokenKind::RParen) {
             return Err(EcmaError::SyntaxError(
@@ -1354,7 +1360,10 @@ impl Parser {
             let _ = self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(Expr::DynamicImport(Box::new(spec)))
+        Ok(Expr::DynamicImport {
+            spec: Box::new(spec),
+            phase,
+        })
     }
 
     /// Returns `true` if a `CoverInitializedName` (`{ a = ... }`) inside the current object

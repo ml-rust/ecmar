@@ -415,6 +415,7 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     for (prefix, replacement) in [
         ("art-lojban", "jbo"),
         ("cel-gaulish", "xtg"),
+        ("sgn-gr", "gss"),
         ("zh-guoyu", "zh"),
         ("zh-hakka", "hak"),
         ("zh-xiang", "hsn"),

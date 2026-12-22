@@ -14,6 +14,22 @@ const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
 /// or `arr.length = n`; larger lengths/indices spill into `array_props`.
 const MAX_DENSE_ARRAY_LEN: usize = 65_536;
 
+/// Formats a `usize` into a stack buffer without heap allocation.
+fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
 /// Call handler for Annex B `[[IsHTMLDDA]]` objects (always returns `null`).
 fn is_html_dda_call(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(JsValue::null())
@@ -941,16 +957,9 @@ impl Vm {
                     _ => None,
                 };
                 if !is_dict {
-                    self.record_proto_ic(
-                        handle,
-                        (shape, proto),
-                        proto.or(self.object_proto),
-                        name,
-                        proto_id,
-                        ic_idx,
-                    );
+                    self.record_proto_ic(handle, (shape, proto), proto, name, proto_id, ic_idx);
                 }
-                self.get_proto_property(proto.or(self.object_proto), obj, name)
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::Array => {
                 if name == "length" {
@@ -2437,7 +2446,7 @@ impl Vm {
                     return Ok(gval);
                 }
                 let owned = name.into_owned();
-                self.get_proto_property(proto.or(self.object_proto), obj, &owned)
+                self.get_proto_property(proto, obj, &owned)
             }
             HeapKind::Function | HeapKind::NativeFn => {
                 let name = self.to_property_key(key).into_owned();
@@ -2946,6 +2955,71 @@ impl Vm {
             Some(HeapObject::Array(a)) => (a.len(), a.get(idx).is_none_or(|v| v.is_empty())),
             _ => return Ok(()),
         };
+        if is_new_or_hole && !bag_updated {
+            let mut cur = self.effective_builtin_proto(handle, self.array_proto);
+            if cur.is_some() {
+                let mut buf = [0u8; 20];
+                let idx_str = fmt_usize(idx, &mut buf);
+                let mut found = None;
+                let mut guard = 0usize;
+                while let Some(h) = cur {
+                    if guard > 64 {
+                        break;
+                    }
+                    guard += 1;
+                    match self.heap.get(h) {
+                        Some(HeapObject::Object(o)) => {
+                            if let Some((_, desc)) =
+                                self.heap.get_property_descriptor(h, idx_str, &self.shapes)
+                            {
+                                found = Some(desc);
+                                break;
+                            }
+                            cur = o.proto;
+                        }
+                        Some(HeapObject::Array(_)) => {
+                            if self.array_props_len > 0
+                                && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                                && let Some((_, desc)) =
+                                    self.heap
+                                        .get_property_descriptor(bag, idx_str, &self.shapes)
+                            {
+                                found = Some(desc);
+                                break;
+                            }
+                            cur = self.effective_builtin_proto(h, self.array_proto);
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(desc) = found {
+                    match desc.kind {
+                        PropertyKind::Accessor { setter, .. } => {
+                            if let Some(setter) = setter {
+                                let _ =
+                                    self.call_value(setter, JsValue::from_handle(handle), &[val])?;
+                            } else if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot set property {idx_str} which has only a getter{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        PropertyKind::Data if !desc.attrs.writable => {
+                            if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{idx_str}' of object{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        PropertyKind::Data => {}
+                    }
+                }
+            }
+        }
         if is_new_or_hole
             && self.array_props_len > 0
             && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
@@ -3407,7 +3481,7 @@ impl Vm {
             }
         }
         let mut cur = match self.heap.get(handle) {
-            Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),
+            Some(HeapObject::Object(o)) => o.proto,
             Some(HeapObject::Array(a)) => {
                 if key_str == "length" {
                     return true;

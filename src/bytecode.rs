@@ -849,6 +849,8 @@ pub enum OpCode {
         dst: u16,
         /// Specifier expression register.
         src: u16,
+        /// Import phase (`0` = evaluation, `1` = source, `2` = defer).
+        phase: u8,
     },
     /// Sets `[[Prototype]]` on an object literal for Annex B `{ __proto__: proto }`.
     DefineObjectProto {

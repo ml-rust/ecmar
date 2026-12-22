@@ -257,11 +257,19 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::ImportMeta { dst });
                 Ok(())
             }
-            Expr::DynamicImport(spec) => {
+            Expr::DynamicImport { spec, phase } => {
                 let tmp = self.alloc_temp()?;
                 self.compile_expr(spec, tmp)?;
-                self.cur_mut()?
-                    .emit(OpCode::DynamicImport { dst, src: tmp });
+                let phase_byte = match phase {
+                    crate::ast::ImportPhase::Evaluation => 0,
+                    crate::ast::ImportPhase::Source => 1,
+                    crate::ast::ImportPhase::Defer => 2,
+                };
+                self.cur_mut()?.emit(OpCode::DynamicImport {
+                    dst,
+                    src: tmp,
+                    phase: phase_byte,
+                });
                 Ok(())
             }
             Expr::Sequence(exprs) => {

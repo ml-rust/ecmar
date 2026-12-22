@@ -181,7 +181,7 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_super),
-        Expr::Await(e) | Expr::DynamicImport(e) => expr_has_super(e),
+        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_super(e),
     }
 }
 
@@ -460,14 +460,20 @@ impl Compiler {
 
     fn compile_export(&mut self, export: &crate::ast::ExportDecl) -> EcmaResult<()> {
         match export {
-            crate::ast::ExportDecl::Default(expr) => self.with_saved_regs(|c| {
-                let tmp = c.alloc_temp()?;
-                c.compile_expr(expr, tmp)?;
-                if let Some(ns_global) = c.module_ns_global.clone() {
-                    c.emit_set_module_export(&ns_global, "default", tmp)?;
+            crate::ast::ExportDecl::Default(expr) => match &**expr {
+                Expr::Function(f) if f.name.is_some() => {
+                    self.compile_func_stmt(f)?;
+                    Ok(())
                 }
-                Ok(())
-            }),
+                _ => self.with_saved_regs(|c| {
+                    let tmp = c.alloc_temp()?;
+                    c.compile_expr(expr, tmp)?;
+                    if let Some(ns_global) = c.module_ns_global.clone() {
+                        c.emit_set_module_export(&ns_global, "default", tmp)?;
+                    }
+                    Ok(())
+                }),
+            },
             crate::ast::ExportDecl::Decl(inner) => {
                 self.compile_stmt(inner)?;
                 Ok(())
@@ -1040,11 +1046,20 @@ impl Compiler {
         } else {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
         }
-        self.emit_bind_pattern(pattern, val_reg, Some(kind))?;
-        if matches!(
+        let is_lexical = matches!(
             kind,
             VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
-        ) {
+        );
+        let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
+        if flip_script {
+            self.cur_mut()?.is_script = false;
+        }
+        let bind_res = self.emit_bind_pattern(pattern, val_reg, Some(kind));
+        if flip_script {
+            self.cur_mut()?.is_script = true;
+        }
+        bind_res?;
+        if is_lexical {
             self.clear_pattern_tdz(pattern);
         }
         Ok(())
@@ -1925,8 +1940,32 @@ impl Compiler {
 
         let desugared_body = desugar_using_stmts(&lazy.body);
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&lazy.body);
+        if !lazy.is_strict && !compiler.is_module {
+            let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for p in &lazy.params {
+                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+            }
+            let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
+            if let Some(st) = compiler.funcs.last_mut() {
+                st.annex_b_fn_ptrs = ptrs;
+                st.annex_b_hoisted_names = names;
+            }
+        }
         compiler.predeclare_hoisted_vars(body_stmts)?;
         compiler.predeclare_bindings(body_stmts)?;
+        if !lazy.is_strict && !compiler.is_module {
+            let annex_b_names = compiler
+                .funcs
+                .last()
+                .map(|s| s.annex_b_hoisted_names.clone())
+                .unwrap_or_default();
+            for name in annex_b_names {
+                if compiler.lookup_local_in_scope(&name).is_none() {
+                    let reg = compiler.declare_local(&name, false)?;
+                    compiler.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                }
+            }
+        }
         for stmt in body_stmts {
             if let Stmt::Function(f) = stmt {
                 compiler.compile_func_stmt(f)?;

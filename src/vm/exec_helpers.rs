@@ -705,7 +705,7 @@ impl Vm {
                     return None;
                 }
                 match self.heap.get(start) {
-                    Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),
+                    Some(HeapObject::Object(o)) => o.proto,
                     _ => None,
                 }
             }
@@ -873,7 +873,7 @@ impl Vm {
                     return true;
                 }
                 match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),
+                    Some(HeapObject::Object(o)) => o.proto,
                     _ => None,
                 }
             }
@@ -2161,9 +2161,7 @@ impl Vm {
             if frame.ip > 0 {
                 self.protos
                     .get(frame.proto_id as usize)
-                    .and_then(|p| {
-                        Self::match_yield_star_at_loop_start(&p.code, frame.ip - 1)
-                    })
+                    .and_then(|p| Self::match_yield_star_at_loop_start(&p.code, frame.ip - 1))
                     .filter(|s| !s.is_async)
             } else {
                 None
@@ -2229,8 +2227,7 @@ impl Vm {
                 )?;
             }
             let step = crate::builtins::make_iter_result(self, elem, done)?;
-            self.write_reg(frame_idx, dst, step);
-            return Ok(());
+            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
         if next_fn.is_undefined() {

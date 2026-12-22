@@ -1972,7 +1972,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::GetIterator { dst, src, .. }
         | OpCode::Await { dst, src }
         | OpCode::Yield { dst, src }
-        | OpCode::DynamicImport { dst, src } => (reg_bit(src), reg_bit(dst)),
+        | OpCode::DynamicImport { dst, src, .. } => (reg_bit(src), reg_bit(dst)),
 
         OpCode::SetPropIc { obj, val, .. }
         | OpCode::SetPrivate { obj, val, .. }
@@ -3529,11 +3529,11 @@ fn emit_op(
             let is_str = builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, key_prefix, STRING_HANDLE_PREFIX);
-            let is_bigint = builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, key_prefix, BIGINT_HANDLE_PREFIX);
-            let sym_prefix =
-                0xfffd_0000_u32 as i64 | (crate::value::HeapKind::Symbol as u8 as i64);
+            let is_bigint =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, key_prefix, BIGINT_HANDLE_PREFIX);
+            let sym_prefix = 0xfffd_0000_u32 as i64 | (crate::value::HeapKind::Symbol as u8 as i64);
             let is_sym = builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, key_prefix, sym_prefix);
@@ -6670,9 +6670,9 @@ fn emit_get_index(
     } else {
         None
     };
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = hoisted_ta.or_else(|| {
-        local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
-    }) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
+        hoisted_ta.or_else(|| local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None)))
+    {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         let use_local_f64 = (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
@@ -6685,26 +6685,20 @@ fn emit_get_index(
             && (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
             && let Some(k) = state.get_local_const_smi(key)
             && k >= 0
-            && let Some(byte_off) =
-                k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
+            && let Some(byte_off) = k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
         {
             let ku = k as u32;
             let emit_const_load = |builder: &mut FunctionBuilder<'_>| -> Option<()> {
                 let val_f64 = if ta_tag == FAST_META_TA_F32 {
-                    let vf = builder.ins().load(
-                        types::F32,
-                        MemFlagsData::trusted(),
-                        data_ptr,
-                        byte_off,
-                    );
+                    let vf =
+                        builder
+                            .ins()
+                            .load(types::F32, MemFlagsData::trusted(), data_ptr, byte_off);
                     builder.ins().fpromote(types::F64, vf)
                 } else {
-                    builder.ins().load(
-                        types::F64,
-                        MemFlagsData::trusted(),
-                        data_ptr,
-                        byte_off,
-                    )
+                    builder
+                        .ins()
+                        .load(types::F64, MemFlagsData::trusted(), data_ptr, byte_off)
                 };
                 if let Some(dst_f64_var) = state.active_f64_var(dst) {
                     builder.def_var(dst_f64_var, val_f64);
@@ -7292,17 +7286,16 @@ fn emit_set_index(
     } else {
         None
     };
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = hoisted_ta.or_else(|| {
-        local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
-    }) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
+        hoisted_ta.or_else(|| local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None)))
+    {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         if let Some(entry) = local_ta
             && (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
             && let Some(k) = state.get_local_const_smi(key)
             && k >= 0
-            && let Some(byte_off) =
-                k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
+            && let Some(byte_off) = k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
             && let Some(v_f64) = if let Some(val_f64_var) = state.active_f64_var(val) {
                 Some(builder.use_var(val_f64_var))
             } else if let Some(fv) = state.get_local_f64(val) {
@@ -10423,7 +10416,11 @@ fn emit_arith(
                 state.unbox_number_to_var(builder, b_val, state.tmp_f64_b, pc);
                 let fb = builder.use_var(state.tmp_f64_b);
                 if (b_reg as usize) < 64
-                    && !state.boxed_mask.get(b_reg as usize).copied().unwrap_or(true)
+                    && !state
+                        .boxed_mask
+                        .get(b_reg as usize)
+                        .copied()
+                        .unwrap_or(true)
                     && state.active_i32_var(b_reg).is_none()
                     && state.active_f64_var(b_reg).is_none()
                 {
@@ -10436,7 +10433,11 @@ fn emit_arith(
                 state.unbox_number_to_var(builder, a_val, state.tmp_f64_a, pc);
                 let fa = builder.use_var(state.tmp_f64_a);
                 if (a_reg as usize) < 64
-                    && !state.boxed_mask.get(a_reg as usize).copied().unwrap_or(true)
+                    && !state
+                        .boxed_mask
+                        .get(a_reg as usize)
+                        .copied()
+                        .unwrap_or(true)
                     && state.active_i32_var(a_reg).is_none()
                     && state.active_f64_var(a_reg).is_none()
                 {
@@ -12289,40 +12290,40 @@ mod tests {
         // Straight-line mat4-style loads at constant Smi indices 0, 4, 8, 12
         // and stores at constant Smi indices 0, 12.
         let code = vec![
-            OpCode::LoadSmi { dst: 1, val: 0 },   // 0: k = 0
+            OpCode::LoadSmi { dst: 1, val: 0 }, // 0: k = 0
             OpCode::GetIndex {
                 dst: 2,
                 obj: 0,
                 key: 1,
             }, // 1: cache push (checked_min_len=0)
-            OpCode::LoadSmi { dst: 1, val: 4 },   // 2: k = 4
+            OpCode::LoadSmi { dst: 1, val: 4 }, // 2: k = 4
             OpCode::GetIndex {
                 dst: 3,
                 obj: 0,
                 key: 1,
             }, // 3: Case B check len > 12, deopt on fail
-            OpCode::LoadSmi { dst: 1, val: 8 },   // 4: k = 8
+            OpCode::LoadSmi { dst: 1, val: 8 }, // 4: k = 8
             OpCode::GetIndex {
                 dst: 4,
                 obj: 0,
                 key: 1,
             }, // 5: Case A (unchecked)
-            OpCode::LoadSmi { dst: 1, val: 12 },  // 6: k = 12
+            OpCode::LoadSmi { dst: 1, val: 12 }, // 6: k = 12
             OpCode::GetIndex {
                 dst: 5,
                 obj: 0,
                 key: 1,
             }, // 7: Case A (unchecked)
-            OpCode::Add { dst: 6, a: 2, b: 3 },   // 8: 1 + 5 = 6
-            OpCode::Add { dst: 6, a: 6, b: 4 },   // 9: 6 + 9 = 15
-            OpCode::Add { dst: 6, a: 6, b: 5 },   // 10: 15 + 13 = 28
-            OpCode::LoadSmi { dst: 1, val: 0 },   // 11: k = 0
+            OpCode::Add { dst: 6, a: 2, b: 3 }, // 8: 1 + 5 = 6
+            OpCode::Add { dst: 6, a: 6, b: 4 }, // 9: 6 + 9 = 15
+            OpCode::Add { dst: 6, a: 6, b: 5 }, // 10: 15 + 13 = 28
+            OpCode::LoadSmi { dst: 1, val: 0 }, // 11: k = 0
             OpCode::SetIndex {
                 obj: 0,
                 key: 1,
                 val: 6,
             }, // 12: store 28 into r0[0]
-            OpCode::LoadSmi { dst: 1, val: 12 },  // 13: k = 12
+            OpCode::LoadSmi { dst: 1, val: 12 }, // 13: k = 12
             OpCode::SetIndex {
                 obj: 0,
                 key: 1,
@@ -12333,7 +12334,7 @@ mod tests {
                 obj: 0,
                 key: 1,
             }, // 15: reload r0[12] = 28
-            OpCode::Return { src: 7 },            // 16: return 28
+            OpCode::Return { src: 7 },          // 16: return 28
         ];
         let mut proto = make_proto(1, 8, code, Vec::new());
         proto.index_feedback = vec![crate::bytecode::IDX_FB_TA_F32; proto.code.len()];

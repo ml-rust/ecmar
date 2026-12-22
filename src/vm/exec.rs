@@ -3391,19 +3391,31 @@ impl Vm {
             OpCode::ImportMeta { dst } => {
                 self.exec_import_meta(frame_idx, dst)?;
             }
-            OpCode::DynamicImport { dst, src } => {
+            OpCode::DynamicImport { dst, src, phase } => {
                 let spec_val = self.read_reg(frame_idx, src);
                 let promise = self.heap.alloc_promise()?;
                 match self.to_js_string(spec_val) {
                     Ok(spec) => {
                         let referrer = self.current_module_url.clone().unwrap_or_default();
-                        match self.eval_module_specifier(&spec, &referrer, None) {
-                            Ok(ns_handle) => {
-                                self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
-                            }
-                            Err(err) => {
-                                let reason = self.error_to_js_value(&err)?;
-                                self.reject_promise(promise, reason);
+                        if phase == 1 {
+                            let err = match self.eval_module_specifier(&spec, &referrer, None) {
+                                Ok(_) => EcmaError::SyntaxError(
+                                    "Source phase import is not available for Source Text Modules"
+                                        .into(),
+                                ),
+                                Err(e) => e,
+                            };
+                            let reason = self.error_to_js_value(&err)?;
+                            self.reject_promise(promise, reason);
+                        } else {
+                            match self.eval_module_specifier(&spec, &referrer, None) {
+                                Ok(ns_handle) => {
+                                    self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
+                                }
+                                Err(err) => {
+                                    let reason = self.error_to_js_value(&err)?;
+                                    self.reject_promise(promise, reason);
+                                }
                             }
                         }
                     }

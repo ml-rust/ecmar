@@ -5156,6 +5156,14 @@ fn finalize_plain_date_fields(
 ) -> EcmaResult<TemporalPlainDateData> {
     let cal_year = fields.year;
     let calendar = fields.calendar;
+    if fields.month.is_none() && fields.month_code.is_none() {
+        return Err(EcmaError::TypeError(
+            "Missing month or monthCode property".into(),
+        ));
+    }
+    let raw_day = fields
+        .day
+        .ok_or_else(|| EcmaError::TypeError("Missing day property".into()))?;
     let max_m = cal_months_in_year(&calendar, cal_year);
     let month_opt = match fields.month {
         None => None,
@@ -5193,9 +5201,6 @@ fn finalize_plain_date_fields(
             m
         }
     };
-    let raw_day = fields
-        .day
-        .ok_or_else(|| EcmaError::TypeError("Missing day property".into()))?;
     if raw_day < 1 {
         return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
     }
@@ -5575,10 +5580,10 @@ fn to_plain_date_time_data_with_overflow(
             return Ok(dt.clone());
         }
         if let Some(d) = vm.host_data::<TemporalPlainDateData>(h) {
-            return Ok(TemporalPlainDateTimeData {
-                date: d.clone(),
-                time: TemporalPlainTimeData::default(),
-            });
+            let date = d.clone();
+            let time = TemporalPlainTimeData::default();
+            validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
+            return Ok(TemporalPlainDateTimeData { date, time });
         }
         if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
             let off = parse_tz_offset_ns(&z.time_zone)?;
@@ -6824,9 +6829,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         if let Some(rel) = rel_date {
             let rel_ns = i128::from(epoch_days_from_ymd(rel.year, rel.month, rel.day)) * NS_PER_DAY;
             let end_ns = rel_ns.saturating_add(total_raw);
-            if end_ns.unsigned_abs() > (MAX_EPOCH_DAY as u128) * (NS_PER_DAY as u128) {
-                return Err(EcmaError::RangeError("Duration out of range".into()));
-            }
+            validate_iso_datetime_ns(end_ns)?;
         }
         let total = round_i128_mode(total_raw, inc, r_mode);
         let out = balance_duration_from_ns(total, largest_ns);
@@ -8826,8 +8829,18 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     )?;
 
     define_static(vm, cid, "from", 1, |vm, _, args| {
-        let overflow = parse_overflow(vm, arg(args, 1))?;
-        let md = to_plain_month_day_data_with_overflow(vm, arg(args, 0), overflow)?;
+        let opts = arg(args, 1);
+        let item = arg(args, 0);
+        let md = if vm.heap.as_str(item).is_some() {
+            let parsed = to_plain_month_day_data_with_overflow(vm, item, "constrain")?;
+            let _ = parse_overflow(vm, opts)?;
+            parsed
+        } else if !is_js_object(item) {
+            return Err(EcmaError::TypeError("Invalid PlainMonthDay value".into()));
+        } else {
+            let overflow = parse_overflow(vm, opts)?;
+            to_plain_month_day_data_with_overflow(vm, item, overflow)?
+        };
         alloc_with_data(vm, "PlainMonthDay", md)
     })?;
 
@@ -8988,17 +9001,16 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let opts = arg(args, 1);
         let item = arg(args, 0);
         let z = if vm.heap.as_str(item).is_some() {
-            let offset_opt = parse_offset_option(vm, opts)?;
-            let parsed = to_zoned_date_time_data_with_offset(vm, item, offset_opt, "constrain")?;
-            let _ = parse_overflow(vm, opts)?;
             let _ = parse_disambiguation(vm, opts)?;
-            parsed
+            let offset_opt = parse_offset_option(vm, opts)?;
+            let _ = parse_overflow(vm, opts)?;
+            to_zoned_date_time_data_with_offset(vm, item, offset_opt, "constrain")?
         } else if !is_js_object(item) {
             return Err(EcmaError::TypeError("Invalid ZonedDateTime value".into()));
         } else {
+            let _ = parse_disambiguation(vm, opts)?;
             let offset_opt = parse_offset_option(vm, opts)?;
             let overflow = parse_overflow(vm, opts)?;
-            let _ = parse_disambiguation(vm, opts)?;
             to_zoned_date_time_data_with_offset(vm, item, offset_opt, overflow)?
         };
         alloc_with_data(vm, "ZonedDateTime", z)
@@ -9195,6 +9207,10 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let mut any_defined = false;
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
+            if let Some(ey) = resolve_with_era_year(vm, like, &d.calendar, true)? {
+                any_defined = true;
+                cy = ey;
+            }
             if let Some(v) = opt_prop_f64(vm, like, "year")? {
                 any_defined = true;
                 cy = v.trunc() as i32;

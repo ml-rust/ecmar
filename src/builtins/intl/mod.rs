@@ -76,10 +76,15 @@ impl crate::property::HostData for IntlFallbackSymbol {
     }
 }
 
+/// Returns `%Intl%.[[FallbackSymbol]]` (`IntlLegacyConstructedSymbol`).
+pub(crate) fn fallback_symbol(vm: &Vm) -> Option<JsValue> {
+    let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
+    Some(vm.heap.host_data::<IntlFallbackSymbol>(intl_h)?.0)
+}
+
 /// Returns the property key for `%Intl%.[[FallbackSymbol]]` (`IntlLegacyConstructedSymbol`).
 pub(crate) fn fallback_symbol_key(vm: &mut Vm) -> Option<String> {
-    let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
-    let sym_val = vm.heap.host_data::<IntlFallbackSymbol>(intl_h)?.0;
+    let sym_val = fallback_symbol(vm)?;
     Some(vm.to_property_key(sym_val).into_owned())
 }
 
@@ -402,56 +407,14 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
     if let Some(s) = vm.heap.as_str(arg) {
         return Ok(vec![canonicalize_tag(&s)?]);
     }
-    if let Some(h) = arg.as_handle() {
-        if let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h) {
-            return Ok(vec![loc.0.to_tag()]);
-        }
-        if h.kind() == HeapKind::Array {
-            let elems = match vm.heap.get(h) {
-                Some(HeapObject::Array(e)) => e.clone(),
-                _ => Vec::new(),
-            };
-            let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
-                let tag = coerce_locale_tag(vm, elem)?;
-                if !out.contains(&tag) {
-                    out.push(tag);
-                }
-            }
-            return Ok(out);
-        }
-        if matches!(h.kind(), HeapKind::Object | HeapKind::Proxy) {
-            let len_val = vm.get_prop_ic(arg, "length", u32::MAX, 0)?;
-            let len = if len_val.is_undefined() {
-                0usize
-            } else {
-                let n = vm.to_number_checked(len_val)?;
-                if !n.is_finite() || n <= 0.0 {
-                    0usize
-                } else {
-                    n.trunc().min(1024.0) as usize
-                }
-            };
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let key = i.to_string();
-                if !vm.has_property_str(arg, &key) {
-                    continue;
-                }
-                let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;
-                if elem.is_undefined() {
-                    continue;
-                }
-                let tag = coerce_locale_tag(vm, elem)?;
-                if !out.contains(&tag) {
-                    out.push(tag);
-                }
-            }
-            return Ok(out);
-        }
+    if let Some(h) = arg.as_handle()
+        && let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h)
+    {
+        return Ok(vec![loc.0.to_tag()]);
     }
-    // ECMA-402 §9.2.1 CanonicalizeLocaleList: ToObject(locales) for primitives
-    // (Boolean, Number, Symbol, BigInt).
+    // ECMA-402 §9.2.1 CanonicalizeLocaleList:
+    // Use ToLength(Get(O, "length")), HasProperty(O, Pk), and Get(O, Pk).
+    // For primitives (Boolean, Number, Symbol, BigInt), check the wrapper prototype.
     let len_val = vm.get_prop_ic(arg, "length", u32::MAX, 0)?;
     let len = if len_val.is_undefined() {
         0usize
@@ -463,10 +426,36 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             n.trunc().min(1024.0) as usize
         }
     };
+    let proxy_h = arg.as_handle().filter(|h| h.kind() == HeapKind::Proxy);
+    let prim_proto = if arg.is_number() {
+        Some(vm.number_proto)
+    } else if arg.as_bool().is_some() {
+        Some(vm.bool_proto)
+    } else if arg
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        Some(vm.symbol_proto)
+    } else if arg
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::BigInt)
+    {
+        Some(vm.bigint_proto)
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         let key = i.to_string();
-        if !vm.has_property_str(arg, &key) {
+        let has = if let Some(ph) = proxy_h {
+            let key_val = vm.heap.alloc_string(&key)?;
+            crate::builtins::proxy_has(vm, ph, key_val)?
+        } else if let Some(proto_opt) = prim_proto {
+            proto_opt.is_some_and(|p| vm.has_property_str(JsValue::from_handle(p), &key))
+        } else {
+            vm.has_property_str(arg, &key)
+        };
+        if !has {
             continue;
         }
         let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;

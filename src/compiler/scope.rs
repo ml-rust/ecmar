@@ -932,7 +932,7 @@ fn expr_has_await(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
-        Expr::DynamicImport(e) => expr_has_await(e),
+        Expr::DynamicImport { spec: e, .. } => expr_has_await(e),
     }
 }
 
@@ -1102,7 +1102,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mentions_ident(e, name)),
-        Expr::Await(e) | Expr::DynamicImport(e) => expr_mentions_ident(e, name),
+        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_mentions_ident(e, name),
     }
 }
 
@@ -1234,7 +1234,7 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_closure),
-        Expr::Await(e) | Expr::DynamicImport(e) => expr_has_closure(e),
+        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_closure(e),
     }
 }
 
@@ -1674,7 +1674,7 @@ fn collect_expr_free_idents<'a>(
             push_free_ident(name, bound, seen, out);
             true
         }
-        Expr::NewTarget | Expr::Super | Expr::Class(_) | Expr::DynamicImport(_) => false,
+        Expr::NewTarget | Expr::Super | Expr::Class(_) | Expr::DynamicImport { .. } => false,
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)

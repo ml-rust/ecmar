@@ -966,9 +966,17 @@ impl Vm {
                         meta.local_exports.insert(exported, local);
                     }
                 }
-                ExportDecl::Default(_) => {
-                    meta.local_exports
-                        .insert("default".into(), "*default*".into());
+                ExportDecl::Default(expr) => {
+                    let local = match &**expr {
+                        crate::ast::Expr::Function(f) => {
+                            f.name.clone().unwrap_or_else(|| "*default*".into())
+                        }
+                        crate::ast::Expr::Class(c) => {
+                            c.name.clone().unwrap_or_else(|| "*default*".into())
+                        }
+                        _ => "*default*".into(),
+                    };
+                    meta.local_exports.insert("default".into(), local);
                 }
                 ExportDecl::Named {
                     specs,

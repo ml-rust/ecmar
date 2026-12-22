@@ -671,8 +671,24 @@ pub enum Expr {
     },
     /// `import.meta`.
     ImportMeta,
-    /// Dynamic `import(specifier)`.
-    DynamicImport(Box<Expr>),
+    /// Dynamic `import(specifier)`, `import.source(specifier)`, or `import.defer(specifier)`.
+    DynamicImport {
+        /// Specifier expression.
+        spec: Box<Expr>,
+        /// Import phase.
+        phase: ImportPhase,
+    },
     /// Comma sequence expression `(a, b)`.
     Sequence(Vec<Expr>),
+}
+
+/// Phase for a dynamic `import()` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPhase {
+    /// Standard evaluation phase: `import(specifier)`.
+    Evaluation,
+    /// Source phase: `import.source(specifier)`.
+    Source,
+    /// Defer phase: `import.defer(specifier)`.
+    Defer,
 }

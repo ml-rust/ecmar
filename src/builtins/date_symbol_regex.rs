@@ -176,6 +176,12 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "compile", compile_fn, method_desc, &mut vm.shapes)?;
 
+    let to_string_fn = vm.alloc_builtin(regexp_to_string)?;
+    set_fn_meta(vm, to_string_fn, "toString", 0)?;
+    let _ =
+        vm.heap
+            .define_property(proto, "toString", to_string_fn, method_desc, &mut vm.shapes)?;
+
     if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
         type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
         let sym_methods: [(&str, &str, MethodFn, i32); 5] = [
@@ -372,12 +378,25 @@ fn regexp_get_flags(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         ("sticky", 'y'),
     ];
     for (prop, ch) in checks {
-        let val = vm.get_property(this, prop)?;
+        let val = get_regexp_prop(vm, this, prop)?;
         if vm.is_truthy(val) {
             out.push(ch);
         }
     }
     vm.heap.alloc_string(&out)
+}
+
+fn regexp_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.toString called on non-object".into(),
+        ));
+    }
+    let pattern_val = get_regexp_prop(vm, this, "source")?;
+    let pattern = to_string_checked(vm, pattern_val)?;
+    let flags_val = get_regexp_prop(vm, this, "flags")?;
+    let flags = to_string_checked(vm, flags_val)?;
+    vm.heap.alloc_string(format!("/{pattern}/{flags}"))
 }
 
 pub(crate) fn escape_regexp_pattern(source: &str) -> String {
@@ -1007,19 +1026,27 @@ fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     ))
 }
 
-fn get_regexp_flags(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> {
+fn get_regexp_prop(vm: &mut Vm, rx: JsValue, name: &str) -> EcmaResult<JsValue> {
     if let Some(h) = rx.as_handle()
         && h.kind() == crate::value::HeapKind::RegExp
-        && vm.array_props_len > 0
-        && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
-        && vm
-            .heap
-            .get_property_descriptor(bag, "flags", &vm.shapes)
-            .is_none()
     {
-        return regexp_get_flags(vm, rx, &[]);
+        if vm.array_props_len > 0
+            && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
+            && vm
+                .heap
+                .get_property_descriptor(bag, name, &vm.shapes)
+                .is_some()
+        {
+            return vm.get_property(rx, name);
+        }
+        let proto = vm.effective_builtin_proto(h, vm.regexp_proto);
+        return vm.get_proto_property(proto, rx, name);
     }
-    vm.get_property(rx, "flags")
+    vm.get_property(rx, name)
+}
+
+fn get_regexp_flags(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> {
+    get_regexp_prop(vm, rx, "flags")
 }
 
 fn check_last_index_descriptor(
@@ -1202,7 +1229,7 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let flags_val = vm.get_property(this, "flags")?;
+    let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
     if !flags.contains('g') {
         return regexp_exec_abstract(vm, this, s_val);
@@ -1396,7 +1423,7 @@ pub(super) fn regexp_symbol_replace(
         Some(to_string_checked(vm, replace_arg)?)
     };
 
-    let flags_val = vm.get_property(this, "flags")?;
+    let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
     let global = flags.contains('g');
     let full_unicode = if global {
@@ -6117,9 +6144,23 @@ fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> CaptureGr
 }
 
 pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.test called on non-object".into(),
+        ));
+    }
     let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.test called on non-object".into(),
+        ));
     };
+    if h.kind() != crate::value::HeapKind::RegExp {
+        let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+        let s = to_string_checked(vm, s_raw)?;
+        let s_val = vm.heap.alloc_string(&s)?;
+        let res = regexp_exec_abstract(vm, this, s_val)?;
+        return Ok(JsValue::from_bool(!res.is_null()));
+    }
     if let Some(arg0) = args.first().copied()
         && let Some(ih) = arg0
             .as_handle()

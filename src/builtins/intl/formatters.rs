@@ -619,7 +619,6 @@ fn round_fixed_dec(
         }
         let has_rem = rem > 0 || has_sub_frac;
         let cmp_half = match (2 * rem).cmp(&inc) {
-            Ordering::Less => Ordering::Less,
             Ordering::Greater => Ordering::Greater,
             Ordering::Equal => {
                 if has_sub_frac {
@@ -628,6 +627,14 @@ fn round_fixed_dec(
                     Ordering::Equal
                 }
             }
+            Ordering::Less if 2 * rem + 1 == inc => {
+                if int_len < 0 {
+                    Ordering::Less
+                } else {
+                    cmp_slice_to_half(rem_digits)
+                }
+            }
+            Ordering::Less => Ordering::Less,
         };
         let last_odd = q.last().copied().unwrap_or(0) % 2 == 1;
         if should_round_up(mode, dec.negative, last_odd, has_rem, cmp_half) {
@@ -1324,12 +1331,6 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid numberingSystem value '{nu}'"
             )));
         }
-        let is_supported_nu = |s: &str| {
-            matches!(
-                s,
-                "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
-            )
-        };
         loc.u_extra.clear();
         loc.u_attributes.clear();
         loc.calendar = None;
@@ -1341,12 +1342,12 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         let loc_nu_valid = loc
             .numbering_system
             .as_deref()
-            .filter(|nu| is_supported_nu(nu))
+            .filter(|nu| super::is_supported_numbering_system(nu))
             .map(str::to_owned);
         let opt_nu_valid = nu_opt
             .as_deref()
             .map(str::to_ascii_lowercase)
-            .filter(|nu| is_supported_nu(nu));
+            .filter(|nu| super::is_supported_numbering_system(nu));
         let numbering_system = match (opt_nu_valid, loc_nu_valid) {
             (Some(on), Some(ln)) if on == ln => on,
             (Some(on), _) => {
@@ -1388,7 +1389,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             if val.is_undefined() {
                 1usize
             } else {
-                let n = vm.to_number(val);
+                let n = vm.to_number_checked(val)?;
                 if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > 5000.0 {
                     return Err(EcmaError::RangeError(
                         "Invalid roundingIncrement value".into(),
@@ -1497,14 +1498,14 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             ));
         }
 
-        let default_frac = if style == "currency" {
+        let default_frac = if style == "currency" && notation == "standard" {
             currency.as_deref().map_or(2, |c| currency_info(c).2)
         } else {
             0
         };
-        let default_max = if style == "currency" {
+        let default_max = if style == "currency" && notation == "standard" {
             default_frac
-        } else if style == "percent" {
+        } else if style == "percent" || (style == "currency" && notation == "compact") {
             0
         } else {
             3
@@ -1802,8 +1803,15 @@ fn unwrap_nf(vm: &mut Vm, this: JsValue) -> EcmaResult<Handle> {
     if vm.heap.host_data::<NumberFormatData>(h).is_some() {
         return Ok(h);
     }
-    if let Some(key) = super::fallback_symbol_key(vm) {
-        let inner = vm.get_property(this, &key)?;
+    if let Some(sym_val) = super::fallback_symbol(vm)
+        && let Some(sym_h) = sym_val.as_handle()
+    {
+        let inner = if h.kind() == HeapKind::Proxy {
+            crate::builtins::proxy_get_with_handle(vm, h, sym_h, this)?
+        } else {
+            let key = vm.to_property_key(sym_val).into_owned();
+            vm.get_property(this, &key)?
+        };
         if let Some(ih) = inner.as_handle()
             && vm.heap.host_data::<NumberFormatData>(ih).is_some()
         {
@@ -3635,8 +3643,15 @@ fn unwrap_dtf(vm: &mut Vm, this: JsValue) -> EcmaResult<Handle> {
     if vm.heap.host_data::<DateTimeFormatData>(h).is_some() {
         return Ok(h);
     }
-    if let Some(key) = super::fallback_symbol_key(vm) {
-        let inner = vm.get_property(this, &key)?;
+    if let Some(sym_val) = super::fallback_symbol(vm)
+        && let Some(sym_h) = sym_val.as_handle()
+    {
+        let inner = if h.kind() == HeapKind::Proxy {
+            crate::builtins::proxy_get_with_handle(vm, h, sym_h, this)?
+        } else {
+            let key = vm.to_property_key(sym_val).into_owned();
+            vm.get_property(this, &key)?
+        };
         if let Some(ih) = inner.as_handle()
             && vm.heap.host_data::<DateTimeFormatData>(ih).is_some()
         {

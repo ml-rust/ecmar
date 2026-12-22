@@ -167,6 +167,33 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())
         .filter(|v| !v.is_undefined())
         .map(|v| vm.to_property_key(v).into_owned());
+    let accessor_attrs = crate::property::PropertyAttributes::new(false, false, true);
+    let ctor_getter = vm.alloc_builtin(iter_proto_constructor_get)?;
+    set_fn_meta(vm, ctor_getter, "get constructor", 0)?;
+    let ctor_setter = vm.alloc_builtin(iter_proto_constructor_set)?;
+    set_fn_meta(vm, ctor_setter, "set constructor", 1)?;
+    vm.define_accessor(
+        proto,
+        "constructor",
+        Some(ctor_getter),
+        Some(ctor_setter),
+        accessor_attrs,
+    )?;
+
+    if let Some(tag_key) = to_string_tag_key.as_deref() {
+        let tag_getter = vm.alloc_builtin(iter_proto_to_string_tag_get)?;
+        set_fn_meta(vm, tag_getter, "get [Symbol.toStringTag]", 0)?;
+        let tag_setter = vm.alloc_builtin(iter_proto_to_string_tag_set)?;
+        set_fn_meta(vm, tag_setter, "set [Symbol.toStringTag]", 1)?;
+        vm.define_accessor(
+            proto,
+            tag_key,
+            Some(tag_getter),
+            Some(tag_setter),
+            accessor_attrs,
+        )?;
+    }
+
     let tag_key_ref = to_string_tag_key.as_deref();
     alloc_iter_sub_proto(
         vm,
@@ -795,7 +822,7 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                     EcmaError::TypeError("Iterator.flatMap mapper must return an object".into()),
                 );
             }
-            let in_h = match require_iter_handle(vm, mapped) {
+            let in_h = match get_iterator_flattenable_handle(vm, mapped) {
                 Ok(h) => h,
                 Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
             };
@@ -1024,6 +1051,119 @@ fn complete_iterator_concat(vm: &mut Vm, wh: Handle) {
 
 fn iter_symbol_iterator(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(this)
+}
+
+fn get_iterator_flattenable_handle(vm: &mut Vm, obj: JsValue) -> EcmaResult<Handle> {
+    let sym_key = vm
+        .globals
+        .get("Symbol")
+        .copied()
+        .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
+        .filter(|sym| !sym.is_undefined())
+        .map(|sym| vm.to_property_key(sym).into_owned());
+    let iterator = if let Some(key) = sym_key.as_deref() {
+        let method = vm.get_prop_ic(obj, key, u32::MAX, 0)?;
+        if method.is_nullish() {
+            obj
+        } else if !Vm::is_callable_value(method) {
+            return Err(EcmaError::TypeError(
+                "Symbol.iterator is not a function".into(),
+            ));
+        } else {
+            let it = vm.call_value(method, obj, &[])?;
+            if !is_js_object(it) {
+                return Err(EcmaError::TypeError(
+                    "Iterator method returned a non-object".into(),
+                ));
+            }
+            it
+        }
+    } else {
+        obj
+    };
+    require_iter_handle(vm, iterator)
+}
+
+fn setter_that_ignores_prototype_properties(
+    vm: &mut Vm,
+    this: JsValue,
+    key: &str,
+    value: JsValue,
+) -> EcmaResult<JsValue> {
+    if !is_js_object(this) {
+        return Err(EcmaError::TypeError(
+            "Cannot set property on non-object".into(),
+        ));
+    }
+    let home = iterator_proto_handle(vm);
+    let Some(this_h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Cannot set property on non-object".into(),
+        ));
+    };
+    if home == Some(this_h) {
+        return Err(EcmaError::TypeError(
+            "Cannot assign to read only property".into(),
+        ));
+    }
+    if vm.heap.get_own_property(this_h, key, &vm.shapes).is_none() {
+        if !vm.heap.is_extensible(this_h) {
+            return Err(EcmaError::TypeError("Cannot define property".into()));
+        }
+        let attrs = crate::property::PropertyAttributes::new(true, true, true);
+        let desc = crate::property::PropertyDescriptor::data(attrs);
+        let _ = vm
+            .heap
+            .define_property(this_h, key, value, desc, &mut vm.shapes)?;
+    } else {
+        vm.set_prop_ic(this, key, value, u32::MAX, 0)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn iter_proto_constructor_get(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(vm
+        .globals
+        .get("Iterator")
+        .copied()
+        .unwrap_or_else(JsValue::undefined))
+}
+
+fn iter_proto_constructor_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    setter_that_ignores_prototype_properties(vm, this, "constructor", val)
+}
+
+fn iter_proto_to_string_tag_get(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    vm.heap.alloc_string("Iterator")
+}
+
+fn iter_proto_to_string_tag_set(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key = vm
+        .globals
+        .get("Symbol")
+        .copied()
+        .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.to_property_key(v).into_owned());
+    if let Some(k) = key.as_deref() {
+        setter_that_ignores_prototype_properties(vm, this, k, val)
+    } else {
+        Ok(JsValue::undefined())
+    }
 }
 
 fn iter_symbol_dispose(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

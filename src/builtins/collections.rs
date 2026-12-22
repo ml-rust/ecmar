@@ -299,6 +299,48 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                 return Ok(JsValue::undefined());
             }
             let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+            if let Some(inner) = val.as_handle()
+                && !matches!(
+                    inner.kind(),
+                    HeapKind::String
+                        | HeapKind::Symbol
+                        | HeapKind::BigInt
+                        | HeapKind::Object
+                        | HeapKind::Function
+                        | HeapKind::Proxy
+                        | HeapKind::Promise
+                )
+            {
+                let is_pending = matches!(
+                    vm.heap.get(res_promise),
+                    Some(HeapObject::Promise(p))
+                        if matches!(p.state, crate::heap::PromiseState::Pending)
+                );
+                if is_pending {
+                    let root_mark = vm.save_roots();
+                    vm.push_root(promise_val);
+                    vm.push_root(val);
+                    let then_res = vm.get_property(val, "then");
+                    vm.restore_roots(root_mark);
+                    match then_res {
+                        Ok(then_val) if Vm::is_callable_value(then_val) => {
+                            vm.microtasks
+                                .push_back(crate::vm::Microtask::ResolveThenable {
+                                    promise: res_promise,
+                                    thenable: val,
+                                    then_fn: then_val,
+                                });
+                            return Ok(JsValue::undefined());
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let reason = err_to_js_value(vm, &err)?;
+                            vm.reject_promise(res_promise, reason);
+                            return Ok(JsValue::undefined());
+                        }
+                    }
+                }
+            }
             vm.fulfill_promise(res_promise, val);
             Ok(JsValue::undefined())
         }),
