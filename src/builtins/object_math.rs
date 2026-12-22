@@ -540,6 +540,9 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "min" => vm.tag_builtin(val, crate::ic::BuiltinId::MathMin),
             "max" => vm.tag_builtin(val, crate::ic::BuiltinId::MathMax),
             "sqrt" => vm.tag_builtin(val, crate::ic::BuiltinId::MathSqrt),
+            "sin" => vm.tag_builtin(val, crate::ic::BuiltinId::MathSin),
+            "cos" => vm.tag_builtin(val, crate::ic::BuiltinId::MathCos),
+            "imul" => vm.tag_builtin(val, crate::ic::BuiltinId::MathImul),
             _ => {}
         }
         let _ = vm.heap.set_property(math, name, val, &mut vm.shapes)?;
@@ -1975,7 +1978,7 @@ fn math_min(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         if n.is_nan() {
             return Ok(JsValue::from_f64(f64::NAN));
         }
-        if n < best {
+        if n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative()) {
             best = n;
         }
     }
@@ -1989,7 +1992,7 @@ fn math_max(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         if n.is_nan() {
             return Ok(JsValue::from_f64(f64::NAN));
         }
-        if n > best {
+        if n > best || (n == 0.0 && best == 0.0 && best.is_sign_negative()) {
             best = n;
         }
     }

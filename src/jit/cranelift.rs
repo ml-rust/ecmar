@@ -615,6 +615,8 @@ fn max_call_argc(code: &[OpCode]) -> usize {
 struct HelperSigs {
     float_mod: SigRef,
     math_floor: SigRef,
+    math_sin: SigRef,
+    math_cos: SigRef,
     get_global: SigRef,
     set_global: SigRef,
     get_prop: SigRef,
@@ -670,6 +672,8 @@ impl HelperSigs {
         Self {
             float_mod: builder.import_signature(mk(&[types::F64, types::F64], types::F64)),
             math_floor: builder.import_signature(mk(&[types::F64], types::F64)),
+            math_sin: builder.import_signature(mk(&[types::F64], types::F64)),
+            math_cos: builder.import_signature(mk(&[types::F64], types::F64)),
             get_global: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             set_global: builder.import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
             get_prop: builder.import_signature(mk(
@@ -5477,6 +5481,11 @@ fn emit_call(
                 | (crate::ic::BuiltinId::MathFloor, 1)
                 | (crate::ic::BuiltinId::MathAbs, 1)
                 | (crate::ic::BuiltinId::MathSqrt, 1)
+                | (crate::ic::BuiltinId::MathSin, 1)
+                | (crate::ic::BuiltinId::MathCos, 1)
+                | (crate::ic::BuiltinId::MathMin, 2)
+                | (crate::ic::BuiltinId::MathMax, 2)
+                | (crate::ic::BuiltinId::MathImul, 2)
         );
         if supported {
             let slow_blk = builder.create_block();
@@ -5734,6 +5743,170 @@ fn emit_call(
                     let y = builder.ins().sqrt(x);
                     let boxed = state.box_f64(builder, y);
                     builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                (crate::ic::BuiltinId::MathSin, 1) | (crate::ic::BuiltinId::MathCos, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let is_num = state.is_number(builder, arg0_v);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(is_num, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let i_val = builder.ins().ireduce(types::I32, arg0_v);
+                    let i_f64 = builder.ins().fcvt_from_sint(types::F64, i_val);
+                    let raw_f64 = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), arg0_v);
+                    let x = builder.ins().select(is_smi, i_f64, raw_f64);
+                    let (fn_off, sig) = if builtin_id == crate::ic::BuiltinId::MathSin {
+                        (offset_of!(JitHelpers, math_sin), state.sigs.math_sin)
+                    } else {
+                        (offset_of!(JitHelpers, math_cos), state.sigs.math_cos)
+                    };
+                    let fn_ptr = state.load_helper_fn(builder, fn_off);
+                    let call = builder.ins().call_indirect(sig, fn_ptr, &[x]);
+                    let y = builder.inst_results(call)[0];
+                    let boxed = state.box_f64(builder, y);
+                    builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                (crate::ic::BuiltinId::MathMin, 2) | (crate::ic::BuiltinId::MathMax, 2) => {
+                    let is_min = builtin_id == crate::ic::BuiltinId::MathMin;
+                    let a_v = arg_vals[0];
+                    let b_v = arg_vals[1];
+                    let ia = state.is_int(builder, a_v);
+                    let ib = state.is_int(builder, b_v);
+                    let both_int = builder.ins().band(ia, ib);
+                    let smi_blk = builder.create_block();
+                    let num_check_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(both_int, smi_blk, &[], num_check_blk, &[]);
+
+                    builder.switch_to_block(smi_blk);
+                    let ai = builder.ins().ireduce(types::I32, a_v);
+                    let bi = builder.ins().ireduce(types::I32, b_v);
+                    let icc = if is_min {
+                        IntCC::SignedLessThan
+                    } else {
+                        IntCC::SignedGreaterThan
+                    };
+                    let cond = builder.ins().icmp(icc, ai, bi);
+                    let res_i = builder.ins().select(cond, ai, bi);
+                    let boxed_i = state.box_i32(builder, res_i);
+                    builder.def_var(state.tmp_i64, boxed_i);
+                    builder.ins().jump(done_blk, &[]);
+
+                    builder.switch_to_block(num_check_blk);
+                    let na = state.is_number(builder, a_v);
+                    let nb = state.is_number(builder, b_v);
+                    let both_num = builder.ins().band(na, nb);
+                    let f64_blk = builder.create_block();
+                    builder.ins().brif(both_num, f64_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(f64_blk);
+                    let ai_n = builder.ins().ireduce(types::I32, a_v);
+                    let bi_n = builder.ins().ireduce(types::I32, b_v);
+                    let ai_f = builder.ins().fcvt_from_sint(types::F64, ai_n);
+                    let bi_f = builder.ins().fcvt_from_sint(types::F64, bi_n);
+                    let af_raw = builder.ins().bitcast(types::F64, MemFlagsData::new(), a_v);
+                    let bf_raw = builder.ins().bitcast(types::F64, MemFlagsData::new(), b_v);
+                    let fa = builder.ins().select(ia, ai_f, af_raw);
+                    let fb = builder.ins().select(ib, bi_f, bf_raw);
+
+                    let is_unord = builder.ins().fcmp(FloatCC::Unordered, fa, fb);
+                    let nan_blk = builder.create_block();
+                    let ord_blk = builder.create_block();
+                    builder.ins().brif(is_unord, nan_blk, &[], ord_blk, &[]);
+
+                    builder.switch_to_block(nan_blk);
+                    let canon_nan = builder.ins().iconst(types::I64, CANONICAL_NAN);
+                    builder.def_var(state.tmp_i64, canon_nan);
+                    builder.ins().jump(done_blk, &[]);
+
+                    builder.switch_to_block(ord_blk);
+                    let is_eq = builder.ins().fcmp(FloatCC::Equal, fa, fb);
+                    let eq_blk = builder.create_block();
+                    let neq_blk = builder.create_block();
+                    builder.ins().brif(is_eq, eq_blk, &[], neq_blk, &[]);
+
+                    builder.switch_to_block(eq_blk);
+                    let bits_a = builder.ins().bitcast(types::I64, MemFlagsData::new(), fa);
+                    let bits_b = builder.ins().bitcast(types::I64, MemFlagsData::new(), fb);
+                    let eq_bits = if is_min {
+                        builder.ins().bor(bits_a, bits_b)
+                    } else {
+                        builder.ins().band(bits_a, bits_b)
+                    };
+                    let eq_f = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), eq_bits);
+                    let eq_boxed = state.box_f64(builder, eq_f);
+                    builder.def_var(state.tmp_i64, eq_boxed);
+                    builder.ins().jump(done_blk, &[]);
+
+                    builder.switch_to_block(neq_blk);
+                    let fcc = if is_min {
+                        FloatCC::LessThan
+                    } else {
+                        FloatCC::GreaterThan
+                    };
+                    let fcond = builder.ins().fcmp(fcc, fa, fb);
+                    let res_f = builder.ins().select(fcond, fa, fb);
+                    let boxed_f = state.box_f64(builder, res_f);
+                    builder.def_var(state.tmp_i64, boxed_f);
+                    builder.ins().jump(done_blk, &[]);
+                }
+                (crate::ic::BuiltinId::MathImul, 2) => {
+                    let a_v = arg_vals[0];
+                    let b_v = arg_vals[1];
+                    let ia = state.is_int(builder, a_v);
+                    let ib = state.is_int(builder, b_v);
+                    let both_int = builder.ins().band(ia, ib);
+                    let smi_blk = builder.create_block();
+                    let num_check_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(both_int, smi_blk, &[], num_check_blk, &[]);
+
+                    builder.switch_to_block(smi_blk);
+                    let ai = builder.ins().ireduce(types::I32, a_v);
+                    let bi = builder.ins().ireduce(types::I32, b_v);
+                    let prod = builder.ins().imul(ai, bi);
+                    let boxed = state.box_i32(builder, prod);
+                    builder.def_var(state.tmp_i64, boxed);
+                    builder.ins().jump(done_blk, &[]);
+
+                    builder.switch_to_block(num_check_blk);
+                    let na = state.is_number(builder, a_v);
+                    let nb = state.is_number(builder, b_v);
+                    let both_num = builder.ins().band(na, nb);
+                    let num_blk = builder.create_block();
+                    builder.ins().brif(both_num, num_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(num_blk);
+                    let num_to_i32 =
+                        |builder: &mut FunctionBuilder<'_>, val: Value, is_i: Value| -> Value {
+                            let i_blk = builder.create_block();
+                            let f_blk = builder.create_block();
+                            let join = builder.create_block();
+                            let out = builder.append_block_param(join, types::I32);
+                            builder.ins().brif(is_i, i_blk, &[], f_blk, &[]);
+                            builder.switch_to_block(i_blk);
+                            let iv = builder.ins().ireduce(types::I32, val);
+                            builder.ins().jump(join, &[iv.into()]);
+                            builder.switch_to_block(f_blk);
+                            let fv = builder.ins().bitcast(types::F64, MemFlagsData::new(), val);
+                            let cv = state.f64_to_i32_untagged(builder, fv);
+                            builder.ins().jump(join, &[cv.into()]);
+                            builder.switch_to_block(join);
+                            out
+                        };
+                    let ai32 = num_to_i32(builder, a_v, ia);
+                    let bi32 = num_to_i32(builder, b_v, ib);
+                    let prod_n = builder.ins().imul(ai32, bi32);
+                    let boxed_n = state.box_i32(builder, prod_n);
+                    builder.def_var(state.tmp_i64, boxed_n);
                     builder.ins().jump(done_blk, &[]);
                 }
                 _ => {}

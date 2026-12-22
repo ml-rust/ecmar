@@ -142,6 +142,10 @@ pub struct JitHelpers {
     pub float_mod: extern "C" fn(f64, f64) -> f64,
     /// IEEE-754 `floor(x)` fallback when native floor instruction is unavailable.
     pub math_floor: extern "C" fn(f64) -> f64,
+    /// IEEE-754 `sin(x)` leaf helper (never allocates, GCs, or throws).
+    pub math_sin: extern "C" fn(f64) -> f64,
+    /// IEEE-754 `cos(x)` leaf helper (never allocates, GCs, or throws).
+    pub math_cos: extern "C" fn(f64) -> f64,
     /// Reads a global variable by constant-pool name index.
     pub get_global: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Writes a global variable by constant-pool name index.
@@ -206,6 +210,8 @@ pub struct JitHelpers {
 pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     float_mod: jit_float_mod,
     math_floor: jit_math_floor,
+    math_sin: jit_math_sin,
+    math_cos: jit_math_cos,
     get_global: jit_get_global,
     set_global: jit_set_global,
     get_prop: jit_get_prop,
@@ -381,6 +387,16 @@ pub extern "C" fn jit_float_mod(a: f64, b: f64) -> f64 {
 /// Computes IEEE-754 `floor(x)`.
 pub extern "C" fn jit_math_floor(x: f64) -> f64 {
     x.floor()
+}
+
+/// Computes IEEE-754 `sin(x)`.
+pub extern "C" fn jit_math_sin(x: f64) -> f64 {
+    x.sin()
+}
+
+/// Computes IEEE-754 `cos(x)`.
+pub extern "C" fn jit_math_cos(x: f64) -> f64 {
+    x.cos()
 }
 
 /// Reads a global binding by constant-pool index `name_idx`, populating `proto_global_ic`.

@@ -221,12 +221,18 @@ pub enum BuiltinId {
     MathMax,
     /// `Math.sqrt`
     MathSqrt,
+    /// `Math.sin`
+    MathSin,
+    /// `Math.cos`
+    MathCos,
+    /// `Math.imul`
+    MathImul,
     /// `Object.assign`
     ObjectAssign,
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 11;
+pub const BUILTIN_ID_COUNT: usize = 14;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

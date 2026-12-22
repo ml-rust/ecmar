@@ -2867,6 +2867,100 @@ mod jit_deopt_tests {
         Ok(())
     }
 
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_math_sin_cos_min_max_imul_intrinsics() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            r#"
+                function testTrig(x) {
+                    let s = 0;
+                    for (let i = 0; i < 200; i++) {
+                        s = Math.sin(x) + Math.cos(x);
+                    }
+                    return s;
+                }
+                const trig0 = Math.sin(0) === 0 && Math.cos(0) === 1;
+                const trig1 = testTrig(1.0);
+
+                function testMinMax(a, b) {
+                    let out = 0;
+                    for (let i = 0; i < 200; i++) {
+                        out = Math.min(a, b) + Math.max(a, b);
+                    }
+                    return out;
+                }
+                const mmSum = testMinMax(3, -5);
+                const minVal = Math.min(3, -5);
+                const maxVal = Math.max(3, -5);
+                function testMin(a, b) {
+                    let out = 0;
+                    for (let i = 0; i < 200; i++) {
+                        out = Math.min(a, b);
+                    }
+                    return out;
+                }
+                function testMax(a, b) {
+                    let out = 0;
+                    for (let i = 0; i < 200; i++) {
+                        out = Math.max(a, b);
+                    }
+                    return out;
+                }
+                const minNegZero = Object.is(testMin(-0, 0), -0) && Object.is(testMin(0, -0), -0);
+                const maxPosZero = Object.is(testMax(-0, 0), 0);
+                const minNaN = Number.isNaN(testMin(1, NaN));
+                const maxNaN = Number.isNaN(testMax(NaN, 1));
+
+                function testImul(a, b) {
+                    let out = 0;
+                    for (let i = 0; i < 200; i++) {
+                        out = Math.imul(a, b);
+                    }
+                    return out;
+                }
+                const imul1 = testImul(0xffffffff, 5);
+                const imul2 = testImul(0xfffffffe, 5);
+                const imul3 = testImul(2.9, 3.9);
+
+                [
+                    trig0, trig1, mmSum, minVal, maxVal,
+                    minNegZero, maxPosZero, minNaN, maxNaN,
+                    imul1, imul2, imul3,
+                ];
+            "#,
+        )?;
+        let Some(arr) = res.as_handle() else {
+            return Err(EcmaError::TypeError("expected array result".into()));
+        };
+        let get_idx = |i: usize| -> JsValue {
+            realm
+                .vm()
+                .heap
+                .get(arr)
+                .and_then(|o| match o {
+                    crate::heap::HeapObject::Array(v) => v.get(i).copied(),
+                    _ => None,
+                })
+                .unwrap_or_else(JsValue::undefined)
+        };
+        assert_eq!(get_idx(0).as_bool(), Some(true));
+        let expected_trig1 = 1.0_f64.sin() + 1.0_f64.cos();
+        let actual_trig1 = get_idx(1).as_number().unwrap_or(f64::NAN);
+        assert!((actual_trig1 - expected_trig1).abs() < 1e-12);
+        assert_eq!(get_idx(2).as_number(), Some(-2.0));
+        assert_eq!(get_idx(3).as_number(), Some(-5.0));
+        assert_eq!(get_idx(4).as_number(), Some(3.0));
+        assert_eq!(get_idx(5).as_bool(), Some(true));
+        assert_eq!(get_idx(6).as_bool(), Some(true));
+        assert_eq!(get_idx(7).as_bool(), Some(true));
+        assert_eq!(get_idx(8).as_bool(), Some(true));
+        assert_eq!(get_idx(9).as_number(), Some(-5.0));
+        assert_eq!(get_idx(10).as_number(), Some(-10.0));
+        assert_eq!(get_idx(11).as_number(), Some(6.0));
+        Ok(())
+    }
+
     #[test]
     fn jit_inline_pure_callee_and_getter_with_invalidation() -> EcmaResult<()> {
         let mut realm = crate::Realm::new()?;
