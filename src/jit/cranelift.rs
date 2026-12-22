@@ -4641,7 +4641,7 @@ fn emit_inlined_pure_callee(
                 let v = read_local(builder, src);
                 write_local(builder, dst, v);
             }
-            OpCode::Add { dst, a, b } => {
+            OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                 let va = read_local(builder, a);
                 let vb = read_local(builder, b);
                 let smi_a = state.is_int(builder, va);
@@ -4835,18 +4835,6 @@ fn emit_inlined_pure_callee(
                 let ia = unbox_i32_or_slow(builder, v);
                 let one = builder.ins().iconst(types::I32, 1);
                 let (res, overflow) = builder.ins().sadd_overflow(ia, one);
-                let ok_blk = builder.create_block();
-                builder.ins().brif(overflow, slow_blk, &[], ok_blk, &[]);
-                builder.switch_to_block(ok_blk);
-                let boxed = box_i32(builder, res);
-                write_local(builder, dst, boxed);
-            }
-            OpCode::AddInt { dst, a, b } => {
-                let va = read_local(builder, a);
-                let ia = unbox_i32_or_slow(builder, va);
-                let vb = read_local(builder, b);
-                let ib = unbox_i32_or_slow(builder, vb);
-                let (res, overflow) = builder.ins().sadd_overflow(ia, ib);
                 let ok_blk = builder.create_block();
                 builder.ins().brif(overflow, slow_blk, &[], ok_blk, &[]);
                 builder.switch_to_block(ok_blk);
