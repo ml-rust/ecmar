@@ -2180,6 +2180,22 @@ fn is_iso_year_month_or_month_day(core: &str) -> bool {
     false
 }
 
+fn is_iso_time_str(core: &str) -> bool {
+    let time_part = core.strip_prefix(['T', 't']).unwrap_or(core);
+    if time_part.ends_with(['Z', 'z']) {
+        return false;
+    }
+    let time_str = if let Some(idx) = time_part.rfind(['+', '-']) {
+        if parse_tz_offset_ns(&time_part[idx..]).is_err() {
+            return false;
+        }
+        &time_part[..idx]
+    } else {
+        time_part
+    };
+    parse_iso_time_core(time_str).is_ok()
+}
+
 /// Normalizes a calendar property value, accepting supported calendar IDs
 /// or an ISO date/time/year-month/month-day string carrying an optional `[u-ca=...]` annotation.
 fn normalize_calendar_or_iso(raw: Option<&str>) -> EcmaResult<String> {
@@ -2195,6 +2211,7 @@ fn normalize_calendar_or_iso(raw: Option<&str>) -> EcmaResult<String> {
                 if parse_iso_datetime_full_inner(core, true).is_ok()
                     || parse_iso_date_core_inner(core, true).is_ok()
                     || is_iso_year_month_or_month_day(core)
+                    || is_iso_time_str(core)
                 {
                     return normalize_calendar(cal_ann.as_deref());
                 }
@@ -2202,6 +2219,7 @@ fn normalize_calendar_or_iso(raw: Option<&str>) -> EcmaResult<String> {
             if parse_iso_datetime_full_inner(trimmed, true).is_ok()
                 || parse_iso_date_core_inner(trimmed, true).is_ok()
                 || is_iso_year_month_or_month_day(trimmed)
+                || is_iso_time_str(trimmed)
             {
                 return Ok(ISO_CALENDAR.to_string());
             }
@@ -5230,8 +5248,22 @@ fn to_calendar_id_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
 }
 
 fn to_calendar_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
-    if val.is_undefined() {
-        return Ok(ISO_CALENDAR.to_string());
+    if let Some(h) = val.as_handle() {
+        if let Some(d) = vm.host_data::<TemporalPlainDateData>(h) {
+            return Ok(d.calendar.clone());
+        }
+        if let Some(dt) = vm.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(dt.date.calendar.clone());
+        }
+        if let Some(ym) = vm.host_data::<TemporalPlainYearMonthData>(h) {
+            return Ok(ym.calendar.clone());
+        }
+        if let Some(md) = vm.host_data::<TemporalPlainMonthDayData>(h) {
+            return Ok(md.calendar.clone());
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            return Ok(z.calendar.clone());
+        }
     }
     let Some(s) = vm.heap.as_str(val) else {
         return Err(EcmaError::TypeError(
@@ -5707,6 +5739,28 @@ fn is_ambiguous_plain_time_string(s: &str) -> bool {
 
 /// Converts a JS value to `TemporalPlainTimeData`.
 fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTimeData> {
+    to_plain_time_data_with_overflow(vm, val, Some("constrain"))
+}
+
+fn regulate_time_field(name: &str, v: f64, max: i32, overflow: &str) -> EcmaResult<u16> {
+    let n = v.trunc();
+    if n < 0.0 || !n.is_finite() {
+        return Err(EcmaError::RangeError(format!("Invalid {name}: {v}")));
+    }
+    if n > f64::from(max) {
+        if overflow == "reject" {
+            return Err(EcmaError::RangeError(format!("Invalid {name}: {v}")));
+        }
+        return Ok(max as u16);
+    }
+    Ok(n as u16)
+}
+
+fn to_plain_time_data_with_overflow(
+    vm: &mut Vm,
+    val: JsValue,
+    overflow_opt: Option<&str>,
+) -> EcmaResult<TemporalPlainTimeData> {
     if let Some(h) = val.as_handle() {
         if let Some(t) = vm.host_data::<TemporalPlainTimeData>(h) {
             return Ok(*t);
@@ -5769,18 +5823,14 @@ fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTime
             "Time property bag must define at least one time field".into(),
         ));
     }
-    let mut second = second_opt.unwrap_or(0.0).trunc() as u8;
-    // Per TC39 Temporal spec (default overflow: "constrain"), second 60 clamps to 59.
-    if second == 60 {
-        second = 59;
-    }
+    let overflow = overflow_opt.unwrap_or("constrain");
     let t = TemporalPlainTimeData {
-        hour: hour_opt.unwrap_or(0.0).trunc() as u8,
-        minute: minute_opt.unwrap_or(0.0).trunc() as u8,
-        second,
-        millisecond: ms_opt.unwrap_or(0.0).trunc() as u16,
-        microsecond: us_opt.unwrap_or(0.0).trunc() as u16,
-        nanosecond: ns_opt.unwrap_or(0.0).trunc() as u16,
+        hour: regulate_time_field("hour", hour_opt.unwrap_or(0.0), 23, overflow)? as u8,
+        minute: regulate_time_field("minute", minute_opt.unwrap_or(0.0), 59, overflow)? as u8,
+        second: regulate_time_field("second", second_opt.unwrap_or(0.0), 59, overflow)? as u8,
+        millisecond: regulate_time_field("millisecond", ms_opt.unwrap_or(0.0), 999, overflow)?,
+        microsecond: regulate_time_field("microsecond", us_opt.unwrap_or(0.0), 999, overflow)?,
+        nanosecond: regulate_time_field("nanosecond", ns_opt.unwrap_or(0.0), 999, overflow)?,
     };
     validate_iso_time(&t)?;
     Ok(t)
@@ -7701,12 +7751,18 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
     define_getter(vm, proto, "weekOfYear", |vm, t, _| {
         let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        if d.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         Ok(JsValue::from_int(i32::from(
             iso_week_of_year(d.year, d.month, d.day).0,
         )))
     })?;
     define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
         let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        if d.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         Ok(JsValue::from_int(
             iso_week_of_year(d.year, d.month, d.day).1,
         ))
@@ -7749,7 +7805,13 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     define_method(vm, proto, "with", 1, |vm, this, args| {
         let mut d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let like = arg(args, 0);
-        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let opts = arg(args, 1);
+        let bad_opts = !opts.is_undefined() && !is_js_object(opts);
+        let overflow = if bad_opts {
+            "constrain"
+        } else {
+            parse_overflow(vm, opts)?
+        };
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
             let orig_cy = cy;
@@ -7861,6 +7923,9 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             d.year = y;
             d.month = m;
             d.day = day;
+            if bad_opts {
+                ensure_options_object(opts)?;
+            }
             return alloc_with_data(vm, "PlainDate", d);
         }
         let year_opt = opt_prop_f64(vm, like, "year")?;
@@ -7940,6 +8005,9 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             d.day = max_d;
         }
         validate_iso_date(d.year, d.month, d.day)?;
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
         alloc_with_data(vm, "PlainDate", d)
     })?;
     define_method(vm, proto, "withCalendar", 1, |vm, this, args| {
@@ -8110,8 +8178,20 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     let cid = register_temporal_ctor(vm, temporal, "PlainTime", 0, proto, plain_time_ctor)?;
 
     define_static(vm, cid, "from", 1, |vm, _, args| {
-        let t = to_plain_time_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let item = arg(args, 0);
+        let opts = arg(args, 1);
+        if item
+            .as_handle()
+            .and_then(|h| vm.host_data::<TemporalPlainTimeData>(h))
+            .is_some()
+            || vm.heap.as_str(item).is_some()
+        {
+            let t = to_plain_time_data_with_overflow(vm, item, None)?;
+            let _ = parse_overflow(vm, opts)?;
+            return alloc_with_data(vm, "PlainTime", t);
+        }
+        let overflow = parse_overflow(vm, opts)?;
+        let t = to_plain_time_data_with_overflow(vm, item, Some(overflow))?;
         alloc_with_data(vm, "PlainTime", t)
     })?;
     define_static(vm, cid, "compare", 2, |vm, _, args| {
@@ -8499,12 +8579,18 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_getter(vm, proto, "weekOfYear", |vm, t, _| {
         let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        if d.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         Ok(JsValue::from_int(i32::from(
             iso_week_of_year(d.year, d.month, d.day).0,
         )))
     })?;
     define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
         let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        if d.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         Ok(JsValue::from_int(
             iso_week_of_year(d.year, d.month, d.day).1,
         ))
@@ -8554,7 +8640,13 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             ));
         }
         reject_temporal_like_calendar_tz(vm, like)?;
-        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let opts = arg(args, 1);
+        let bad_opts = !opts.is_undefined() && !is_js_object(opts);
+        let overflow = if bad_opts {
+            "constrain"
+        } else {
+            parse_overflow(vm, opts)?
+        };
         let mut any_defined = false;
         if is_arithmetic_calendar(&dt.date.calendar) {
             let (mut cy, mut cm, mut cd) =
@@ -8824,6 +8916,9 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         validate_iso_date(dt.date.year, dt.date.month, dt.date.day)?;
         validate_iso_time(&dt.time)?;
         validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&dt.date, &dt.time)?)?;
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
         alloc_with_data(vm, "PlainDateTime", dt)
     })?;
     define_method(vm, proto, "withPlainTime", 0, |vm, this, args| {
@@ -9190,7 +9285,13 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ));
         }
         reject_temporal_like_calendar_tz(vm, like)?;
-        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let opts = arg(args, 1);
+        let bad_opts = !opts.is_undefined() && !is_js_object(opts);
+        let overflow = if bad_opts {
+            "constrain"
+        } else {
+            parse_overflow(vm, opts)?
+        };
         if is_arithmetic_calendar(&ym.calendar) {
             let (mut cy, mut cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
             let orig_cy = cy;
@@ -9285,6 +9386,9 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ym.month = m;
             ym.ref_day = d;
             validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
+            if bad_opts {
+                ensure_options_object(opts)?;
+            }
             return alloc_with_data(vm, "PlainYearMonth", ym);
         }
         let era_year = resolve_with_era_year(vm, like, &ym.calendar, false)?;
@@ -9333,6 +9437,9 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             (None, None) => {}
         }
         validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
         alloc_with_data(vm, "PlainYearMonth", ym)
     })?;
     define_method(vm, proto, "add", 1, |vm, this, args| {
@@ -9807,7 +9914,13 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             ));
         }
         reject_temporal_like_calendar_tz(vm, like)?;
-        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let opts = arg(args, 1);
+        let bad_opts = !opts.is_undefined() && !is_js_object(opts);
+        let overflow = if bad_opts {
+            "constrain"
+        } else {
+            parse_overflow(vm, opts)?
+        };
         let mut any_defined = false;
         let year_opt = opt_prop_f64(vm, like, "year")?;
         if year_opt.is_some() {
@@ -9880,6 +9993,9 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             md.day = max_d;
         }
         validate_iso_date(md.ref_year, md.month, md.day)?;
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
         alloc_with_data(vm, "PlainMonthDay", md)
     })?;
     define_method(vm, proto, "equals", 1, |vm, this, args| {
@@ -10172,6 +10288,9 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_getter(vm, proto, "weekOfYear", |vm, t, _| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        if z.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         let d = zdt_parts(z)?.0;
         Ok(JsValue::from_int(i32::from(
             iso_week_of_year(d.year, d.month, d.day).0,
@@ -10179,6 +10298,9 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        if z.calendar != ISO_CALENDAR {
+            return Ok(JsValue::undefined());
+        }
         let d = zdt_parts(z)?.0;
         Ok(JsValue::from_int(
             iso_week_of_year(d.year, d.month, d.day).1,
@@ -10251,9 +10373,15 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         }
         reject_temporal_like_calendar_tz(vm, like)?;
         let opts = arg(args, 1);
-        let _ = parse_disambiguation(vm, opts)?;
-        let offset_opt = parse_offset_option(vm, opts)?;
-        let overflow = parse_overflow(vm, opts)?;
+        let bad_opts = !opts.is_undefined() && !is_js_object(opts);
+        let (_, offset_opt, overflow) = if bad_opts {
+            ("compatible", "reject", "constrain")
+        } else {
+            let dis = parse_disambiguation(vm, opts)?;
+            let off = parse_offset_option(vm, opts)?;
+            let ov = parse_overflow(vm, opts)?;
+            (dis, off, ov)
+        };
         let mut any_defined = false;
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
@@ -10437,6 +10565,9 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         validate_iso_date(d.year, d.month, d.day)?;
         validate_iso_time(&time)?;
         let epoch_ns = ymd_time_to_epoch_ns(&d, &time, eff_off)?;
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
         alloc_with_data(
             vm,
             "ZonedDateTime",

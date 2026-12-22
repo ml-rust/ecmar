@@ -387,6 +387,10 @@ fn likely_subtags(
         "sv" => (Some("Latn"), Some("SE")),
         "fa" => (Some("Arab"), Some("IR")),
         "fil" => (Some("Latn"), Some("PH")),
+        "aa" => (Some("Latn"), Some("ET")),
+        "he" => (Some("Hebr"), Some("IL")),
+        "hy" | "hyw" => (Some("Armn"), Some("AM")),
+        "uz" => (Some("Latn"), Some("UZ")),
         _ => (None, None),
     }
 }

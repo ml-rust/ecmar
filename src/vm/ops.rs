@@ -262,6 +262,94 @@ impl Vm {
         Ok(true)
     }
 
+    /// Checks whether a `TypedArray` in `start`'s prototype chain intercepts
+    /// a canonical numeric index `[[Set]]`.
+    ///
+    /// Returns:
+    /// - `Some(true)` if the `TypedArray` has an invalid index (ES2024 §10.4.5.5
+    ///   returns `true` without coercing or writing to the receiver).
+    /// - `Some(false)` if the `TypedArray`'s buffer is immutable (returns `false`,
+    ///   throwing `TypeError` in strict mode).
+    /// - `None` if no `TypedArray` intercepts (proceed with ordinary set on receiver).
+    fn check_proto_typed_array_numeric_set(&self, start: Handle, name: &str) -> Option<bool> {
+        let n = canonical_numeric_index_string(name)?;
+        let mut cur = match self.heap.get(start) {
+            Some(HeapObject::Object(o)) => {
+                if self
+                    .heap
+                    .get_own_property(start, name, &self.shapes)
+                    .is_some()
+                {
+                    return None;
+                }
+                o.proto
+            }
+            Some(HeapObject::Array(a)) => {
+                if let Some(i) = parse_array_index(name)
+                    && let Some(slot) = a.get(i as usize)
+                    && !slot.is_empty()
+                {
+                    return None;
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
+                    && self
+                        .heap
+                        .get_own_property(bag, name, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                self.effective_builtin_proto(start, self.array_proto)
+            }
+            _ => return None,
+        };
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::TypedArray(_)) => {
+                    if typed_array_is_immutable(&self.heap, h) {
+                        return Some(false);
+                    }
+                    if typed_array_valid_index(&self.heap, h, n).is_none() {
+                        return Some(true);
+                    }
+                    return None;
+                }
+                Some(HeapObject::Object(o)) => {
+                    if self.heap.get_own_property(h, name, &self.shapes).is_some() {
+                        return None;
+                    }
+                    cur = o.proto;
+                }
+                Some(HeapObject::Array(a)) => {
+                    if let Some(i) = parse_array_index(name)
+                        && let Some(slot) = a.get(i as usize)
+                        && !slot.is_empty()
+                    {
+                        return None;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(bag, name, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur = self.effective_builtin_proto(h, self.array_proto);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `name`.
     fn find_proto_proxy_for_set(&self, start: Handle, name: &str) -> Option<Handle> {
         let mut cur = match self.heap.get(start) {
@@ -1729,6 +1817,9 @@ impl Vm {
                     handle = self.effective_builtin_proto(h, self.regexp_proto);
                 }
                 Some(HeapObject::TypedArray(ta)) => {
+                    if canonical_numeric_index_string(name).is_some() {
+                        return None;
+                    }
                     if self.array_props_len > 0
                         && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
                         && let Some(found) = self.find_own_accessor_setter(bag, name)
@@ -1850,6 +1941,15 @@ impl Vm {
                     return Ok(());
                 }
                 self.stats.ic_misses += 1;
+                if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot write to immutable ArrayBuffer{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
                 if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -2729,6 +2829,19 @@ impl Vm {
                     && i >= 0
                 {
                     let idx = i as usize;
+                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
+                        let idx_str = idx.to_string();
+                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &idx_str)
+                        {
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot write to immutable ArrayBuffer{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                    }
                     if self.array_props_len > 0 && self.array_props.contains_key(&handle) {
                         return self.set_array_index(handle, idx, val);
                     }
@@ -2746,13 +2859,38 @@ impl Vm {
                     && num.fract() == 0.0
                     && num < u32::MAX as f64
                 {
-                    return self.set_array_index(handle, num as usize, val);
+                    let idx = num as usize;
+                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
+                        let idx_str = idx.to_string();
+                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &idx_str)
+                        {
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot write to immutable ArrayBuffer{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    return self.set_array_index(handle, idx, val);
                 }
                 let name = self.to_property_key(key).into_owned();
                 if name == "length" {
                     return self.set_array_length(handle, val);
                 }
                 if let Some(idx) = parse_array_index(&name) {
+                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto
+                        && let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name)
+                    {
+                        if !ok && self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot write to immutable ArrayBuffer{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
                     return self.set_array_index(handle, idx as usize, val);
                 }
                 if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
@@ -2874,6 +3012,15 @@ impl Vm {
                                 && o.dict.is_none()
                     );
                 if !skip_setter {
+                    if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
+                        if !ok && self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot write to immutable ArrayBuffer{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
                     if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
                         if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;

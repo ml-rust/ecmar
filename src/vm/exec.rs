@@ -3384,7 +3384,7 @@ impl Vm {
             OpCode::Instanceof { dst, a, b } => {
                 let inst = self.read_reg(frame_idx, a);
                 let ctor = self.read_reg(frame_idx, b);
-                let found = self.exec_instanceof(inst, ctor);
+                let found = self.exec_instanceof(inst, ctor)?;
                 self.write_reg(frame_idx, dst, JsValue::from_bool(found));
             }
             OpCode::Neg { dst, src } => {
@@ -3637,33 +3637,88 @@ impl Vm {
             OpCode::ImportMeta { dst } => {
                 self.exec_import_meta(frame_idx, dst)?;
             }
-            OpCode::DynamicImport { dst, src, phase } => {
+            OpCode::DynamicImport {
+                dst,
+                src,
+                options,
+                phase,
+            } => {
                 let spec_val = self.read_reg(frame_idx, src);
+                let opts_val = if options == u16::MAX {
+                    JsValue::undefined()
+                } else {
+                    self.read_reg(frame_idx, options)
+                };
                 let promise = self.heap.alloc_promise()?;
-                match self.to_js_string(spec_val) {
-                    Ok(spec) => {
-                        let referrer = self.current_module_url.clone().unwrap_or_default();
-                        if phase == 1 {
-                            let err = match self.eval_module_specifier(&spec, &referrer, None) {
-                                Ok(_) => EcmaError::SyntaxError(
-                                    "Source phase import is not available for Source Text Modules"
-                                        .into(),
-                                ),
-                                Err(e) => e,
+                let outcome: EcmaResult<Handle> = (|| {
+                    let spec = self.to_js_string(spec_val)?;
+                    let mut import_type: Option<String> = None;
+                    if !opts_val.is_undefined() {
+                        if !opts_val.as_handle().is_some_and(|h| {
+                            !matches!(
+                                h.kind(),
+                                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                            )
+                        }) {
+                            return Err(EcmaError::TypeError(
+                                "import() options argument must be an object".into(),
+                            ));
+                        }
+                        let with_val = self.get_property(opts_val, "with")?;
+                        if !with_val.is_undefined() {
+                            if !with_val.as_handle().is_some_and(|h| {
+                                !matches!(
+                                    h.kind(),
+                                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                                )
+                            }) {
+                                return Err(EcmaError::TypeError(
+                                    "import() options.with must be an object".into(),
+                                ));
+                            }
+                            let keys = if let Some(h) = with_val.as_handle()
+                                && h.kind() == HeapKind::Proxy
+                            {
+                                crate::builtins::proxy_enumerable_own_keys(self, h)?
+                            } else {
+                                self.own_keys(with_val)
                             };
-                            let reason = self.error_to_js_value(&err)?;
-                            self.reject_promise(promise, reason);
-                        } else {
-                            match self.eval_module_specifier(&spec, &referrer, None) {
-                                Ok(ns_handle) => {
-                                    self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
+                            for key in keys {
+                                if Self::is_symbol_key(&key) {
+                                    continue;
                                 }
-                                Err(err) => {
-                                    let reason = self.error_to_js_value(&err)?;
-                                    self.reject_promise(promise, reason);
+                                let val = self.get_property(with_val, &key)?;
+                                let Some(vh) = val.as_handle() else {
+                                    return Err(EcmaError::TypeError(
+                                        "import attribute value must be a string".into(),
+                                    ));
+                                };
+                                if vh.kind() != HeapKind::String {
+                                    return Err(EcmaError::TypeError(
+                                        "import attribute value must be a string".into(),
+                                    ));
+                                }
+                                if key == "type"
+                                    && let Some(s) = self.heap.get_string(vh)
+                                {
+                                    import_type = Some(s.into_owned());
                                 }
                             }
                         }
+                    }
+                    let referrer = self.current_module_url.clone().unwrap_or_default();
+                    if phase == 1 {
+                        self.eval_module_specifier(&spec, &referrer, import_type.as_deref())?;
+                        Err(EcmaError::SyntaxError(
+                            "Source phase import is not available for Source Text Modules".into(),
+                        ))
+                    } else {
+                        self.eval_module_specifier(&spec, &referrer, import_type.as_deref())
+                    }
+                })();
+                match outcome {
+                    Ok(ns_handle) => {
+                        self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
                     }
                     Err(err) => {
                         let reason = self.error_to_js_value(&err)?;

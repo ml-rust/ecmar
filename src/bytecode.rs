@@ -871,6 +871,8 @@ pub enum OpCode {
         dst: u16,
         /// Specifier expression register.
         src: u16,
+        /// Options expression register, or `u16::MAX` when omitted.
+        options: u16,
         /// Import phase (`0` = evaluation, `1` = source, `2` = defer).
         phase: u8,
     },

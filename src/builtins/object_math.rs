@@ -1903,7 +1903,19 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             continue;
         }
         let keys = if src_h.kind() == HeapKind::Proxy {
-            crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
+            let raw_keys = crate::builtins::proxy_own_keys(vm, src_h)?;
+            let mut enum_keys = Vec::with_capacity(raw_keys.len());
+            for k in raw_keys {
+                let key_val = key_string_to_js_value(vm, &k)?;
+                let desc = crate::builtins::proxy_get_own_descriptor(vm, src_h, key_val)?;
+                if !desc.is_undefined() {
+                    let enumerable = vm.get_property(desc, "enumerable")?;
+                    if vm.is_truthy(enumerable) {
+                        enum_keys.push(k);
+                    }
+                }
+            }
+            enum_keys
         } else {
             own_enumerable_keys_with_symbols(vm, *src, src_h)
         };
@@ -2100,8 +2112,12 @@ fn apply_define_property_with_array(
                     )));
                 }
                 if let Some(val) = own_value {
-                    let cur = crate::builtins::typed_array::typed_array_get(&vm.heap, target, idx)
-                        .unwrap_or_else(JsValue::undefined);
+                    let cur = crate::builtins::typed_array::typed_array_get_mut(
+                        &mut vm.heap,
+                        target,
+                        idx,
+                    )
+                    .unwrap_or_else(JsValue::undefined);
                     if !same_value(vm, val, cur) {
                         return Err(EcmaError::TypeError(format!(
                             "Cannot define property: {key}"
@@ -3155,7 +3171,7 @@ fn get_own_descriptor_for(
                     return Ok(None);
                 };
                 let Some(val) =
-                    crate::builtins::typed_array::typed_array_get(&vm.heap, target_h, idx)
+                    crate::builtins::typed_array::typed_array_get_mut(&mut vm.heap, target_h, idx)
                 else {
                     return Ok(None);
                 };
@@ -3654,6 +3670,44 @@ fn obj_get_own_property_symbols(
     Ok(JsValue::from_handle(out))
 }
 
+fn collect_define_properties(
+    vm: &mut Vm,
+    props: JsValue,
+    props_h: Handle,
+) -> EcmaResult<Vec<(String, JsValue)>> {
+    if props_h.kind() == HeapKind::Proxy {
+        let keys = crate::builtins::proxy_own_keys(vm, props_h)?;
+        let mut pairs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_val = key_string_to_js_value(vm, &key)?;
+            let desc_obj = crate::builtins::proxy_get_own_descriptor(vm, props_h, key_val)?;
+            if desc_obj.is_undefined() {
+                continue;
+            }
+            let enumerable = vm.get_property(desc_obj, "enumerable")?;
+            if !vm.is_truthy(enumerable) {
+                continue;
+            }
+            let desc_val = vm.get_index(props, key_val)?;
+            pairs.push((key, desc_val));
+        }
+        return Ok(pairs);
+    }
+    let keys = own_enumerable_keys_for(vm, props_h);
+    let mut pairs = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
+            continue;
+        };
+        if !desc.attrs.enumerable {
+            continue;
+        }
+        let desc_val = vm.get_property(props, &key)?;
+        pairs.push((key, desc_val));
+    }
+    Ok(pairs)
+}
+
 fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     let target_h = resolve_define_target(vm, target, "Object.defineProperties")?;
@@ -3674,15 +3728,8 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
             ));
         }
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
-            let keys = own_enumerable_keys_for(vm, props_h);
-            for key in keys {
-                let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
-                    continue;
-                };
-                if !desc.attrs.enumerable {
-                    continue;
-                }
-                let desc_val = vm.get_property(props, &key)?;
+            let keys_and_descs = collect_define_properties(vm, props, props_h)?;
+            for (key, desc_val) in keys_and_descs {
                 if let Some(ah) = array_h
                     && key == "length"
                 {
@@ -4193,6 +4240,40 @@ fn obj_is_extensible(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     Ok(JsValue::from_bool(extensible))
 }
 
+fn proxy_test_integrity_level(vm: &mut Vm, th: Handle, frozen: bool) -> EcmaResult<bool> {
+    if crate::builtins::proxy_is_extensible(vm, th)? {
+        return Ok(false);
+    }
+    let keys = crate::builtins::proxy_own_keys(vm, th)?;
+    for k in keys {
+        let key_val = key_string_to_js_value(vm, &k)?;
+        let current_desc = crate::builtins::proxy_get_own_descriptor(vm, th, key_val)?;
+        if current_desc.is_undefined() {
+            continue;
+        }
+        let configurable = vm.get_property(current_desc, "configurable")?;
+        if vm.is_truthy(configurable) {
+            return Ok(false);
+        }
+        if frozen {
+            let is_data = current_desc.as_handle().is_some_and(|dh| {
+                vm.heap.get_own_property(dh, "value", &vm.shapes).is_some()
+                    || vm
+                        .heap
+                        .get_own_property(dh, "writable", &vm.shapes)
+                        .is_some()
+            });
+            if is_data {
+                let writable = vm.get_property(current_desc, "writable")?;
+                if vm.is_truthy(writable) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     let Some(th) = target.as_handle() else {
@@ -4205,8 +4286,8 @@ fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         return Ok(JsValue::from_bool(true));
     }
     if th.kind() == HeapKind::Proxy {
-        return Ok(JsValue::from_bool(!crate::builtins::proxy_is_extensible(
-            vm, th,
+        return Ok(JsValue::from_bool(proxy_test_integrity_level(
+            vm, th, false,
         )?));
     }
     let sealed = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
@@ -4246,8 +4327,8 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         return Ok(JsValue::from_bool(true));
     }
     if th.kind() == HeapKind::Proxy {
-        return Ok(JsValue::from_bool(!crate::builtins::proxy_is_extensible(
-            vm, th,
+        return Ok(JsValue::from_bool(proxy_test_integrity_level(
+            vm, th, true,
         )?));
     }
     let frozen = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
@@ -4323,15 +4404,8 @@ fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             ));
         }
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
-            let keys = own_enumerable_keys_for(vm, props_h);
-            for key in keys {
-                let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
-                    continue;
-                };
-                if !desc.attrs.enumerable {
-                    continue;
-                }
-                let desc_val = vm.get_property(props, &key)?;
+            let keys_and_descs = collect_define_properties(vm, props, props_h)?;
+            for (key, desc_val) in keys_and_descs {
                 apply_define_property(vm, obj, &key, desc_val)?;
             }
         }
@@ -4497,7 +4571,7 @@ fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
                         .map(|k| k.to_string())
                         .collect()
                 };
-                return Ok(keys);
+                return Ok(crate::builtins::proxy::sort_own_property_keys(keys));
             }
             _ => return crate::builtins::proxy_own_keys(vm, cur),
         }

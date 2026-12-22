@@ -2802,7 +2802,7 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     } else {
         target_f.trunc() as usize
     };
-    let current_len = s.chars().count();
+    let current_len = utf16_len(&s, s.is_ascii());
     if target_len <= current_len {
         return vm.heap.alloc_string(s);
     }
@@ -2814,12 +2814,22 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     if pad_str.is_empty() {
         return vm.heap.alloc_string(s);
     }
-    let pad_chars: Vec<char> = pad_str.chars().collect();
     let fill_len = target_len - current_len;
-    let mut filler = String::with_capacity(fill_len);
-    for i in 0..fill_len {
-        filler.push(pad_chars[i % pad_chars.len()]);
-    }
+    let filler = if pad_str.is_ascii() {
+        let bytes = pad_str.as_bytes();
+        let mut buf = String::with_capacity(fill_len);
+        for i in 0..fill_len {
+            buf.push(bytes[i % bytes.len()] as char);
+        }
+        buf
+    } else {
+        let pad_units: Vec<u16> = pad_str.encode_utf16().collect();
+        let mut fill_units = Vec::with_capacity(fill_len);
+        for i in 0..fill_len {
+            fill_units.push(pad_units[i % pad_units.len()]);
+        }
+        String::from_utf16_lossy(&fill_units)
+    };
     let out = if is_start {
         let mut buf = filler;
         buf.push_str(&s);
@@ -2972,18 +2982,11 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         };
         let end = start.saturating_add(count).min(len);
         if start < end {
-            let (b_start, b_end) = if is_ascii {
-                (start, end)
+            if is_ascii {
+                String::from(&s[start..end])
             } else {
-                (
-                    utf16_offset_to_byte(&s, start),
-                    utf16_offset_to_byte(&s, end),
-                )
-            };
-            if b_start < b_end {
-                String::from(&s[b_start..b_end])
-            } else {
-                String::new()
+                let units: Vec<u16> = s.encode_utf16().skip(start).take(end - start).collect();
+                String::from_utf16_lossy(&units)
             }
         } else {
             String::new()

@@ -1382,18 +1382,20 @@ impl Parser {
             ));
         }
         let spec = self.parse_assign_expr()?;
+        let mut options = None;
         if self.eat(&TokenKind::Comma) && !matches!(self.peek(), TokenKind::RParen) {
             if matches!(self.peek(), TokenKind::Ellipsis) {
                 return Err(EcmaError::SyntaxError(
                     "import() does not allow spread arguments".into(),
                 ));
             }
-            let _options = self.parse_assign_expr()?;
+            options = Some(Box::new(self.parse_assign_expr()?));
             let _ = self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;
         Ok(Expr::DynamicImport {
             spec: Box::new(spec),
+            options,
             phase,
         })
     }

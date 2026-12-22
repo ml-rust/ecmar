@@ -3636,7 +3636,8 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             vm.restore_roots(mark);
             res?;
         }
-        (this, Some(h), elems, had_proto_hole)
+        let write_via_ops = had_proto_hole || (cmp.is_some() && elems.iter().any(|v| v.is_empty()));
+        (this, Some(h), elems, write_via_ops)
     } else {
         let this = to_object_value(vm, this)?;
         let len = to_length(vm, this)?;

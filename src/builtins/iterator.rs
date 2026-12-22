@@ -495,8 +495,69 @@ pub(crate) fn collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsVa
     Ok(out)
 }
 
+fn is_intrinsic_iter_next(vm: &Vm, val: JsValue) -> bool {
+    let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
+        return false;
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return false;
+    };
+    matches!(
+        vm.natives.get(id.0 as usize),
+        Some(crate::vm::NativeCallable::Builtin(f, _))
+            if std::ptr::fn_addr_eq(*f, iter_next_method as crate::vm::BuiltinFn)
+    )
+}
+
+fn array_iter_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
+    if let Some(iter_proto) = vm.iterator_proto {
+        let array_proto_has_next = vm
+            .heap
+            .get_own_property(iter_proto, ARRAY_ITER_PROTO_KEY, &vm.shapes)
+            .and_then(|v| v.as_handle())
+            .is_some_and(|ap| vm.heap.get_own_property(ap, "next", &vm.shapes).is_some());
+        let base_next_intrinsic = vm
+            .heap
+            .get_own_property(iter_proto, "next", &vm.shapes)
+            .is_some_and(|v| is_intrinsic_iter_next(vm, v));
+        if !array_proto_has_next && base_next_intrinsic {
+            return Ok(None);
+        }
+    }
+    let next_fn = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
+    if is_intrinsic_iter_next(vm, next_fn) {
+        return Ok(None);
+    }
+    Ok(Some(next_fn))
+}
+
 /// Advances a `HeapObject::Iterator` handle by one step, returning `Ok(Some(val))` or `Ok(None)`.
+///
+/// For `IteratorSource::Array`, respects overrides of `ArrayIteratorPrototype.next`
+/// (or `Iterator.prototype.next`).
 pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
+    let is_array = matches!(
+        vm.heap.get(iter_h),
+        Some(HeapObject::Iterator(it)) if matches!(it.source, IteratorSource::Array { .. })
+    );
+    if is_array && let Some(next_fn) = array_iter_next_override(vm, iter_h)? {
+        let res = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[])?;
+        if !is_js_object(res) {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
+        let done_val = vm.get_prop_ic(res, "done", u32::MAX, 0)?;
+        if vm.is_truthy(done_val) {
+            return Ok(None);
+        }
+        let val = vm.get_prop_ic(res, "value", u32::MAX, 0)?;
+        return Ok(Some(val));
+    }
+    next_iterator_value_intrinsic(vm, iter_h)
+}
+
+fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
     let src = match vm.heap.get(iter_h) {
         Some(HeapObject::Iterator(it)) => it.source.clone(),
         _ => return Ok(None),
@@ -938,6 +999,32 @@ fn is_js_object(val: JsValue) -> bool {
     })
 }
 
+fn is_iterator_instance(vm: &Vm, h: Handle) -> bool {
+    if matches!(h.kind(), HeapKind::Iterator | HeapKind::Generator) {
+        return true;
+    }
+    let Some(iter_proto) = vm.iterator_proto else {
+        return false;
+    };
+    let mut cur = match vm.heap.get(h) {
+        Some(HeapObject::Object(o)) => o.proto,
+        _ => return false,
+    };
+    for _ in 0..64 {
+        let Some(p) = cur else {
+            return false;
+        };
+        if p == iter_proto {
+            return true;
+        }
+        cur = match vm.heap.get(p) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => return false,
+        };
+    }
+    false
+}
+
 fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let Some(h) = val.as_handle() else {
@@ -951,7 +1038,7 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             "Iterator.from requires an object or string".into(),
         ));
     }
-    if h.kind() == HeapKind::Iterator {
+    if is_iterator_instance(vm, h) {
         return Ok(val);
     }
     let target = if is_string {
@@ -980,7 +1067,7 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                     "Iterator result is not an object".into(),
                 ));
             };
-            if ih.kind() == HeapKind::Iterator {
+            if is_iterator_instance(vm, ih) {
                 return Ok(iter);
             }
             iter
@@ -994,7 +1081,7 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 "Iterator result is not an object".into(),
             ));
         };
-        if ih.kind() == HeapKind::Iterator {
+        if is_iterator_instance(vm, ih) {
             return Ok(iter);
         }
         iter
@@ -1018,8 +1105,20 @@ fn wrap_for_valid_iterator_next(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let target = vm.get_prop_ic(this, ITER_FROM_TARGET, u32::MAX, 0)?;
-    let next_method = vm.get_prop_ic(this, ITER_FROM_NEXT, u32::MAX, 0)?;
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Err(EcmaError::TypeError(
+            "next method called on incompatible WrapForValidIterator".into(),
+        ));
+    };
+    let Some(target) = vm.heap.get_own_property(h, ITER_FROM_TARGET, &vm.shapes) else {
+        return Err(EcmaError::TypeError(
+            "next method called on incompatible WrapForValidIterator".into(),
+        ));
+    };
+    let next_method = vm
+        .heap
+        .get_own_property(h, ITER_FROM_NEXT, &vm.shapes)
+        .unwrap_or_else(JsValue::undefined);
     vm.call_value(next_method, target, &[])
 }
 
@@ -1028,7 +1127,16 @@ fn wrap_for_valid_iterator_return(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let target = vm.get_prop_ic(this, ITER_FROM_TARGET, u32::MAX, 0)?;
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Err(EcmaError::TypeError(
+            "return method called on incompatible WrapForValidIterator".into(),
+        ));
+    };
+    let Some(target) = vm.heap.get_own_property(h, ITER_FROM_TARGET, &vm.shapes) else {
+        return Err(EcmaError::TypeError(
+            "return method called on incompatible WrapForValidIterator".into(),
+        ));
+    };
     iterator_close_value(vm, target)?;
     make_iter_result(vm, JsValue::undefined(), true)
 }
@@ -1528,7 +1636,7 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     } else {
         None
     };
-    match next_iterator_value(vm, h) {
+    match next_iterator_value_intrinsic(vm, h) {
         Ok(Some(v)) => {
             if is_helper {
                 mark_iter_helper_started(h);
@@ -2958,11 +3066,7 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "return method called on incompatible Iterator".into(),
         ));
     };
-    if ACTIVE_ITER_HELPERS.with(|s| s.borrow().contains(&wh)) {
-        return Err(EcmaError::TypeError(
-            "Generator is already executing".into(),
-        ));
-    }
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_ZIP_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))

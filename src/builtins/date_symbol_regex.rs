@@ -6508,13 +6508,29 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             None => {}
         }
     }
-    let (regex, global, sticky, full_unicode, last_index, flags) = match vm.heap.get(h) {
+    let raw_last_index = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => re.last_index,
+        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    };
+    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let str_handle = arg0
+        .as_handle()
+        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
+    let is_str_handle = str_handle.is_some();
+    let owned_input = if is_str_handle {
+        None
+    } else {
+        Some(to_string_checked(vm, arg0)?)
+    };
+    // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
+    // snapshotting internal slots so `compile()` side-effects are observed.
+    let last_index = get_regexp_last_index(vm, this, h, raw_last_index)?;
+    let (regex, global, sticky, full_unicode, flags) = match vm.heap.get(h) {
         Some(HeapObject::RegExp(re)) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
             re.flags.contains('u') || re.flags.contains('v'),
-            re.last_index,
             if re.sticky {
                 re.flags.clone()
             } else {
@@ -6527,16 +6543,6 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
     } else {
         None
-    };
-    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let str_handle = arg0
-        .as_handle()
-        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
-    let is_str_handle = str_handle.is_some();
-    let owned_input = if is_str_handle {
-        None
-    } else {
-        Some(to_string_checked(vm, arg0)?)
     };
 
     enum TestOutcome {

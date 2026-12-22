@@ -1150,7 +1150,9 @@ fn expr_has_await(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
-        Expr::DynamicImport { spec: e, .. } => expr_has_await(e),
+        Expr::DynamicImport {
+            spec: e, options, ..
+        } => expr_has_await(e) || options.as_deref().is_some_and(expr_has_await),
     }
 }
 
@@ -1361,7 +1363,15 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mentions_ident(e, name)),
-        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_mentions_ident(e, name),
+        Expr::Await(e) => expr_mentions_ident(e, name),
+        Expr::DynamicImport {
+            spec: e, options, ..
+        } => {
+            expr_mentions_ident(e, name)
+                || options
+                    .as_deref()
+                    .is_some_and(|o| expr_mentions_ident(o, name))
+        }
     }
 }
 
@@ -1493,7 +1503,10 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_closure),
-        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_closure(e),
+        Expr::Await(e) => expr_has_closure(e),
+        Expr::DynamicImport {
+            spec: e, options, ..
+        } => expr_has_closure(e) || options.as_deref().is_some_and(expr_has_closure),
     }
 }
 

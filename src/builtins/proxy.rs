@@ -640,7 +640,7 @@ fn parse_array_index_key(s: &str) -> Option<u32> {
     (idx != u32::MAX).then_some(idx)
 }
 
-fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
+pub(crate) fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
     let mut indices = Vec::new();
     let mut strings = Vec::new();
     let mut symbols = Vec::new();

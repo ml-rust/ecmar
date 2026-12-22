@@ -3765,6 +3765,9 @@ fn format_datetime_range_parts(
         p2.iter().position(|(k, v)| *k == "literal" && v == ", "),
     ) && i1 == i2
         && p1[..=i1] == p2[..=i2]
+        && p1[i1 + 1..]
+            .iter()
+            .any(|(k, _)| matches!(*k, "hour" | "minute" | "second"))
     {
         for (k, v) in &p1[..=i1] {
             out.push((*k, v.clone(), "shared"));
@@ -4574,7 +4577,7 @@ fn select_plural(lang: &str, kind: &str, notation: &str, raw: f64) -> &'static s
             }
         }
         "fr" => {
-            if n == 0.0 || n == 1.0 {
+            if n < 2.0 {
                 "one"
             } else if (notation == "compact" && n >= 1_000_000.0)
                 || (is_int && i != 0 && i.is_multiple_of(1_000_000))

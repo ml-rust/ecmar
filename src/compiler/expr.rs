@@ -254,9 +254,20 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::ImportMeta { dst });
                 Ok(())
             }
-            Expr::DynamicImport { spec, phase } => {
+            Expr::DynamicImport {
+                spec,
+                options,
+                phase,
+            } => {
                 let tmp = self.alloc_temp()?;
                 self.compile_expr(spec, tmp)?;
+                let opt_reg = if let Some(opts) = options {
+                    let r = self.alloc_temp()?;
+                    self.compile_expr(opts, r)?;
+                    r
+                } else {
+                    u16::MAX
+                };
                 let phase_byte = match phase {
                     crate::ast::ImportPhase::Evaluation => 0,
                     crate::ast::ImportPhase::Source => 1,
@@ -265,6 +276,7 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::DynamicImport {
                     dst,
                     src: tmp,
+                    options: opt_reg,
                     phase: phase_byte,
                 });
                 Ok(())

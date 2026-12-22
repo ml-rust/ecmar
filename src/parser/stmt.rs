@@ -350,6 +350,11 @@ impl Parser {
         if !param_names.is_empty() {
             let mut var_names = Vec::new();
             for stmt in &program.body {
+                if let Stmt::Function(f) = stmt
+                    && let Some(name) = &f.name
+                {
+                    var_names.push(name.clone());
+                }
                 collect_var_declared_names(stmt, &mut var_names);
             }
             for name in &var_names {

@@ -1125,9 +1125,9 @@ impl Vm {
     }
 
     /// Executes `OpCode::Instanceof` with a prototype-walk cycle guard.
-    pub(super) fn exec_instanceof(&self, inst: JsValue, ctor: JsValue) -> bool {
+    pub(super) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
         let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle()) else {
-            return false;
+            return Ok(false);
         };
         let target_proto = match self.heap.get(ch) {
             Some(HeapObject::Function(f)) => f.prototype,
@@ -1146,38 +1146,46 @@ impl Vm {
             _ => None,
         };
         let Some(target_proto) = target_proto else {
-            return false;
+            return Ok(false);
         };
-        let mut cur = match self.heap.get(ih) {
-            Some(HeapObject::Object(o)) => o.proto,
-            Some(HeapObject::Array(_)) => self.effective_builtin_proto(ih, self.array_proto),
-            Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
-            Some(HeapObject::NativeFn(id)) => self
-                .native_protos
-                .get(&id.0)
-                .copied()
-                .or(self.function_proto),
-            Some(HeapObject::Map(_)) => self.effective_builtin_proto(ih, self.map_proto),
-            Some(HeapObject::Set(_)) => self.effective_builtin_proto(ih, self.set_proto),
-            Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(ih, self.regexp_proto),
-            Some(HeapObject::Promise(_)) => self.effective_builtin_proto(ih, self.promise_proto),
-            Some(HeapObject::ArrayBuffer(_)) => {
-                self.effective_builtin_proto(ih, self.array_buffer_proto)
-            }
-            Some(HeapObject::SharedArrayBuffer(_)) => {
-                self.effective_builtin_proto(ih, self.shared_array_buffer_proto)
-            }
-            Some(HeapObject::DataView(_)) => self.effective_builtin_proto(ih, self.data_view_proto),
-            Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
-                ih,
-                self.typed_array_protos
-                    .get(ta.kind as usize)
+        let mut cur = if ih.kind() == HeapKind::Proxy {
+            crate::builtins::proxy_get_prototype_of(self, ih)?.as_handle()
+        } else {
+            match self.heap.get(ih) {
+                Some(HeapObject::Object(o)) => o.proto,
+                Some(HeapObject::Array(_)) => self.effective_builtin_proto(ih, self.array_proto),
+                Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
+                Some(HeapObject::NativeFn(id)) => self
+                    .native_protos
+                    .get(&id.0)
                     .copied()
-                    .flatten()
-                    .or(self.typed_array_proto),
-            ),
-            Some(HeapObject::Iterator(_)) => crate::builtins::iterator_instance_proto(self, ih),
-            _ => None,
+                    .or(self.function_proto),
+                Some(HeapObject::Map(_)) => self.effective_builtin_proto(ih, self.map_proto),
+                Some(HeapObject::Set(_)) => self.effective_builtin_proto(ih, self.set_proto),
+                Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(ih, self.regexp_proto),
+                Some(HeapObject::Promise(_)) => {
+                    self.effective_builtin_proto(ih, self.promise_proto)
+                }
+                Some(HeapObject::ArrayBuffer(_)) => {
+                    self.effective_builtin_proto(ih, self.array_buffer_proto)
+                }
+                Some(HeapObject::SharedArrayBuffer(_)) => {
+                    self.effective_builtin_proto(ih, self.shared_array_buffer_proto)
+                }
+                Some(HeapObject::DataView(_)) => {
+                    self.effective_builtin_proto(ih, self.data_view_proto)
+                }
+                Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
+                    ih,
+                    self.typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto),
+                ),
+                Some(HeapObject::Iterator(_)) => crate::builtins::iterator_instance_proto(self, ih),
+                _ => None,
+            }
         };
         let mut guard = 0usize;
         while let Some(p) = cur {
@@ -1186,14 +1194,18 @@ impl Vm {
             }
             guard += 1;
             if p == target_proto {
-                return true;
+                return Ok(true);
             }
-            cur = match self.heap.get(p) {
-                Some(HeapObject::Object(o)) => o.proto,
-                _ => None,
+            cur = if p.kind() == HeapKind::Proxy {
+                crate::builtins::proxy_get_prototype_of(self, p)?.as_handle()
+            } else {
+                match self.heap.get(p) {
+                    Some(HeapObject::Object(o)) => o.proto,
+                    _ => None,
+                }
             };
         }
-        false
+        Ok(false)
     }
 
     /// Lazily materializes and caches a non-arrow function's `.prototype` object.

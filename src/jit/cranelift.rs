@@ -1985,8 +1985,17 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::ArraySlice { dst, arr: src, .. }
         | OpCode::GetIterator { dst, src, .. }
         | OpCode::Await { dst, src }
-        | OpCode::Yield { dst, src }
-        | OpCode::DynamicImport { dst, src, .. } => (reg_bit(src), reg_bit(dst)),
+        | OpCode::Yield { dst, src } => (reg_bit(src), reg_bit(dst)),
+        OpCode::DynamicImport {
+            dst, src, options, ..
+        } => {
+            let uses = if options == u16::MAX {
+                reg_bit(src)
+            } else {
+                reg_bit(src) | reg_bit(options)
+            };
+            (uses, reg_bit(dst))
+        }
 
         OpCode::SetPropIc { obj, val, .. }
         | OpCode::SetPrivate { obj, val, .. }

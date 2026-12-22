@@ -675,6 +675,8 @@ pub enum Expr {
     DynamicImport {
         /// Specifier expression.
         spec: Box<Expr>,
+        /// Optional second-argument options expression (`import(spec, options)`).
+        options: Option<Box<Expr>>,
         /// Import phase.
         phase: ImportPhase,
     },
