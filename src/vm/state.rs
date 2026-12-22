@@ -1125,6 +1125,23 @@ impl Vm {
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string,
+    /// optionally forcing strict mode (used by direct `eval` inside strict frames).
+    pub(crate) fn eval_source_with_strict(
+        &mut self,
+        source: &str,
+        strict: bool,
+    ) -> EcmaResult<JsValue> {
+        if !strict {
+            return self.eval_source(source);
+        }
+        if source.trim().is_empty() {
+            return Ok(JsValue::undefined());
+        }
+        let strict_source = format!("\"use strict\";\n{source}");
+        self.eval_source(&strict_source)
+    }
+
+    /// Parses, compiles, and evaluates an ECMAScript script source string,
     /// reporting the [`EvalPhase`] if an error occurs.
     pub fn eval_source_with_phase(
         &mut self,

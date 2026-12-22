@@ -82,6 +82,39 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
     define_method(vm, async_gen_proto, "throw", 1.0, gen_throw)?;
     set_to_string_tag(vm, async_gen_proto, "AsyncGenerator")?;
 
+    let async_iter_proto = vm.heap.alloc_object(vm.object_proto)?;
+    vm.heap.mark_as_prototype(async_iter_proto);
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(async_iter_sym) = vm.get_property(sym_ctor, "asyncIterator")
+        && async_iter_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(async_iter_sym).into_owned();
+        let method = vm.alloc_builtin(async_iterator_this)?;
+        if let Some(h) = method.as_handle() {
+            let bag = vm.resolve_prop_target(h)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_int(0),
+                ro_desc,
+                &mut vm.shapes,
+            )?;
+            let name_val = vm.heap.alloc_string("[Symbol.asyncIterator]")?;
+            let _ = vm
+                .heap
+                .define_property(bag, "name", name_val, ro_desc, &mut vm.shapes)?;
+        }
+        let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+        let _ = vm
+            .heap
+            .define_property(async_iter_proto, &key, method, desc, &mut vm.shapes)?;
+    }
+    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(async_gen_proto) {
+        o.proto = Some(async_iter_proto);
+    }
+
     let async_gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
     vm.heap.mark_as_prototype(async_gen_fn_proto);
     vm.async_generator_fn_proto = Some(async_gen_fn_proto);
@@ -100,6 +133,10 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         &mut vm.shapes,
     )?;
     Ok(())
+}
+
+fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
 }
 
 /// Allocates a standard `{ value, done }` iterator result object.

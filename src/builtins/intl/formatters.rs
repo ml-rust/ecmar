@@ -706,23 +706,54 @@ impl HostData for DateTimeFormatData {
     }
 }
 
-fn parse_tz_offset_minutes(tz: &str) -> i64 {
+fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
+    if tz.contains('\u{2212}') {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid timeZone value '{tz}'"
+        )));
+    }
     match tz {
-        "UTC" | "Etc/UTC" | "GMT" | "Europe/London" => 0,
-        "Asia/Kuala_Lumpur" | "Asia/Singapore" | "Asia/Shanghai" => 8 * 60,
-        "Asia/Tokyo" => 9 * 60,
-        "Europe/Berlin" | "Europe/Paris" => 60,
-        "America/New_York" => -5 * 60,
-        "America/Los_Angeles" => -8 * 60,
+        "UTC" | "Etc/UTC" | "GMT" | "Europe/London" => Ok(0),
+        "Asia/Kuala_Lumpur" | "Asia/Singapore" | "Asia/Shanghai" => Ok(8 * 60),
+        "Asia/Tokyo" => Ok(9 * 60),
+        "Europe/Berlin" | "Europe/Paris" => Ok(60),
+        "America/New_York" => Ok(-5 * 60),
+        "America/Los_Angeles" => Ok(-8 * 60),
         _ => {
             if let Some(rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
                 let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
-                let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
-                let hh = h.parse::<i64>().unwrap_or(0);
-                let mm = m.parse::<i64>().unwrap_or(0);
-                sign * (hh * 60 + mm)
+                let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+                    if h.len() != 2
+                        || m.len() != 2
+                        || !h.bytes().all(|b| b.is_ascii_digit())
+                        || !m.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid timeZone value '{tz}'"
+                        )));
+                    }
+                    let hh = h.parse::<i64>().unwrap_or(99);
+                    let mm = m.parse::<i64>().unwrap_or(99);
+                    (hh, mm)
+                } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    (rest.parse::<i64>().unwrap_or(99), 0)
+                } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    let hh = rest[..2].parse::<i64>().unwrap_or(99);
+                    let mm = rest[2..4].parse::<i64>().unwrap_or(99);
+                    (hh, mm)
+                } else {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid timeZone value '{tz}'"
+                    )));
+                };
+                if hh > 23 || mm > 59 {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid timeZone value '{tz}'"
+                    )));
+                }
+                Ok(sign * (hh * 60 + mm))
             } else {
-                0
+                Ok(0)
             }
         }
     }
@@ -1217,7 +1248,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             ));
         }
         let time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
-        let tz_offset_min = parse_tz_offset_minutes(&time_zone);
+        let tz_offset_min = parse_tz_offset_minutes(&time_zone)?;
         let hour12 = get_opt_bool(vm, opts, "hour12")?.unwrap_or(true);
         let era = get_opt_str(vm, opts, "era")?;
         if let Some(e) = &era

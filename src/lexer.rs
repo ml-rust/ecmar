@@ -274,6 +274,8 @@ pub struct Token {
     pub span: Span,
     /// Whether a string literal token contained an escape sequence or line continuation.
     pub has_escape: bool,
+    /// Whether a string or numeric literal used a legacy octal or non-octal decimal form.
+    pub has_legacy_octal: bool,
 }
 
 /// Stateful UTF-8 ECMAScript lexer.
@@ -469,6 +471,7 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Eof,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         };
         self.line_start = false;
@@ -485,6 +488,7 @@ impl<'a> Lexer<'a> {
                     kind,
                     span,
                     has_escape: false,
+                    has_legacy_octal: false,
                 });
             }
             *depth -= 1;
@@ -496,6 +500,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
@@ -511,6 +516,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
@@ -523,11 +529,12 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
         if ch == '\'' || ch == '"' {
-            let (s, has_escape) = self.read_string(ch)?;
+            let (s, has_escape, has_legacy_octal) = self.read_string(ch)?;
             let kind = TokenKind::String(s);
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
@@ -535,6 +542,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape,
+                has_legacy_octal,
             });
         }
 
@@ -546,6 +554,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
@@ -587,18 +596,20 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
         if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
         {
-            let kind = self.read_number_or_bigint()?;
+            let (kind, has_legacy_octal) = self.read_number_or_bigint()?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
             return Ok(Token {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal,
             });
         }
 
@@ -610,6 +621,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 has_escape: false,
+                has_legacy_octal: false,
             });
         }
 
@@ -620,6 +632,7 @@ impl<'a> Lexer<'a> {
             kind,
             span,
             has_escape: false,
+            has_legacy_octal: false,
         })
     }
 
@@ -680,28 +693,26 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::RegExp { pattern, flags })
     }
 
-    fn read_escape(&mut self) -> EcmaResult<char> {
+    fn read_escape(&mut self) -> EcmaResult<(char, bool)> {
         let Some(esc) = self.advance() else {
             return Err(EcmaError::SyntaxError("Unterminated escape".into()));
         };
         Ok(match esc {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            '\\' => '\\',
-            '\'' => '\'',
-            '"' => '"',
-            '`' => '`',
-            '$' => '$',
+            'n' => ('\n', false),
+            'r' => ('\r', false),
+            't' => ('\t', false),
+            '\\' => ('\\', false),
+            '\'' => ('\'', false),
+            '"' => ('"', false),
+            '`' => ('`', false),
+            '$' => ('$', false),
             '0'..='7' => {
-                if self.is_module {
-                    if esc == '0' && !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        '\0'
-                    } else {
-                        return Err(EcmaError::SyntaxError(
-                            "Octal escape sequences are not allowed in strict mode".into(),
-                        ));
-                    }
+                if esc == '0' && !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    ('\0', false)
+                } else if self.is_module {
+                    return Err(EcmaError::SyntaxError(
+                        "Octal escape sequences are not allowed in strict mode".into(),
+                    ));
                 } else {
                     let mut val = u32::from(esc as u8 - b'0');
                     let max_more = if esc <= '3' { 2 } else { 1 };
@@ -718,14 +729,40 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     }
-                    char::from_u32(val).unwrap_or('\0')
+                    (char::from_u32(val).unwrap_or('\0'), true)
                 }
             }
-            'b' => '\u{0008}',
-            'f' => '\u{000c}',
-            'v' => '\u{000b}',
-            'u' => self.read_unicode_escape()?,
-            other => other,
+            '8' | '9' => {
+                if self.is_module {
+                    return Err(EcmaError::SyntaxError(
+                        "Non-octal decimal escape sequences are not allowed in strict mode".into(),
+                    ));
+                }
+                (esc, true)
+            }
+            'b' => ('\u{0008}', false),
+            'f' => ('\u{000c}', false),
+            'v' => ('\u{000b}', false),
+            'x' => {
+                let Some(h1) = self.advance() else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid hexadecimal escape sequence".into(),
+                    ));
+                };
+                let Some(h2) = self.advance() else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid hexadecimal escape sequence".into(),
+                    ));
+                };
+                let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16)) else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid hexadecimal escape sequence".into(),
+                    ));
+                };
+                (char::from((d1 * 16 + d2) as u8), false)
+            }
+            'u' => (self.read_unicode_escape()?, false),
+            other => (other, false),
         })
     }
 
@@ -804,17 +841,20 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
 
-    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool)> {
+    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool, bool)> {
         self.advance();
         let mut out = String::new();
         let mut has_escape = false;
+        let mut has_legacy_octal = false;
         while let Some(ch) = self.advance() {
             if ch == quote {
-                return Ok((out, has_escape));
+                return Ok((out, has_escape, has_legacy_octal));
             }
             if ch == '\\' {
                 has_escape = true;
-                out.push(self.read_escape()?);
+                let (decoded, is_legacy) = self.read_escape()?;
+                has_legacy_octal |= is_legacy;
+                out.push(decoded);
             } else {
                 out.push(ch);
             }
@@ -853,7 +893,8 @@ impl<'a> Lexer<'a> {
                 }
                 raw.push('\\');
                 let esc_start = self.pos;
-                cooked.push(self.read_escape()?);
+                let (decoded, _) = self.read_escape()?;
+                cooked.push(decoded);
                 for &rc in &self.chars[esc_start..self.pos] {
                     raw.push(rc);
                 }
@@ -904,28 +945,34 @@ impl<'a> Lexer<'a> {
         Ok((s, has_sep))
     }
 
-    fn read_number_or_bigint(&mut self) -> EcmaResult<TokenKind> {
+    fn read_number_or_bigint(&mut self) -> EcmaResult<(TokenKind, bool)> {
         if self.peek() == Some('0') {
             if matches!(self.peek_at(1), Some('x' | 'X')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number_or_bigint(16);
+                return Ok((self.read_radix_number_or_bigint(16)?, false));
             }
             if matches!(self.peek_at(1), Some('b' | 'B')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number_or_bigint(2);
+                return Ok((self.read_radix_number_or_bigint(2)?, false));
             }
             if matches!(self.peek_at(1), Some('o' | 'O')) {
                 self.advance();
                 self.advance();
-                return self.read_radix_number_or_bigint(8);
+                return Ok((self.read_radix_number_or_bigint(8)?, false));
             }
         }
         let (mut s, int_has_sep) = self.read_digits_with_separators(10)?;
-        if int_has_sep && s.len() > 1 && s.starts_with('0') {
+        let is_legacy_leading_zero = s.len() > 1 && s.starts_with('0');
+        if int_has_sep && is_legacy_leading_zero {
             return Err(EcmaError::SyntaxError(
                 "Numeric separator is not allowed in leading-zero decimal literal".into(),
+            ));
+        }
+        if is_legacy_leading_zero && self.is_module {
+            return Err(EcmaError::SyntaxError(
+                "Legacy octal or non-octal decimal literals are not allowed in strict mode".into(),
             ));
         }
         if self.peek() == Some('n') {
@@ -943,7 +990,7 @@ impl<'a> Lexer<'a> {
             let val = s
                 .parse::<i128>()
                 .map_err(|_| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
-            return Ok(TokenKind::BigInt(val));
+            return Ok((TokenKind::BigInt(val), false));
         }
         if self.peek() == Some('.') {
             s.push('.');
@@ -974,7 +1021,7 @@ impl<'a> Lexer<'a> {
         let n = s
             .parse::<f64>()
             .map_err(|_| EcmaError::SyntaxError(format!("Invalid number literal: {s}")))?;
-        Ok(TokenKind::Number(n))
+        Ok((TokenKind::Number(n), is_legacy_leading_zero))
     }
 
     fn read_radix_number_or_bigint(&mut self, radix: u32) -> EcmaResult<TokenKind> {

@@ -292,6 +292,20 @@ impl Parser {
         }
     }
 
+    fn check_legacy_octal_in_range(&self, start: usize, end: usize) -> EcmaResult<()> {
+        if self
+            .tokens
+            .get(start..end)
+            .is_some_and(|slice| slice.iter().any(|t| t.has_legacy_octal))
+        {
+            return Err(EcmaError::SyntaxError(
+                "Octal literals and octal/non-octal escape sequences are not allowed in strict mode"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
         self.is_module = is_module;
@@ -310,6 +324,9 @@ impl Parser {
                 &mut escaped_directive_indices,
             );
             body.push(stmt);
+        }
+        if self.is_strict {
+            self.check_legacy_octal_in_range(0, self.pos)?;
         }
         if is_module {
             validate_module_exports(&body)?;
@@ -602,6 +619,7 @@ impl Parser {
     pub(super) fn parse_function_body(&mut self) -> EcmaResult<Vec<Stmt>> {
         self.with_depth(|p| {
             p.expect(&TokenKind::LBrace)?;
+            let body_start = p.pos;
             let mut stmts = Vec::new();
             let mut in_directive_prologue = true;
             let mut escaped_directive_indices = Vec::new();
@@ -617,6 +635,9 @@ impl Parser {
                 );
                 stmts.push(stmt);
             }
+            if p.is_strict {
+                p.check_legacy_octal_in_range(body_start, p.pos)?;
+            }
             p.expect(&TokenKind::RBrace)?;
             Ok(stmts)
         })
@@ -630,6 +651,10 @@ impl Parser {
             self.validate_pattern_bindings(&pattern)?;
             let init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
+            } else if kind == VarKind::Const {
+                return Err(EcmaError::SyntaxError(
+                    "Missing initializer in const declaration".into(),
+                ));
             } else {
                 None
             };
@@ -1177,6 +1202,10 @@ impl Parser {
             let mut decls = Vec::new();
             let first_init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
+            } else if var_kind == VarKind::Const {
+                return Err(EcmaError::SyntaxError(
+                    "Missing initializer in const declaration".into(),
+                ));
             } else {
                 None
             };
@@ -1186,6 +1215,10 @@ impl Parser {
                 self.validate_pattern_bindings(&next_pat)?;
                 let next_init = if self.eat(&TokenKind::Eq) {
                     Some(self.parse_assign_expr()?)
+                } else if var_kind == VarKind::Const {
+                    return Err(EcmaError::SyntaxError(
+                        "Missing initializer in const declaration".into(),
+                    ));
                 } else {
                     None
                 };
@@ -1340,6 +1373,7 @@ impl Parser {
             let mut body = self.parse_block()?;
             let param = match param_pat {
                 Some(Pattern::Ident(name)) => {
+                    validate_catch_param_redeclarations(std::slice::from_ref(&name), &body)?;
                     validate_block_redeclarations(&body, self.is_strict)?;
                     Some(name)
                 }
@@ -1356,6 +1390,7 @@ impl Parser {
                             )));
                         }
                     }
+                    validate_catch_param_redeclarations(&pat_names, &body)?;
                     let id = NEXT_CATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let temp_name = format!("__ecmar_catch_{id}");
                     body.insert(
@@ -1881,6 +1916,50 @@ fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) -> EcmaResult<()> {
+    let mut lex_names = Vec::new();
+    for stmt in body {
+        match stmt {
+            Stmt::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                pattern,
+                ..
+            } => collect_pattern_bound_names(pattern, &mut lex_names),
+            Stmt::VarDeclList(decls) => {
+                for decl in decls {
+                    if let Stmt::VarDecl {
+                        kind: VarKind::Let | VarKind::Const,
+                        pattern,
+                        ..
+                    } = decl
+                    {
+                        collect_pattern_bound_names(pattern, &mut lex_names);
+                    }
+                }
+            }
+            Stmt::Class(class) => {
+                if let Some(name) = &class.name {
+                    lex_names.push(name.clone());
+                }
+            }
+            Stmt::Function(func) => {
+                if let Some(name) = &func.name {
+                    lex_names.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for name in param_names {
+        if lex_names.contains(name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_block_redeclarations(stmts: &[Stmt], strict: bool) -> EcmaResult<()> {

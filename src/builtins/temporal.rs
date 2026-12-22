@@ -3180,7 +3180,14 @@ fn to_plain_year_month_data_with_overflow(
         }
         let year = sign * (y_mag as i32);
         let month = parse_digits(m_str)? as u8;
-        validate_iso_date(year, month, 1)?;
+        if !(1..=12).contains(&month) {
+            return Err(EcmaError::RangeError(format!("Invalid month: {month}")));
+        }
+        if (year, month) < (-271821, 4) || (year, month) > (275760, 9) {
+            return Err(EcmaError::RangeError(
+                "PlainYearMonth out of representable range".into(),
+            ));
+        }
         return Ok(TemporalPlainYearMonthData {
             year,
             month,
@@ -3742,8 +3749,26 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let end_b = add_date_duration(&base, &b, "constrain")?;
         let days_a = epoch_days_from_ymd(end_a.year, end_a.month, end_a.day) - base_days;
         let days_b = epoch_days_from_ymd(end_b.year, end_b.month, end_b.day) - base_days;
-        let na = i128::from(days_a) * NS_PER_DAY + duration_time_ns(&a, false);
-        let nb = i128::from(days_b) * NS_PER_DAY + duration_time_ns(&b, false);
+        let time_ns_a = duration_time_ns(&a, false);
+        let time_ns_b = duration_time_ns(&b, false);
+        if time_ns_a.unsigned_abs() > MAX_INSTANT_NS as u128
+            || time_ns_b.unsigned_abs() > MAX_INSTANT_NS as u128
+        {
+            return Err(EcmaError::RangeError(
+                "Duration out of range for relativeTo".into(),
+            ));
+        }
+        let na = i128::from(days_a) * NS_PER_DAY + time_ns_a;
+        let nb = i128::from(days_b) * NS_PER_DAY + time_ns_b;
+        let end_days_a = i128::from(base_days) + na.div_euclid(NS_PER_DAY);
+        let end_days_b = i128::from(base_days) + nb.div_euclid(NS_PER_DAY);
+        if !(i128::from(MIN_EPOCH_DAY)..=i128::from(MAX_EPOCH_DAY)).contains(&end_days_a)
+            || !(i128::from(MIN_EPOCH_DAY)..=i128::from(MAX_EPOCH_DAY)).contains(&end_days_b)
+        {
+            return Err(EcmaError::RangeError(
+                "Duration out of range for relativeTo".into(),
+            ));
+        }
         Ok(JsValue::from_int(na.cmp(&nb) as i32))
     })?;
 
@@ -4234,11 +4259,17 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         } else {
             diff
         };
+        let (weeks, days) = if opts.largest_unit == "week" {
+            (rounded_days / 7, rounded_days % 7)
+        } else {
+            (0, rounded_days)
+        };
         alloc_with_data(
             vm,
             "Duration",
             TemporalDurationData {
-                days: rounded_days as f64,
+                weeks: weeks as f64,
+                days: days as f64,
                 ..Default::default()
             },
         )
@@ -4258,11 +4289,17 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         } else {
             diff
         };
+        let (weeks, days) = if opts.largest_unit == "week" {
+            (rounded_days / 7, rounded_days % 7)
+        } else {
+            (0, rounded_days)
+        };
         alloc_with_data(
             vm,
             "Duration",
             TemporalDurationData {
-                days: rounded_days as f64,
+                weeks: weeks as f64,
+                days: days as f64,
                 ..Default::default()
             },
         )
@@ -4936,6 +4973,17 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else {
             vm.format_value(arg(args, 0))
         };
+        let opts = arg(args, 1);
+        if !opts.is_undefined() {
+            ensure_options_object(opts)?;
+            if let Some(d) = opt_prop_str(vm, opts, "disambiguation")?
+                && !matches!(d.as_str(), "compatible" | "earlier" | "later" | "reject")
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid disambiguation: {d}"
+                )));
+            }
+        }
         let off = parse_tz_offset_ns(&tz)?;
         let epoch_ns = ymd_time_to_epoch_ns(&dt.date, &dt.time, off)?;
         alloc_with_data(

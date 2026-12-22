@@ -172,6 +172,7 @@ impl Vm {
         name: &str,
         fn_v: JsValue,
         is_setter: bool,
+        enumerable: bool,
     ) -> EcmaResult<()> {
         let (mut getter, mut setter) = match self
             .heap
@@ -186,7 +187,7 @@ impl Vm {
         } else {
             getter = Some(fn_v);
         }
-        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        let attrs = crate::property::PropertyAttributes::new(false, enumerable, true);
         let _ = self.heap.define_property(
             target,
             name,
@@ -243,6 +244,14 @@ impl Vm {
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
         let name = self.to_property_key(key_v).into_owned();
+        if is_static
+            && name == "prototype"
+            && matches!(ctor_v.as_handle(), Some(h) if h.kind() == HeapKind::Function)
+        {
+            return Err(EcmaError::TypeError(
+                "Classes may not have a static property named 'prototype'".into(),
+            ));
+        }
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
             let attrs = crate::property::PropertyAttributes::new(true, false, true);
             let _ = self.heap.define_property(
@@ -276,7 +285,7 @@ impl Vm {
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            self.attach_accessor_on(t, name, fn_v, is_setter)?;
+            self.attach_accessor_on(t, name, fn_v, is_setter, false)?;
         }
         Ok(())
     }
@@ -295,8 +304,16 @@ impl Vm {
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
         let name = self.to_property_key(key_v).into_owned();
+        if is_static
+            && name == "prototype"
+            && matches!(ctor_v.as_handle(), Some(h) if h.kind() == HeapKind::Function)
+        {
+            return Err(EcmaError::TypeError(
+                "Classes may not have a static property named 'prototype'".into(),
+            ));
+        }
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            self.attach_accessor_on(t, &name, fn_v, is_setter)?;
+            self.attach_accessor_on(t, &name, fn_v, is_setter, false)?;
         }
         Ok(())
     }
@@ -317,7 +334,7 @@ impl Vm {
             return Ok(());
         };
         let name = self.to_property_key(key_v).into_owned();
-        self.attach_accessor_on(target, &name, fn_v, is_setter)
+        self.attach_accessor_on(target, &name, fn_v, is_setter, true)
     }
 
     fn private_bag_handle(
