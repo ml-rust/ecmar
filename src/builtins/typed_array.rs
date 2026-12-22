@@ -251,6 +251,23 @@ fn dv_get_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     }
 }
 
+fn dv_effective_byte_length(dv: &JsDataView, buf_len: usize) -> Option<usize> {
+    if dv.auto_length {
+        if dv.byte_offset > buf_len {
+            return None;
+        }
+        return Some(buf_len - dv.byte_offset);
+    }
+    if dv
+        .byte_offset
+        .checked_add(dv.byte_length)
+        .is_none_or(|e| e > buf_len)
+    {
+        return None;
+    }
+    Some(dv.byte_length)
+}
+
 fn dv_get_byte_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected DataView receiver".into()));
@@ -262,7 +279,10 @@ fn dv_get_byte_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     if typed_array_buffer_detached(&vm.heap, dv.buffer) {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
     }
-    Ok(JsValue::from_f64(dv.byte_length as f64))
+    let buf_len = vm.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
+    Ok(JsValue::from_f64(
+        dv_effective_byte_length(&dv, buf_len).unwrap_or(0) as f64,
+    ))
 }
 
 fn dv_get_byte_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -277,12 +297,7 @@ fn dv_get_byte_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
         return Ok(JsValue::from_f64(0.0));
     }
     let buf_len = vm.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
-    if dv.byte_offset > buf_len
-        || dv
-            .byte_offset
-            .checked_add(dv.byte_length)
-            .is_none_or(|e| e > buf_len)
-    {
+    if dv_effective_byte_length(&dv, buf_len).is_none() {
         return Ok(JsValue::from_f64(0.0));
     }
     Ok(JsValue::from_f64(dv.byte_offset as f64))
@@ -2113,6 +2128,7 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         let len = to_length(to_number_checked(vm, len_val)?);
         let target = vm.exec_new_with_target(this, &[JsValue::from_f64(len as f64)], None)?;
         let (target_h, target_ta) = require_ta(vm, target)?;
+        ensure_ta_writable(vm, target_ta)?;
         if target_ta.length < len {
             return Err(EcmaError::TypeError(
                 "Derived TypedArray constructor created an array which was too small".into(),
@@ -2150,6 +2166,7 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
 
     let target = vm.exec_new_with_target(this, &[JsValue::from_f64(items.len() as f64)], None)?;
     let (target_h, target_ta) = require_ta(vm, target)?;
+    ensure_ta_writable(vm, target_ta)?;
     if target_ta.length < items.len() {
         return Err(EcmaError::TypeError(
             "Derived TypedArray constructor created an array which was too small".into(),
@@ -2191,6 +2208,7 @@ fn typed_array_static_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     }
     let target = vm.exec_new_with_target(this, &[JsValue::from_f64(args.len() as f64)], None)?;
     let (target_h, target_ta) = require_ta(vm, target)?;
+    ensure_ta_writable(vm, target_ta)?;
     if target_ta.length < args.len() {
         return Err(EcmaError::TypeError(
             "Derived TypedArray constructor created an array which was too small".into(),
@@ -3782,7 +3800,7 @@ fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Start offset is outside bounds".into(),
         ));
     }
-    let byte_length = if let Some(len_v) = args.get(2).copied()
+    let (byte_length, auto_length) = if let Some(len_v) = args.get(2).copied()
         && !len_v.is_undefined()
     {
         let req = parse_byte_length(vm, Some(len_v))?;
@@ -3796,14 +3814,15 @@ fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         {
             return Err(EcmaError::RangeError("Invalid DataView length".into()));
         }
-        req
+        (req, false)
     } else {
-        buf_len - byte_offset
+        (buf_len - byte_offset, true)
     };
     let h = vm.heap.alloc(HeapObject::DataView(JsDataView {
         buffer: buf_h,
         byte_offset,
         byte_length,
+        auto_length,
     }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -3837,16 +3856,12 @@ fn dv_get(
             .buffer_bytes_synced(dv.buffer)
             .ok_or_else(|| EcmaError::TypeError("Detached DataView buffer".into()))?;
         let buf_len = bytes.len();
-        if dv
-            .byte_offset
-            .checked_add(dv.byte_length)
-            .is_none_or(|e| e > buf_len)
-        {
+        let Some(view_len) = dv_effective_byte_length(&dv, buf_len) else {
             return Err(EcmaError::TypeError(
                 "DataView buffer is out of bounds".into(),
             ));
-        }
-        if offset.checked_add(width).is_none_or(|e| e > dv.byte_length) {
+        };
+        if offset.checked_add(width).is_none_or(|e| e > view_len) {
             return Err(EcmaError::RangeError(
                 "Offset is outside DataView bounds".into(),
             ));
@@ -3900,16 +3915,12 @@ fn dv_set(
         .buffer_bytes(dv.buffer)
         .ok_or_else(|| EcmaError::TypeError("Detached DataView buffer".into()))?
         .len();
-    if dv
-        .byte_offset
-        .checked_add(dv.byte_length)
-        .is_none_or(|e| e > buf_len)
-    {
+    let Some(view_len) = dv_effective_byte_length(&dv, buf_len) else {
         return Err(EcmaError::TypeError(
             "DataView buffer is out of bounds".into(),
         ));
-    }
-    if offset.checked_add(width).is_none_or(|e| e > dv.byte_length) {
+    };
+    if offset.checked_add(width).is_none_or(|e| e > view_len) {
         return Err(EcmaError::RangeError(
             "Offset is outside DataView bounds".into(),
         ));

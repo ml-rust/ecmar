@@ -2896,9 +2896,34 @@ impl Vm {
                 let s = self.read_reg(frame_idx, src);
                 if let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) {
                     if sh.kind() == HeapKind::Proxy {
-                        for k in crate::builtins::proxy_enumerable_own_keys(self, sh)? {
-                            let v = self.get_property(s, &k)?;
-                            let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                        for k in crate::builtins::proxy_own_keys(self, sh)? {
+                            let key_val = if Self::is_symbol_key(&k) {
+                                if let Ok(id) =
+                                    k[crate::vm::state::SYMBOL_KEY_PREFIX.len()..].parse::<u64>()
+                                {
+                                    let desc = self.symbol_description(id);
+                                    let sym_h = self.heap.alloc(HeapObject::Symbol(
+                                        crate::heap::JsSymbol {
+                                            id,
+                                            description: desc,
+                                        },
+                                    ))?;
+                                    JsValue::from_handle(sym_h)
+                                } else {
+                                    self.heap.alloc_string(k.clone())?
+                                }
+                            } else {
+                                self.heap.alloc_string(k.clone())?
+                            };
+                            let desc =
+                                crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
+                            if !desc.is_undefined() {
+                                let en = self.get_property(desc, "enumerable")?;
+                                if self.is_truthy(en) {
+                                    let v = self.get_property(s, &k)?;
+                                    let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                                }
+                            }
                         }
                     } else {
                         for k in self.own_keys(s) {

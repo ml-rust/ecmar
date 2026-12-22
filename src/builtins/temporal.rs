@@ -1571,13 +1571,31 @@ fn lunisolar_year_info(cal_y: i32, tz_hours: f64) -> (i64, u8, u8, [u8; 13]) {
     }
     let mut leap_month = 0u8;
     if n_months == 13 {
-        for i in 0..13usize {
-            let t0 = major_solar_term_index(jde_local_midnight(starts[i], tz_hours));
-            let t1 = major_solar_term_index(jde_local_midnight(starts[i + 1], tz_hours));
-            if t0 == t1 {
-                leap_month = i as u8;
-                break;
+        // Per the Chinese calendar rule (including the 2033 case), a leap month only
+        // exists in a winter-solstice-to-winter-solstice cycle (sui) with 13 months,
+        // and is the first month lacking a major solar term in that cycle.
+        let k_m11_prev =
+            new_moon_k_at_or_before(winter_solstice_day(cal_y - 1, tz_hours), tz_hours);
+        let k_m11_curr = new_moon_k_at_or_before(winter_solstice_day(cal_y, tz_hours), tz_hours);
+        let k_m11_next =
+            new_moon_k_at_or_before(winter_solstice_day(cal_y + 1, tz_hours), tz_hours);
+        let find_leap_in_sui = |k_start: i64, k_end: i64| -> Option<i64> {
+            if k_end - k_start != 13 {
+                return None;
             }
+            for i in 1..=12i64 {
+                let k = k_start + i;
+                if !lunisolar_month_has_major_term(k, tz_hours) {
+                    return Some(k);
+                }
+            }
+            None
+        };
+        let k_leap = find_leap_in_sui(k_m11_prev, k_m11_curr)
+            .filter(|&k| k >= k0 && k < k1)
+            .or_else(|| find_leap_in_sui(k_m11_curr, k_m11_next).filter(|&k| k >= k0 && k < k1));
+        if let Some(k) = k_leap {
+            leap_month = (k - k0) as u8;
         }
     }
     (starts[0], n_months, leap_month, lens)
@@ -1640,6 +1658,20 @@ fn epoch_days_to_lunisolar(days: i64, tz_hours: f64) -> (i32, u8, u8) {
         }
     }
     (approx_y, 1, 1)
+}
+
+fn hebrew_month_code_key(cal_y: i32, cal_m: u8) -> (u8, bool) {
+    if hebrew_is_leap_year(cal_y) {
+        if cal_m <= 5 {
+            (cal_m, false)
+        } else if cal_m == 6 {
+            (5, true)
+        } else {
+            (cal_m - 1, false)
+        }
+    } else {
+        (cal_m, false)
+    }
 }
 
 fn cal_month_code(calendar: &str, cal_y: i32, cal_m: u8) -> String {
@@ -3370,15 +3402,22 @@ fn difference_calendar_date(
             let mut years: i64 = 0;
             if largest_unit == "year" {
                 years = i64::from(by - ay);
-                // For lunisolar calendars, compare (monthCode, day) directly so e.g.
-                // M04L -> M04 (+1y) is 0y 12mo rather than 1y 0mo via constrain.
-                if years != 0
-                    && let Some(tz) = lunisolar_tz_hours(&a.calendar)
-                {
-                    let a_key = lunisolar_month_code_key(ay, am, tz);
-                    let b_key = lunisolar_month_code_key(by, bm, tz);
-                    if (sign > 0 && (b_key, bd) < (a_key, ad))
-                        || (sign < 0 && (b_key, bd) > (a_key, ad))
+                // For lunisolar and Hebrew calendars, compare (monthCode, day) directly so e.g.
+                // M04L -> M04 (+1y) or M05L -> M06 (-1y) is 0y 12mo rather than 1y 0mo via constrain.
+                if years != 0 {
+                    let keys = if let Some(tz) = lunisolar_tz_hours(&a.calendar) {
+                        Some((
+                            lunisolar_month_code_key(ay, am, tz),
+                            lunisolar_month_code_key(by, bm, tz),
+                        ))
+                    } else if a.calendar == "hebrew" {
+                        Some((hebrew_month_code_key(ay, am), hebrew_month_code_key(by, bm)))
+                    } else {
+                        None
+                    };
+                    if let Some((a_key, b_key)) = keys
+                        && ((sign > 0 && (b_key, bd) < (a_key, ad))
+                            || (sign < 0 && (b_key, bd) > (a_key, ad)))
                     {
                         years -= sign;
                     }
@@ -4644,11 +4683,10 @@ fn parse_round_options(
         return Ok((Some(s.into_owned()), None, 1, "halfExpand"));
     }
     ensure_options_object(opt)?;
-    let smallest = opt_prop_str(vm, opt, "smallestUnit")?;
-    let largest = opt_prop_str(vm, opt, "largestUnit")?;
     let inc = parse_rounding_increment(vm, opt)?;
     let mode = parse_rounding_mode(vm, opt)?;
-    Ok((smallest, largest, inc, mode))
+    let smallest = opt_prop_str(vm, opt, "smallestUnit")?;
+    Ok((smallest, None, inc, mode))
 }
 
 /// Returns the default largest unit in nanoseconds for a time/day duration.
@@ -5557,30 +5595,63 @@ fn to_relative_to_date_and_zdt_ns(
             || vm.host_data::<TemporalPlainDateTimeData>(h).is_some()
             || vm.host_data::<TemporalZonedDateTimeData>(h).is_some()
     });
-    let pre_offset_ns = if !is_temporal_obj
-        && is_js_object(val)
-        && let Some(off_s) = opt_prop_strict_offset_str(vm, val)?
-    {
-        Some(parse_numeric_utc_offset_ns(&off_s, true)?)
-    } else {
-        None
-    };
-    let date = to_plain_date_data(vm, val)?;
     if !is_temporal_obj && is_js_object(val) {
-        for field in [
-            "hour",
-            "minute",
-            "second",
-            "millisecond",
-            "microsecond",
-            "nanosecond",
-        ] {
-            let v = vm.get_property(val, field)?;
-            if !v.is_undefined() {
-                let _ = to_integer_with_truncation_i32(vm, v)?;
-            }
+        let calendar = resolve_calendar_property(vm, val)?;
+        let dv = vm.get_property(val, "day")?;
+        let day = if dv.is_undefined() {
+            None
+        } else {
+            Some(req_i32(vm, dv)?)
+        };
+        let hv = vm.get_property(val, "hour")?;
+        if !hv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, hv)?;
         }
-        if let Some(tz) = opt_prop_tz_str(vm, val, "timeZone")? {
+        let usv = vm.get_property(val, "microsecond")?;
+        if !usv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, usv)?;
+        }
+        let msv = vm.get_property(val, "millisecond")?;
+        if !msv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, msv)?;
+        }
+        let minv = vm.get_property(val, "minute")?;
+        if !minv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, minv)?;
+        }
+        let mv = vm.get_property(val, "month")?;
+        let month = if mv.is_undefined() {
+            None
+        } else {
+            Some(req_i32(vm, mv)?)
+        };
+        let month_code = opt_prop_month_code(vm, val)?;
+        let nsv = vm.get_property(val, "nanosecond")?;
+        if !nsv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, nsv)?;
+        }
+        let pre_offset_ns = if let Some(off_s) = opt_prop_strict_offset_str(vm, val)? {
+            Some(parse_numeric_utc_offset_ns(&off_s, true)?)
+        } else {
+            None
+        };
+        let sv = vm.get_property(val, "second")?;
+        if !sv.is_undefined() {
+            let _ = to_integer_with_truncation_i32(vm, sv)?;
+        }
+        let tz_opt = opt_prop_tz_str(vm, val, "timeZone")?;
+        let year = resolve_year_from_bag(vm, val, &calendar)?;
+        let date = finalize_plain_date_fields(
+            RawDateFields {
+                calendar,
+                year,
+                month,
+                month_code,
+                day,
+            },
+            "constrain",
+        )?;
+        if let Some(tz) = tz_opt {
             let tz_off = parse_tz_id_offset_ns(&tz)?;
             if let Some(off_ns) = pre_offset_ns
                 && off_ns != tz_off
@@ -5590,7 +5661,9 @@ fn to_relative_to_date_and_zdt_ns(
                 )));
             }
         }
+        return Ok((date, zdt_ns));
     }
+    let date = to_plain_date_data(vm, val)?;
     Ok((date, zdt_ns))
 }
 
@@ -5969,10 +6042,49 @@ fn to_plain_year_month_data_with_overflow(
         return Err(EcmaError::TypeError("Invalid PlainYearMonth value".into()));
     }
     let calendar = resolve_calendar_property(vm, val)?;
-    let pre_mc = opt_prop_month_code(vm, val)?;
+    let mv = vm.get_property(val, "month")?;
+    let raw_month = if mv.is_undefined() {
+        None
+    } else {
+        Some(req_i32(vm, mv)?)
+    };
+    let month_code = opt_prop_month_code(vm, val)?;
     let cal_year = resolve_year_from_bag(vm, val, &calendar)?;
-    let cal_month =
-        resolve_month_from_bag_for_calendar(vm, val, &calendar, Some(cal_year), overflow, pre_mc)?;
+    let max_m = cal_months_in_year(&calendar, cal_year);
+    let month_opt = match raw_month {
+        None => None,
+        Some(m) => {
+            if m < 1 {
+                return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+            }
+            if m > i32::from(max_m) {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+                }
+                Some(max_m)
+            } else {
+                Some(m as u8)
+            }
+        }
+    };
+    let cal_month = match (month_opt, month_code) {
+        (None, None) => {
+            return Err(EcmaError::TypeError(
+                "Missing month or monthCode property".into(),
+            ));
+        }
+        (Some(m), None) => m,
+        (None, Some(mc)) => parse_month_code_for_calendar(mc, &calendar, Some(cal_year), overflow)?,
+        (Some(m), Some(mc)) => {
+            let mc_m = parse_month_code_for_calendar(&mc, &calendar, Some(cal_year), overflow)?;
+            if m != mc_m {
+                return Err(EcmaError::RangeError(format!(
+                    "month ({m}) and monthCode ({mc}) do not match"
+                )));
+            }
+            m
+        }
+    };
     let (year, month, ref_day) = if is_arithmetic_calendar(&calendar) {
         cal_to_iso_ymd(&calendar, cal_year, cal_month, 1)
     } else {

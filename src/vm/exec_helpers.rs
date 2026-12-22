@@ -212,6 +212,33 @@ impl Vm {
         Ok(())
     }
 
+    /// Marks a function closure as a non-constructor (class method, getter, setter, or object accessor).
+    fn mark_non_constructor(&mut self, val: JsValue) {
+        if let Some(h) = val.as_handle()
+            && let Some(HeapObject::Function(f)) = self.heap.get_mut(h)
+            && !f.is_generator
+        {
+            f.has_lazy_proto = false;
+        }
+    }
+
+    /// Returns `true` if `f` was marked non-constructor (no lazy proto, no `prototype` slot,
+    /// and no own `"prototype"` property in its property bag).
+    fn is_non_ctor_closure(&self, f: &JsClosure) -> bool {
+        if f.has_lazy_proto || f.prototype.is_some() {
+            return false;
+        }
+        if let Some(bag) = f.props
+            && self
+                .heap
+                .get_own_property(bag, "prototype", &self.shapes)
+                .is_some()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Executes `OpCode::AttachMethod` for both instance (`prototype`) and `static` methods.
     pub(super) fn exec_attach_method(
         &mut self,
@@ -224,6 +251,7 @@ impl Vm {
     ) -> EcmaResult<()> {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
+        self.mark_non_constructor(fn_v);
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
@@ -254,6 +282,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
+        self.mark_non_constructor(fn_v);
         let name = self.to_property_key(key_v).into_owned();
         if is_static
             && name == "prototype"
@@ -293,6 +322,7 @@ impl Vm {
     ) -> EcmaResult<()> {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let fn_v = self.read_reg(frame_idx, func);
+        self.mark_non_constructor(fn_v);
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
@@ -314,6 +344,7 @@ impl Vm {
         let ctor_v = self.read_reg(frame_idx, ctor);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
+        self.mark_non_constructor(fn_v);
         let name = self.to_property_key(key_v).into_owned();
         if is_static
             && name == "prototype"
@@ -341,6 +372,7 @@ impl Vm {
         let obj_v = self.read_reg(frame_idx, obj);
         let key_v = self.read_reg(frame_idx, key);
         let fn_v = self.read_reg(frame_idx, func);
+        self.mark_non_constructor(fn_v);
         let Some(target) = obj_v.as_handle() else {
             return Ok(());
         };
@@ -507,10 +539,11 @@ impl Vm {
             };
             match self.heap.get(h) {
                 Some(HeapObject::Function(f)) => {
-                    return self
-                        .protos
-                        .get(f.proto_id as usize)
-                        .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
+                    return !self.is_non_ctor_closure(f)
+                        && self
+                            .protos
+                            .get(f.proto_id as usize)
+                            .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
                 }
                 Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
                     Some(NativeCallable::HostCtor { .. } | NativeCallable::BuiltinCtor { .. }) => {
@@ -1404,8 +1437,12 @@ impl Vm {
             }
             return Ok(inst_val);
         }
-        let (proto_id, is_derived_ctor) = match self.heap.get(ch) {
-            Some(HeapObject::Function(func)) => (func.proto_id, func.super_ctor.is_some()),
+        let (proto_id, is_derived_ctor, is_non_ctor) = match self.heap.get(ch) {
+            Some(HeapObject::Function(func)) => (
+                func.proto_id,
+                func.super_ctor.is_some(),
+                self.is_non_ctor_closure(func),
+            ),
             _ => {
                 return Err(EcmaError::TypeError(format!(
                     "Constructor is not callable: {}",
@@ -1413,8 +1450,11 @@ impl Vm {
                 )));
             }
         };
-        if let Some(p) = self.protos.get(proto_id as usize)
-            && (p.is_arrow || p.is_async || p.is_generator)
+        if is_non_ctor
+            || self
+                .protos
+                .get(proto_id as usize)
+                .is_some_and(|p| p.is_arrow || p.is_async || p.is_generator)
         {
             return Err(EcmaError::TypeError(format!(
                 "{} is not a constructor",
@@ -7602,8 +7642,8 @@ mod jit_deopt_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn jit_baseline_direct_call_sets_frame_idx_sentinel_and_preserves_caller_regs()
-    -> EcmaResult<()> {
+    fn jit_baseline_direct_call_sets_frame_idx_sentinel_and_preserves_caller_regs() -> EcmaResult<()>
+    {
         // Reproduces TodoMVC-JavaScript-ES5 `view.js` `showEntries`:
         // Baseline-compiled caller evaluates `self._replaceContentWithHtml` and `self.$todoList`
         // into live registers, then direct-calls `self.template.show(param)` which executes

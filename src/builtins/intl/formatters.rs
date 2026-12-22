@@ -1191,6 +1191,9 @@ fn format_number_parts_dec(
         }
     }
     if cfg.style == "percent" {
+        if cfg.lang == "de" {
+            parts.push(("literal", "\u{00a0}".to_owned()));
+        }
         parts.push(("percentSign", "%".to_owned()));
     } else if cfg.style == "unit"
         && let Some(unit) = &cfg.unit
@@ -1869,27 +1872,44 @@ fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     let p1 = format_number_parts(cfg, start);
     let p2 = format_number_parts(cfg, end);
     let mut arr = Vec::new();
-    for (k, v) in p1 {
-        let part = make_part(vm, k, &v)?;
-        if let Some(ph) = part.as_handle() {
-            let src = vm.heap.alloc_string("startRange")?;
-            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+    if p1 == p2 {
+        let approx = make_part(vm, "approximatelySign", "~")?;
+        if let Some(ah) = approx.as_handle() {
+            let src = vm.heap.alloc_string("shared")?;
+            let _ = vm.heap.set_property(ah, "source", src, &mut vm.shapes)?;
         }
-        arr.push(part);
-    }
-    let sep = make_part(vm, "literal", " \u{2013} ")?;
-    if let Some(sh) = sep.as_handle() {
-        let src = vm.heap.alloc_string("shared")?;
-        let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
-    }
-    arr.push(sep);
-    for (k, v) in p2 {
-        let part = make_part(vm, k, &v)?;
-        if let Some(ph) = part.as_handle() {
-            let src = vm.heap.alloc_string("endRange")?;
-            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+        arr.push(approx);
+        for (k, v) in p1 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("shared")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
         }
-        arr.push(part);
+    } else {
+        for (k, v) in p1 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("startRange")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
+        }
+        let sep = make_part(vm, "literal", " \u{2013} ")?;
+        if let Some(sh) = sep.as_handle() {
+            let src = vm.heap.alloc_string("shared")?;
+            let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(sep);
+        for (k, v) in p2 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("endRange")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
+        }
     }
     let h = vm.heap.alloc_array(arr)?;
     Ok(JsValue::from_handle(h))
@@ -3689,6 +3709,85 @@ fn extract_temporal_calendar(vm: &Vm, val: JsValue) -> Option<String> {
     None
 }
 
+fn format_datetime_range_parts(
+    cfg: &DateTimeFormatData,
+    in1: &DateTimeInput,
+    in2: &DateTimeInput,
+) -> EcmaResult<Vec<(&'static str, String, &'static str)>> {
+    let p1 = format_datetime_parts(cfg, in1)?;
+    let p2 = format_datetime_parts(cfg, in2)?;
+    let mut out = Vec::new();
+    if p1 == p2 {
+        for (k, v) in p1 {
+            out.push((k, v, "shared"));
+        }
+        return Ok(out);
+    }
+    // Collapse shared month/year for named-month date patterns: `[month, " ", day, ", ", year]`.
+    if p1.len() == 5
+        && p2.len() == 5
+        && p1[0].0 == "month"
+        && p2[0].0 == "month"
+        && p1[1] == ("literal", " ".to_owned())
+        && p2[1] == ("literal", " ".to_owned())
+        && p1[2].0 == "day"
+        && p2[2].0 == "day"
+        && p1[3] == ("literal", ", ".to_owned())
+        && p2[3] == ("literal", ", ".to_owned())
+        && p1[4].0 == "year"
+        && p2[4].0 == "year"
+        && p1[4].1 == p2[4].1
+    {
+        if p1[0].1 == p2[0].1 {
+            out.push((p1[0].0, p1[0].1.clone(), "shared"));
+            out.push((p1[1].0, p1[1].1.clone(), "shared"));
+            out.push((p1[2].0, p1[2].1.clone(), "startRange"));
+            out.push(("literal", " \u{2013} ".to_owned(), "shared"));
+            out.push((p2[2].0, p2[2].1.clone(), "endRange"));
+            out.push((p1[3].0, p1[3].1.clone(), "shared"));
+            out.push((p1[4].0, p1[4].1.clone(), "shared"));
+        } else {
+            out.push((p1[0].0, p1[0].1.clone(), "startRange"));
+            out.push((p1[1].0, p1[1].1.clone(), "startRange"));
+            out.push((p1[2].0, p1[2].1.clone(), "startRange"));
+            out.push(("literal", " \u{2013} ".to_owned(), "shared"));
+            out.push((p2[0].0, p2[0].1.clone(), "endRange"));
+            out.push((p2[1].0, p2[1].1.clone(), "endRange"));
+            out.push((p2[2].0, p2[2].1.clone(), "endRange"));
+            out.push((p1[3].0, p1[3].1.clone(), "shared"));
+            out.push((p1[4].0, p1[4].1.clone(), "shared"));
+        }
+        return Ok(out);
+    }
+    // Collapse shared date prefix before `", "` in combined date+time ranges.
+    if let (Some(i1), Some(i2)) = (
+        p1.iter().position(|(k, v)| *k == "literal" && v == ", "),
+        p2.iter().position(|(k, v)| *k == "literal" && v == ", "),
+    ) && i1 == i2
+        && p1[..=i1] == p2[..=i2]
+    {
+        for (k, v) in &p1[..=i1] {
+            out.push((*k, v.clone(), "shared"));
+        }
+        for (k, v) in &p1[i1 + 1..] {
+            out.push((*k, v.clone(), "startRange"));
+        }
+        out.push(("literal", " \u{2013} ".to_owned(), "shared"));
+        for (k, v) in &p2[i2 + 1..] {
+            out.push((*k, v.clone(), "endRange"));
+        }
+        return Ok(out);
+    }
+    for (k, v) in p1 {
+        out.push((k, v, "startRange"));
+    }
+    out.push(("literal", " \u{2013} ".to_owned(), "shared"));
+    for (k, v) in p2 {
+        out.push((k, v, "endRange"));
+    }
+    Ok(out)
+}
+
 fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = unwrap_dtf(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -3715,21 +3814,12 @@ fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         ));
     }
     let cfg = dtf_data(vm, JsValue::from_handle(h))?;
-    let p1 = format_datetime_parts(cfg, &in1)?;
-    let p2 = format_datetime_parts(cfg, &in2)?;
-    let mut s1 = String::new();
-    for (_, v) in &p1 {
-        s1.push_str(v);
+    let parts = format_datetime_range_parts(cfg, &in1, &in2)?;
+    let mut s = String::new();
+    for (_, v, _) in parts {
+        s.push_str(&v);
     }
-    let mut s2 = String::new();
-    for (_, v) in &p2 {
-        s2.push_str(v);
-    }
-    if s1 == s2 {
-        vm.heap.alloc_string(s1)
-    } else {
-        vm.heap.alloc_string(format!("{s1} \u{2013} {s2}"))
-    }
+    vm.heap.alloc_string(s)
 }
 
 fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -3758,41 +3848,15 @@ fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         ));
     }
     let cfg = dtf_data(vm, JsValue::from_handle(h))?;
-    let p1 = format_datetime_parts(cfg, &in1)?;
-    let p2 = format_datetime_parts(cfg, &in2)?;
-    let mut arr = Vec::new();
-    if p1 == p2 {
-        for (k, v) in p1 {
-            let part = make_part(vm, k, &v)?;
-            if let Some(ph) = part.as_handle() {
-                let src = vm.heap.alloc_string("shared")?;
-                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
-            }
-            arr.push(part);
+    let parts = format_datetime_range_parts(cfg, &in1, &in2)?;
+    let mut arr = Vec::with_capacity(parts.len());
+    for (k, v, source) in parts {
+        let part = make_part(vm, k, &v)?;
+        if let Some(ph) = part.as_handle() {
+            let src = vm.heap.alloc_string(source)?;
+            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
         }
-    } else {
-        for (k, v) in p1 {
-            let part = make_part(vm, k, &v)?;
-            if let Some(ph) = part.as_handle() {
-                let src = vm.heap.alloc_string("startRange")?;
-                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
-            }
-            arr.push(part);
-        }
-        let sep = make_part(vm, "literal", " \u{2013} ")?;
-        if let Some(sh) = sep.as_handle() {
-            let src = vm.heap.alloc_string("shared")?;
-            let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
-        }
-        arr.push(sep);
-        for (k, v) in p2 {
-            let part = make_part(vm, k, &v)?;
-            if let Some(ph) = part.as_handle() {
-                let src = vm.heap.alloc_string("endRange")?;
-                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
-            }
-            arr.push(part);
-        }
+        arr.push(part);
     }
     let h = vm.heap.alloc_array(arr)?;
     Ok(JsValue::from_handle(h))

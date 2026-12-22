@@ -411,11 +411,10 @@ impl Compiler {
         &mut self,
         base_reg: u16,
         key_reg: u16,
+        this_reg: u16,
         dst: u16,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let this_reg = self.alloc_temp()?;
-        self.emit_load_this(this_reg)?;
         let reflect_reg = self.alloc_temp()?;
         let r_name = self.cur_mut()?.add_string_const("Reflect")?;
         self.cur_mut()?.emit(OpCode::GetGlobal {
@@ -460,10 +459,14 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_super_set(&mut self, base_reg: u16, key_reg: u16, val_reg: u16) -> EcmaResult<()> {
+    fn emit_super_set(
+        &mut self,
+        base_reg: u16,
+        key_reg: u16,
+        this_reg: u16,
+        val_reg: u16,
+    ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let this_reg = self.alloc_temp()?;
-        self.emit_load_this(this_reg)?;
         let reflect_reg = self.alloc_temp()?;
         let r_name = self.cur_mut()?.add_string_const("Reflect")?;
         self.cur_mut()?.emit(OpCode::GetGlobal {
@@ -1330,6 +1333,8 @@ impl Compiler {
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
                 {
+                    let this_reg = self.alloc_temp()?;
+                    self.emit_load_this(this_reg)?;
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
@@ -1339,7 +1344,7 @@ impl Compiler {
                         idx: name_idx,
                     });
                     self.compile_expr(value, dst)?;
-                    self.emit_super_set(base_reg, key_reg, dst)?;
+                    self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
                 }
@@ -1370,12 +1375,14 @@ impl Compiler {
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
                 {
+                    let this_reg = self.alloc_temp()?;
+                    self.emit_load_this(this_reg)?;
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
                     self.compile_expr(value, dst)?;
-                    self.emit_super_set(base_reg, key_reg, dst)?;
+                    self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
                 }
@@ -1683,7 +1690,7 @@ impl Compiler {
     }
 
     /// Emits `IteratorClose` with object-result validation when `done_reg` is false.
-    fn emit_iter_close_checked(
+    pub(super) fn emit_iter_close_checked(
         &mut self,
         iter_reg: u16,
         done_reg: u16,
@@ -2179,6 +2186,8 @@ impl Compiler {
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
                 {
+                    let this_reg = self.alloc_temp()?;
+                    self.emit_load_this(this_reg)?;
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
@@ -2188,21 +2197,21 @@ impl Compiler {
                         idx: name_idx,
                     });
                     if is_logical {
-                        self.emit_super_get_from_base(base_reg, key_reg, dst)?;
+                        self.emit_super_get_from_base(base_reg, key_reg, this_reg, dst)?;
                         if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                             self.compile_expr(value, dst)?;
-                            self.emit_super_set(base_reg, key_reg, dst)?;
+                            self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                             let end = self.cur()?.code.len() as u32;
                             self.cur_mut()?.patch_jump(j_skip, end);
                         }
                     } else {
                         let old = self.alloc_temp()?;
-                        self.emit_super_get_from_base(base_reg, key_reg, old)?;
+                        self.emit_super_get_from_base(base_reg, key_reg, this_reg, old)?;
                         let rhs = self.alloc_temp()?;
                         self.compile_expr(value, rhs)?;
                         let inst = Self::compound_assign_op(op, dst, old, rhs);
                         self.cur_mut()?.emit(inst);
-                        self.emit_super_set(base_reg, key_reg, dst)?;
+                        self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     }
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
@@ -2292,26 +2301,28 @@ impl Compiler {
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
                 {
+                    let this_reg = self.alloc_temp()?;
+                    self.emit_load_this(this_reg)?;
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
                     if is_logical {
-                        self.emit_super_get_from_base(base_reg, key_reg, dst)?;
+                        self.emit_super_get_from_base(base_reg, key_reg, this_reg, dst)?;
                         if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                             self.compile_expr(value, dst)?;
-                            self.emit_super_set(base_reg, key_reg, dst)?;
+                            self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                             let end = self.cur()?.code.len() as u32;
                             self.cur_mut()?.patch_jump(j_skip, end);
                         }
                     } else {
                         let old = self.alloc_temp()?;
-                        self.emit_super_get_from_base(base_reg, key_reg, old)?;
+                        self.emit_super_get_from_base(base_reg, key_reg, this_reg, old)?;
                         let rhs = self.alloc_temp()?;
                         self.compile_expr(value, rhs)?;
                         let inst = Self::compound_assign_op(op, dst, old, rhs);
                         self.cur_mut()?.emit(inst);
-                        self.emit_super_set(base_reg, key_reg, dst)?;
+                        self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     }
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
@@ -2474,6 +2485,8 @@ impl Compiler {
             && !property.starts_with('#')
             && let Some(super_ctx) = self.cur()?.super_ctx.clone()
         {
+            let this_reg = self.alloc_temp()?;
+            self.emit_load_this(this_reg)?;
             let obj_reg = self.alloc_temp()?;
             self.emit_super_base(&super_ctx, obj_reg)?;
             let key_reg = self.alloc_temp()?;
@@ -2482,7 +2495,7 @@ impl Compiler {
                 dst: key_reg,
                 idx: name_idx,
             });
-            self.emit_super_get_from_base(obj_reg, key_reg, dst)?;
+            self.emit_super_get_from_base(obj_reg, key_reg, this_reg, dst)?;
             self.cur_mut()?.restore_regs(saved_regs);
             return Ok(());
         }
@@ -2535,11 +2548,13 @@ impl Compiler {
         if matches!(object, Expr::Super)
             && let Some(super_ctx) = self.cur()?.super_ctx.clone()
         {
+            let this_reg = self.alloc_temp()?;
+            self.emit_load_this(this_reg)?;
             let obj_reg = self.alloc_temp()?;
             self.emit_super_base(&super_ctx, obj_reg)?;
             let key_reg = self.alloc_temp()?;
             self.compile_expr(index, key_reg)?;
-            self.emit_super_get_from_base(obj_reg, key_reg, dst)?;
+            self.emit_super_get_from_base(obj_reg, key_reg, this_reg, dst)?;
             self.cur_mut()?.restore_regs(saved_regs);
             return Ok(());
         }

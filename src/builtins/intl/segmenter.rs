@@ -1440,7 +1440,9 @@ fn format_duration_parts(
 
         if !is_numeric_like {
             let mag = vals[idx].abs();
-            if mag == 0 && cfg.display == "auto" {
+            let display_required = emitted_any
+                && ((idx + 1)..10).any(|j| vals[j] != 0 || data.units[j].display != "auto");
+            if mag == 0 && cfg.display == "auto" && !display_required {
                 idx += 1;
                 continue;
             }

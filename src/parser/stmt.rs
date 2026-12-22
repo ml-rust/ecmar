@@ -435,6 +435,7 @@ impl Parser {
     ) -> EcmaResult<Program> {
         self.is_module = is_module;
         self.is_strict = initial_strict;
+        self.in_async = is_module;
         let mut body = Vec::new();
         let mut in_directive_prologue = true;
         let mut escaped_directive_indices = Vec::new();
@@ -618,7 +619,7 @@ impl Parser {
     }
 
     fn is_await_using_decl_ahead(&self) -> bool {
-        (self.in_async || self.is_module)
+        self.in_async
             && matches!(self.peek(), TokenKind::Await)
             && self.tokens.get(self.pos).is_some_and(|t| !t.has_escape)
             && self.peek_line_at(1) == self.current_line()
@@ -2067,7 +2068,7 @@ impl Parser {
         }
         if self.eat(&TokenKind::Star) {
             let namespace = if self.eat_contextual("as") {
-                Some(self.expect_ident()?)
+                Some(self.expect_property_name()?)
             } else {
                 None
             };

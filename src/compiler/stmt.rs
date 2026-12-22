@@ -3252,11 +3252,19 @@ impl Compiler {
         self.cur_mut()?.patch_jump(j_exit, loop_end);
 
         if let Some(ctx) = self.cur_mut()?.loops.pop() {
-            for j in ctx.break_jumps {
-                self.cur_mut()?.patch_jump(j, loop_end);
-            }
             for j in ctx.continue_jumps {
                 self.cur_mut()?.patch_jump(j, update_start);
+            }
+            if !ctx.break_jumps.is_empty() {
+                let j_normal_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let break_close_pc = self.cur()?.code.len() as u32;
+                for j in ctx.break_jumps {
+                    self.cur_mut()?.patch_jump(j, break_close_pc);
+                }
+                let ret_name = self.cur_mut()?.add_string_const("return")?;
+                self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
+                let after_close = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_normal_end, after_close);
             }
         }
         self.pop_scope()

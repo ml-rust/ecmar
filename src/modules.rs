@@ -75,6 +75,12 @@ fn resolve_export(
         };
     }
     if let Some((target_url, import_name)) = indirect {
+        if import_name == "*namespace*" {
+            return ExportResolution::Resolved {
+                module: target_url,
+                binding: "*namespace*".to_owned(),
+            };
+        }
         return resolve_export(
             vm_id,
             &target_url,
@@ -656,6 +662,13 @@ impl Vm {
             MODULE_EXPORT_META.with(|map| {
                 map.borrow_mut().insert((vm_id, resolved.clone()), meta);
             });
+        } else if import_type == Some("text") {
+            let mut meta = ModuleExportMeta::default();
+            meta.local_exports
+                .insert("default".into(), "default".into());
+            MODULE_EXPORT_META.with(|map| {
+                map.borrow_mut().insert((vm_id, resolved.clone()), meta);
+            });
         } else {
             let program =
                 Parser::parse_module_source(&source).map_err(|e| (EvalPhase::Resolution, e))?;
@@ -945,6 +958,23 @@ impl Vm {
                 });
                 return Ok(ns_handle);
             }
+            if import_type == Some("text") {
+                let text_val = self
+                    .heap
+                    .alloc_string(source)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+                let _ = self
+                    .heap
+                    .set_property(ns_handle, "default", text_val, &mut self.shapes)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+                let mut meta = ModuleExportMeta::default();
+                meta.local_exports
+                    .insert("default".into(), "default".into());
+                MODULE_EXPORT_META.with(|map| {
+                    map.borrow_mut().insert((vm_id, resolved.to_owned()), meta);
+                });
+                return Ok(ns_handle);
+            }
 
             let program = Parser::parse_module_source(source).map_err(|e| (EvalPhase::Parse, e))?;
             let ns_global = format!("__ecmar_mod_ns_{resolved}");
@@ -999,6 +1029,35 @@ impl Vm {
     }
 
     fn register_module_meta(&self, vm_id: usize, resolved: &str, program: &Program) {
+        let mut import_entries: HashMap<String, (String, String)> = HashMap::new();
+        for stmt in &program.body {
+            let Stmt::Import(imp) = stmt else {
+                continue;
+            };
+            if imp.source_phase {
+                continue;
+            }
+            let Some(target_url) = self
+                .module_loader
+                .as_ref()
+                .and_then(|l| l.resolve(&imp.source, resolved).ok())
+            else {
+                continue;
+            };
+            if let Some(def_name) = &imp.default_binding {
+                import_entries.insert(def_name.clone(), (target_url.clone(), "default".into()));
+            }
+            if let Some(ns_name) = &imp.namespace_binding {
+                import_entries.insert(ns_name.clone(), (target_url.clone(), "*namespace*".into()));
+            }
+            for spec in &imp.named {
+                import_entries.insert(
+                    spec.local.clone(),
+                    (target_url.clone(), spec.imported.clone()),
+                );
+            }
+        }
+
         let mut meta = ModuleExportMeta::default();
         let mut decl_exports = HashMap::new();
         for stmt in &program.body {
@@ -1031,8 +1090,13 @@ impl Vm {
                     ..
                 } => {
                     for spec in specs {
-                        meta.local_exports
-                            .insert(spec.exported.clone(), spec.local.clone());
+                        if let Some(target) = import_entries.get(&spec.local) {
+                            meta.indirect_exports
+                                .insert(spec.exported.clone(), target.clone());
+                        } else {
+                            meta.local_exports
+                                .insert(spec.exported.clone(), spec.local.clone());
+                        }
                     }
                 }
                 ExportDecl::Named {
@@ -1057,8 +1121,17 @@ impl Vm {
                     namespace, source, ..
                 } => {
                     if let Some(alias) = namespace {
-                        meta.local_exports
-                            .insert(alias.clone(), "*namespace*".into());
+                        if let Some(target_url) = self
+                            .module_loader
+                            .as_ref()
+                            .and_then(|l| l.resolve(source, resolved).ok())
+                        {
+                            meta.indirect_exports
+                                .insert(alias.clone(), (target_url, "*namespace*".into()));
+                        } else {
+                            meta.local_exports
+                                .insert(alias.clone(), "*namespace*".into());
+                        }
                     } else if let Some(target_url) = self
                         .module_loader
                         .as_ref()

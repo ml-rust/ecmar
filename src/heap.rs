@@ -1090,6 +1090,8 @@ pub struct JsDataView {
     pub byte_offset: usize,
     /// Number of bytes exposed by this view.
     pub byte_length: usize,
+    /// Whether this view tracks the backing resizable/growable buffer length.
+    pub auto_length: bool,
 }
 
 /// ECMAScript `Proxy` wrapping a target and handler object.

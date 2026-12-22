@@ -439,13 +439,13 @@ fn obj_proto_to_locale_string(
     vm.call_value(to_str, this, &[])
 }
 
-fn obj_proto_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn obj_proto_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if this.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    Ok(this)
+    to_object_for_assign(vm, this)
 }
 
 fn obj_proto_define_accessor(
@@ -1511,6 +1511,13 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let keys = if let Some(h) = target.as_handle() {
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_enumerable_own_keys(vm, h)?,
+            HeapKind::String => {
+                let len = vm
+                    .heap
+                    .get_string(h)
+                    .map_or(0, |s| s.encode_utf16().count());
+                (0..len).map(|i| i.to_string()).collect()
+            }
             HeapKind::TypedArray => {
                 let len = typed_array_current_length(vm, h).unwrap_or(0);
                 let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
@@ -1523,7 +1530,16 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 }
                 keys
             }
-            _ => vm.own_keys(target),
+            HeapKind::Function => {
+                let mut keys = vm.own_keys(target);
+                reorder_function_intrinsic_keys(&mut keys);
+                keys
+            }
+            _ => {
+                let mut keys = vm.own_keys(target);
+                sort_ordinary_string_keys(&mut keys);
+                keys
+            }
         }
     } else {
         vm.own_keys(target)
@@ -2494,9 +2510,8 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
     let req_configurable = own_configurable.map(|v| vm.is_truthy(v));
     let req_writable = own_writable.map(|v| vm.is_truthy(v));
 
-    let (old_len, old_writable) = get_array_length_and_writable(vm, array_h);
-
     let Some(val) = own_value else {
+        let (old_len, old_writable) = get_array_length_and_writable(vm, array_h);
         if req_configurable == Some(true)
             || req_enumerable == Some(true)
             || is_accessor
@@ -2531,6 +2546,9 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
     if (new_len as f64) != number_len {
         return Err(EcmaError::RangeError("Invalid array length".into()));
     }
+
+    // ES2024 §10.4.2.4 step 7: read current length descriptor after coercing [[Value]].
+    let (old_len, old_writable) = get_array_length_and_writable(vm, array_h);
 
     if req_configurable == Some(true) || req_enumerable == Some(true) || is_accessor {
         return Err(EcmaError::TypeError(
@@ -4329,7 +4347,14 @@ fn obj_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         ));
     }
     let Some(h) = target.as_handle() else {
-        return Ok(JsValue::null());
+        let proto = if target.as_bool().is_some() {
+            vm.bool_proto
+        } else if target.is_number() {
+            vm.number_proto
+        } else {
+            None
+        };
+        return Ok(proto.map_or_else(JsValue::null, JsValue::from_handle));
     };
     if h.kind() == HeapKind::Proxy {
         return crate::builtins::proxy::proxy_get_prototype_of(vm, h);
@@ -4586,6 +4611,29 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         &mut vm.shapes,
                     )?;
                 }
+                vm.heap.freeze_object(bag, &vm.shapes)?;
+            }
+            HeapKind::TypedArray => {
+                if let Some(HeapObject::TypedArray(ta)) = vm.heap.get(th) {
+                    let ta = *ta;
+                    let is_resizable = matches!(
+                        vm.heap.get(ta.buffer),
+                        Some(HeapObject::ArrayBuffer(b)) if b.max_byte_length.is_some()
+                    ) || vm.heap.sab_max_byte_length(ta.buffer).is_some();
+                    if is_resizable {
+                        return Err(EcmaError::TypeError(
+                            "Cannot freeze a TypedArray backed by a resizable or growable buffer"
+                                .into(),
+                        ));
+                    }
+                    let len = typed_array_current_length(vm, th).unwrap_or(0);
+                    if len > 0 {
+                        return Err(EcmaError::TypeError(
+                            "Cannot freeze array buffer views with elements".into(),
+                        ));
+                    }
+                }
+                let bag = vm.resolve_prop_target(th)?;
                 vm.heap.freeze_object(bag, &vm.shapes)?;
             }
             _ => {}

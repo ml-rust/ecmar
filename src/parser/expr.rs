@@ -424,8 +424,7 @@ impl Parser {
                 | TokenKind::Typeof
                 | TokenKind::Void
                 | TokenKind::Delete
-        ) || (matches!(self.peek(), TokenKind::Await)
-            && (self.in_async || self.is_module));
+        ) || (matches!(self.peek(), TokenKind::Await) && self.in_async);
         let mut left = if min_bp <= 14
             && self.allow_in
             && matches!(self.peek_at(1), TokenKind::In)
@@ -523,7 +522,7 @@ impl Parser {
 
     fn parse_unary_inner(&mut self) -> EcmaResult<Expr> {
         match self.peek() {
-            TokenKind::Await if self.in_async || self.is_module => {
+            TokenKind::Await if self.in_async => {
                 if self.in_async_params {
                     return Err(EcmaError::SyntaxError(
                         "'await' expression is not allowed in formal parameters".into(),
