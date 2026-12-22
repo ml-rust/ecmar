@@ -84,7 +84,12 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .set_property(proto, "values", values_fn, &mut vm.shapes)?;
 
-    let ctor = vm.alloc_builtin(array_ctor)?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: array_ctor,
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_fn_meta(vm, ctor, "Array", 1)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),

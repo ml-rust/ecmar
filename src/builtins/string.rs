@@ -30,7 +30,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
 }
 
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 31] = [
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 33] = [
         ("slice", str_slice, 2),
         ("split", str_split, 2),
         ("trim", str_trim, 0),
@@ -60,6 +60,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("repeat", str_repeat, 1),
         ("substring", str_substring, 2),
         ("substr", str_substr, 2),
+        ("isWellFormed", str_is_well_formed, 0),
+        ("toWellFormed", str_to_well_formed, 0),
         ("toString", str_value_of, 0),
         ("valueOf", str_value_of, 0),
     ];
@@ -1784,6 +1786,69 @@ pub(crate) fn str_replace_plain(
     }
 }
 
+fn is_regexp_value(vm: &mut Vm, target: JsValue) -> EcmaResult<bool> {
+    let Some(h) = target.as_handle() else {
+        return Ok(false);
+    };
+    if matches!(
+        h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(false);
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(sym) = vm.get_property(sym_ctor, "match")
+        && sym
+            .as_handle()
+            .is_some_and(|sh| sh.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(sym).into_owned();
+        let matcher = vm.get_property(target, &key)?;
+        if !matcher.is_undefined() {
+            return Ok(vm.is_truthy(matcher));
+        }
+    }
+    Ok(extract_regexp(vm, target).is_some())
+}
+
+fn check_regexp_global_flags(vm: &mut Vm, target: JsValue, method_name: &str) -> EcmaResult<()> {
+    let flags = vm.get_property(target, "flags")?;
+    if flags.is_null() || flags.is_undefined() {
+        return Err(EcmaError::TypeError(format!(
+            "String.prototype.{method_name} called with a RegExp with null/undefined flags"
+        )));
+    }
+    let flags_str = to_string_checked(vm, flags)?;
+    if !flags_str.contains('g') {
+        return Err(EcmaError::TypeError(format!(
+            "String.prototype.{method_name} called with a non-global RegExp"
+        )));
+    }
+    Ok(())
+}
+
+fn str_is_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let _ = to_string_checked(vm, this)?;
+    // Strings in ecmar are valid UTF-8, so they never contain lone surrogates.
+    Ok(JsValue::from_bool(true))
+}
+
+fn str_to_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let s = to_string_checked(vm, this)?;
+    // Strings in ecmar are valid UTF-8, so they are already well-formed UTF-16.
+    vm.heap.alloc_string(s)
+}
+
 fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
@@ -1793,12 +1858,8 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if !search.is_undefined() && !search.is_null() {
-        if let Some((_, global, _, _)) = extract_regexp(vm, search)
-            && !global
-        {
-            return Err(EcmaError::TypeError(
-                "String.prototype.replaceAll called with a non-global RegExp".into(),
-            ));
+        if is_regexp_value(vm, search)? {
+            check_regexp_global_flags(vm, search, "replaceAll")?;
         }
         if let Some(replacer_fn) = lookup_symbol_method(vm, search, "replace")? {
             return vm.call_value(replacer_fn, search, &[this, rep_arg]);
@@ -1822,7 +1883,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                     JsValue::undefined(),
                     &[empty_val, JsValue::from_int(char_idx), src_val],
                 )?;
-                out.push_str(&vm.format_value(res));
+                out.push_str(&to_string_checked(vm, res)?);
                 out.push(ch);
                 char_idx += 1;
             }
@@ -1831,7 +1892,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 JsValue::undefined(),
                 &[empty_val, JsValue::from_int(char_idx), src_val],
             )?;
-            out.push_str(&vm.format_value(res));
+            out.push_str(&to_string_checked(vm, res)?);
             return vm.heap.alloc_string(out);
         }
         let mut pos = 0usize;
@@ -1853,7 +1914,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 JsValue::undefined(),
                 &[m_val, JsValue::from_int(char_idx), src_val],
             )?;
-            out.push_str(&vm.format_value(res));
+            out.push_str(&to_string_checked(vm, res)?);
             pos = abs + needle.len();
         }
         out.push_str(&s[pos..]);
@@ -2052,12 +2113,8 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !arg.is_undefined() && !arg.is_null() {
-        if let Some((_, global, _, _)) = extract_regexp(vm, arg)
-            && !global
-        {
-            return Err(EcmaError::TypeError(
-                "String.prototype.matchAll called with a non-global RegExp".into(),
-            ));
+        if is_regexp_value(vm, arg)? {
+            check_regexp_global_flags(vm, arg, "matchAll")?;
         }
         if let Some(matcher) = lookup_symbol_method(vm, arg, "matchAll")? {
             return vm.call_value(matcher, arg, &[this]);
@@ -2070,7 +2127,7 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         let pat = if arg.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(arg)?
+            to_string_checked(vm, arg)?
         };
         alloc_regexp(vm, &pat, "g")?
     };
@@ -2140,7 +2197,15 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         all_matches.push(JsValue::from_handle(arr_h));
     }
     let out_h = vm.heap.alloc_array(all_matches)?;
-    Ok(JsValue::from_handle(out_h))
+    let iter_h = vm
+        .heap
+        .alloc(crate::heap::HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::Array {
+                array: out_h,
+                index: 0,
+            },
+        }))?;
+    Ok(JsValue::from_handle(iter_h))
 }
 
 fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

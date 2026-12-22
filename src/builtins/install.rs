@@ -82,6 +82,12 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 
     object_math::install_object(vm, obj_proto)?;
     object_math::install_function(vm, obj_proto)?;
+    if let Some(bool_ctor) = vm.globals.get("Boolean").copied() {
+        let bool_proto = vm.get_prop_ic(bool_ctor, "prototype", u32::MAX, 0)?;
+        if let Some(h) = bool_proto.as_handle() {
+            vm.bool_proto = Some(h);
+        }
+    }
 
     let gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     let async_gen_proto = vm.heap.alloc_object(Some(iter_proto))?;

@@ -602,6 +602,8 @@ pub struct Vm {
     pub(crate) string_proto: Option<Handle>,
     /// Cached `Number.prototype` handle.
     pub(crate) number_proto: Option<Handle>,
+    /// Cached `Boolean.prototype` handle.
+    pub(crate) bool_proto: Option<Handle>,
     /// Cached `Promise.prototype` handle.
     pub(crate) promise_proto: Option<Handle>,
     /// Cached `Map.prototype` handle.
@@ -912,6 +914,7 @@ impl Vm {
             array_proto: None,
             string_proto: None,
             number_proto: None,
+            bool_proto: None,
             promise_proto: None,
             map_proto: None,
             set_proto: None,
@@ -2220,6 +2223,7 @@ impl Vm {
             self.array_proto,
             self.string_proto,
             self.number_proto,
+            self.bool_proto,
             self.promise_proto,
             self.map_proto,
             self.set_proto,

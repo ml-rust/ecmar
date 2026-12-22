@@ -491,9 +491,20 @@ fn system_now_ns() -> i128 {
 // Time zone offset helpers (UTC & fixed ±HH:MM[:SS])
 // ---------------------------------------------------------------------------
 
-/// Parses a time zone identifier into a fixed UTC offset in nanoseconds.
-/// Supports `"UTC"`, `"Z"`, `"z"`, `"Etc/UTC"`, `"GMT"`, and `"±HH:MM[:SS]"` / `"±HHMM"`.
+/// Parses a time zone offset string (allows sub-minute offsets for ISO date-time offset parts).
 fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
+    parse_tz_offset_ns_inner(tz, true)
+}
+
+/// Parses a time zone identifier into a fixed UTC offset in nanoseconds.
+/// Rejects sub-minute offset identifiers per TC39 Temporal spec.
+fn parse_tz_id_offset_ns(tz: &str) -> EcmaResult<i128> {
+    parse_tz_offset_ns_inner(tz, false)
+}
+
+/// Parses a time zone identifier or offset into nanoseconds.
+/// Supports `"UTC"`, `"Z"`, `"z"`, `"Etc/UTC"`, `"GMT"`, and `"±HH:MM[:SS]"` / `"±HHMM"`.
+fn parse_tz_offset_ns_inner(tz: &str, allow_sub_minute: bool) -> EcmaResult<i128> {
     let t = tz.trim();
     if t.eq_ignore_ascii_case("UTC")
         || t.eq_ignore_ascii_case("Z")
@@ -574,6 +585,11 @@ fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
                 )));
             }
         };
+        if !allow_sub_minute && (has_seconds || frac_part.is_some()) {
+            return Err(EcmaError::RangeError(format!(
+                "Sub-minute offset not allowed in time zone identifier: {tz}"
+            )));
+        }
         if h > 23 || m > 59 || s > 59 {
             return Err(EcmaError::RangeError(format!(
                 "Time zone offset out of range: {tz}"
@@ -628,7 +644,7 @@ fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
             if let Some(off_s) = raw_off
                 && off_s != "Z"
             {
-                let _ = parse_tz_offset_ns_simple(off_s)?;
+                let _ = parse_tz_offset_ns_inner(off_s, true)?;
             }
             return parse_tz_offset_ns_simple(&ann);
         }
@@ -637,16 +653,7 @@ fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
                 return Ok(0);
             }
             // Bare ISO date-time + offset (no bracket annotation) must not have sub-minute offset.
-            let digits = off_s.strip_prefix(['+', '-']).unwrap_or(off_s);
-            if digits.contains(['.', ','])
-                || digits.len() > 5
-                || (digits.len() == 5 && !digits.as_bytes()[2].eq(&b':'))
-            {
-                return Err(EcmaError::RangeError(format!(
-                    "Sub-minute offset not allowed in time zone string: {tz}"
-                )));
-            }
-            return parse_tz_offset_ns_simple(off_s);
+            return parse_tz_offset_ns_inner(off_s, false);
         }
         return Err(EcmaError::RangeError(format!("Invalid time zone: {tz}")));
     }
@@ -663,7 +670,7 @@ fn parse_tz_offset_ns_simple(t: &str) -> EcmaResult<i128> {
         return Ok(0);
     }
     if t.starts_with(['+', '-']) {
-        return parse_tz_offset_ns(t);
+        return parse_tz_offset_ns_inner(t, false);
     }
     // Accept any IANA-like identifier as UTC in Phase 1.
     if !t.is_empty()
@@ -2046,31 +2053,64 @@ fn parse_iso_date_core(s: &str) -> EcmaResult<(i32, u8, u8)> {
     parse_iso_date_core_inner(s, true)
 }
 
-/// Parses an ISO time string `HH:MM[:SS[.nnnnnnnnn]]`.
+/// Parses an ISO time string `HH:MM[:SS[.nnnnnnnnn]]` or compact `HH[MM[SS[.nnnnnnnnn]]]`.
 fn parse_iso_time_core(s: &str) -> EcmaResult<TemporalPlainTimeData> {
     let (hms, frac) = match s.split_once(['.', ',']) {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
     };
     let parts: Vec<&str> = hms.split(':').collect();
-    if !(1..=3).contains(&parts.len()) {
+    let (hour, minute, mut second) = if parts.len() == 1 {
+        let p = parts[0];
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
+        }
+        match p.len() {
+            2 => {
+                if frac.is_some() {
+                    return Err(EcmaError::RangeError(format!(
+                        "Fractional hours are not allowed in ISO time: {s}"
+                    )));
+                }
+                (parse_digits(p)? as u8, 0, 0)
+            }
+            4 => {
+                if frac.is_some() {
+                    return Err(EcmaError::RangeError(format!(
+                        "Fractional minutes are not allowed in ISO time: {s}"
+                    )));
+                }
+                (
+                    parse_digits(&p[0..2])? as u8,
+                    parse_digits(&p[2..4])? as u8,
+                    0,
+                )
+            }
+            6 => (
+                parse_digits(&p[0..2])? as u8,
+                parse_digits(&p[2..4])? as u8,
+                parse_digits(&p[4..6])? as u8,
+            ),
+            _ => {
+                return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
+            }
+        }
+    } else if (2..=3).contains(&parts.len()) {
+        if frac.is_some() && parts.len() != 3 {
+            return Err(EcmaError::RangeError(format!(
+                "Fractional hours or minutes are not allowed in ISO time: {s}"
+            )));
+        }
+        let h = parse_digits(parts[0])? as u8;
+        let m = parse_digits(parts[1])? as u8;
+        let sec = if parts.len() == 3 {
+            parse_digits(parts[2])? as u8
+        } else {
+            0
+        };
+        (h, m, sec)
+    } else {
         return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
-    }
-    if frac.is_some() && parts.len() != 3 {
-        return Err(EcmaError::RangeError(format!(
-            "Fractional hours or minutes are not allowed in ISO time: {s}"
-        )));
-    }
-    let hour = parse_digits(parts[0])? as u8;
-    let minute = if parts.len() >= 2 {
-        parse_digits(parts[1])? as u8
-    } else {
-        0
-    };
-    let mut second = if parts.len() == 3 {
-        parse_digits(parts[2])? as u8
-    } else {
-        0
     };
     // Per TC39 Temporal spec, leap second `:60` in ISO strings clamps to `:59`.
     if second == 60 {
@@ -2401,6 +2441,45 @@ fn normalize_duration(d: &mut TemporalDurationData) -> EcmaResult<()> {
                 ));
             }
         }
+    }
+    // TC39 Temporal IsValidDuration bounds:
+    // years, months, weeks must satisfy |v| < 2^32.
+    const MAX_DATE_FIELD: f64 = 4_294_967_296.0;
+    if d.years.abs() >= MAX_DATE_FIELD
+        || d.months.abs() >= MAX_DATE_FIELD
+        || d.weeks.abs() >= MAX_DATE_FIELD
+    {
+        return Err(EcmaError::RangeError(
+            "Duration date field out of range".into(),
+        ));
+    }
+    // Normalized time duration must satisfy |seconds| < 2^53 (exact check in u128 nanoseconds).
+    const MAX_NORM_SEC_F64: f64 = 9_007_199_254_740_992.0;
+    const MAX_TIME_NS: u128 = (1u128 << 53) * (NS_PER_SEC as u128);
+    if d.days.abs() * 86_400.0 >= MAX_NORM_SEC_F64
+        || d.hours.abs() * 3_600.0 >= MAX_NORM_SEC_F64
+        || d.minutes.abs() * 60.0 >= MAX_NORM_SEC_F64
+        || d.seconds.abs() >= MAX_NORM_SEC_F64
+        || d.milliseconds.abs() >= MAX_NORM_SEC_F64 * 1_000.0
+        || d.microseconds.abs() >= MAX_NORM_SEC_F64 * 1_000_000.0
+        || d.nanoseconds.abs() >= MAX_NORM_SEC_F64 * 1_000_000_000.0
+    {
+        return Err(EcmaError::RangeError(
+            "Duration time fields out of range".into(),
+        ));
+    }
+    let total_ns = (d.days.abs() as u128)
+        .saturating_mul(NS_PER_DAY as u128)
+        .saturating_add((d.hours.abs() as u128).saturating_mul(NS_PER_HOUR as u128))
+        .saturating_add((d.minutes.abs() as u128).saturating_mul(NS_PER_MIN as u128))
+        .saturating_add((d.seconds.abs() as u128).saturating_mul(NS_PER_SEC as u128))
+        .saturating_add((d.milliseconds.abs() as u128).saturating_mul(NS_PER_MS as u128))
+        .saturating_add((d.microseconds.abs() as u128).saturating_mul(NS_PER_US as u128))
+        .saturating_add(d.nanoseconds.abs() as u128);
+    if total_ns >= MAX_TIME_NS {
+        return Err(EcmaError::RangeError(
+            "Duration time fields out of range".into(),
+        ));
     }
     Ok(())
 }
@@ -4104,7 +4183,7 @@ fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZone
         })?;
         let off = match offset_ns {
             Some(o) => o,
-            None => parse_tz_offset_ns(&time_zone)?,
+            None => parse_tz_id_offset_ns(&time_zone)?,
         };
         let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
         return Ok(TemporalZonedDateTimeData {
@@ -4131,7 +4210,7 @@ fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZone
     };
     let time_zone = opt_prop_tz_str(vm, val, "timeZone")?
         .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
-    let off = parse_tz_offset_ns(&time_zone)?;
+    let off = parse_tz_id_offset_ns(&time_zone)?;
     let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
     Ok(TemporalZonedDateTimeData {
         epoch_ns,
@@ -4230,7 +4309,7 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
         } else {
             vm.format_value(arg(args, 0))
         };
-        let off = parse_tz_offset_ns(&tz)?;
+        let off = parse_tz_id_offset_ns(&tz)?;
         let (date, _) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
         alloc_with_data(vm, "PlainDate", date)
     })?;
@@ -4240,7 +4319,7 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
         } else {
             vm.format_value(arg(args, 0))
         };
-        let off = parse_tz_offset_ns(&tz)?;
+        let off = parse_tz_id_offset_ns(&tz)?;
         let (_, time) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
         alloc_with_data(vm, "PlainTime", time)
     })?;
@@ -4250,7 +4329,7 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
         } else {
             vm.format_value(arg(args, 0))
         };
-        let off = parse_tz_offset_ns(&tz)?;
+        let off = parse_tz_id_offset_ns(&tz)?;
         let (date, time) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
         alloc_with_data(
             vm,
@@ -4264,7 +4343,7 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
         } else {
             vm.format_value(arg(args, 0))
         };
-        let _ = parse_tz_offset_ns(&tz)?;
+        let _ = parse_tz_id_offset_ns(&tz)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
@@ -4455,7 +4534,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         let opts = parse_to_string_options(vm, opt)?;
         let tz = opt_prop_str(vm, opt, "timeZone")?;
         let off = match tz.as_deref() {
-            Some(t) => parse_tz_offset_ns(t)?,
+            Some(t) => parse_tz_id_offset_ns(t)?,
             None => 0,
         };
         let rounded = round_i128_mode(ns, opts.rounding_increment_ns, opts.rounding_mode);
@@ -4486,7 +4565,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         } else {
             vm.format_value(arg(args, 0))
         };
-        let _ = parse_tz_offset_ns(&tz)?;
+        let _ = parse_tz_id_offset_ns(&tz)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
@@ -4890,18 +4969,92 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "total", 1, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let opt = arg(args, 0);
-        let unit = if let Some(s) = vm.heap.as_str(opt) {
-            s.into_owned()
+        let (unit, rel_date) = if let Some(s) = vm.heap.as_str(opt) {
+            (s.into_owned(), None)
         } else {
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
-            if !rel_v.is_undefined() {
-                let _ = to_relative_to_date_data(vm, rel_v)?;
-            }
-            opt_prop_str(vm, opt, "unit")?
-                .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?
+            let rel = if !rel_v.is_undefined() {
+                Some(to_relative_to_date_data(vm, rel_v)?)
+            } else {
+                None
+            };
+            let u = opt_prop_str(vm, opt, "unit")?
+                .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?;
+            (u, rel)
         };
-        let div = unit_to_ns(&unit)
+        let (canon_unit, rank) = unit_rank(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        let has_calendar = d.years != 0.0 || d.months != 0.0 || d.weeks != 0.0;
+        if rank >= 7 || has_calendar {
+            let start_date = rel_date.ok_or_else(|| {
+                EcmaError::RangeError(
+                    "relativeTo is required for calendar units or durations".into(),
+                )
+            })?;
+            let zero_time = TemporalPlainTimeData::default();
+            let start_ns = ymd_time_to_epoch_ns(&start_date, &zero_time, 0)?;
+            let end_date = add_date_duration(&start_date, &d, "constrain")?;
+            let end_ns =
+                ymd_time_to_epoch_ns(&end_date, &zero_time, 0)? + duration_time_ns(&d, false);
+            let total_ns = end_ns - start_ns;
+            if let Some(div) = unit_to_ns(canon_unit) {
+                return Ok(Vm::number_to_value((total_ns as f64) / (div as f64)));
+            }
+            if canon_unit == "week" {
+                let week_ns = (7 * NS_PER_DAY) as f64;
+                return Ok(Vm::number_to_value((total_ns as f64) / week_ns));
+            }
+            // year or month: step from start_date toward end_ns
+            if total_ns == 0 {
+                return Ok(Vm::number_to_value(0.0));
+            }
+            let dir: i128 = if total_ns < 0 { -1 } else { 1 };
+            let mut count: i128 = 0;
+            loop {
+                let next_step = if canon_unit == "year" {
+                    TemporalDurationData {
+                        years: (count + dir) as f64,
+                        ..Default::default()
+                    }
+                } else {
+                    TemporalDurationData {
+                        months: (count + dir) as f64,
+                        ..Default::default()
+                    }
+                };
+                let cur_step = if canon_unit == "year" {
+                    TemporalDurationData {
+                        years: count as f64,
+                        ..Default::default()
+                    }
+                } else {
+                    TemporalDurationData {
+                        months: count as f64,
+                        ..Default::default()
+                    }
+                };
+                let next_date = add_date_duration(&start_date, &next_step, "constrain")?;
+                let next_ns = ymd_time_to_epoch_ns(&next_date, &zero_time, 0)?;
+                if (dir > 0 && next_ns > end_ns) || (dir < 0 && next_ns < end_ns) {
+                    let cur_date = add_date_duration(&start_date, &cur_step, "constrain")?;
+                    let cur_ns = ymd_time_to_epoch_ns(&cur_date, &zero_time, 0)?;
+                    let denom = next_ns - cur_ns;
+                    let rem = end_ns - cur_ns;
+                    let frac = if denom != 0 {
+                        (rem as f64) / (denom as f64)
+                    } else {
+                        0.0
+                    };
+                    return Ok(Vm::number_to_value(count as f64 + frac * (dir as f64)));
+                }
+                count += dir;
+                if next_ns == end_ns {
+                    return Ok(Vm::number_to_value(count as f64));
+                }
+            }
+        }
+        let div = unit_to_ns(canon_unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
         let total = duration_time_ns(&d, true);
         Ok(Vm::number_to_value((total as f64) / (div as f64)))
@@ -5815,15 +5968,17 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             if di < 1 {
                 return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
             }
-            let max_d = days_in_month(dt.date.year, dt.date.month);
-            if di > i32::from(max_d) {
-                if overflow == "reject" {
-                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
-                }
-                dt.date.day = max_d;
-            } else {
-                dt.date.day = di as u8;
+            dt.date.day = di.min(255) as u8;
+        }
+        let max_d = days_in_month(dt.date.year, dt.date.month);
+        if dt.date.day > max_d {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid day: {}",
+                    dt.date.day
+                )));
             }
+            dt.date.day = max_d;
         }
         if let Some(v) = opt_prop_f64(vm, like, "hour")? {
             dt.time.hour = v.trunc() as u8;
@@ -6277,15 +6432,39 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let a =
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
         let b = to_plain_year_month_data(vm, arg(args, 0))?;
-        ensure_options_object(arg(args, 1))?;
+        if a.calendar != b.calendar {
+            return Err(EcmaError::RangeError(
+                "Calendars must match for PlainYearMonth.until".into(),
+            ));
+        }
+        let opts = parse_diff_options(vm, arg(args, 1), "year", "month", 8, 9)?;
         let diff = (i64::from(b.year) * 12 + i64::from(b.month))
             - (i64::from(a.year) * 12 + i64::from(a.month));
+        let (years, months) = if opts.largest_unit == "month" {
+            let m = round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            );
+            (0.0, m as f64)
+        } else if opts.smallest_unit == "year" {
+            let inc = 12 * opts.rounding_increment;
+            let y = round_i128_mode(i128::from(diff), inc, opts.rounding_mode) / 12;
+            (y as f64, 0.0)
+        } else {
+            let m = round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            );
+            ((m / 12) as f64, (m % 12) as f64)
+        };
         alloc_with_data(
             vm,
             "Duration",
             TemporalDurationData {
-                years: (diff / 12) as f64,
-                months: (diff % 12) as f64,
+                years,
+                months,
                 ..Default::default()
             },
         )
@@ -6294,15 +6473,39 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let a =
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
         let b = to_plain_year_month_data(vm, arg(args, 0))?;
-        ensure_options_object(arg(args, 1))?;
+        if a.calendar != b.calendar {
+            return Err(EcmaError::RangeError(
+                "Calendars must match for PlainYearMonth.since".into(),
+            ));
+        }
+        let opts = parse_diff_options(vm, arg(args, 1), "year", "month", 8, 9)?;
         let diff = (i64::from(a.year) * 12 + i64::from(a.month))
             - (i64::from(b.year) * 12 + i64::from(b.month));
+        let (years, months) = if opts.largest_unit == "month" {
+            let m = round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            );
+            (0.0, m as f64)
+        } else if opts.smallest_unit == "year" {
+            let inc = 12 * opts.rounding_increment;
+            let y = round_i128_mode(i128::from(diff), inc, opts.rounding_mode) / 12;
+            (y as f64, 0.0)
+        } else {
+            let m = round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            );
+            ((m / 12) as f64, (m % 12) as f64)
+        };
         alloc_with_data(
             vm,
             "Duration",
             TemporalDurationData {
-                years: (diff / 12) as f64,
-                months: (diff % 12) as f64,
+                years,
+                months,
                 ..Default::default()
             },
         )
@@ -6776,15 +6979,14 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             if di < 1 {
                 return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
             }
-            let max_d = days_in_month(d.year, d.month);
-            if di > i32::from(max_d) {
-                if overflow == "reject" {
-                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
-                }
-                d.day = max_d;
-            } else {
-                d.day = di as u8;
+            d.day = di.min(255) as u8;
+        }
+        let max_d = days_in_month(d.year, d.month);
+        if d.day > max_d {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!("Invalid day: {}", d.day)));
             }
+            d.day = max_d;
         }
         if let Some(v) = opt_prop_f64(vm, like, "hour")? {
             time.hour = v.trunc() as u8;

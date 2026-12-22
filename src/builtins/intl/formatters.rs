@@ -17,9 +17,47 @@ use crate::value::{Handle, JsValue};
 use crate::vm::{NativeCallable, Vm};
 
 use super::{
-    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
-    make_part, resolve_locale, set_fn_meta,
+    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_usize, make_part,
+    resolve_locale, set_fn_meta,
 };
+
+/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
+/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
+/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
+fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
+    if options.is_undefined() {
+        return Ok(None);
+    }
+    if options.is_null() {
+        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    }
+    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let prim = if val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            crate::value::HeapKind::Object
+                | crate::value::HeapKind::Array
+                | crate::value::HeapKind::Function
+                | crate::value::HeapKind::NativeFn
+        )
+    }) {
+        vm.to_primitive_hint(val, "string")?
+    } else {
+        val
+    };
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(Some(vm.format_value(prim)))
+}
 
 /// Installs `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, and `RelativeTimeFormat`.
 pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
@@ -899,7 +937,17 @@ fn format_datetime_parts(
     input: &DateTimeInput,
 ) -> EcmaResult<Vec<(&'static str, String)>> {
     let adjusted = match input.kind {
-        DateTimeInputKind::Instant => input.ms + (cfg.tz_offset_min * 60_000) as f64,
+        DateTimeInputKind::Instant => {
+            if !input.ms.is_finite() || input.ms.abs() > 8.64e15 {
+                return Err(EcmaError::RangeError("Invalid time value".into()));
+            }
+            let clipped = if input.ms == 0.0 {
+                0.0
+            } else {
+                input.ms.trunc()
+            };
+            clipped + (cfg.tz_offset_min * 60_000) as f64
+        }
         DateTimeInputKind::PlainDateTime
         | DateTimeInputKind::PlainDate
         | DateTimeInputKind::PlainTime
@@ -2196,6 +2244,31 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
     Ok(())
 }
 
+fn rtf_to_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    let prim = if val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            crate::value::HeapKind::Object
+                | crate::value::HeapKind::Array
+                | crate::value::HeapKind::Function
+                | crate::value::HeapKind::NativeFn
+        )
+    }) {
+        vm.to_primitive_hint(val, "string")?
+    } else {
+        val
+    };
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(vm.format_value(prim))
+}
+
 fn rtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -2208,7 +2281,12 @@ fn rtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         ));
     }
     let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let unit = rtf_to_string(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
+    if !val.is_finite() {
+        return Err(EcmaError::RangeError(
+            "Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()".into(),
+        ));
+    }
     let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.RelativeTimeFormat receiver".into(),
@@ -2234,16 +2312,34 @@ fn rtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         ));
     }
     let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
+    let unit = rtf_to_string(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
+    if !val.is_finite() {
+        return Err(EcmaError::RangeError(
+            "Value need to be finite number for Intl.RelativeTimeFormat.prototype.formatToParts()"
+                .into(),
+        ));
+    }
+    let singular_unit = normalize_time_unit(&unit).ok_or_else(|| {
+        EcmaError::RangeError(format!(
+            "Invalid unit argument '{unit}' for RelativeTimeFormat"
+        ))
+    })?;
     let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     };
-    let parts = format_rtf_parts(d, val, &unit)?;
+    let parts = format_rtf_parts(d, val, singular_unit)?;
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
-        arr.push(make_part(vm, k, &v)?);
+        let part = make_part(vm, k, &v)?;
+        if k != "literal"
+            && let Some(ph) = part.as_handle()
+        {
+            let u = vm.heap.alloc_string(singular_unit)?;
+            let _ = vm.heap.set_property(ph, "unit", u, &mut vm.shapes)?;
+        }
+        arr.push(part);
     }
     let ah = vm.heap.alloc_array(arr)?;
     Ok(JsValue::from_handle(ah))

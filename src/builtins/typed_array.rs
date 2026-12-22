@@ -491,13 +491,26 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         vm.define_accessor(proto, &tag_key, Some(getter), None, accessor_attrs)?;
     }
 
+    let readonly_non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, false),
+    );
     let ta_ctor = vm.alloc_builtin(typed_array_abstract_ctor)?;
     set_fn_meta(vm, ta_ctor, "TypedArray", 0)?;
-    if let Some(nid) = ta_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
+    let ta_ctor_h = ta_ctor.as_handle();
+    if let Some(h) = ta_ctor_h {
+        let bag = vm.resolve_prop_target(h)?;
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            readonly_non_enum,
+            &mut vm.shapes,
+        )?;
+    }
+    if let Some(nid) = ta_ctor_h.and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
         let from_fn = vm.alloc_builtin(typed_array_static_from)?;
         set_fn_meta(vm, from_fn, "from", 1)?;
         vm.set_native_prop(nid, "from", from_fn)?;
@@ -505,7 +518,6 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         set_fn_meta(vm, of_fn, "of", 0)?;
         vm.set_native_prop(nid, "of", of_fn)?;
     }
-    let ta_ctor_h = ta_ctor.as_handle();
     if let Some(h) = ta_ctor_h {
         install_species_getter(vm, h)?;
     }
@@ -556,9 +568,13 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     for (name, kind, f) in ctors {
         let ctor_proto = vm.heap.alloc_object(Some(proto))?;
         let bpe = JsValue::from_int(kind.byte_width() as i32);
-        let _ = vm
-            .heap
-            .set_property(ctor_proto, "BYTES_PER_ELEMENT", bpe, &mut vm.shapes)?;
+        let _ = vm.heap.define_property(
+            ctor_proto,
+            "BYTES_PER_ELEMENT",
+            bpe,
+            readonly_non_enum,
+            &mut vm.shapes,
+        )?;
         if let Some(slot) = vm.typed_array_protos.get_mut(kind as usize) {
             *slot = Some(ctor_proto);
         }
@@ -573,6 +589,21 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         let _ =
             vm.heap
                 .define_property(ctor_proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
+        let bag = vm.resolve_prop_target(ctor_h)?;
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(ctor_proto),
+            readonly_non_enum,
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.define_property(
+            bag,
+            "BYTES_PER_ELEMENT",
+            bpe,
+            readonly_non_enum,
+            &mut vm.shapes,
+        )?;
         if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
             Some(HeapObject::NativeFn(id)) => Some(id.0),
             _ => None,
@@ -580,8 +611,6 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             if let Some(ta_h) = ta_ctor_h {
                 vm.native_protos.insert(nid, ta_h);
             }
-            vm.set_native_prop(nid, "prototype", JsValue::from_handle(ctor_proto))?;
-            vm.set_native_prop(nid, "BYTES_PER_ELEMENT", bpe)?;
             let from_fn = vm.alloc_builtin(typed_array_from_fn(kind))?;
             set_fn_meta(vm, from_fn, "from", 1)?;
             vm.set_native_prop(nid, "from", from_fn)?;
@@ -2040,24 +2069,28 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 
 fn typed_array_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let start = if let Some(v) = args.first().copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
         0
     };
     let end = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
-        ta.length
+        len
     };
     let new_len = end.saturating_sub(start);
     let out = typed_array_species_create(vm, this, ta, new_len)?;
-    if new_len > 0 && typed_array_current_length(&vm.heap, ta).is_none() {
-        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-    }
-    for i in 0..new_len {
-        if let Some(v) = typed_array_get_mut(&mut vm.heap, h, start + i) {
-            write_element_value(vm, out, i, v)?;
+    if new_len > 0 {
+        let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        };
+        let copy_end = end.min(cur_len);
+        for i in 0..copy_end.saturating_sub(start) {
+            if let Some(v) = typed_array_get_mut(&mut vm.heap, h, start + i) {
+                write_element_value(vm, out, i, v)?;
+            }
         }
     }
     Ok(JsValue::from_handle(out))
@@ -2105,8 +2138,9 @@ fn typed_array_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let out = typed_array_species_create(vm, this, ta, ta.length)?;
-    for i in 0..ta.length {
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    let out = typed_array_species_create(vm, this, ta, len)?;
+    for i in 0..len {
         let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
             typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
         } else {
@@ -2161,9 +2195,10 @@ fn typed_array_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             "TypedArray.reduce callback is not a function".into(),
         ));
     }
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let (mut acc, start) = if let Some(init) = args.get(1).copied() {
         (init, 0)
-    } else if ta.length > 0 {
+    } else if len > 0 {
         (
             typed_array_get_mut(&mut vm.heap, h, 0).unwrap_or_else(JsValue::undefined),
             1,
@@ -2173,8 +2208,12 @@ fn typed_array_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             "Reduce of empty typed array with no initial value".into(),
         ));
     };
-    for i in start..ta.length {
-        let elem = typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined);
+    for i in start..len {
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
+        } else {
+            JsValue::undefined()
+        };
         acc = vm.call_value(
             cb,
             JsValue::undefined(),
@@ -2195,10 +2234,11 @@ fn typed_array_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             "TypedArray.reduceRight callback is not a function".into(),
         ));
     }
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let (mut acc, start_exclusive) = if let Some(init) = args.get(1).copied() {
-        (init, ta.length)
-    } else if ta.length > 0 {
-        let last = ta.length - 1;
+        (init, len)
+    } else if len > 0 {
+        let last = len - 1;
         (
             typed_array_get_mut(&mut vm.heap, h, last).unwrap_or_else(JsValue::undefined),
             last,
@@ -2209,7 +2249,11 @@ fn typed_array_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         ));
     };
     for i in (0..start_exclusive).rev() {
-        let elem = typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined);
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
+        } else {
+            JsValue::undefined()
+        };
         acc = vm.call_value(
             cb,
             JsValue::undefined(),
@@ -2231,8 +2275,13 @@ fn typed_array_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    for i in 0..ta.length {
-        let elem = typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined);
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    for i in 0..len {
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
+        } else {
+            JsValue::undefined()
+        };
         let _ = vm.call_value(cb, this_arg, &[elem, JsValue::from_f64(i as f64), this])?;
     }
     Ok(JsValue::undefined())
@@ -2250,7 +2299,8 @@ fn typed_array_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    for i in 0..ta.length {
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    for i in 0..len {
         let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
             typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
         } else {
@@ -2276,7 +2326,8 @@ fn typed_array_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    for i in 0..ta.length {
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    for i in 0..len {
         let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
             typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
         } else {
@@ -2402,7 +2453,7 @@ fn typed_array_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 
 fn typed_array_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let predicate = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(predicate) {
         return Err(EcmaError::TypeError(
@@ -2430,7 +2481,7 @@ fn typed_array_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn typed_array_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let predicate = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(predicate) {
         return Err(EcmaError::TypeError(
@@ -2458,7 +2509,7 @@ fn typed_array_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
 
 fn typed_array_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let predicate = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(predicate) {
         return Err(EcmaError::TypeError(
@@ -2490,7 +2541,7 @@ fn typed_array_find_last_index(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let predicate = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(predicate) {
         return Err(EcmaError::TypeError(
@@ -2518,19 +2569,23 @@ fn typed_array_find_last_index(
 
 fn typed_array_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    if len == 0 {
+        return Ok(JsValue::from_bool(false));
+    }
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     let from = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
         0
     };
-    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
-        return Ok(JsValue::from_bool(false));
-    };
-    for i in from..cur_len {
-        if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i)
-            && vm.same_value_zero(v, needle)
-        {
+    for i in from..len {
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
+        } else {
+            JsValue::undefined()
+        };
+        if vm.same_value_zero(elem, needle) {
             return Ok(JsValue::from_bool(true));
         }
     }
@@ -2998,7 +3053,8 @@ pub(crate) fn typed_array_get(heap: &Heap, handle: Handle, idx: usize) -> Option
         HeapObject::TypedArray(ta) => *ta,
         _ => return None,
     };
-    if idx >= ta.length {
+    let cur_len = typed_array_current_length(heap, ta)?;
+    if idx >= cur_len {
         return None;
     }
     let width = ta.kind.byte_width();
@@ -3014,7 +3070,8 @@ pub(crate) fn typed_array_get_mut(heap: &mut Heap, handle: Handle, idx: usize) -
         HeapObject::TypedArray(ta) => *ta,
         _ => return None,
     };
-    if idx >= ta.length {
+    let cur_len = typed_array_current_length(heap, ta)?;
+    if idx >= cur_len {
         return None;
     }
     let width = ta.kind.byte_width();
@@ -3034,7 +3091,10 @@ pub(crate) fn typed_array_set_num(heap: &mut Heap, handle: Handle, idx: usize, n
         Some(HeapObject::TypedArray(ta)) => *ta,
         _ => return,
     };
-    if idx >= ta.length {
+    let Some(cur_len) = typed_array_current_length(heap, ta) else {
+        return;
+    };
+    if idx >= cur_len {
         return;
     }
     let width = ta.kind.byte_width();

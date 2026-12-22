@@ -11,7 +11,16 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     let eval_fn = vm.alloc_builtin(global_eval)?;
     vm.globals.insert("eval".into(), eval_fn);
 
-    let func_ctor = vm.alloc_builtin(function_ctor)?;
+    let func_ctor = if let Some(fn_proto) = vm.function_proto {
+        let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.natives.push(NativeCallable::BuiltinCtor {
+            ctor: function_ctor,
+            prototype: fn_proto,
+        });
+        JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?)
+    } else {
+        vm.alloc_builtin(function_ctor)?
+    };
     if let Some(fn_proto) = vm.function_proto {
         if let Some(nid) = func_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
             Some(HeapObject::NativeFn(id)) => Some(id.0),

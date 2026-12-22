@@ -993,66 +993,57 @@ impl Vm {
                 },
                 _ => None,
             };
-            if let Some(proto) = ctor_proto {
-                let final_proto = if let Some(nt) = new_target
-                    && !nt.is_nullish()
-                {
-                    self.get_property(nt, "prototype")?
-                        .as_handle()
-                        .filter(|h| h.kind() == HeapKind::Object)
-                        .unwrap_or(proto)
-                } else {
-                    proto
-                };
-                self.heap.mark_as_prototype(final_proto);
-                let instance = self.heap.alloc_object(Some(final_proto))?;
-                let inst_val = JsValue::from_handle(instance);
-                let root_mark = self.save_roots();
-                self.push_root(inst_val);
-                let result = self.call_value(ctor, inst_val, args);
-                self.restore_roots(root_mark);
-                let result = result?;
-                if is_constructor_object_override(result) {
-                    if final_proto != proto
-                        && let Some(oh) =
-                            result.as_handle().filter(|h| h.kind() == HeapKind::Object)
-                        && let Some(HeapObject::Object(o)) = self.heap.get_mut(oh)
-                        && o.proto == Some(proto)
-                    {
-                        o.proto = Some(final_proto);
-                        self.bump_proto_epoch();
-                    }
-                    return Ok(result);
-                }
-                return Ok(inst_val);
-            }
-            let out = self.call_value(ctor, JsValue::undefined(), args)?;
-            if let Some(nt) = new_target
+            let Some(proto) = ctor_proto else {
+                return Err(EcmaError::TypeError(format!(
+                    "{} is not a constructor",
+                    self.format_not_a_function(ctor)
+                )));
+            };
+            let final_proto = if let Some(nt) = new_target
                 && !nt.is_nullish()
-                && nt != ctor
             {
-                let root_mark = self.save_roots();
-                self.push_root(out);
-                let custom_proto = self.get_property(nt, "prototype");
-                self.restore_roots(root_mark);
-                let custom_proto = custom_proto?;
-                if let Some(ph) = custom_proto
+                self.get_property(nt, "prototype")?
                     .as_handle()
                     .filter(|h| h.kind() == HeapKind::Object)
-                    && let Some(oh) = out.as_handle().filter(|h| h.kind() == HeapKind::Object)
+                    .unwrap_or(proto)
+            } else {
+                proto
+            };
+            self.heap.mark_as_prototype(final_proto);
+            let instance = self.heap.alloc_object(Some(final_proto))?;
+            let inst_val = JsValue::from_handle(instance);
+            let root_mark = self.save_roots();
+            self.push_root(inst_val);
+            let result = self.call_value(ctor, inst_val, args);
+            self.restore_roots(root_mark);
+            let result = result?;
+            if is_constructor_object_override(result) {
+                if final_proto != proto
+                    && let Some(oh) = result.as_handle().filter(|h| h.kind() == HeapKind::Object)
+                    && let Some(HeapObject::Object(o)) = self.heap.get_mut(oh)
+                    && o.proto == Some(proto)
                 {
-                    self.heap.mark_as_prototype(ph);
-                    if let Some(HeapObject::Object(o)) = self.heap.get_mut(oh) {
-                        o.proto = Some(ph);
-                    }
+                    o.proto = Some(final_proto);
                     self.bump_proto_epoch();
                 }
+                return Ok(result);
             }
-            return Ok(out);
+            return Ok(inst_val);
         }
-        if !matches!(self.heap.get(ch), Some(HeapObject::Function(_))) {
+        let proto_id = match self.heap.get(ch) {
+            Some(HeapObject::Function(func)) => func.proto_id,
+            _ => {
+                return Err(EcmaError::TypeError(format!(
+                    "Constructor is not callable: {}",
+                    self.format_not_a_function(ctor)
+                )));
+            }
+        };
+        if let Some(p) = self.protos.get(proto_id as usize)
+            && (p.is_arrow || p.is_async || p.is_generator)
+        {
             return Err(EcmaError::TypeError(format!(
-                "Constructor is not callable: {}",
+                "{} is not a constructor",
                 self.format_not_a_function(ctor)
             )));
         }

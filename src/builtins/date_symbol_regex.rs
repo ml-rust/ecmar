@@ -719,10 +719,11 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(h) {
         **re = compiled;
     }
-    if vm
-        .heap
-        .get_property_descriptor(h, "lastIndex", &vm.shapes)
-        .is_some_and(|(_, d)| !d.attrs.writable)
+    if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
+        && vm
+            .heap
+            .get_property_descriptor(bag, "lastIndex", &vm.shapes)
+            .is_some_and(|(_, d)| !d.attrs.writable)
     {
         return Err(EcmaError::TypeError(
             "Cannot assign to read only property 'lastIndex' of object".into(),
@@ -3539,18 +3540,37 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             indices_items.push(entry);
         }
         let indices_arr = vm.heap.alloc_array(indices_items)?;
+        let indices_bag = vm.resolve_prop_target(indices_arr)?;
+        let arr_bag = vm.resolve_prop_target(arr)?;
         let data_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, true, true),
         );
         let _ = vm.heap.define_property(
-            indices_arr,
+            indices_bag,
             "groups",
             JsValue::undefined(),
             data_desc,
             &mut vm.shapes,
         )?;
         let _ = vm.heap.define_property(
-            arr,
+            arr_bag,
+            "index",
+            JsValue::from_f64(match_index_u16 as f64),
+            data_desc,
+            &mut vm.shapes,
+        )?;
+        let _ = vm
+            .heap
+            .define_property(arr_bag, "input", input_val, data_desc, &mut vm.shapes)?;
+        let _ = vm.heap.define_property(
+            arr_bag,
+            "groups",
+            JsValue::undefined(),
+            data_desc,
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.define_property(
+            arr_bag,
             "indices",
             JsValue::from_handle(indices_arr),
             data_desc,
@@ -3562,15 +3582,17 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     {
         vm.record_regexp_match(ih, a_start, a_end, groups, last_paren);
     }
-    vm.array_props.insert(
-        arr,
-        crate::vm::ArrayPropBag::RegExpMatch {
-            index: u32::try_from(match_index_u16).unwrap_or(u32::MAX),
-            input: input_val,
-            groups: JsValue::undefined(),
-        },
-    );
-    vm.array_props_len = vm.array_props.len() as u64;
+    if !has_indices {
+        vm.array_props.insert(
+            arr,
+            crate::vm::ArrayPropBag::RegExpMatch {
+                index: u32::try_from(match_index_u16).unwrap_or(u32::MAX),
+                input: input_val,
+                groups: JsValue::undefined(),
+            },
+        );
+        vm.array_props_len = vm.array_props.len() as u64;
+    }
     Ok(arr_val)
 }
 
@@ -3611,7 +3633,22 @@ fn ensure_regexp_match_materialized(vm: &mut Vm) {
     }
 }
 
-fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn require_regexp_ctor_this(vm: &Vm, this: JsValue, prop: &str) -> EcmaResult<()> {
+    let ctor = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    if !same_value_js(vm, this, ctor) {
+        return Err(EcmaError::TypeError(format!(
+            "get RegExp.{prop} called on incompatible receiver"
+        )));
+    }
+    Ok(())
+}
+
+fn regexp_static_last_match(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "lastMatch")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
         .last_regexp_match
@@ -3627,9 +3664,10 @@ fn regexp_static_last_match(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
 
 fn regexp_static_left_context(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "leftContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
         .last_regexp_match
@@ -3645,9 +3683,10 @@ fn regexp_static_left_context(
 
 fn regexp_static_right_context(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "rightContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
         .last_regexp_match
@@ -3661,14 +3700,16 @@ fn regexp_static_right_context(
     vm.heap.alloc_string(s)
 }
 
-fn regexp_static_input(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "input")?;
     if let Some(m) = &vm.last_regexp_match {
         return Ok(JsValue::from_handle(m.input));
     }
     vm.heap.alloc_string("")
 }
 
-fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn regexp_static_last_paren(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "lastParen")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
         .last_regexp_match
@@ -3685,9 +3726,19 @@ fn regexp_static_last_paren(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
 
 fn regexp_static_group<const N: usize>(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let ctor = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    if !same_value_js(vm, this, ctor) {
+        return Err(EcmaError::TypeError(format!(
+            "get RegExp.${N} called on incompatible receiver"
+        )));
+    }
     ensure_regexp_match_materialized(vm);
     let s = vm
         .last_regexp_match

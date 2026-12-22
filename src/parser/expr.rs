@@ -92,7 +92,15 @@ impl Parser {
                 ));
             }
             Expr::Array(elems) => {
-                for elem in elems {
+                let len = elems.len();
+                for (i, elem) in elems.iter().enumerate() {
+                    if let ArrayElem::Spread(_) = elem
+                        && i + 1 != len
+                    {
+                        return Err(EcmaError::SyntaxError(
+                            "Rest element must be last element".into(),
+                        ));
+                    }
                     if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
                         self.validate_assign_target(e)?;
                     }
@@ -100,7 +108,15 @@ impl Parser {
                 return Ok(());
             }
             Expr::Object(props) => {
-                for prop in props {
+                let len = props.len();
+                for (i, prop) in props.iter().enumerate() {
+                    if let ObjectProp::Spread(_) = prop
+                        && i + 1 != len
+                    {
+                        return Err(EcmaError::SyntaxError(
+                            "Rest element must be last element".into(),
+                        ));
+                    }
                     if let ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) = prop {
                         self.validate_assign_target(value)?;
                     }
@@ -145,7 +161,8 @@ impl Parser {
         }
         let params_opt = match self.peek() {
             tok if Parser::is_contextual_ident(tok)
-                && matches!(self.peek_at(1), TokenKind::Arrow) =>
+                && matches!(self.peek_at(1), TokenKind::Arrow)
+                && self.peek_line_at(1) == self.current_line() =>
             {
                 let name = self.expect_ident()?;
                 Some(vec![Param {
@@ -186,7 +203,7 @@ impl Parser {
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(
                     &params,
-                    is_async || enclosing_async,
+                    is_async || enclosing_async || self.in_static_block,
                     enclosing_generator,
                     true,
                     false,
@@ -785,10 +802,19 @@ impl Parser {
                 self.advance();
                 self.advance();
                 let prop = self.expect_ident()?;
-                if prop != "meta" {
+                let prop_has_escape = self
+                    .tokens
+                    .get(self.pos.saturating_sub(1))
+                    .is_some_and(|t| t.has_escape);
+                if prop != "meta" || prop_has_escape {
                     return Err(EcmaError::SyntaxError(format!(
                         "Expected 'meta' after 'import.', got '{prop}'"
                     )));
+                }
+                if !self.is_module {
+                    return Err(EcmaError::SyntaxError(
+                        "'import.meta' may only appear in a module".into(),
+                    ));
                 }
                 Ok(Expr::ImportMeta)
             }
@@ -1003,6 +1029,7 @@ impl Parser {
             let saved = self.save_ctx();
             self.in_async = false;
             self.in_async_params = false;
+            self.in_static_block = false;
             self.in_generator = false;
             self.in_method = true;
             self.in_derived_ctor = false;
@@ -1040,6 +1067,7 @@ impl Parser {
             let saved = self.save_ctx();
             self.in_async = is_async;
             self.in_async_params = is_async;
+            self.in_static_block = false;
             self.in_generator = is_generator;
             self.in_method = true;
             self.in_derived_ctor = false;

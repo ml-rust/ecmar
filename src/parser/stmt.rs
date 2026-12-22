@@ -17,6 +17,7 @@ pub(super) struct ParserCtx {
     is_strict: bool,
     in_async: bool,
     in_async_params: bool,
+    in_static_block: bool,
     in_generator: bool,
     in_method: bool,
     in_derived_ctor: bool,
@@ -35,6 +36,7 @@ pub struct Parser {
     pub(super) is_strict: bool,
     pub(super) in_async: bool,
     pub(super) in_async_params: bool,
+    pub(super) in_static_block: bool,
     pub(super) in_generator: bool,
     pub(super) in_method: bool,
     pub(super) in_derived_ctor: bool,
@@ -55,6 +57,7 @@ impl Parser {
             is_strict: false,
             in_async: false,
             in_async_params: false,
+            in_static_block: false,
             in_generator: false,
             in_method: false,
             in_derived_ctor: false,
@@ -70,6 +73,7 @@ impl Parser {
             is_strict: self.is_strict,
             in_async: self.in_async,
             in_async_params: self.in_async_params,
+            in_static_block: self.in_static_block,
             in_generator: self.in_generator,
             in_method: self.in_method,
             in_derived_ctor: self.in_derived_ctor,
@@ -84,6 +88,7 @@ impl Parser {
         self.is_strict = ctx.is_strict;
         self.in_async = ctx.in_async;
         self.in_async_params = ctx.in_async_params;
+        self.in_static_block = ctx.in_static_block;
         self.in_generator = ctx.in_generator;
         self.in_method = ctx.in_method;
         self.in_derived_ctor = ctx.in_derived_ctor;
@@ -99,7 +104,7 @@ impl Parser {
                 "Unexpected reserved word '{name}'"
             )));
         }
-        if (self.in_async || self.is_module) && name == "await" {
+        if (self.in_async || self.in_static_block || self.is_module) && name == "await" {
             return Err(EcmaError::SyntaxError(
                 "Identifier 'await' may not be used as an identifier reference in this context"
                     .into(),
@@ -199,7 +204,7 @@ impl Parser {
     fn validate_binding_name(&self, name: &str) -> EcmaResult<()> {
         validate_binding_name(
             name,
-            self.in_async,
+            self.in_async || self.in_static_block,
             self.in_generator,
             self.is_module,
             self.is_strict,
@@ -369,6 +374,8 @@ impl Parser {
         if is_module {
             validate_module_exports(&body)?;
         }
+        let mut private_scopes = Vec::new();
+        validate_private_names_stmts(&body, &mut private_scopes)?;
         Ok(Program { body, is_module })
     }
 
@@ -775,6 +782,7 @@ impl Parser {
         let saved = self.save_ctx();
         self.in_async = is_async;
         self.in_async_params = is_async;
+        self.in_static_block = false;
         self.in_generator = is_generator;
         self.in_method = false;
         self.in_derived_ctor = false;
@@ -851,6 +859,7 @@ impl Parser {
                     let saved = self.save_ctx();
                     self.in_async = false;
                     self.in_async_params = false;
+                    self.in_static_block = true;
                     self.in_generator = false;
                     self.in_method = true;
                     self.in_derived_ctor = false;
@@ -996,6 +1005,7 @@ impl Parser {
                     let saved = self.save_ctx();
                     self.in_async = is_async;
                     self.in_async_params = is_async;
+                    self.in_static_block = false;
                     self.in_generator = is_generator;
                     self.in_method = true;
                     self.in_derived_ctor = is_derived_ctor;
@@ -1064,6 +1074,7 @@ impl Parser {
                         let saved = self.save_ctx();
                         self.in_async = false;
                         self.in_async_params = false;
+                        self.in_static_block = false;
                         self.in_generator = false;
                         self.in_method = true;
                         self.in_derived_ctor = false;
@@ -2350,5 +2361,361 @@ fn stmt_contains(stmt: &Stmt, check: InitCheck) -> bool {
         }
         Stmt::With { object, body } => expr_contains(object, check) || stmt_contains(body, check),
         _ => false,
+    }
+}
+
+fn check_private_name_in_scope(name: &str, scopes: &[HashSet<&str>]) -> EcmaResult<()> {
+    if scopes.iter().any(|s| s.contains(name)) {
+        Ok(())
+    } else {
+        Err(EcmaError::SyntaxError(format!(
+            "Private field '{name}' must be declared in an enclosing class"
+        )))
+    }
+}
+
+fn validate_private_names_stmts<'a>(
+    stmts: &'a [Stmt],
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    for stmt in stmts {
+        validate_private_names_stmt(stmt, scopes)?;
+    }
+    Ok(())
+}
+
+fn validate_private_names_stmt<'a>(
+    stmt: &'a Stmt,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => Ok(()),
+        Stmt::Expr(e) | Stmt::Throw(e) => validate_private_names_expr(e, scopes),
+        Stmt::Return(e) => {
+            if let Some(expr) = e {
+                validate_private_names_expr(expr, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
+            validate_private_names_stmts(stmts, scopes)
+        }
+        Stmt::VarDecl { pattern, init, .. } => {
+            validate_private_names_pat(pattern, scopes)?;
+            if let Some(expr) = init {
+                validate_private_names_expr(expr, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Function(f) => validate_private_names_func(f, scopes),
+        Stmt::Class(c) => validate_private_names_class(c, scopes),
+        Stmt::Labeled { body, .. } => validate_private_names_stmt(body, scopes),
+        Stmt::Switch { discr, cases } => {
+            validate_private_names_expr(discr, scopes)?;
+            for case in cases {
+                if let Some(test) = &case.test {
+                    validate_private_names_expr(test, scopes)?;
+                }
+                validate_private_names_stmts(&case.body, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            validate_private_names_expr(cond, scopes)?;
+            validate_private_names_stmt(then_branch, scopes)?;
+            if let Some(b) = else_branch {
+                validate_private_names_stmt(b, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            validate_private_names_expr(cond, scopes)?;
+            validate_private_names_stmt(body, scopes)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                match i {
+                    ForInit::Expr(e) => validate_private_names_expr(e, scopes)?,
+                    ForInit::Vars(_, vars) => {
+                        for (p, init_e) in vars {
+                            validate_private_names_pat(p, scopes)?;
+                            if let Some(e) = init_e {
+                                validate_private_names_expr(e, scopes)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(e) = cond {
+                validate_private_names_expr(e, scopes)?;
+            }
+            if let Some(e) = update {
+                validate_private_names_expr(e, scopes)?;
+            }
+            validate_private_names_stmt(body, scopes)
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            validate_private_names_pat(pattern, scopes)?;
+            validate_private_names_expr(iterable, scopes)?;
+            validate_private_names_stmt(body, scopes)
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            validate_private_names_pat(pattern, scopes)?;
+            validate_private_names_expr(object, scopes)?;
+            validate_private_names_stmt(body, scopes)
+        }
+        Stmt::Try(t) => {
+            validate_private_names_stmts(&t.block, scopes)?;
+            if let Some(b) = &t.catch_body {
+                validate_private_names_stmts(b, scopes)?;
+            }
+            if let Some(b) = &t.finally_body {
+                validate_private_names_stmts(b, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::With { object, body } => {
+            validate_private_names_expr(object, scopes)?;
+            validate_private_names_stmt(body, scopes)
+        }
+        Stmt::Export(ExportDecl::Decl(inner)) => validate_private_names_stmt(inner, scopes),
+        Stmt::Export(_) => Ok(()),
+    }
+}
+
+fn validate_private_names_func<'a>(
+    f: &'a FuncDecl,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    for p in &f.params {
+        validate_private_names_pat(&p.pattern, scopes)?;
+        if let Some(d) = &p.default {
+            validate_private_names_expr(d, scopes)?;
+        }
+    }
+    validate_private_names_stmts(&f.body, scopes)
+}
+
+fn validate_private_names_class<'a>(
+    c: &'a ClassDecl,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    if let Some(sc) = &c.super_class {
+        validate_private_names_expr(sc, scopes)?;
+    }
+    let mut own: HashSet<&'a str> = HashSet::new();
+    for m in &c.methods {
+        if m.is_private {
+            own.insert(m.name.as_str());
+        }
+    }
+    for f in &c.fields {
+        if f.is_private {
+            own.insert(f.name.as_str());
+        }
+    }
+    scopes.push(own);
+    let res = (|| {
+        for m in &c.methods {
+            if let Some(k) = &m.computed_key {
+                validate_private_names_expr(k, scopes)?;
+            }
+            validate_private_names_func(&m.func, scopes)?;
+        }
+        for f in &c.fields {
+            if let Some(k) = &f.computed_key {
+                validate_private_names_expr(k, scopes)?;
+            }
+            if let Some(init) = &f.init {
+                validate_private_names_expr(init, scopes)?;
+            }
+        }
+        for block in &c.static_blocks {
+            validate_private_names_stmts(block, scopes)?;
+        }
+        Ok(())
+    })();
+    scopes.pop();
+    res
+}
+
+fn validate_private_names_pat<'a>(
+    pat: &'a Pattern,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    match pat {
+        Pattern::Ident(_) => Ok(()),
+        Pattern::Array(elems) => {
+            for elem in elems {
+                if let Some(p) = &elem.pattern {
+                    validate_private_names_pat(p, scopes)?;
+                }
+                if let Some(d) = &elem.default {
+                    validate_private_names_expr(d, scopes)?;
+                }
+            }
+            Ok(())
+        }
+        Pattern::Object(props) => {
+            for prop in props {
+                if let ObjectPatProp::Key {
+                    key,
+                    computed,
+                    pattern,
+                    default,
+                } = prop
+                {
+                    if *computed {
+                        validate_private_names_expr(key, scopes)?;
+                    }
+                    validate_private_names_pat(pattern, scopes)?;
+                    if let Some(d) = default {
+                        validate_private_names_expr(d, scopes)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_private_names_expr<'a>(
+    expr: &'a Expr,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
+    match expr {
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::Super
+        | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => Ok(()),
+        Expr::Array(elems) => {
+            for elem in elems {
+                if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
+                    validate_private_names_expr(e, scopes)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjectProp::KeyValue {
+                        key,
+                        value,
+                        computed,
+                    } => {
+                        if *computed {
+                            validate_private_names_expr(key, scopes)?;
+                        }
+                        validate_private_names_expr(value, scopes)?;
+                    }
+                    ObjectProp::Accessor {
+                        key,
+                        computed,
+                        func,
+                        ..
+                    } => {
+                        if *computed {
+                            validate_private_names_expr(key, scopes)?;
+                        }
+                        validate_private_names_func(func, scopes)?;
+                    }
+                    ObjectProp::Spread(e) => validate_private_names_expr(e, scopes)?,
+                }
+            }
+            Ok(())
+        }
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            for e in exprs {
+                validate_private_names_expr(e, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Function(f) => validate_private_names_func(f, scopes),
+        Expr::Class(c) => validate_private_names_class(c, scopes),
+        Expr::Unary { arg, .. }
+        | Expr::Update { target: arg, .. }
+        | Expr::Await(arg)
+        | Expr::DynamicImport(arg) => validate_private_names_expr(arg, scopes),
+        Expr::Yield { arg, .. } => {
+            if let Some(a) = arg {
+                validate_private_names_expr(a, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Assign {
+            target: left,
+            value: right,
+            ..
+        }
+        | Expr::Index {
+            object: left,
+            index: right,
+            ..
+        } => {
+            validate_private_names_expr(left, scopes)?;
+            validate_private_names_expr(right, scopes)
+        }
+        Expr::HasPrivate { name, object } => {
+            validate_private_names_expr(object, scopes)?;
+            check_private_name_in_scope(name, scopes)
+        }
+        Expr::Member {
+            object, property, ..
+        } => {
+            validate_private_names_expr(object, scopes)?;
+            if property.starts_with('#') {
+                check_private_name_in_scope(property, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            validate_private_names_expr(cond, scopes)?;
+            validate_private_names_expr(then_expr, scopes)?;
+            validate_private_names_expr(else_expr, scopes)
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            validate_private_names_expr(callee, scopes)?;
+            for a in args {
+                match a {
+                    CallArg::Value(e) | CallArg::Spread(e) => {
+                        validate_private_names_expr(e, scopes)?;
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 }

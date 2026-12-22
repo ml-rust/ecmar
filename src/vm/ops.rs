@@ -535,6 +535,9 @@ impl Vm {
             if obj.is_number() {
                 return self.get_proto_property(self.number_proto, obj, name);
             }
+            if obj.as_bool().is_some() {
+                return self.get_proto_property(self.bool_proto, obj, name);
+            }
             return Ok(JsValue::undefined());
         };
 
@@ -1565,6 +1568,10 @@ impl Vm {
             if obj.is_number() {
                 let name = self.to_property_key(key).into_owned();
                 return self.get_proto_property(self.number_proto, obj, &name);
+            }
+            if obj.as_bool().is_some() {
+                let name = self.to_property_key(key).into_owned();
+                return self.get_proto_property(self.bool_proto, obj, &name);
             }
             return Ok(JsValue::undefined());
         };

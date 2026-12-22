@@ -50,10 +50,15 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let val = vm.alloc_builtin(f)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
-    let ctor = vm.alloc_builtin(|vm, _, _args| {
-        let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
-        Ok(JsValue::from_handle(h))
-    })?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: |vm, _, _args| {
+            let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
+            Ok(JsValue::from_handle(h))
+        },
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakMap".into(), ctor);
     Ok(())
@@ -133,10 +138,15 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let val = vm.alloc_builtin(f)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
-    let ctor = vm.alloc_builtin(|vm, _, _args| {
-        let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
-        Ok(JsValue::from_handle(h))
-    })?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: |vm, _, _args| {
+            let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
+            Ok(JsValue::from_handle(h))
+        },
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakSet".into(), ctor);
     Ok(())
@@ -199,16 +209,21 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .set_property(proto, "deref", deref, &mut vm.shapes)?;
-    let ctor = vm.alloc_builtin(|vm, _, args| {
-        let target = require_weak_target(
-            args.first().copied().unwrap_or_else(JsValue::undefined),
-            "WeakRef target must be an object",
-        )?;
-        let h = vm.heap.alloc(HeapObject::WeakRef(JsWeakRef {
-            target: Some(target),
-        }))?;
-        Ok(JsValue::from_handle(h))
-    })?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: |vm, _, args| {
+            let target = require_weak_target(
+                args.first().copied().unwrap_or_else(JsValue::undefined),
+                "WeakRef target must be an object",
+            )?;
+            let h = vm.heap.alloc(HeapObject::WeakRef(JsWeakRef {
+                target: Some(target),
+            }))?;
+            Ok(JsValue::from_handle(h))
+        },
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakRef".into(), ctor);
     Ok(())
@@ -235,24 +250,29 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .set_property(proto, "unregister", unregister, &mut vm.shapes)?;
-    let ctor = vm.alloc_builtin(|vm, _, args| {
-        let callback = args.first().copied().unwrap_or_else(JsValue::undefined);
-        let is_fn = callback
-            .as_handle()
-            .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn));
-        if !is_fn {
-            return Err(EcmaError::TypeError(
-                "FinalizationRegistry cleanup callback must be a function".into(),
-            ));
-        }
-        let h = vm.heap.alloc(HeapObject::FinalizationRegistry(Box::new(
-            JsFinalizationRegistry {
-                callback,
-                entries: Vec::new(),
-            },
-        )))?;
-        Ok(JsValue::from_handle(h))
-    })?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: |vm, _, args| {
+            let callback = args.first().copied().unwrap_or_else(JsValue::undefined);
+            let is_fn = callback
+                .as_handle()
+                .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn));
+            if !is_fn {
+                return Err(EcmaError::TypeError(
+                    "FinalizationRegistry cleanup callback must be a function".into(),
+                ));
+            }
+            let h = vm.heap.alloc(HeapObject::FinalizationRegistry(Box::new(
+                JsFinalizationRegistry {
+                    callback,
+                    entries: Vec::new(),
+                },
+            )))?;
+            Ok(JsValue::from_handle(h))
+        },
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("FinalizationRegistry".into(), ctor);
     Ok(())

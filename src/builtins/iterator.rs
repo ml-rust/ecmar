@@ -48,7 +48,7 @@ fn define_proto_method(
 
 /// Installs `Iterator` global, `Iterator.from`, and `Iterator.prototype` helpers.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 16] = [
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 17] = [
         ("next", iter_next_method, 0),
         ("return", iter_return_method, 0),
         ("map", iter_map, 1),
@@ -63,6 +63,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("every", iter_every, 1),
         ("find", iter_find, 1),
         ("includes", iter_includes, 1),
+        ("join", iter_join, 1),
         ("chunks", iter_chunks, 1),
         ("windows", iter_windows, 1),
     ];
@@ -1022,19 +1023,61 @@ fn iter_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(h))
 }
 
-fn iter_take(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let source = require_iter_handle(vm, this)?;
-    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if n.is_nan() || n < 0.0 {
-        return Err(EcmaError::RangeError(
-            "Iterator.take limit must be a non-negative number".into(),
+fn require_iter_limit(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    method_name: &str,
+) -> EcmaResult<(Handle, usize)> {
+    if !is_js_object(this) {
+        return Err(EcmaError::TypeError(
+            "Iterator method called on non-object".into(),
         ));
     }
-    let remaining = if n.is_infinite() {
+    let limit_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let n = match vm.to_number_checked(limit_arg) {
+        Ok(n) => n,
+        Err(e) => return iterator_close_abrupt(vm, this, e),
+    };
+    if n.is_nan() {
+        return iterator_close_abrupt(
+            vm,
+            this,
+            EcmaError::RangeError(format!(
+                "Iterator.{method_name} limit must be a non-negative number"
+            )),
+        );
+    }
+    if n.is_finite() && n > MAX_SAFE_INTEGER {
+        return iterator_close_abrupt(
+            vm,
+            this,
+            EcmaError::RangeError(format!(
+                "Iterator.{method_name} limit must be a safe integer"
+            )),
+        );
+    }
+    let integer_limit = n.trunc();
+    if integer_limit < 0.0 {
+        return iterator_close_abrupt(
+            vm,
+            this,
+            EcmaError::RangeError(format!(
+                "Iterator.{method_name} limit must be a non-negative number"
+            )),
+        );
+    }
+    let remaining = if integer_limit.is_infinite() {
         usize::MAX
     } else {
-        n as usize
+        integer_limit as usize
     };
+    let source = require_iter_handle(vm, this)?;
+    Ok((source, remaining))
+}
+
+fn iter_take(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (source, remaining) = require_iter_limit(vm, this, args, "take")?;
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::TakeOp { source, remaining },
     }))?;
@@ -1042,22 +1085,46 @@ fn iter_take(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn iter_drop(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let source = require_iter_handle(vm, this)?;
-    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if n.is_nan() || n < 0.0 {
-        return Err(EcmaError::RangeError(
-            "Iterator.drop limit must be a non-negative number".into(),
-        ));
-    }
-    let remaining = if n.is_infinite() {
-        usize::MAX
-    } else {
-        n as usize
-    };
+    let (source, remaining) = require_iter_limit(vm, this, args, "drop")?;
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::DropOp { source, remaining },
     }))?;
     Ok(JsValue::from_handle(h))
+}
+
+fn iter_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_js_object(this) {
+        return Err(EcmaError::TypeError(
+            "Iterator.prototype.join called on non-object".into(),
+        ));
+    }
+    let sep_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let sep = if sep_arg.is_undefined() {
+        ",".to_owned()
+    } else {
+        match vm.to_js_string(sep_arg) {
+            Ok(s) => s,
+            Err(e) => return iterator_close_abrupt(vm, this, e),
+        }
+    };
+    let next_method = get_direct_next_method(vm, this)?;
+    let mut out = String::new();
+    let mut first = true;
+    while let Some(v) = step_direct_iterator(vm, this, next_method)? {
+        if first {
+            first = false;
+        } else {
+            out.push_str(&sep);
+        }
+        if !v.is_undefined() && !v.is_null() {
+            let s = match vm.to_js_string(v) {
+                Ok(s) => s,
+                Err(e) => return iterator_close_abrupt(vm, this, e),
+            };
+            out.push_str(&s);
+        }
+    }
+    vm.heap.alloc_string(out)
 }
 
 fn iter_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

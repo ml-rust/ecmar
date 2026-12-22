@@ -27,7 +27,12 @@ fn set_builtin_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> Ec
 }
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let ctor = vm.alloc_builtin(obj_ctor)?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: obj_ctor,
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_builtin_meta(vm, ctor, "Object", 1)?;
     let methods: [(&str, crate::vm::BuiltinFn, i32); 23] = [
         ("keys", obj_keys, 1),
@@ -141,7 +146,12 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
         vm.heap
             .define_property(bool_proto, "valueOf", value_of_fn, non_enum, &mut vm.shapes)?;
 
-    let ctor = vm.alloc_builtin(boolean_ctor)?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: boolean_ctor,
+        prototype: bool_proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     let non_enum_fixed = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
     if let Some(ctor_h) = ctor.as_handle() {
         let bag = vm.resolve_prop_target(ctor_h)?;
@@ -161,22 +171,77 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-fn boolean_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+/// Internal `[[BooleanData]]` slot attached to boxed `Boolean` wrapper objects.
+struct BooleanData(bool);
+
+impl crate::HostData for BooleanData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn is_fresh_boolean_instance(vm: &Vm, this: JsValue) -> Option<Handle> {
+    let target = vm.bool_proto?;
+    let h = this.as_handle()?;
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let HeapObject::Object(obj) = vm.heap.get(h)? else {
+        return None;
+    };
+    if obj.host_data.is_some() {
+        return None;
+    }
+    let mut cur = obj.proto;
+    for _ in 0..32 {
+        let p = cur?;
+        if p == target {
+            return Some(h);
+        }
+        cur = match vm.heap.get(p) {
+            Some(HeapObject::Object(po)) => po.proto,
+            _ => None,
+        };
+    }
+    None
+}
+
+fn receiver_bool(vm: &Vm, this: JsValue) -> EcmaResult<bool> {
+    if let Some(b) = this.as_bool() {
+        return Ok(b);
+    }
+    if let Some(h) = this.as_handle() {
+        if let Some(bd) = vm.heap.host_data::<BooleanData>(h) {
+            return Ok(bd.0);
+        }
+        if vm.bool_proto == Some(h) {
+            return Ok(false);
+        }
+    }
+    Err(EcmaError::TypeError("Expected Boolean receiver".into()))
+}
+
+fn boolean_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    Ok(JsValue::from_bool(vm.is_truthy(val)))
+    let b = vm.is_truthy(val);
+    if let Some(h) = is_fresh_boolean_instance(vm, this) {
+        vm.heap.set_host_data(h, Box::new(BooleanData(b)))?;
+        return Ok(this);
+    }
+    Ok(JsValue::from_bool(b))
 }
 
 fn bool_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let b = this
-        .as_bool()
-        .ok_or_else(|| EcmaError::TypeError("Expected Boolean receiver".into()))?;
+    let b = receiver_bool(vm, this)?;
     vm.heap.alloc_string(if b { "true" } else { "false" })
 }
 
-fn bool_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let b = this
-        .as_bool()
-        .ok_or_else(|| EcmaError::TypeError("Expected Boolean receiver".into()))?;
+fn bool_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let b = receiver_bool(vm, this)?;
     Ok(JsValue::from_bool(b))
 }
 

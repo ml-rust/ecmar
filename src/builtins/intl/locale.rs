@@ -6,9 +6,53 @@ use crate::property::{HostData, PropertyAttributes};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{
-    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, set_fn_meta,
-};
+use super::{attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, set_fn_meta};
+
+/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
+/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
+/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
+fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
+    if options.is_undefined() {
+        return Ok(None);
+    }
+    if options.is_null() {
+        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    }
+    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let prim = if val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            crate::value::HeapKind::Object
+                | crate::value::HeapKind::Array
+                | crate::value::HeapKind::Function
+                | crate::value::HeapKind::NativeFn
+        )
+    }) {
+        vm.to_primitive_hint(val, "string")?
+    } else {
+        val
+    };
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(Some(vm.format_value(prim)))
+}
+
+fn is_valid_unicode_type(val: &str) -> bool {
+    if val.is_empty() {
+        return false;
+    }
+    val.split('-')
+        .all(|seg| (3..=8).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 
 /// Parsed representation of a BCP 47 locale tag with Unicode extension fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,9 +459,19 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.region = Some(region.to_ascii_uppercase());
         }
         if let Some(cal) = get_opt_str(vm, opts, "calendar")? {
+            if !is_valid_unicode_type(&cal) {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid calendar option '{cal}'"
+                )));
+            }
             parsed.calendar = Some(cal.to_ascii_lowercase());
         }
         if let Some(col) = get_opt_str(vm, opts, "collation")? {
+            if !is_valid_unicode_type(&col) {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid collation option '{col}'"
+                )));
+            }
             parsed.collation = Some(col.to_ascii_lowercase());
         }
         if let Some(hc) = get_opt_str(vm, opts, "hourCycle")? {
@@ -430,6 +484,11 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.hour_cycle = Some(lower);
         }
         if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")? {
+            if !is_valid_unicode_type(&nu) {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid numberingSystem option '{nu}'"
+                )));
+            }
             parsed.numbering_system = Some(nu.to_ascii_lowercase());
         }
         if let Some(kf) = get_opt_str(vm, opts, "caseFirst")? {
@@ -451,11 +510,12 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
     })?;
 
     let getter_attrs = PropertyAttributes::new(false, false, true);
-    let getters: [(&str, crate::vm::BuiltinFn); 10] = [
+    let getters: [(&str, crate::vm::BuiltinFn); 11] = [
         ("baseName", locale_get_base_name),
         ("calendar", locale_get_calendar),
         ("caseFirst", locale_get_case_first),
         ("collation", locale_get_collation),
+        ("firstDayOfWeek", locale_get_first_day_of_week),
         ("hourCycle", locale_get_hour_cycle),
         ("language", locale_get_language),
         ("numberingSystem", locale_get_numbering_system),
@@ -696,6 +756,15 @@ fn locale_get_time_zones(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         _ => return Ok(JsValue::undefined()),
     };
     string_array(vm, zones)
+}
+
+fn locale_get_first_day_of_week(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let _ = extract_locale(vm, this)?;
+    Ok(JsValue::undefined())
 }
 
 fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

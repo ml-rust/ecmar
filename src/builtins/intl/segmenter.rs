@@ -1,7 +1,7 @@
 //! ECMA-402 segmentation, list, display-name, and duration built-ins:
 //! `Intl.Segmenter`, `Intl.ListFormat`, `Intl.DisplayNames`, and `Intl.DurationFormat`.
 
-use crate::builtins::iterator::collect_iterable;
+use crate::builtins::iterator::{make_iterator_handle, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
 use crate::property::HostData;
 use crate::value::{Handle, JsValue};
@@ -486,16 +486,29 @@ fn collect_list_strings(vm: &mut Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
     if arg.is_undefined() {
         return Ok(Vec::new());
     }
-    let vals = collect_iterable(vm, arg)?;
-    let mut out = Vec::with_capacity(vals.len());
-    for v in vals {
-        let Some(s) = vm.heap.as_str(v) else {
-            return Err(EcmaError::TypeError(
-                "Iterable element is not a string".into(),
-            ));
-        };
-        out.push(s.into_owned());
+    let iter_h = make_iterator_handle(vm, arg)?;
+    let mut out = Vec::new();
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(iter_h));
+    loop {
+        match next_iterator_value(vm, iter_h) {
+            Ok(Some(v)) => {
+                let Some(s) = vm.heap.as_str(v) else {
+                    vm.restore_roots(root_mark);
+                    return Err(EcmaError::TypeError(
+                        "Iterable element is not a string".into(),
+                    ));
+                };
+                out.push(s.into_owned());
+            }
+            Ok(None) => break,
+            Err(e) => {
+                vm.restore_roots(root_mark);
+                return Err(e);
+            }
+        }
     }
+    vm.restore_roots(root_mark);
     Ok(out)
 }
 
