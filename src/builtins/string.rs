@@ -1950,15 +1950,54 @@ pub(crate) fn str_replace_plain(
                     None
                 };
                 let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
-                let cached_hit = vm
-                    .lookup_last_regexp_hit(regex_arc, receiver_handle, 0)
-                    .or_else(|| vm.lookup_regex_exec_cache(regex_arc, receiver_handle, 0))
-                    .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
-                let (out, upd) = replace_with_regex_plain(
-                    &s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
-                )?;
-                let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
-                (out, upd)
+                if let Some((matched, spans_opt)) =
+                    vm.lookup_last_regexp_hit(regex_arc, receiver_handle, 0)
+                {
+                    if !matched {
+                        (None, None)
+                    } else if let Some(spans) = spans_opt {
+                        if let Some((abs_start, abs_end)) = spans.first().copied().flatten() {
+                            let mut buf = SmallStrBuf::new();
+                            buf.push_str(&s[..abs_start]);
+                            expand_replacement_into(
+                                &mut buf,
+                                rep_str,
+                                &s[abs_start..abs_end],
+                                &s,
+                                abs_start,
+                                abs_end,
+                                Some(CaptureSource::Spans(spans)),
+                                max_len,
+                            )?;
+                            buf.push_str(&s[abs_end..]);
+                            (Some(buf), None)
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        let (out, upd) = replace_with_regex_plain(
+                            &s,
+                            regex_arc,
+                            false,
+                            false,
+                            rep_str,
+                            Some((matched, None)),
+                            true,
+                            max_len,
+                        )?;
+                        let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
+                        (out, upd)
+                    }
+                } else {
+                    let cached_hit = vm
+                        .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
+                        .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
+                    let (out, upd) = replace_with_regex_plain(
+                        &s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
+                    )?;
+                    let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
+                    (out, upd)
+                }
             };
             if let Some(((matched, spans), regex_arc)) = cache_update {
                 if let Some(s) = vm
@@ -2069,6 +2108,38 @@ pub(crate) fn str_replace_plain(
         Some(to_string_checked(vm, rep_arg)?)
     };
     let max_len = vm.heap.max_heap_bytes();
+    if owned_needle.is_none()
+        && owned_rep.is_none()
+        && let (Some(sh), Some(rh)) = (search.as_handle(), rep_arg.as_handle())
+        && let (
+            Some(crate::heap::HeapObject::String(js_s)),
+            Some(crate::heap::HeapObject::String(js_needle)),
+            Some(crate::heap::HeapObject::String(js_rep)),
+        ) = (vm.heap.get(receiver_handle), vm.heap.get(sh), vm.heap.get(rh))
+        && let (Some(s), Some(needle), Some(rep)) = (
+            js_s.as_flat_str(),
+            js_needle.as_flat_str(),
+            js_rep.as_flat_str(),
+        )
+        && !rep.as_bytes().contains(&b'$')
+    {
+        match s.find(needle) {
+            None => return Ok(this),
+            Some(pos) => {
+                let new_len = s.len() - needle.len() + rep.len();
+                if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
+                    let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                    let after_start = pos + needle.len();
+                    out[..pos].copy_from_slice(&s.as_bytes()[..pos]);
+                    out[pos..pos + rep.len()].copy_from_slice(rep.as_bytes());
+                    out[pos + rep.len()..new_len].copy_from_slice(&s.as_bytes()[after_start..]);
+                    if let Ok(out_str) = std::str::from_utf8(&out[..new_len]) {
+                        return vm.heap.alloc_str(out_str).map(JsValue::from_handle);
+                    }
+                }
+            }
+        }
+    }
     let out: EcmaResult<Option<SmallStrBuf>> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;
         let needle_cow = if owned_needle.is_none() {

@@ -2390,7 +2390,7 @@ impl Vm {
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
-        const BASELINE_OSR_TIER_UP_SLICE: u64 = 24_576;
+        const BASELINE_OSR_TIER_UP_SLICE: u64 = 2_048;
         let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
         let (compiled, is_unopt_osr) = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
@@ -3311,7 +3311,7 @@ impl Vm {
             let use_sync_tier2 = self.sync_jit
                 || (is_baseline
                     && optimize
-                    && (allow_sync_tier2 || (!is_large_fn && fast_execs >= 2048))
+                    && allow_sync_tier2
                     && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();

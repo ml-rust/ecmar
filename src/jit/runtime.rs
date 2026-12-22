@@ -1193,7 +1193,32 @@ pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
 }
 
 /// Allocates an empty ordinary object inheriting from `Object.prototype`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
+    if !ctx.is_null() {
+        let vm_ptr = unsafe { (*ctx).vm_ptr };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            if !vm.heap.should_collect() {
+                let (old_fm_ptr, old_fm_len) =
+                    unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                if let Ok(h) = vm.heap.alloc_object(vm.object_proto) {
+                    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                    if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                        let inline_slots_ptr = vm.heap.inline_slots_raw();
+                        let slot_gen_ptr = vm.heap.slot_gen_raw();
+                        unsafe {
+                            (*ctx).fast_meta_ptr = fm_ptr;
+                            (*ctx).fast_meta_len = fm_len;
+                            (*ctx).inline_slots_ptr = inline_slots_ptr;
+                            (*ctx).slot_gen_ptr = slot_gen_ptr;
+                        }
+                    }
+                    return JsValue::from_handle(h).to_bits();
+                }
+            }
+        }
+    }
     with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
