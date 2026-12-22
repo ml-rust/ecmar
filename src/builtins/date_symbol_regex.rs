@@ -7771,15 +7771,19 @@ mod tests {
         )?;
         assert_eq!(realm.format_value(res), "true");
         assert!(
-            realm.vm().array_props.len() < 2000,
-            "expected dead re.exec() bags to be collected during minor GC, got {}",
-            realm.vm().array_props.len()
+            realm.vm().regexp_match_handles.len() < 2000,
+            "expected dead re.exec() match slots to be collected during minor GC, got {}",
+            realm.vm().regexp_match_handles.len()
         );
         realm.vm_mut().collect_garbage();
         assert_eq!(
-            realm.vm().array_props.len(),
+            realm.vm().regexp_match_handles.len(),
             1,
-            "only the rooted match bag should remain after GC"
+            "only the rooted match slot should remain after GC"
+        );
+        assert!(
+            realm.vm().array_props.is_empty(),
+            "lazy re.exec() match arrays should not populate array_props"
         );
         Ok(())
     }
