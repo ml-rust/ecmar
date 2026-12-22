@@ -3822,12 +3822,11 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
     if proto.is_generator
         || proto.is_async
         || proto.has_rest
-        || proto.is_arrow
         || proto.arguments_reg.is_some()
         || !proto.upvalues.is_empty()
         || proto.code.is_empty()
-        || proto.code.len() > 40
-        || proto.reg_count > 16
+        || proto.code.len() > 80
+        || proto.reg_count > 24
     {
         return false;
     }
@@ -3839,9 +3838,9 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
             | OpCode::LoadNull { .. }
             | OpCode::LoadBool { .. }
             | OpCode::LoadSmi { .. }
-            | OpCode::LoadThis { .. }
             | OpCode::Move { .. }
             | OpCode::Nop => true,
+            OpCode::LoadThis { .. } => !proto.is_arrow,
             OpCode::LoadConst { idx, .. } => {
                 matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
             }

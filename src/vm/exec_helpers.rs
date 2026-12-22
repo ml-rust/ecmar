@@ -4994,4 +4994,30 @@ mod jit_deopt_tests {
         assert_eq!(res.as_bool(), Some(true));
         Ok(())
     }
+
+    #[test]
+    fn jit_inline_pure_arrow_and_reject_lexical_this_arrow() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.eval(
+            "const f = (a, b) => ((a * 3) + b) | 0;
+             function hot(n) {
+                 let acc = 0;
+                 for (let i = 0; i < n; i++) {
+                     acc = (acc + f(i, 7)) | 0;
+                 }
+                 return acc;
+             }
+             const obj = { k: 10, make() { return (x) => this.k + x; } };
+             const g = obj.make();",
+        )?;
+        let mut expected = 0i32;
+        for i in 0..5000i32 {
+            expected = expected.wrapping_add(i.wrapping_mul(3).wrapping_add(7));
+        }
+        let v = realm.eval("hot(5000)")?;
+        assert_eq!(v.as_number(), Some(expected as f64));
+        let lex = realm.eval("g.call({ k: 999 }, 5)")?;
+        assert_eq!(lex.as_number(), Some(15.0));
+        Ok(())
+    }
 }
