@@ -23,8 +23,7 @@ use target_lexicon::Triple;
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{
     FAST_META_ARRAY, FAST_META_READONLY_BIT, FAST_META_STRING, FAST_META_TA_F32, FAST_META_TA_F64,
-    FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
-    FAST_META_TA_U32, FastSlotMeta, INLINE_PROP_SLOTS,
+    FAST_META_TA_I32, FAST_META_TA_U16, FastSlotMeta, INLINE_PROP_SLOTS,
 };
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
@@ -225,7 +224,7 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[], 0, true)
+        self.compile_with_boxed(proto, &[], &[], 0, true, true)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -237,6 +236,7 @@ impl JitCompiler {
         protos: &[FunctionProto],
         cur_proto_epoch: u64,
         object_proto_clean: bool,
+        has_fuel_limit: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
@@ -249,6 +249,7 @@ impl JitCompiler {
             protos,
             cur_proto_epoch,
             object_proto_clean,
+            has_fuel_limit,
         )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
@@ -262,6 +263,7 @@ impl JitCompiler {
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
     ///
     /// `initial_boxed` lists registers already backed by heap upvalue cells in the active frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_osr(
         &mut self,
         proto: &FunctionProto,
@@ -270,6 +272,7 @@ impl JitCompiler {
         protos: &[FunctionProto],
         cur_proto_epoch: u64,
         object_proto_clean: bool,
+        has_fuel_limit: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
             return None;
@@ -282,6 +285,7 @@ impl JitCompiler {
             protos,
             cur_proto_epoch,
             object_proto_clean,
+            has_fuel_limit,
         )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
@@ -292,6 +296,7 @@ impl JitCompiler {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_machine_code(
         &mut self,
         proto: &FunctionProto,
@@ -300,6 +305,7 @@ impl JitCompiler {
         protos: &[FunctionProto],
         cur_proto_epoch: u64,
         object_proto_clean: bool,
+        has_fuel_limit: bool,
     ) -> Option<Vec<u8>> {
         self.ctx.clear();
         let ptr_ty = self.isa.pointer_type();
@@ -322,6 +328,7 @@ impl JitCompiler {
                 self.has_native_floor,
                 cur_proto_epoch,
                 object_proto_clean,
+                has_fuel_limit,
             )
             .is_some();
             if built {
@@ -760,6 +767,7 @@ struct IrState<'a> {
     live_at: Vec<u64>,
     sigs: HelperSigs,
     has_native_floor: bool,
+    has_fuel_limit: bool,
     args_slot: Option<StackSlot>,
     child_ctx_slot: Option<StackSlot>,
     resume_pc_var: Variable,
@@ -798,6 +806,9 @@ impl<'a> IrState<'a> {
     }
 
     fn flush_fuel(&self, builder: &mut FunctionBuilder<'_>) {
+        if !self.has_fuel_limit {
+            return;
+        }
         let fuel = builder.use_var(self.fuel_var);
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -808,6 +819,9 @@ impl<'a> IrState<'a> {
     }
 
     fn reload_fuel(&self, builder: &mut FunctionBuilder<'_>) {
+        if !self.has_fuel_limit {
+            return;
+        }
         let fuel = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
@@ -1721,6 +1735,7 @@ fn build_ir<'a>(
     has_native_floor: bool,
     cur_proto_epoch: u64,
     object_proto_clean: bool,
+    has_fuel_limit: bool,
 ) -> Option<()> {
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -2021,6 +2036,7 @@ fn build_ir<'a>(
         live_at,
         sigs,
         has_native_floor,
+        has_fuel_limit,
         args_slot,
         child_ctx_slot,
         resume_pc_var,
@@ -4950,24 +4966,16 @@ fn emit_get_index(
     };
 
     let ta_f32_blk = builder.create_block();
-    let ta_chk_f64 = builder.create_block();
-    let ta_f64_blk = builder.create_block();
     let ta_chk_i32 = builder.create_block();
     let ta_i32_blk = builder.create_block();
-    let ta_chk_u32 = builder.create_block();
-    let ta_u32_blk = builder.create_block();
-    let ta_chk_u8 = builder.create_block();
-    let ta_u8_blk = builder.create_block();
-    let ta_chk_u16 = builder.create_block();
-    let ta_u16_blk = builder.create_block();
-    let ta_chk_i16 = builder.create_block();
-    let ta_i16_blk = builder.create_block();
+    let ta_chk_f64 = builder.create_block();
+    let ta_f64_blk = builder.create_block();
 
     let tag_f32 = builder
         .ins()
         .iconst(types::I32, i64::from(FAST_META_TA_F32));
     let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
-    builder.ins().brif(is_f32, ta_f32_blk, &[], ta_chk_f64, &[]);
+    builder.ins().brif(is_f32, ta_f32_blk, &[], ta_chk_i32, &[]);
 
     builder.switch_to_block(ta_f32_blk);
     let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
@@ -4980,29 +4988,12 @@ fn emit_get_index(
     builder.def_var(state.tmp_i64, boxed_f32);
     builder.ins().jump(done_block, &[]);
 
-    builder.switch_to_block(ta_chk_f64);
-    let tag_f64 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F64));
-    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
-    builder.ins().brif(is_f64, ta_f64_blk, &[], ta_chk_i32, &[]);
-
-    builder.switch_to_block(ta_f64_blk);
-    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
-    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
-    let val_f64 = builder
-        .ins()
-        .load(types::F64, MemFlagsData::trusted(), ptr_f64, 0);
-    let boxed_f64 = state.box_f64(builder, val_f64);
-    builder.def_var(state.tmp_i64, boxed_f64);
-    builder.ins().jump(done_block, &[]);
-
     builder.switch_to_block(ta_chk_i32);
     let tag_i32 = builder
         .ins()
         .iconst(types::I32, i64::from(FAST_META_TA_I32));
     let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
-    builder.ins().brif(is_i32, ta_i32_blk, &[], ta_chk_u32, &[]);
+    builder.ins().brif(is_i32, ta_i32_blk, &[], ta_chk_f64, &[]);
 
     builder.switch_to_block(ta_i32_blk);
     let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
@@ -5014,78 +5005,21 @@ fn emit_get_index(
     builder.def_var(state.tmp_i64, boxed_i32);
     builder.ins().jump(done_block, &[]);
 
-    builder.switch_to_block(ta_chk_u32);
-    let tag_u32 = builder
+    builder.switch_to_block(ta_chk_f64);
+    let tag_f64 = builder
         .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U32));
-    let is_u32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u32);
-    builder.ins().brif(is_u32, ta_u32_blk, &[], ta_chk_u8, &[]);
+        .iconst(types::I32, i64::from(FAST_META_TA_F64));
+    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
+    builder.ins().brif(is_f64, ta_f64_blk, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_u32_blk);
-    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
-    let ptr_u32 = builder.ins().iadd(ta_data_ptr, off_4);
-    let val_u32 = builder
+    builder.switch_to_block(ta_f64_blk);
+    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
+    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
+    let val_f64 = builder
         .ins()
-        .load(types::I32, MemFlagsData::trusted(), ptr_u32, 0);
-    let val_u64 = builder.ins().uextend(types::I64, val_u32);
-    let val_f64 = builder.ins().fcvt_from_uint(types::F64, val_u64);
-    let boxed_u32 = state.box_f64_or_smi(builder, val_f64);
-    builder.def_var(state.tmp_i64, boxed_u32);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_u8);
-    let tag_u8 = builder.ins().iconst(types::I32, i64::from(FAST_META_TA_U8));
-    let tag_u8c = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U8C));
-    let is_u8 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u8);
-    let is_u8c = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u8c);
-    let is_any_u8 = builder.ins().bor(is_u8, is_u8c);
-    builder
-        .ins()
-        .brif(is_any_u8, ta_u8_blk, &[], ta_chk_u16, &[]);
-
-    builder.switch_to_block(ta_u8_blk);
-    let ptr_u8 = builder.ins().iadd(ta_data_ptr, ta_key_ptr);
-    let val_u8 = builder
-        .ins()
-        .uload8(types::I32, MemFlagsData::trusted(), ptr_u8, 0);
-    let boxed_u8 = state.box_i32(builder, val_u8);
-    builder.def_var(state.tmp_i64, boxed_u8);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_u16);
-    let tag_u16 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U16));
-    let is_u16 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u16);
-    builder.ins().brif(is_u16, ta_u16_blk, &[], ta_chk_i16, &[]);
-
-    builder.switch_to_block(ta_u16_blk);
-    let off_2 = builder.ins().ishl_imm_s(ta_key_ptr, 1);
-    let ptr_u16 = builder.ins().iadd(ta_data_ptr, off_2);
-    let val_u16 = builder
-        .ins()
-        .uload16(types::I32, MemFlagsData::trusted(), ptr_u16, 0);
-    let boxed_u16 = state.box_i32(builder, val_u16);
-    builder.def_var(state.tmp_i64, boxed_u16);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_i16);
-    let tag_i16 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_I16));
-    let is_i16 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i16);
-    builder.ins().brif(is_i16, ta_i16_blk, &[], slow_block, &[]);
-
-    builder.switch_to_block(ta_i16_blk);
-    let off_2 = builder.ins().ishl_imm_s(ta_key_ptr, 1);
-    let ptr_i16 = builder.ins().iadd(ta_data_ptr, off_2);
-    let val_i16 = builder
-        .ins()
-        .sload16(types::I32, MemFlagsData::trusted(), ptr_i16, 0);
-    let boxed_i16 = state.box_i32(builder, val_i16);
-    builder.def_var(state.tmp_i64, boxed_i16);
+        .load(types::F64, MemFlagsData::trusted(), ptr_f64, 0);
+    let boxed_f64 = state.box_f64(builder, val_f64);
+    builder.def_var(state.tmp_i64, boxed_f64);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -5257,46 +5191,60 @@ fn emit_set_index(
     let val_masked = builder.ins().band(val_v, val_tag_mask);
     let val_is_int = builder.ins().icmp_imm_s(IntCC::Equal, val_masked, TAG_INT);
 
-    let ta_f32_blk = builder.create_block();
-    let ta_chk_f64 = builder.create_block();
-    let ta_f64_blk = builder.create_block();
-    let ta_int_check = builder.create_block();
+    let ta_float_blk = builder.create_block();
+    let ta_chk_i32 = builder.create_block();
+    let ta_i32_blk = builder.create_block();
 
     let tag_f32 = builder
         .ins()
         .iconst(types::I32, i64::from(FAST_META_TA_F32));
+    let tag_f64 = builder
+        .ins()
+        .iconst(types::I32, i64::from(FAST_META_TA_F64));
     let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
-    builder.ins().brif(is_f32, ta_f32_blk, &[], ta_chk_f64, &[]);
+    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
+    let is_float = builder.ins().bor(is_f32, is_f64);
+    builder
+        .ins()
+        .brif(is_float, ta_float_blk, &[], ta_chk_i32, &[]);
 
-    // Helper: unbox numeric val_v to F64, branching to slow_block if non-number.
-    let emit_unbox_num = |b: &mut FunctionBuilder<'_>| -> Value {
-        let i_blk = b.create_block();
-        let not_i_blk = b.create_block();
-        let f_blk = b.create_block();
-        let join_blk = b.create_block();
-        let _ = b.append_block_param(join_blk, types::F64);
-        b.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
-        b.switch_to_block(i_blk);
-        let low = b.ins().ireduce(types::I32, val_v);
-        let fi = b.ins().fcvt_from_sint(types::F64, low);
-        b.ins()
-            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
-        b.switch_to_block(not_i_blk);
-        let is_non_num = b
+    // Share one is_number + F64 unbox path for both F32 and F64.
+    builder.switch_to_block(ta_float_blk);
+    let i_blk = builder.create_block();
+    let not_i_blk = builder.create_block();
+    let f_blk = builder.create_block();
+    let float_join = builder.create_block();
+    let _ = builder.append_block_param(float_join, types::F64);
+    builder.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
+    builder.switch_to_block(i_blk);
+    let low = builder.ins().ireduce(types::I32, val_v);
+    let fi = builder.ins().fcvt_from_sint(types::F64, low);
+    builder
+        .ins()
+        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
+    builder.switch_to_block(not_i_blk);
+    let is_non_num =
+        builder
             .ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, val_masked, TAG_INT);
-        b.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
-        b.switch_to_block(f_blk);
-        let ff = b.ins().bitcast(types::F64, MemFlagsData::new(), val_v);
-        b.ins()
-            .jump(join_blk, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
-        b.switch_to_block(join_blk);
-        b.block_params(join_blk)[0]
-    };
+    builder.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
+    builder.switch_to_block(f_blk);
+    let ff = builder
+        .ins()
+        .bitcast(types::F64, MemFlagsData::new(), val_v);
+    builder
+        .ins()
+        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
+    builder.switch_to_block(float_join);
+    let unboxed_f64 = builder.block_params(float_join)[0];
+    let ta_f32_store = builder.create_block();
+    let ta_f64_store = builder.create_block();
+    builder
+        .ins()
+        .brif(is_f32, ta_f32_store, &[], ta_f64_store, &[]);
 
-    builder.switch_to_block(ta_f32_blk);
-    let f64_for_f32 = emit_unbox_num(builder);
-    let f32_val = builder.ins().fdemote(types::F32, f64_for_f32);
+    builder.switch_to_block(ta_f32_store);
+    let f32_val = builder.ins().fdemote(types::F32, unboxed_f64);
     let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
     let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
     builder
@@ -5304,121 +5252,32 @@ fn emit_set_index(
         .store(MemFlagsData::trusted(), f32_val, ptr_f32, 0);
     builder.ins().jump(done_block, &[]);
 
-    builder.switch_to_block(ta_chk_f64);
-    let tag_f64 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F64));
-    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
-    builder
-        .ins()
-        .brif(is_f64, ta_f64_blk, &[], ta_int_check, &[]);
-
-    builder.switch_to_block(ta_f64_blk);
-    let f64_val = emit_unbox_num(builder);
+    builder.switch_to_block(ta_f64_store);
     let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
     let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
     builder
         .ins()
-        .store(MemFlagsData::trusted(), f64_val, ptr_f64, 0);
+        .store(MemFlagsData::trusted(), unboxed_f64, ptr_f64, 0);
     builder.ins().jump(done_block, &[]);
 
-    builder.switch_to_block(ta_int_check);
-    let ta_int_dispatch = builder.create_block();
-    builder
-        .ins()
-        .brif(val_is_int, ta_int_dispatch, &[], slow_block, &[]);
-
-    builder.switch_to_block(ta_int_dispatch);
-    let v_i32 = builder.ins().ireduce(types::I32, val_v);
-
-    let ta_chk_u32 = builder.create_block();
-    let ta_i32_blk = builder.create_block();
-    let ta_chk_u8 = builder.create_block();
-    let ta_u8_blk = builder.create_block();
-    let ta_chk_u8c = builder.create_block();
-    let ta_u8c_blk = builder.create_block();
-    let ta_chk_i16 = builder.create_block();
-    let ta_i16_blk = builder.create_block();
-
+    builder.switch_to_block(ta_chk_i32);
     let tag_i32 = builder
         .ins()
         .iconst(types::I32, i64::from(FAST_META_TA_I32));
-    let tag_u32 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U32));
     let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
-    let is_u32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u32);
-    let is_any_32 = builder.ins().bor(is_i32, is_u32);
+    let is_i32_store = builder.ins().band(is_i32, val_is_int);
     builder
         .ins()
-        .brif(is_any_32, ta_i32_blk, &[], ta_chk_u32, &[]);
+        .brif(is_i32_store, ta_i32_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(ta_i32_blk);
+    let v_i32 = builder.ins().ireduce(types::I32, val_v);
     let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
     let ptr_32 = builder.ins().iadd(ta_data_ptr, off_4);
     builder
         .ins()
         .store(MemFlagsData::trusted(), v_i32, ptr_32, 0);
     builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_u32);
-    let tag_i16 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_I16));
-    let tag_u16 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U16));
-    let is_i16 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i16);
-    let is_u16 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u16);
-    let is_any_16 = builder.ins().bor(is_i16, is_u16);
-    builder
-        .ins()
-        .brif(is_any_16, ta_i16_blk, &[], ta_chk_u8, &[]);
-
-    builder.switch_to_block(ta_i16_blk);
-    let off_2 = builder.ins().ishl_imm_s(ta_key_ptr, 1);
-    let ptr_16 = builder.ins().iadd(ta_data_ptr, off_2);
-    builder
-        .ins()
-        .istore16(MemFlagsData::trusted(), v_i32, ptr_16, 0);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_u8);
-    let tag_u8 = builder.ins().iconst(types::I32, i64::from(FAST_META_TA_U8));
-    let is_u8 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u8);
-    builder.ins().brif(is_u8, ta_u8_blk, &[], ta_chk_u8c, &[]);
-
-    builder.switch_to_block(ta_u8_blk);
-    let ptr_u8 = builder.ins().iadd(ta_data_ptr, ta_key_ptr);
-    builder
-        .ins()
-        .istore8(MemFlagsData::trusted(), v_i32, ptr_u8, 0);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_u8c);
-    let tag_u8c = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_U8C));
-    let is_u8c = builder.ins().icmp(IntCC::Equal, ta_tag, tag_u8c);
-    builder.ins().brif(is_u8c, ta_u8c_blk, &[], ta_chk_i16, &[]);
-
-    builder.switch_to_block(ta_u8c_blk);
-    let zero_i32 = builder.ins().iconst(types::I32, 0);
-    let max_i32 = builder.ins().iconst(types::I32, 255);
-    let is_neg = builder.ins().icmp(IntCC::SignedLessThan, v_i32, zero_i32);
-    let clamped_lo = builder.ins().select(is_neg, zero_i32, v_i32);
-    let is_hi = builder
-        .ins()
-        .icmp(IntCC::SignedGreaterThan, clamped_lo, max_i32);
-    let clamped = builder.ins().select(is_hi, max_i32, clamped_lo);
-    let ptr_u8c = builder.ins().iadd(ta_data_ptr, ta_key_ptr);
-    builder
-        .ins()
-        .istore8(MemFlagsData::trusted(), clamped, ptr_u8c, 0);
-    builder.ins().jump(done_block, &[]);
-
-    builder.switch_to_block(ta_chk_i16);
-    builder.ins().jump(slow_block, &[]);
 
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));
@@ -7639,6 +7498,10 @@ fn emit_loop_back(
     target: u32,
 ) -> Option<bool> {
     let blk = blocks.get(target as usize).copied().flatten()?;
+    if !state.has_fuel_limit {
+        builder.ins().jump(blk, &[]);
+        return Some(true);
+    }
     let fuel = builder.use_var(state.fuel_var);
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
     let exhausted_prep = builder.create_block();

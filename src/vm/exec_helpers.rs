@@ -1656,6 +1656,7 @@ impl Vm {
                         &self.protos,
                         proto_epoch,
                         virtual_alloc_clean,
+                        self.fuel != u64::MAX,
                     )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
@@ -1686,6 +1687,7 @@ impl Vm {
                             &self.protos,
                             proto_epoch,
                             virtual_alloc_clean,
+                            self.fuel != u64::MAX,
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1740,6 +1742,7 @@ impl Vm {
                         &self.protos,
                         proto_epoch,
                         virtual_alloc_clean,
+                        self.fuel != u64::MAX,
                     )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
@@ -1769,6 +1772,7 @@ impl Vm {
                             &self.protos,
                             proto_epoch,
                             virtual_alloc_clean,
+                            self.fuel != u64::MAX,
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1986,6 +1990,7 @@ impl Vm {
                         &self.protos,
                         proto_epoch,
                         virtual_alloc_clean,
+                        self.fuel != u64::MAX,
                     )
                     .map(std::sync::Arc::new),
                 _ => None,
@@ -2021,6 +2026,7 @@ impl Vm {
                 &self.protos,
                 proto_epoch,
                 virtual_alloc_clean,
+                self.fuel != u64::MAX,
             )
             .map(std::sync::Arc::new);
         if compiled.is_some() {

@@ -159,7 +159,7 @@ impl Realm {
     /// Sets the remaining cooperative fuel budget.
     #[inline]
     pub fn set_fuel(&mut self, fuel: u64) {
-        self.vm.fuel = fuel;
+        self.vm.set_fuel(fuel);
     }
 
     /// Enables or disables native JIT compilation and execution for this realm.

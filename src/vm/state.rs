@@ -640,6 +640,28 @@ impl Vm {
         let _ = enabled;
     }
 
+    /// Sets the remaining cooperative fuel budget.
+    ///
+    /// When transitioning from unlimited (`u64::MAX`) to finite fuel with the `jit`
+    /// feature enabled, cached JIT/OSR code compiled without fuel checks is invalidated.
+    pub fn set_fuel(&mut self, fuel: u64) {
+        let prev = self.fuel;
+        self.fuel = fuel;
+        #[cfg(feature = "jit")]
+        if prev == u64::MAX && fuel != u64::MAX {
+            self.osr_unboxed_cache.clear();
+            self.osr_boxed_cache.clear();
+            for entry in self.jit_table.iter_mut().flatten() {
+                entry.compiled = None;
+            }
+            for slot in &mut self.jit_direct_targets {
+                slot.fn_ptr = std::ptr::null();
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = prev;
+    }
+
     /// Rebases `MakeClosure` prototype IDs in `new_protos` and appends them to `self.protos`.
     pub(crate) fn rebase_and_load_protos(&mut self, new_protos: &mut Vec<FunctionProto>) -> u32 {
         let base_id = self.protos.len() as u32;
