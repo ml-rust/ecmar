@@ -654,6 +654,7 @@ struct HelperSigs {
     string_char_code_at: SigRef,
     string_slice: SigRef,
     write_barrier: SigRef,
+    set_prop_transition: SigRef,
 }
 
 impl HelperSigs {
@@ -739,6 +740,17 @@ impl HelperSigs {
                 types::I64,
             )),
             write_barrier: builder.import_signature(mk_void(&[ptr_ty, types::I32])),
+            set_prop_transition: builder.import_signature(mk(
+                &[
+                    ptr_ty,
+                    types::I64,
+                    types::I64,
+                    types::I32,
+                    types::I32,
+                    types::I32,
+                ],
+                types::I8,
+            )),
         }
     }
 }
@@ -746,6 +758,7 @@ impl HelperSigs {
 struct IrState<'a> {
     proto: &'a FunctionProto,
     protos: &'a [FunctionProto],
+    object_proto_clean: bool,
     ptr_ty: types::Type,
     ctx_ptr: Value,
     helpers_ptr: Value,
@@ -2015,6 +2028,7 @@ fn build_ir<'a>(
     let state = IrState {
         proto,
         protos,
+        object_proto_clean,
         ptr_ty,
         ctx_ptr,
         helpers_ptr,
@@ -4735,14 +4749,15 @@ fn emit_set_prop(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
-    let ic_entries = state
-        .proto
-        .ics
-        .get(ic_idx as usize)
-        .map(|ic| ic.entries())
-        .unwrap_or(&[]);
+    let ic = state.proto.ics.get(ic_idx as usize);
+    let ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
+    let transition_entry = if state.object_proto_clean {
+        ic.and_then(|ic| ic.transition_entry())
+    } else {
+        None
+    };
 
-    if ic_entries.is_empty() {
+    if ic_entries.is_empty() && transition_entry.is_none() {
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
@@ -4800,7 +4815,50 @@ fn emit_set_prop(
 
         builder.switch_to_block(next_check);
     }
-    builder.ins().jump(slow_block, &[]);
+
+    if let Some(tr) = transition_entry {
+        let old_shape_v = builder.ins().iconst(types::I32, i64::from(tr.old_shape.0));
+        let slot_v = builder.ins().iconst(types::I32, i64::from(tr.slot));
+        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, old_shape_v);
+        let len_ok = builder.ins().icmp(IntCC::Equal, actual_len, slot_v);
+        let tr_ok = builder.ins().band(shape_ok, len_ok);
+
+        let tr_call_block = builder.create_block();
+        let tr_hit_block = builder.create_block();
+        builder
+            .ins()
+            .brif(tr_ok, tr_call_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(tr_call_block);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop_transition));
+        let new_shape_v = builder.ins().iconst(types::I32, i64::from(tr.new_shape.0));
+        let call = builder.ins().call_indirect(
+            state.sigs.set_prop_transition,
+            fn_ptr,
+            &[
+                state.ctx_ptr,
+                obj_v,
+                val_v,
+                old_shape_v,
+                new_shape_v,
+                slot_v,
+            ],
+        );
+        let ok = builder.inst_results(call)[0];
+        let zero = builder.ins().iconst(types::I8, 0);
+        let succeeded = builder.ins().icmp(IntCC::NotEqual, ok, zero);
+        builder
+            .ins()
+            .brif(succeeded, tr_hit_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(tr_hit_block);
+        let hits = builder.use_var(state.ic_hits_var);
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.def_var(state.ic_hits_var, hits_next);
+        builder.ins().jump(done_block, &[]);
+    } else {
+        builder.ins().jump(slow_block, &[]);
+    }
 
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));

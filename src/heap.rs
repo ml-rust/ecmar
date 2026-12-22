@@ -2568,6 +2568,58 @@ impl Heap {
         Ok(slot)
     }
 
+    /// Transitions a plain ordinary object from `old_shape` to `new_shape` by writing
+    /// `val` into inline slot `slot` without allocating, running GC, or throwing.
+    ///
+    /// Returns `true` when the fast transition succeeded, or `false` if any guard failed.
+    #[inline]
+    pub(crate) fn transition_object_inline_slot(
+        &mut self,
+        handle: Handle,
+        old_shape: ShapeId,
+        new_shape: ShapeId,
+        slot: u32,
+        val: JsValue,
+        expected_proto: Handle,
+    ) -> bool {
+        if (slot as usize) >= INLINE_PROP_SLOTS {
+            return false;
+        }
+        let idx = handle.index() as usize;
+        let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) else {
+            return false;
+        };
+        if o.shape != old_shape
+            || o.slot_len != slot
+            || !o.extensible
+            || o.frozen
+            || o.is_prototype
+            || o.dict.is_some()
+            || o.descriptors.is_some()
+            || o.proto != Some(expected_proto)
+        {
+            return false;
+        }
+        let Some(row) = self.inline_slots.get_mut(idx) else {
+            return false;
+        };
+        o.shape = new_shape;
+        o.slot_len = slot + 1;
+        row[slot as usize] = val;
+        if val.as_handle().is_some() {
+            self.write_barrier(idx);
+        }
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            fm.shape_or_tag = new_shape.0;
+            fm.len = slot + 1;
+            fm.data_ptr = INLINE_SLOT_SENTINEL;
+            fm.proto_index = expected_proto.index();
+        }
+        true
+    }
+
     /// Defines or redefines a property with an explicit [`PropertyDescriptor`].
     pub fn define_property(
         &mut self,

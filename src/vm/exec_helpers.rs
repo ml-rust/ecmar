@@ -1930,7 +1930,6 @@ impl Vm {
         out
     }
 
-    #[cfg(feature = "jit")]
     pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
         let obj_clean = match self.object_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
@@ -3623,6 +3622,48 @@ mod jit_deopt_tests {
         let after_x = realm.eval("readX(c, 500)")?;
         assert_eq!(after_x.as_number(), Some(99.0));
         assert!(realm.vm().proto_epoch > proto_epoch_before);
+        Ok(())
+    }
+
+    #[test]
+    fn jit_set_prop_transition_ic_fast_path_and_guards() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.eval(
+            r#"
+            function makePairs(n) {
+                const out = [];
+                for (let i = 0; i < n; i++) {
+                    out.push({ a: i, b: i + 1 });
+                }
+                return out;
+            }
+            "#,
+        )?;
+        let ok = realm.eval(
+            r#"
+            const arr = makePairs(500);
+            arr.length === 500 && arr[0].a === 0 && arr[0].b === 1 && arr[499].a === 499 && arr[499].b === 500
+            "#,
+        )?;
+        assert_eq!(ok.as_bool(), Some(true));
+        assert!(realm.vm().stats.ic_hits > 0);
+
+        let guard_ok = realm.eval(
+            r#"
+            let observed = -1;
+            Object.defineProperty(Object.prototype, "a", {
+                set(v) { observed = v; },
+                configurable: true,
+            });
+            const p = { a: 7, b: 8 };
+            delete Object.prototype.a;
+            const frozen = {};
+            Object.preventExtensions(frozen);
+            frozen.a = 99;
+            observed === 7 && p.b === 8 && frozen.a === undefined
+            "#,
+        )?;
+        assert_eq!(guard_ok.as_bool(), Some(true));
         Ok(())
     }
 }

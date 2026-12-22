@@ -206,6 +206,8 @@ pub struct JitHelpers {
     pub string_slice: extern "C" fn(*mut JitContext, u64, i32, i32) -> u64,
     /// Records an old-generation slot in `Heap::remembered_set` without allocating or throwing.
     pub write_barrier: extern "C" fn(*mut JitContext, u32),
+    /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
+    pub set_prop_transition: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32) -> u8,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -244,6 +246,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     string_char_code_at: jit_string_char_code_at,
     string_slice: jit_string_slice,
     write_barrier: jit_write_barrier,
+    set_prop_transition: jit_set_prop_transition,
 };
 
 /// Records `obj_idx` in `Heap::remembered_set` when it belongs to the old generation.
@@ -260,6 +263,48 @@ pub extern "C" fn jit_write_barrier(ctx: *mut JitContext, obj_idx: u32) {
         if !vm_ptr.is_null() {
             (*vm_ptr).heap.write_barrier(obj_idx as usize);
         }
+    }
+}
+
+/// Performs a zero-allocation inline shape transition on an ordinary object.
+///
+/// Returns `1` on hit and `0` on miss. Never allocates, triggers GC, or throws.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_set_prop_transition(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    val_bits: u64,
+    old_shape: u32,
+    new_shape: u32,
+    slot: u32,
+) -> u8 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let Some(handle) = JsValue::from_bits(obj_bits).as_handle() else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            return 0;
+        }
+        let vm = &mut *vm_ptr;
+        let Some(obj_proto) = vm.object_proto else {
+            return 0;
+        };
+        if !vm.is_virtual_alloc_proto_clean() {
+            return 0;
+        }
+        u8::from(vm.heap.transition_object_inline_slot(
+            handle,
+            crate::shape::ShapeId(old_shape),
+            crate::shape::ShapeId(new_shape),
+            slot,
+            JsValue::from_bits(val_bits),
+            obj_proto,
+        ))
     }
 }
 

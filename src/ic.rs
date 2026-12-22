@@ -49,6 +49,17 @@ pub struct ProtoIcEntry {
     pub proto_epoch: u64,
 }
 
+/// Cached shape-transition entry for adding a new inline own property to an ordinary object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionIcEntry {
+    /// Receiver shape before adding the property.
+    pub old_shape: ShapeId,
+    /// Receiver shape after adding the property.
+    pub new_shape: ShapeId,
+    /// Inline slot index written (`< INLINE_PROP_SLOTS`).
+    pub slot: u32,
+}
+
 /// Hit/miss counters for an inline cache site or aggregated across a VM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IcStats {
@@ -66,6 +77,7 @@ pub struct PropertyIc {
     len: u8,
     stats: IcStats,
     proto_entry: Option<ProtoIcEntry>,
+    transition: Option<TransitionIcEntry>,
 }
 
 impl Default for PropertyIc {
@@ -87,7 +99,26 @@ impl PropertyIc {
             len: 0,
             stats: IcStats { hits: 0, misses: 0 },
             proto_entry: None,
+            transition: None,
         }
+    }
+
+    /// Returns the cached shape-transition entry, if any.
+    #[inline]
+    pub const fn transition_entry(&self) -> Option<TransitionIcEntry> {
+        self.transition
+    }
+
+    /// Records a shape-transition entry for this site.
+    ///
+    /// Returns `true` when the cached entry was newly populated or updated.
+    #[inline]
+    pub fn record_transition(&mut self, entry: TransitionIcEntry) -> bool {
+        if self.transition == Some(entry) {
+            return false;
+        }
+        self.transition = Some(entry);
+        true
     }
 
     /// Returns the cached prototype-chain entry, if any.

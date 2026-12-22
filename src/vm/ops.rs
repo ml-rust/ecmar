@@ -359,15 +359,41 @@ impl Vm {
             }
             _ => return false,
         };
-        let Some(slot) = self
+        let (slot_opt, tr_opt) = match self
             .protos
             .get_mut(proto_id as usize)
             .and_then(|p| p.ics.get_mut(ic_idx as usize))
-            .and_then(|ic| ic.lookup(shape))
-        else {
-            return false;
+        {
+            Some(ic) => {
+                let s = ic.lookup(shape);
+                let tr = if s.is_none() {
+                    ic.transition_entry().filter(|e| e.old_shape == shape)
+                } else {
+                    None
+                };
+                (s, tr)
+            }
+            None => return false,
         };
-        if self.heap.set_object_slot_in_place(handle, slot, val) {
+        if let Some(slot) = slot_opt {
+            if self.heap.set_object_slot_in_place(handle, slot, val) {
+                self.stats.ic_hits += 1;
+                return true;
+            }
+            return false;
+        }
+        if let Some(tr) = tr_opt
+            && let Some(obj_proto) = self.object_proto
+            && self.is_virtual_alloc_proto_clean()
+            && self.heap.transition_object_inline_slot(
+                handle,
+                tr.old_shape,
+                tr.new_shape,
+                tr.slot,
+                val,
+                obj_proto,
+            )
+        {
             self.stats.ic_hits += 1;
             return true;
         }
@@ -988,12 +1014,26 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
-                let (is_dict, shape, has_descriptors, frozen) = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => {
-                        (o.dict.is_some(), o.shape, o.descriptors.is_some(), o.frozen)
-                    }
-                    _ => return Ok(()),
-                };
+                let (is_dict, shape, has_descriptors, frozen, pre_transition) =
+                    match self.heap.get(handle) {
+                        Some(HeapObject::Object(o)) => {
+                            let pre = (o.dict.is_none()
+                                && o.descriptors.is_none()
+                                && o.extensible
+                                && !o.frozen
+                                && !o.is_prototype
+                                && o.proto == self.object_proto)
+                                .then_some((o.shape, o.slot_len));
+                            (
+                                o.dict.is_some(),
+                                o.shape,
+                                o.descriptors.is_some(),
+                                o.frozen,
+                                pre,
+                            )
+                        }
+                        _ => return Ok(()),
+                    };
                 if !is_dict
                     && !has_descriptors
                     && !frozen
@@ -1018,25 +1058,49 @@ impl Vm {
                 let slot = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
-                let (new_shape, cacheable, bump_proto) = match self.heap.get(handle) {
-                    Some(HeapObject::Object(o)) => (
-                        o.shape,
-                        o.dict.is_none() && o.descriptors.is_none() && !o.frozen,
-                        o.is_prototype && (o.shape != shape || o.dict.is_some()),
-                    ),
-                    _ => (shape, false, false),
-                };
+                let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
+                    match self.heap.get(handle) {
+                        Some(HeapObject::Object(o)) => {
+                            let plain = o.dict.is_none()
+                                && o.descriptors.is_none()
+                                && o.extensible
+                                && !o.frozen
+                                && !o.is_prototype
+                                && o.proto == self.object_proto;
+                            (
+                                o.shape,
+                                o.slot_len,
+                                o.dict.is_none() && o.descriptors.is_none() && !o.frozen,
+                                o.is_prototype && (o.shape != shape || o.dict.is_some()),
+                                plain,
+                            )
+                        }
+                        _ => (shape, 0, false, false, false),
+                    };
                 if bump_proto {
                     self.bump_proto_epoch();
                 }
                 if cacheable
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
-                    && proto
-                        .ics
-                        .get_mut(ic_idx as usize)
-                        .is_some_and(|ic| ic.record(new_shape, slot))
+                    && let Some(ic) = proto.ics.get_mut(ic_idx as usize)
                 {
-                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                    let mut changed = ic.record(new_shape, slot);
+                    if still_plain
+                        && name != "__proto__"
+                        && let Some((old_shape, old_slot_len)) = pre_transition
+                        && new_shape != old_shape
+                        && new_slot_len == old_slot_len + 1
+                        && (old_slot_len as usize) < crate::heap::INLINE_PROP_SLOTS
+                    {
+                        changed |= ic.record_transition(crate::ic::TransitionIcEntry {
+                            old_shape,
+                            new_shape,
+                            slot: old_slot_len,
+                        });
+                    }
+                    if changed {
+                        proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                    }
                 }
                 Ok(())
             }
