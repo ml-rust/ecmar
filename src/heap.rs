@@ -1294,6 +1294,23 @@ pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
 /// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
 pub const FAST_META_STRING: u32 = u32::MAX - 3;
 
+/// Sentinel `shape_or_tag` for a `Float32Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_F32: u32 = u32::MAX - 4;
+/// Sentinel `shape_or_tag` for a `Float64Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_F64: u32 = u32::MAX - 5;
+/// Sentinel `shape_or_tag` for an `Int32Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_I32: u32 = u32::MAX - 6;
+/// Sentinel `shape_or_tag` for a `Uint32Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_U32: u32 = u32::MAX - 7;
+/// Sentinel `shape_or_tag` for a `Uint8Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_U8: u32 = u32::MAX - 8;
+/// Sentinel `shape_or_tag` for a `Uint8ClampedArray` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_U8C: u32 = u32::MAX - 9;
+/// Sentinel `shape_or_tag` for an `Int16Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_I16: u32 = u32::MAX - 10;
+/// Sentinel `shape_or_tag` for a `Uint16Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_U16: u32 = u32::MAX - 11;
+
 /// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1459,6 +1476,84 @@ impl Heap {
         }
     }
 
+    /// Computes the [`FastSlotMeta`] descriptor for a `TypedArray` slot at `idx`,
+    /// resolving its backing `ArrayBuffer` or `SharedArrayBuffer` pointer safely.
+    pub(crate) fn compute_typed_array_fast_meta(&mut self, idx: usize) -> FastSlotMeta {
+        let (kind, buffer, byte_offset, length) = match self.slots.get(idx).and_then(Option::as_ref)
+        {
+            Some(HeapObject::TypedArray(ta)) => (ta.kind, ta.buffer, ta.byte_offset, ta.length),
+            _ => return FastSlotMeta::default(),
+        };
+        let (tag, elem_bytes) = match kind {
+            TypedArrayKind::Float32 => (FAST_META_TA_F32, 4usize),
+            TypedArrayKind::Float64 => (FAST_META_TA_F64, 8),
+            TypedArrayKind::Int32 => (FAST_META_TA_I32, 4),
+            TypedArrayKind::Uint32 => (FAST_META_TA_U32, 4),
+            TypedArrayKind::Uint8 => (FAST_META_TA_U8, 1),
+            TypedArrayKind::Uint8Clamped => (FAST_META_TA_U8C, 1),
+            TypedArrayKind::Int16 => (FAST_META_TA_I16, 2),
+            TypedArrayKind::Uint16 => (FAST_META_TA_U16, 2),
+            TypedArrayKind::Int8
+            | TypedArrayKind::Float16
+            | TypedArrayKind::BigInt64
+            | TypedArrayKind::BigUint64 => return FastSlotMeta::default(),
+        };
+        let Ok(len) = u32::try_from(length) else {
+            return FastSlotMeta::default();
+        };
+        let Some(end_bytes) = length
+            .checked_mul(elem_bytes)
+            .and_then(|n| byte_offset.checked_add(n))
+        else {
+            return FastSlotMeta::default();
+        };
+        match self.slots.get_mut(buffer.index() as usize) {
+            Some(Some(HeapObject::ArrayBuffer(b)))
+                if b.max_byte_length.is_none()
+                    && b.on_before_read.is_none()
+                    && end_bytes <= b.data.len() =>
+            {
+                let data_ptr = b.data[byte_offset..].as_mut_ptr().cast::<u64>();
+                let writable_flag = u32::from(b.dirty);
+                FastSlotMeta {
+                    shape_or_tag: tag,
+                    len,
+                    proto_index: writable_flag,
+                    data_ptr,
+                }
+            }
+            Some(Some(HeapObject::SharedArrayBuffer(b))) if end_bytes <= b.len() => {
+                let data_ptr = b[byte_offset..].as_mut_ptr().cast::<u64>();
+                FastSlotMeta {
+                    shape_or_tag: tag,
+                    len,
+                    proto_index: 1,
+                    data_ptr,
+                }
+            }
+            _ => FastSlotMeta::default(),
+        }
+    }
+
+    /// Refreshes or clears `fast_meta` for all `TypedArray` views backed by `buf_handle`.
+    fn invalidate_typed_array_views(&mut self, buf_handle: Handle) {
+        if !self.fast_meta_enabled {
+            return;
+        }
+        for idx in 0..self.slots.len() {
+            let matches = matches!(
+                self.slots.get(idx).and_then(Option::as_ref),
+                Some(HeapObject::TypedArray(ta)) if ta.buffer == buf_handle
+            );
+            if matches {
+                let meta = self.compute_typed_array_fast_meta(idx);
+                if let Some(fm) = self.fast_meta.get_mut(idx) {
+                    *fm = meta;
+                }
+            }
+        }
+    }
+
     /// Enables and populates the parallel `fast_meta` side-table if not yet active.
     #[cfg(any(feature = "jit", test))]
     pub(crate) fn enable_fast_meta(&mut self) {
@@ -1467,11 +1562,19 @@ impl Heap {
         }
         self.fast_meta.clear();
         self.fast_meta.reserve(self.slots.len());
-        for slot in &mut self.slots {
-            let meta = slot
-                .as_mut()
-                .map(Self::compute_fast_meta)
-                .unwrap_or_default();
+        for idx in 0..self.slots.len() {
+            let meta = if matches!(
+                self.slots.get(idx).and_then(Option::as_ref),
+                Some(HeapObject::TypedArray(_))
+            ) {
+                self.compute_typed_array_fast_meta(idx)
+            } else {
+                self.slots
+                    .get_mut(idx)
+                    .and_then(Option::as_mut)
+                    .map(Self::compute_fast_meta)
+                    .unwrap_or_default()
+            };
             self.fast_meta.push(meta);
         }
         self.fast_meta_enabled = true;
@@ -1484,11 +1587,19 @@ impl Heap {
             return;
         }
         let idx = handle.index() as usize;
-        if let Some(Some(obj)) = self.slots.get_mut(idx) {
-            let meta = Self::compute_fast_meta(obj);
-            if let Some(dst) = self.fast_meta.get_mut(idx) {
-                *dst = meta;
-            }
+        let is_ta = matches!(
+            self.slots.get(idx).and_then(Option::as_ref),
+            Some(HeapObject::TypedArray(_))
+        );
+        let meta = if is_ta {
+            self.compute_typed_array_fast_meta(idx)
+        } else if let Some(Some(obj)) = self.slots.get_mut(idx) {
+            Self::compute_fast_meta(obj)
+        } else {
+            return;
+        };
+        if let Some(dst) = self.fast_meta.get_mut(idx) {
+            *dst = meta;
         }
     }
 
@@ -1698,20 +1809,26 @@ impl Heap {
                 | HeapObject::WeakRef(_)
                 | HeapObject::FinalizationRegistry(_)
         );
+        let is_ta = matches!(obj, HeapObject::TypedArray(_));
         let index = if let Some(idx) = self.free_list.pop() {
             if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
                 *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
             }
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
-                if self.fast_meta_enabled {
-                    let meta = slot
-                        .as_mut()
+            }
+            if self.fast_meta_enabled {
+                let meta = if is_ta {
+                    self.compute_typed_array_fast_meta(idx as usize)
+                } else {
+                    self.slots
+                        .get_mut(idx as usize)
+                        .and_then(Option::as_mut)
                         .map(Self::compute_fast_meta)
-                        .unwrap_or_default();
-                    if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
-                        *fm = meta;
-                    }
+                        .unwrap_or_default()
+                };
+                if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
+                    *fm = meta;
                 }
             }
             if let Some(mark) = self.marks.get_mut(idx as usize) {
@@ -1730,12 +1847,15 @@ impl Heap {
             self.inline_slots
                 .push([JsValue::undefined(); INLINE_PROP_SLOTS]);
             if self.fast_meta_enabled {
-                let meta = self
-                    .slots
-                    .last_mut()
-                    .and_then(Option::as_mut)
-                    .map(Self::compute_fast_meta)
-                    .unwrap_or_default();
+                let meta = if is_ta {
+                    self.compute_typed_array_fast_meta(idx as usize)
+                } else {
+                    self.slots
+                        .last_mut()
+                        .and_then(Option::as_mut)
+                        .map(Self::compute_fast_meta)
+                        .unwrap_or_default()
+                };
                 self.fast_meta.push(meta);
             }
             self.marks.push(false);
@@ -2260,6 +2380,7 @@ impl Heap {
     pub fn clear_buffer_dirty(&mut self, handle: Handle) {
         if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
             b.dirty = false;
+            self.invalidate_typed_array_views(handle);
         }
     }
 
@@ -2268,6 +2389,7 @@ impl Heap {
     pub fn set_buffer_read_hook(&mut self, handle: Handle, hook: Option<BufferReadHook>) {
         if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
             b.on_before_read = hook;
+            self.invalidate_typed_array_views(handle);
         }
     }
 

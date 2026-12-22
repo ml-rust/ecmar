@@ -3337,4 +3337,102 @@ mod jit_deopt_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn jit_typed_array_inline_get_set_and_dirty_guard() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        realm.eval(
+            r#"
+            const buf = new ArrayBuffer(32);
+            const f32 = new Float32Array(buf, 8, 4);
+            const f64 = new Float64Array(4);
+            const i32 = new Int32Array(4);
+            const u32 = new Uint32Array(4);
+            const u8 = new Uint8Array(4);
+            const u8c = new Uint8ClampedArray(4);
+            const i16 = new Int16Array(4);
+            const u16 = new Uint16Array(4);
+
+            function readF32(arr, n) {
+                let s = 0.0;
+                for (let iter = 0; iter < n; iter++) {
+                    for (let i = 0; i < arr.length; i++) {
+                        s = s + arr[i];
+                    }
+                }
+                return s;
+            }
+            function writeF32(arr, n) {
+                for (let iter = 0; iter < n; iter++) {
+                    for (let i = 0; i < arr.length; i++) {
+                        arr[i] = i + 0.5;
+                    }
+                }
+                return arr[2];
+            }
+            function exerciseAll(n) {
+                for (let iter = 0; iter < n; iter++) {
+                    for (let i = 0; i < 4; i++) {
+                        f64[i] = i * 1.25;
+                        i32[i] = i - 2;
+                        u32[i] = i === 0 ? 3000000000 : i;
+                        u8[i] = i * 50;
+                        i16[i] = i * -1000;
+                        u16[i] = 60000 + i;
+                    }
+                    u8c[0] = -10;
+                    u8c[1] = 123;
+                    u8c[2] = 300;
+                    u8c[3] = 255;
+                }
+                return (
+                    f64[3] === 3.75 &&
+                    i32[0] === -2 &&
+                    u32[0] === 3000000000 &&
+                    u8[3] === 150 &&
+                    u8c[0] === 0 &&
+                    u8c[1] === 123 &&
+                    u8c[2] === 255 &&
+                    u8c[3] === 255 &&
+                    i16[2] === -2000 &&
+                    u16[3] === 60003
+                );
+            }
+            "#,
+        )?;
+
+        let buf_handle = realm
+            .eval("buf")?
+            .as_handle()
+            .ok_or_else(|| EcmaError::TypeError("expected buffer handle".into()))?;
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        // Hot JIT reads must leave the ArrayBuffer clean.
+        let read_res = realm.eval("readF32(f32, 200)")?;
+        assert_eq!(read_res.as_number(), Some(0.0));
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        // First JIT write goes slow to mark dirty; subsequent writes stay inline.
+        let write_res = realm.eval("writeF32(f32, 200)")?;
+        assert_eq!(write_res.as_number(), Some(2.5));
+        assert!(realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        // Clearing dirty resets proto_index = 0 so the next JIT write marks dirty again.
+        realm.vm_mut().heap.clear_buffer_dirty(buf_handle);
+        assert!(!realm.vm().heap.is_buffer_dirty(buf_handle));
+        let write_res2 = realm.eval("writeF32(f32, 50)")?;
+        assert_eq!(write_res2.as_number(), Some(2.5));
+        assert!(realm.vm().heap.is_buffer_dirty(buf_handle));
+
+        let read_after = realm.eval("readF32(f32, 100)")?;
+        // sum(0.5, 1.5, 2.5, 3.5) = 8.0 * 100 = 800.0
+        assert_eq!(read_after.as_number(), Some(800.0));
+
+        let all_ok = realm.eval("exerciseAll(200)")?;
+        assert_eq!(all_ok.as_bool(), Some(true));
+        Ok(())
+    }
 }

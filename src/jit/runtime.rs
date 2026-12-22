@@ -551,7 +551,10 @@ pub extern "C" fn jit_set_index(
             }
             vm.set_index(obj, key, val)?;
             if let Some(h) = obj.as_handle()
-                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+                && matches!(
+                    h.kind(),
+                    HeapKind::Object | HeapKind::Array | HeapKind::TypedArray
+                )
             {
                 vm.heap.refresh_fast_meta(h);
             }
