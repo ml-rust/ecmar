@@ -101,6 +101,7 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
             key: a,
             val: b,
         } => has(dst) || has(a) || has(b),
+        OpCode::PrepareIndexKey { obj: a, key: b } => has(a) || has(b),
         OpCode::Call {
             dst,
             callee,
@@ -1954,6 +1955,7 @@ mod x86_64_impl {
                     val,
                     ic_idx,
                 } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx),
+                OpCode::PrepareIndexKey { .. } => e.emit_single_op(pc),
                 OpCode::GetIndex { dst, obj, key } => e.emit_get_index(pc, dst, obj, key),
                 OpCode::SetIndex { obj, key, val } => e.emit_set_index(pc, obj, key, val),
                 OpCode::Call {

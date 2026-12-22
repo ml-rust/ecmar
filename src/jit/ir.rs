@@ -1500,7 +1500,10 @@ pub fn analyze(
                         ta_other_use |= reg_bit(obj);
                     }
                 }
-                OpCode::Nop | OpCode::Jump { .. } | OpCode::LoopBack { .. } => {}
+                OpCode::Nop
+                | OpCode::Jump { .. }
+                | OpCode::LoopBack { .. }
+                | OpCode::PrepareIndexKey { .. } => {}
                 other => {
                     if let Some(dst) = op_simple_def(other) {
                         ta_written |= reg_bit(dst);
@@ -1709,6 +1712,14 @@ pub fn analyze(
                         }
                     } else {
                         writes_other |= reg_bit(dst);
+                        reads_other_ctx |= reg_bit(obj) | reg_bit(key);
+                    }
+                }
+                OpCode::PrepareIndexKey { obj, key } => {
+                    if hoisted_tas.iter().any(|h| h.reg == obj) {
+                        reads_i32_ctx |= reg_bit(key);
+                    } else {
+                        writes_other |= reg_bit(key);
                         reads_other_ctx |= reg_bit(obj) | reg_bit(key);
                     }
                 }

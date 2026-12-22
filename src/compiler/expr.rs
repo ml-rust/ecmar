@@ -857,7 +857,6 @@ impl Compiler {
             } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                self.emit_require_object_coercible(obj_reg)?;
                 let name_idx = self.cur_mut()?.add_string_const(property)?;
                 if property.starts_with('#') {
                     self.cur_mut()?.emit(OpCode::GetPrivate {
@@ -895,7 +894,6 @@ impl Compiler {
                 let key_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(index, key_reg)?;
-                self.emit_require_object_coercible(obj_reg)?;
                 if !matches!(
                     &**index,
                     Expr::Number(_)
@@ -904,7 +902,10 @@ impl Compiler {
                         | Expr::Bool(_)
                         | Expr::Null
                 ) {
-                    self.emit_to_property_key(key_reg)?;
+                    self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                 }
                 self.cur_mut()?.emit(OpCode::GetIndex {
                     dst: old,
@@ -1622,82 +1623,6 @@ impl Compiler {
         Ok(())
     }
 
-    /// Throws a `TypeError` if `obj_reg` is `null` or `undefined`
-    /// (`RequireObjectCoercible`).
-    fn emit_require_object_coercible(&mut self, obj_reg: u16) -> EcmaResult<()> {
-        let j_null = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-            val: obj_reg,
-            target: 0,
-        });
-        let j_ok = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-        let throw_pc = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_null, throw_pc);
-        let msg_idx = self
-            .cur_mut()?
-            .add_string_const("Cannot read properties of null or undefined")?;
-        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-        let ok_pc = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_ok, ok_pc);
-        Ok(())
-    }
-
-    /// Coerces an object or function value in `key_reg` via `OpCode::ToString`
-    /// so `ToPropertyKey(prop)` runs once while leaving primitives and symbols
-    /// untouched for the VM's fast key path.
-    fn emit_to_property_key(&mut self, key_reg: u16) -> EcmaResult<()> {
-        let saved = self.cur()?.next_reg;
-        let j_null = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-            val: key_reg,
-            target: 0,
-        });
-        let typeof_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::Typeof {
-            dst: typeof_reg,
-            src: key_reg,
-        });
-        let type_str_reg = self.alloc_temp()?;
-        let is_type_reg = self.alloc_temp()?;
-        let obj_str_idx = self.cur_mut()?.add_string_const("object")?;
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: type_str_reg,
-            idx: obj_str_idx,
-        });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: is_type_reg,
-            a: typeof_reg,
-            b: type_str_reg,
-        });
-        let j_is_obj = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-            cond: is_type_reg,
-            target: 0,
-        });
-        let fn_str_idx = self.cur_mut()?.add_string_const("function")?;
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: type_str_reg,
-            idx: fn_str_idx,
-        });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: is_type_reg,
-            a: typeof_reg,
-            b: type_str_reg,
-        });
-        let j_not_obj = self.cur_mut()?.emit(OpCode::JumpIfFalse {
-            cond: is_type_reg,
-            target: 0,
-        });
-        let coerce_pc = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_is_obj, coerce_pc);
-        self.cur_mut()?.emit(OpCode::ToString {
-            dst: key_reg,
-            src: key_reg,
-        });
-        let done_pc = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_null, done_pc);
-        self.cur_mut()?.patch_jump(j_not_obj, done_pc);
-        self.cur_mut()?.restore_regs(saved);
-        Ok(())
-    }
-
     fn emit_logical_assign_skip(
         &mut self,
         op: AssignOp,
@@ -1828,7 +1753,6 @@ impl Compiler {
                 let saved_regs = self.cur()?.next_reg;
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                self.emit_require_object_coercible(obj_reg)?;
                 let name_idx = self.cur_mut()?.add_string_const(property)?;
                 let is_private = property.starts_with('#');
                 if is_logical {
@@ -1913,7 +1837,6 @@ impl Compiler {
                 let key_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(index, key_reg)?;
-                self.emit_require_object_coercible(obj_reg)?;
                 if !matches!(
                     &**index,
                     Expr::Number(_)
@@ -1922,7 +1845,10 @@ impl Compiler {
                         | Expr::Bool(_)
                         | Expr::Null
                 ) {
-                    self.emit_to_property_key(key_reg)?;
+                    self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                 }
                 if is_logical {
                     self.cur_mut()?.emit(OpCode::GetIndex {

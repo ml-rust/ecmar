@@ -762,6 +762,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::CloseLocal { reg: dst }
         | OpCode::Throw { src: dst } => valid_reg(dst),
         OpCode::ThrowTypeError { .. } => true,
+        OpCode::PrepareIndexKey { obj, key } => valid_reg(obj) && valid_reg(key),
         OpCode::ArrayPush { arr, val }
         | OpCode::ArraySpread { arr, src: val }
         | OpCode::ObjectSpread { dst: arr, src: val }
@@ -1904,6 +1905,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => (reg_bit(val), 0),
 
         OpCode::IncLocal { dst } => (reg_bit(dst), reg_bit(dst)),
+        OpCode::PrepareIndexKey { obj, key } => (reg_bit(obj) | reg_bit(key), reg_bit(key)),
 
         OpCode::Move { dst, src }
         | OpCode::Neg { dst, src }
@@ -3435,6 +3437,62 @@ fn emit_op(
         | OpCode::InheritClass { .. }
         | OpCode::SetPrivate { .. }
         | OpCode::InitPrivate { .. } => emit_single_op_fallback(builder, state, pc, None),
+        OpCode::PrepareIndexKey { obj, key } => {
+            if state.find_active_hoisted_ta(obj).is_some()
+                && (state.active_i32_var(key).is_some() || state.active_f64_var(key).is_some())
+            {
+                return Some(false);
+            }
+            let obj_val = state.read_reg(builder, obj);
+            let is_null = builder.ins().icmp_imm_s(IntCC::Equal, obj_val, TAG_NULL);
+            let is_undef = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, obj_val, TAG_UNDEFINED);
+            let obj_nullish = builder.ins().bor(is_null, is_undef);
+            let check_key_bb = builder.create_block();
+            let check_kind_bb = builder.create_block();
+            let slow_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder
+                .ins()
+                .brif(obj_nullish, slow_bb, &[], check_key_bb, &[]);
+
+            builder.switch_to_block(check_key_bb);
+            builder.seal_block(check_key_bb);
+            let key_val = state.read_reg(builder, key);
+            let key_tag = builder.ins().band_imm(key_val, TAG_PREFIX_MASK);
+            let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, key_tag, TAG_HANDLE);
+            builder
+                .ins()
+                .brif(is_handle, check_kind_bb, &[], done_bb, &[]);
+
+            builder.switch_to_block(check_kind_bb);
+            builder.seal_block(check_kind_bb);
+            let key_prefix = builder.ins().ushr_imm(key_val, 32);
+            let is_str = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, key_prefix, STRING_HANDLE_PREFIX);
+            let is_bigint = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, key_prefix, BIGINT_HANDLE_PREFIX);
+            let sym_prefix =
+                0xfffd_0000_u32 as i64 | (crate::value::HeapKind::Symbol as u8 as i64);
+            let is_sym = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, key_prefix, sym_prefix);
+            let safe_str_or_bi = builder.ins().bor(is_str, is_bigint);
+            let safe_key = builder.ins().bor(safe_str_or_bi, is_sym);
+            builder.ins().brif(safe_key, done_bb, &[], slow_bb, &[]);
+
+            builder.switch_to_block(slow_bb);
+            builder.seal_block(slow_bb);
+            let _ = emit_single_op_fallback(builder, state, pc, Some(key))?;
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
+            builder.seal_block(done_bb);
+            Some(false)
+        }
         _ => None,
     }
 }

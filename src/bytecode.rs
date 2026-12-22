@@ -763,6 +763,14 @@ pub enum OpCode {
         /// Message constant index.
         msg_idx: u16,
     },
+    /// Checks `RequireObjectCoercible(obj)` and coerces object/function `key`
+    /// via `ToPropertyKey`, writing the coerced key back to `key`.
+    PrepareIndexKey {
+        /// Object register to check for `null`/`undefined`.
+        obj: u16,
+        /// Key register to coerce if it holds an object or function.
+        key: u16,
+    },
     /// Pushes an exception handler entry.
     PushTry {
         /// Instruction index of catch handler (`u32::MAX` if absent).

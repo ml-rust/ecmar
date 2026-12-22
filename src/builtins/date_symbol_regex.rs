@@ -1701,26 +1701,28 @@ fn format_flags(flags: &ParsedFlags) -> String {
     out
 }
 
-fn is_valid_quantifier_brace(chars: &[char], start: usize) -> bool {
+fn quantifier_brace_end(chars: &[char], start: usize) -> Option<usize> {
     let mut j = start + 1;
     let digits_start = j;
     while j < chars.len() && chars[j].is_ascii_digit() {
         j += 1;
     }
     if j == digits_start || j >= chars.len() {
-        return false;
+        return None;
     }
     if chars[j] == '}' {
-        return true;
+        return Some(j);
     }
     if chars[j] == ',' {
         j += 1;
         while j < chars.len() && chars[j].is_ascii_digit() {
             j += 1;
         }
-        return j < chars.len() && chars[j] == '}';
+        if j < chars.len() && chars[j] == '}' {
+            return Some(j);
+        }
     }
-    false
+    None
 }
 
 fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
@@ -1821,6 +1823,7 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
     let mut in_class = false;
     let mut at_class_start = false;
     let mut after_shorthand = false;
+    let mut can_quantify = false;
     while i < chars.len() {
         let ch = chars[i];
         if in_class {
@@ -1865,7 +1868,11 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                 }
                 '-' => {
                     let at_end = i + 1 < chars.len() && chars[i + 1] == ']';
-                    if at_class_start || after_shorthand || at_end {
+                    let before_shorthand = !has_u_or_v
+                        && i + 2 < chars.len()
+                        && chars[i + 1] == '\\'
+                        && matches!(chars[i + 2], 'd' | 'D' | 'w' | 'W' | 's' | 'S');
+                    if at_class_start || after_shorthand || at_end || before_shorthand {
                         out.push_str("\\-");
                     } else {
                         out.push('-');
@@ -1885,6 +1892,7 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     in_class = false;
                     at_class_start = false;
                     after_shorthand = false;
+                    can_quantify = true;
                     out.push(']');
                     i += 1;
                 }
@@ -1902,10 +1910,12 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         out.push_str(rep);
                         i += len;
                     }
+                    can_quantify = true;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
                     out.push_str("\\u{FFFD}");
                     i += 6;
+                    can_quantify = true;
                 }
                 '\\' if i + 1 < chars.len() => {
                     let next = chars[i + 1];
@@ -1941,18 +1951,107 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         out.push(next);
                         i += 2;
                     }
+                    can_quantify = true;
                 }
-                '{' if !has_u_or_v && !is_valid_quantifier_brace(&chars, i) => {
-                    out.push_str("\\{");
+                '{' => {
+                    if let Some(end) = quantifier_brace_end(&chars, i)
+                        && (has_u_or_v || can_quantify)
+                    {
+                        for &c in &chars[i..=end] {
+                            out.push(c);
+                        }
+                        i = end + 1;
+                        can_quantify = false;
+                    } else if !has_u_or_v {
+                        out.push_str("\\{");
+                        i += 1;
+                        can_quantify = true;
+                    } else {
+                        out.push('{');
+                        i += 1;
+                        can_quantify = false;
+                    }
+                }
+                '}' => {
+                    if !has_u_or_v {
+                        out.push_str("\\}");
+                        can_quantify = true;
+                    } else {
+                        out.push('}');
+                    }
+                    i += 1;
+                }
+                ']' => {
+                    if !has_u_or_v {
+                        out.push_str("\\]");
+                        can_quantify = true;
+                    } else {
+                        out.push(']');
+                    }
+                    i += 1;
+                }
+                '(' => {
+                    out.push('(');
+                    i += 1;
+                    can_quantify = false;
+                    if i < chars.len() && chars[i] == '?' {
+                        out.push('?');
+                        i += 1;
+                        if i < chars.len() {
+                            match chars[i] {
+                                ':' | '=' | '!' => {
+                                    out.push(chars[i]);
+                                    i += 1;
+                                }
+                                '<' => {
+                                    out.push('<');
+                                    i += 1;
+                                    if i < chars.len() && matches!(chars[i], '=' | '!') {
+                                        out.push(chars[i]);
+                                        i += 1;
+                                    } else {
+                                        while i < chars.len() {
+                                            let c = chars[i];
+                                            out.push(c);
+                                            i += 1;
+                                            if c == '>' {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let mut j = i;
+                                    while j < chars.len()
+                                        && (chars[j].is_ascii_alphabetic() || chars[j] == '-')
+                                    {
+                                        j += 1;
+                                    }
+                                    if j < chars.len() && chars[j] == ':' {
+                                        for &c in &chars[i..=j] {
+                                            out.push(c);
+                                        }
+                                        i = j + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                '|' | '*' | '+' | '?' => {
+                    out.push(ch);
+                    can_quantify = false;
                     i += 1;
                 }
                 '[' => {
                     if i + 1 < chars.len() && chars[i + 1] == ']' {
                         out.push_str("(?:[^\u{0000}-\u{10ffff}])");
                         i += 2;
+                        can_quantify = true;
                     } else if i + 2 < chars.len() && chars[i + 1] == '^' && chars[i + 2] == ']' {
                         out.push_str("[\\s\\S]");
                         i += 3;
+                        can_quantify = true;
                     } else if i + 3 < chars.len()
                         && chars[i + 1] == '\\'
                         && chars[i + 2] == 'S'
@@ -1960,6 +2059,7 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     {
                         out.push_str(JS_NON_WHITESPACE_CLASS);
                         i += 4;
+                        can_quantify = true;
                     } else if i + 4 < chars.len()
                         && chars[i + 1] == '^'
                         && chars[i + 2] == '\\'
@@ -1968,22 +2068,26 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     {
                         out.push_str(JS_WHITESPACE_CLASS);
                         i += 5;
+                        can_quantify = true;
                     } else if i + 1 < chars.len() && chars[i + 1] == '^' {
                         in_class = true;
                         at_class_start = true;
                         after_shorthand = false;
+                        can_quantify = false;
                         out.push_str("[^");
                         i += 2;
                     } else {
                         in_class = true;
                         at_class_start = true;
                         after_shorthand = false;
+                        can_quantify = false;
                         out.push('[');
                         i += 1;
                     }
                 }
                 _ => {
                     out.push(ch);
+                    can_quantify = true;
                     i += 1;
                 }
             }
@@ -5890,6 +5994,41 @@ mod tests {
             realm.vm().array_props.get(&m_handle),
             Some(crate::vm::ArrayPropBag::Obj(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_annex_b_lone_braces_brackets_and_dash() -> Result<(), Box<dyn std::error::Error>> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            r#"
+                /]/ .test("]")
+                    && /\[[^\]]*]/.test("[abc]")
+                    && /}/.test("}")
+                    && /{foo}/.test("{foo}")
+                    && /\${([^}]+)}/.exec("${bar}")[1] === "bar"
+                    && /\{([^}]+)}/.exec("{baz}")[1] === "baz"
+                    && /{1}/.test("{1}")
+                    && /(?:{2})/.test("{2}")
+                    && /a|{1}/.test("{1}")
+                    && /a{1,2}/.exec("aaa")[0] === "aa"
+                    && /a{1,2}?/.exec("aaa")[0] === "a"
+                    && !/a{1,2}{3}/.test("aaaa")
+                    && /a{1,2}{3}/.test("a{3}")
+                    && /[a-\d]/.test("-")
+                    && /[a-\d]/.test("a")
+                    && /[a-\d]/.test("5")
+                    && (() => {
+                        try { new RegExp("}", "u"); return false; }
+                        catch (e) { return e instanceof SyntaxError; }
+                    })()
+                    && (() => {
+                        try { new RegExp("]", "u"); return false; }
+                        catch (e) { return e instanceof SyntaxError; }
+                    })();
+            "#,
+        )?;
+        assert_eq!(realm.format_value(res), "true");
         Ok(())
     }
 }

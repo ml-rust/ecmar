@@ -104,6 +104,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::Return { .. }
         | OpCode::Throw { .. }
         | OpCode::ThrowTypeError { .. }
+        | OpCode::PrepareIndexKey { .. }
         | OpCode::PushTry { .. }
         | OpCode::PopTry
         | OpCode::PushWith { .. }
@@ -3295,6 +3296,33 @@ impl Vm {
                     .unwrap_or("")
                     .to_owned();
                 return Err(EcmaError::TypeError(msg));
+            }
+            OpCode::PrepareIndexKey { obj, key } => {
+                let obj_val = self.read_reg(frame_idx, obj);
+                if obj_val.is_null() || obj_val.is_undefined() {
+                    return Err(EcmaError::TypeError(
+                        "Cannot read properties of null or undefined".into(),
+                    ));
+                }
+                let key_val = self.read_reg(frame_idx, key);
+                if let Some(h) = key_val.as_handle()
+                    && !matches!(
+                        h.kind(),
+                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                    )
+                {
+                    let prim = self.to_primitive_hint(key_val, "string")?;
+                    let coerced = if prim
+                        .as_handle()
+                        .is_some_and(|ph| ph.kind() == HeapKind::Symbol)
+                    {
+                        prim
+                    } else {
+                        let s = self.to_js_string(prim)?;
+                        self.heap.alloc_string(s)?
+                    };
+                    self.write_reg(frame_idx, key, coerced);
+                }
             }
             OpCode::PushTry {
                 catch_target,
