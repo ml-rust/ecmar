@@ -1228,6 +1228,7 @@ mod tests {
             ic_epoch: 0,
             index_feedback: Vec::new(),
             has_loop: true,
+            lazy_body: None,
         };
 
         let compiled = compile_baseline_arm64_bytes(&proto, &[1]);

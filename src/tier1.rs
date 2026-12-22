@@ -209,6 +209,7 @@ mod tests {
             ic_epoch: 0,
             index_feedback: Vec::new(),
             has_loop: false,
+            lazy_body: None,
         }
     }
 

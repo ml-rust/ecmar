@@ -128,6 +128,8 @@ pub struct VmStats {
     pub jit_baseline_compiles: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
+    /// Number of lazily deferred inner function prototypes materialized on first call.
+    pub lazy_compilations: u64,
 }
 
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
@@ -1036,6 +1038,51 @@ impl Vm {
         }
         self.protos.append(new_protos);
         base_id
+    }
+
+    /// Materializes a lazily deferred inner function prototype on its first invocation.
+    pub(crate) fn materialize_lazy_proto(&mut self, proto_id: u32) -> EcmaResult<()> {
+        let Some(lazy) = self
+            .protos
+            .get_mut(proto_id as usize)
+            .and_then(|p| p.lazy_body.take())
+        else {
+            return Ok(());
+        };
+        let (mut compiled, mut nested) = match Compiler::compile_lazy_body(&lazy) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(slot) = self.protos.get_mut(proto_id as usize) {
+                    slot.lazy_body = Some(lazy);
+                }
+                return Err(err);
+            }
+        };
+        let base_nested = self.rebase_and_load_protos(&mut nested);
+        if base_nested > 0 {
+            for op in &mut compiled.code {
+                if let OpCode::MakeClosure {
+                    proto_id: child_id, ..
+                } = op
+                {
+                    *child_id = child_id.saturating_add(base_nested);
+                }
+            }
+        }
+        if let Some(slot) = self.protos.get_mut(proto_id as usize) {
+            slot.reg_count = compiled.reg_count;
+            slot.arguments_reg = compiled.arguments_reg;
+            slot.code = compiled.code;
+            slot.constants = compiled.constants;
+            slot.ics = compiled.ics;
+            slot.live_proto_ics = compiled.live_proto_ics;
+            slot.call_ics = compiled.call_ics;
+            slot.template_sites = compiled.template_sites;
+            slot.has_loop = compiled.has_loop;
+            slot.lazy_body = None;
+        }
+        self.stats.lazy_compilations += 1;
+        Ok(())
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string.

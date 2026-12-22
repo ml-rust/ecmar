@@ -410,6 +410,7 @@ impl Vm {
                 ),
                 _ => return Err(EcmaError::TypeError("Invalid function".into())),
             };
+        self.materialize_lazy_proto(proto_id)?;
         let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict) =
             match self.protos.get(proto_id as usize) {
                 Some(p) => (

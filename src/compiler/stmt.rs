@@ -718,6 +718,85 @@ impl Compiler {
         };
         let parent_strict = self.funcs.last().is_some_and(|f| f.is_strict);
         let is_strict = parent_strict || super::scope::has_use_strict_directive(&func.body);
+
+        let can_defer = !func.is_async
+            && !func.is_generator
+            && !self.is_module
+            && fields.is_empty()
+            && private_methods.is_empty()
+            && extra_stmts.is_empty()
+            && bind_this_as.is_none()
+            && effective_super.is_none()
+            && self.cur()?.with_depth == 0;
+        if can_defer
+            && let Some(candidate_names) =
+                super::scope::collect_free_identifiers(&func.params, &func.body)
+        {
+            let parent_idx = self.funcs.len() - 1;
+            let mut upvalues = Vec::new();
+            let mut upvalue_names = Vec::new();
+            for name in candidate_names {
+                let desc = if let Some((reg, _)) = self.resolve_local_at(parent_idx, name) {
+                    if let Some(parent) = self.funcs.get_mut(parent_idx) {
+                        for local in parent.locals.iter_mut().rev() {
+                            if local.reg == reg {
+                                local.is_captured = true;
+                                break;
+                            }
+                        }
+                        parent.mark_boxed_reg(reg);
+                    }
+                    Some(UpvalueDesc::Local(reg))
+                } else {
+                    self.resolve_upvalue_at(parent_idx, name)
+                        .map(UpvalueDesc::Upvalue)
+                };
+                if let Some(d) = desc
+                    && !upvalues.contains(&d)
+                {
+                    upvalues.push(d);
+                    upvalue_names.push(name.to_owned());
+                }
+            }
+            let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
+            let has_rest = func.params.last().is_some_and(|p| p.is_rest);
+            let proto = crate::bytecode::FunctionProto {
+                name: func.name.clone(),
+                param_count,
+                has_rest,
+                reg_count: 1,
+                is_async: false,
+                is_generator: false,
+                is_arrow: func.is_arrow,
+                is_strict,
+                arguments_reg: None,
+                code: Vec::new(),
+                constants: Vec::new(),
+                upvalues,
+                ics: Vec::new(),
+                live_proto_ics: Box::new([]),
+                call_ics: Vec::new(),
+                template_sites: Vec::new(),
+                tier: crate::bytecode::Tier::Tier0,
+                hotness: 0,
+                ic_epoch: 0,
+                index_feedback: Vec::new(),
+                has_loop: false,
+                lazy_body: Some(Box::new(crate::bytecode::LazyFunctionBody {
+                    name: func.name.clone(),
+                    params: func.params.clone(),
+                    body: func.body.clone(),
+                    is_arrow: func.is_arrow,
+                    is_strict,
+                    upvalue_names,
+                })),
+            };
+            let proto_id = self.finished.len() as u32;
+            self.finished.push(proto);
+            self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+            return Ok(());
+        }
+
         let mut state = FuncState::new(
             func.name.clone(),
             false,
@@ -823,6 +902,96 @@ impl Compiler {
         }
         self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
         Ok(())
+    }
+
+    /// Materializes a deferred [`crate::bytecode::LazyFunctionBody`] into bytecode.
+    ///
+    /// Returns `(compiled_proto, nested_protos)` where nested `MakeClosure` prototype
+    /// IDs are zero-based relative to `nested_protos`.
+    pub(crate) fn compile_lazy_body(
+        lazy: &crate::bytecode::LazyFunctionBody,
+    ) -> EcmaResult<(
+        crate::bytecode::FunctionProto,
+        Vec<crate::bytecode::FunctionProto>,
+    )> {
+        let mut compiler = Self {
+            funcs: Vec::new(),
+            finished: Vec::new(),
+            is_module: false,
+            module_ns_global: None,
+            imported_bindings: std::collections::HashMap::new(),
+            exported_bindings: std::collections::HashMap::new(),
+        };
+        let mut state = FuncState::new(
+            lazy.name.clone(),
+            false,
+            false,
+            false,
+            lazy.is_arrow,
+            lazy.is_strict,
+        );
+        state.param_count = lazy.params.iter().filter(|p| !p.is_rest).count() as u16;
+        state.has_rest = lazy.params.last().is_some_and(|p| p.is_rest);
+        state.prebound_upvalues = lazy.upvalue_names.clone();
+        state.upvalues = vec![UpvalueDesc::Upvalue(0); lazy.upvalue_names.len()];
+        compiler.funcs.push(state);
+
+        let mut param_defaults: Vec<(u16, &Expr)> = Vec::new();
+        let mut destruct_params: Vec<(u16, &Pattern)> = Vec::new();
+        for (i, param) in lazy.params.iter().enumerate() {
+            let reg = match &param.pattern {
+                Pattern::Ident(name) => compiler.declare_local(name, false)?,
+                pat => {
+                    let r = compiler.declare_local(&format!("__param_{i}"), false)?;
+                    destruct_params.push((r, pat));
+                    r
+                }
+            };
+            if let Some(default_expr) = &param.default {
+                param_defaults.push((reg, default_expr));
+            }
+        }
+        for (reg, default_expr) in param_defaults {
+            compiler.emit_default_if_undef(reg, default_expr)?;
+        }
+        for (reg, pat) in destruct_params {
+            compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+        }
+
+        let param_shadows_arguments = lazy
+            .params
+            .iter()
+            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        if !lazy.is_arrow
+            && !param_shadows_arguments
+            && stmts_mention_ident(&lazy.body, "arguments")
+        {
+            let args_reg = compiler.declare_local("arguments", false)?;
+            compiler.cur_mut()?.arguments_reg = Some(args_reg);
+        }
+
+        compiler.predeclare_hoisted_vars(&lazy.body)?;
+        compiler.predeclare_bindings(&lazy.body)?;
+        for stmt in &lazy.body {
+            if let Stmt::Function(f) = stmt {
+                compiler.compile_func_stmt(f)?;
+            }
+        }
+        for stmt in &lazy.body {
+            if !matches!(stmt, Stmt::Function(_)) {
+                compiler.compile_stmt(stmt)?;
+            }
+        }
+
+        let ret_reg = compiler.alloc_temp()?;
+        compiler.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
+        compiler.cur_mut()?.emit(OpCode::Return { src: ret_reg });
+
+        let compiled_state = compiler
+            .funcs
+            .pop()
+            .ok_or_else(|| EcmaError::SyntaxError("Missing lazy compiler frame".into()))?;
+        Ok((compiled_state.finish(), compiler.finished))
     }
 
     fn compile_class_stmt(&mut self, class: &ClassDecl) -> EcmaResult<()> {

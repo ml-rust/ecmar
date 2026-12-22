@@ -995,6 +995,7 @@ fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
     acc.jit_tier2_compiles += s.jit_tier2_compiles;
     acc.jit_baseline_compiles += s.jit_baseline_compiles;
     acc.jit_compile_failures += s.jit_compile_failures;
+    acc.lazy_compilations += s.lazy_compilations;
 }
 
 fn build_iframe_churn_source(seed: usize) -> String {

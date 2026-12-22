@@ -3965,6 +3965,7 @@ fn baseline_jit_compile_speed_under_50us() {
         ic_epoch: 0,
         index_feedback: Vec::new(),
         has_loop: true,
+        lazy_body: None,
     };
 
     // Compile latency is benchmarked in single-process `perf_bench --profile`;
@@ -4209,5 +4210,45 @@ fn fast_host_method_getter_embedder_slots_and_drop() -> ecmar::EcmaResult<()> {
     }
 
     assert_eq!(drop_count.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn lazy_inner_function_skips_uncalled_and_preserves_closures() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let mut src = String::new();
+    for i in 0..20 {
+        src.push_str(&format!(
+            "function uncalled_{i}(a, b) {{ var z = a + b + {i}; return z * 2; }}\n"
+        ));
+    }
+    src.push_str(
+        "function run() {\n\
+           let acc = 10;\n\
+           const fns = [];\n\
+           for (let i = 0; i < 4; i++) {\n\
+             fns.push(() => i + acc);\n\
+           }\n\
+           const mutate = (d) => {\n\
+             acc += d;\n\
+             return acc;\n\
+           };\n\
+           const outer = (x) => {\n\
+             const inner = (y) => x + y + acc;\n\
+             return inner;\n\
+           };\n\
+           const r1 = mutate(5);\n\
+           const r2 = fns[0]() + fns[3]();\n\
+           const r3 = outer(100)(2);\n\
+           return r1 * 1000 + r2 * 10 + r3;\n\
+         }\n\
+         run();",
+    );
+    let res = realm.eval(&src)?;
+    // r1 = 15, fns[0]() = 15, fns[3]() = 18 => r2 = 33, r3 = 100 + 2 + 15 = 117
+    // 15*1000 + 33*10 + 117 = 15447
+    assert_eq!(res.as_number(), Some(15447.0));
+    // Materialized protos: run, loop arrow, mutate, outer, inner = 5 (none of the 20 uncalled_*).
+    assert_eq!(realm.stats().lazy_compilations, 5);
     Ok(())
 }

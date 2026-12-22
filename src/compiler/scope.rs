@@ -66,6 +66,8 @@ pub(super) struct FuncState {
     pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
     pub(super) upvalues: Vec<UpvalueDesc>,
+    /// Pre-assigned outer binding names when materializing a lazy function prototype.
+    pub(super) prebound_upvalues: Vec<String>,
     pub(super) scope_depth: u32,
     pub(super) with_depth: u32,
     pub(super) closure_loop_depth: u32,
@@ -108,6 +110,7 @@ impl FuncState {
             template_sites: Vec::new(),
             locals: Vec::new(),
             upvalues: Vec::new(),
+            prebound_upvalues: Vec::new(),
             scope_depth: 0,
             with_depth: 0,
             closure_loop_depth: 0,
@@ -240,6 +243,7 @@ impl FuncState {
             ic_epoch: 0,
             index_feedback: Vec::new(),
             has_loop,
+            lazy_body: None,
         }
     }
 }
@@ -454,7 +458,11 @@ impl Compiler {
 
     pub(super) fn resolve_upvalue_at(&mut self, frame_idx: usize, name: &str) -> Option<u16> {
         if frame_idx == 0 {
-            return None;
+            return self
+                .funcs
+                .first()
+                .and_then(|s| s.prebound_upvalues.iter().position(|n| n == name))
+                .and_then(|pos| u16::try_from(pos).ok());
         }
         let parent_idx = frame_idx - 1;
         if let Some((reg, _)) = self.resolve_local_at(parent_idx, name) {
@@ -951,6 +959,295 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_closure),
         Expr::Await(e) | Expr::DynamicImport(e) => expr_has_closure(e),
+    }
+}
+
+/// Collects all candidate free identifier names referenced inside a function's
+/// parameters and body (including nested functions).
+///
+/// Returns `None` if the function contains syntax that prevents safe lazy
+/// compilation (`eval`, `with`, `super`, `new.target`, classes, or module
+/// import/export syntax).
+pub(super) fn collect_free_identifiers<'a>(
+    params: &'a [crate::ast::Param],
+    body: &'a [Stmt],
+) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    let mut seen = crate::fxhash::FxHashSet::default();
+    for param in params {
+        if !collect_pattern_free_idents(&param.pattern, &mut seen, &mut out) {
+            return None;
+        }
+        if let Some(default_expr) = &param.default
+            && !collect_expr_free_idents(default_expr, &mut seen, &mut out)
+        {
+            return None;
+        }
+    }
+    if !collect_stmts_free_idents(body, &mut seen, &mut out) {
+        return None;
+    }
+    Some(out)
+}
+
+fn push_free_ident<'a>(
+    name: &'a str,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    if seen.insert(name) {
+        out.push(name);
+    }
+}
+
+fn collect_stmts_free_idents<'a>(
+    stmts: &'a [Stmt],
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    stmts.iter().all(|s| collect_stmt_free_idents(s, seen, out))
+}
+
+fn collect_stmt_free_idents<'a>(
+    stmt: &'a Stmt,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::With { .. } | Stmt::Class(_) | Stmt::Import(_) | Stmt::Export(_) => false,
+        Stmt::Function(f) => collect_func_free_idents(f, seen, out),
+        Stmt::Expr(e) | Stmt::Throw(e) => collect_expr_free_idents(e, seen, out),
+        Stmt::Return(opt) => opt
+            .as_ref()
+            .is_none_or(|e| collect_expr_free_idents(e, seen, out)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => collect_stmts_free_idents(ss, seen, out),
+        Stmt::VarDecl { pattern, init, .. } => {
+            collect_pattern_free_idents(pattern, seen, out)
+                && init
+                    .as_ref()
+                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+        }
+        Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, seen, out),
+        Stmt::Switch { discr, cases } => {
+            collect_expr_free_idents(discr, seen, out)
+                && cases.iter().all(|c| {
+                    c.test
+                        .as_ref()
+                        .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+                        && collect_stmts_free_idents(&c.body, seen, out)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_free_idents(cond, seen, out)
+                && collect_stmt_free_idents(then_branch, seen, out)
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|s| collect_stmt_free_idents(s, seen, out))
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            collect_expr_free_idents(cond, seen, out) && collect_stmt_free_idents(body, seen, out)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_ok = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().all(|(pat, e)| {
+                    collect_pattern_free_idents(pat, seen, out)
+                        && e.as_ref()
+                            .is_none_or(|expr| collect_expr_free_idents(expr, seen, out))
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => collect_expr_free_idents(e, seen, out),
+                None => true,
+            };
+            init_ok
+                && cond
+                    .as_ref()
+                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+                && update
+                    .as_ref()
+                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+                && collect_stmt_free_idents(body, seen, out)
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            collect_pattern_free_idents(pattern, seen, out)
+                && collect_expr_free_idents(iterable, seen, out)
+                && collect_stmt_free_idents(body, seen, out)
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            collect_pattern_free_idents(pattern, seen, out)
+                && collect_expr_free_idents(object, seen, out)
+                && collect_stmt_free_idents(body, seen, out)
+        }
+        Stmt::Try(t) => {
+            collect_stmts_free_idents(&t.block, seen, out)
+                && t.catch_body
+                    .as_deref()
+                    .is_none_or(|ss| collect_stmts_free_idents(ss, seen, out))
+                && t.finally_body
+                    .as_deref()
+                    .is_none_or(|ss| collect_stmts_free_idents(ss, seen, out))
+        }
+    }
+}
+
+fn collect_func_free_idents<'a>(
+    func: &'a crate::ast::FuncDecl,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    for param in &func.params {
+        if !collect_pattern_free_idents(&param.pattern, seen, out) {
+            return false;
+        }
+        if let Some(default_expr) = &param.default
+            && !collect_expr_free_idents(default_expr, seen, out)
+        {
+            return false;
+        }
+    }
+    collect_stmts_free_idents(&func.body, seen, out)
+}
+
+fn collect_expr_free_idents<'a>(
+    expr: &'a Expr,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    match expr {
+        Expr::Ident(name) => {
+            if name == "eval" {
+                return false;
+            }
+            push_free_ident(name, seen, out);
+            true
+        }
+        Expr::NewTarget | Expr::Super | Expr::Class(_) | Expr::DynamicImport(_) => false,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => true,
+        Expr::Function(f) => collect_func_free_idents(f, seen, out),
+        Expr::Array(elems) => elems.iter().all(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+                collect_expr_free_idents(x, seen, out)
+            }
+        }),
+        Expr::Object(props) => props.iter().all(|p| match p {
+            crate::ast::ObjectProp::KeyValue {
+                key,
+                computed,
+                value,
+                ..
+            } => {
+                (!*computed || collect_expr_free_idents(key, seen, out))
+                    && collect_expr_free_idents(value, seen, out)
+            }
+            crate::ast::ObjectProp::Accessor {
+                key,
+                computed,
+                func,
+                ..
+            } => {
+                (!*computed || collect_expr_free_idents(key, seen, out))
+                    && collect_func_free_idents(func, seen, out)
+            }
+            crate::ast::ObjectProp::Spread(x) => collect_expr_free_idents(x, seen, out),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            exprs.iter().all(|e| collect_expr_free_idents(e, seen, out))
+        }
+        Expr::Unary { arg, .. } => collect_expr_free_idents(arg, seen, out),
+        Expr::Update { target, .. } => collect_expr_free_idents(target, seen, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_free_idents(left, seen, out) && collect_expr_free_idents(right, seen, out)
+        }
+        Expr::HasPrivate { object, .. } => collect_expr_free_idents(object, seen, out),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_free_idents(cond, seen, out)
+                && collect_expr_free_idents(then_expr, seen, out)
+                && collect_expr_free_idents(else_expr, seen, out)
+        }
+        Expr::Assign { target, value, .. } => {
+            collect_expr_free_idents(target, seen, out)
+                && collect_expr_free_idents(value, seen, out)
+        }
+        Expr::Member { object, .. } => collect_expr_free_idents(object, seen, out),
+        Expr::Index { object, index, .. } => {
+            collect_expr_free_idents(object, seen, out)
+                && collect_expr_free_idents(index, seen, out)
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            collect_expr_free_idents(callee, seen, out)
+                && args.iter().all(|a| match a {
+                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                        collect_expr_free_idents(x, seen, out)
+                    }
+                })
+        }
+        Expr::Yield { arg, .. } => arg
+            .as_deref()
+            .is_none_or(|e| collect_expr_free_idents(e, seen, out)),
+        Expr::Await(e) => collect_expr_free_idents(e, seen, out),
+    }
+}
+
+fn collect_pattern_free_idents<'a>(
+    pattern: &'a crate::ast::Pattern,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    match pattern {
+        crate::ast::Pattern::Ident(_) => true,
+        crate::ast::Pattern::Array(elems) => elems.iter().all(|e| {
+            e.pattern
+                .as_ref()
+                .is_none_or(|p| collect_pattern_free_idents(p, seen, out))
+                && e.default
+                    .as_ref()
+                    .is_none_or(|d| collect_expr_free_idents(d, seen, out))
+        }),
+        crate::ast::Pattern::Object(props) => props.iter().all(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (!*computed || collect_expr_free_idents(key, seen, out))
+                    && collect_pattern_free_idents(pattern, seen, out)
+                    && default
+                        .as_ref()
+                        .is_none_or(|d| collect_expr_free_idents(d, seen, out))
+            }
+            crate::ast::ObjectPatProp::Rest(_) => true,
+        }),
     }
 }
 

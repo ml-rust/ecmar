@@ -877,6 +877,23 @@ pub const IDX_FB_TA_F64: u8 = 1 << 3;
 /// Index feedback bit: other object/primitive observed at this PC.
 pub const IDX_FB_OTHER: u8 = 1 << 4;
 
+/// Deferred AST body stored on an uncompiled inner function prototype.
+#[derive(Debug, Clone)]
+pub struct LazyFunctionBody {
+    /// Optional function name for debugging/errors.
+    pub name: Option<String>,
+    /// Formal parameter list.
+    pub params: Vec<crate::ast::Param>,
+    /// Function body statements.
+    pub body: Vec<crate::ast::Stmt>,
+    /// Whether this function uses lexical `this` (arrow function).
+    pub is_arrow: bool,
+    /// Whether this function executes in ECMAScript strict mode.
+    pub is_strict: bool,
+    /// Captured outer binding names matching `FunctionProto::upvalues` index-for-index.
+    pub upvalue_names: Vec<String>,
+}
+
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
 pub struct FunctionProto {
@@ -922,6 +939,8 @@ pub struct FunctionProto {
     pub index_feedback: Vec<u8>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
+    /// Deferred AST body awaiting first-call bytecode compilation.
+    pub lazy_body: Option<Box<LazyFunctionBody>>,
 }
 
 impl FunctionProto {
