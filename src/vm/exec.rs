@@ -588,6 +588,14 @@ impl Vm {
                     Some(throw_fn),
                     crate::property::PropertyAttributes::new(false, false, false),
                 )?;
+            } else {
+                let _ = self.heap.define_property(
+                    ah,
+                    "callee",
+                    JsValue::from_handle(handle),
+                    non_enum_wc,
+                    &mut self.shapes,
+                )?;
             }
             Some(JsValue::from_handle(ah))
         } else {

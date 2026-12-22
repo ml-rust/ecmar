@@ -36,7 +36,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 
     let methods: [(&str, crate::vm::BuiltinFn, i32); 6] = [
         ("toString", num_to_string, 1),
-        ("toLocaleString", num_to_string, 0),
+        ("toLocaleString", num_to_locale_string, 0),
         ("toFixed", num_to_fixed, 1),
         ("toPrecision", num_to_precision, 1),
         ("toExponential", num_to_exponential, 1),
@@ -321,6 +321,19 @@ fn num_is_safe_integer(_vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(JsValue::from_bool(val.as_number().is_some_and(|n| {
         n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER
     })))
+}
+
+fn num_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = receiver_num(vm, this)?;
+    let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let options = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return num_to_string(vm, this, &[]);
+    };
+    let nf_ctor = vm.get_prop_ic(intl, "NumberFormat", u32::MAX, 0)?;
+    let nf = vm.call_value(nf_ctor, JsValue::undefined(), &[locales, options])?;
+    let format_fn = vm.get_prop_ic(nf, "format", u32::MAX, 0)?;
+    vm.call_value(format_fn, nf, &[Vm::number_to_value(n)])
 }
 
 fn num_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

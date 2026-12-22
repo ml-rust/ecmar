@@ -1173,6 +1173,44 @@ pub(super) fn stmts_mention_ident(stmts: &[Stmt], name: &str) -> bool {
     stmts.iter().any(|s| stmt_mentions_ident(s, name))
 }
 
+pub(super) fn params_mention_ident(params: &[crate::ast::Param], name: &str) -> bool {
+    params.iter().any(|p| {
+        p.default
+            .as_ref()
+            .is_some_and(|e| expr_mentions_ident(e, name))
+            || pattern_mentions_ident(&p.pattern, name)
+    })
+}
+
+fn pattern_mentions_ident(pattern: &crate::ast::Pattern, name: &str) -> bool {
+    match pattern {
+        crate::ast::Pattern::Ident(_) => false,
+        crate::ast::Pattern::Array(elems) => elems.iter().any(|e| {
+            e.default
+                .as_ref()
+                .is_some_and(|expr| expr_mentions_ident(expr, name))
+                || e.pattern
+                    .as_ref()
+                    .is_some_and(|p| pattern_mentions_ident(p, name))
+        }),
+        crate::ast::Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_mentions_ident(key, name))
+                    || default
+                        .as_ref()
+                        .is_some_and(|expr| expr_mentions_ident(expr, name))
+                    || pattern_mentions_ident(pattern, name)
+            }
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
 fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
@@ -1255,7 +1293,10 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
 fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
     match expr {
         Expr::Ident(n) => n == name,
-        Expr::Function(f) => f.is_arrow && stmts_mention_ident(&f.body, name),
+        Expr::Function(f) => {
+            f.is_arrow
+                && (params_mention_ident(&f.params, name) || stmts_mention_ident(&f.body, name))
+        }
         Expr::Class(c) => c
             .super_class
             .as_deref()

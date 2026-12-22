@@ -1234,7 +1234,8 @@ impl Vm {
             Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         if !program.is_module {
-            self.predeclare_script_vars(&program);
+            self.predeclare_script_vars(&program)
+                .map_err(|e| (EvalPhase::Runtime, e))?;
         }
         self.run_script(base_id + entry_id)
             .map_err(|e| (EvalPhase::Runtime, e))
@@ -1244,13 +1245,21 @@ impl Vm {
     /// classic script `var` bindings: ensures each hoisted `var` name exists in
     /// the global environment (initialized to `undefined`) without overwriting
     /// existing globals or `globalThis` properties.
-    fn predeclare_script_vars(&mut self, program: &crate::ast::Program) {
+    fn predeclare_script_vars(&mut self, program: &crate::ast::Program) -> EcmaResult<()> {
         let mut added = false;
-        self.predeclare_script_vars_stmts(&program.body, &mut added);
+        for stmt in &program.body {
+            if let crate::ast::Stmt::Function(func) = stmt
+                && let Some(name) = &func.name
+            {
+                self.predeclare_script_fn_name(name, &mut added)?;
+            }
+        }
+        self.predeclare_script_vars_stmts(&program.body, &mut added)?;
         self.collect_script_const_stmts(&program.body);
         if added {
             self.bump_global_epoch();
         }
+        Ok(())
     }
 
     fn collect_script_const_stmts(&mut self, stmts: &[crate::ast::Stmt]) {
@@ -1296,13 +1305,46 @@ impl Vm {
         }
     }
 
-    fn predeclare_script_vars_stmts(&mut self, stmts: &[crate::ast::Stmt], added: &mut bool) {
+    fn predeclare_script_vars_stmts(
+        &mut self,
+        stmts: &[crate::ast::Stmt],
+        added: &mut bool,
+    ) -> EcmaResult<()> {
         for stmt in stmts {
-            self.predeclare_script_vars_stmt(stmt, added);
+            self.predeclare_script_vars_stmt(stmt, added)?;
+        }
+        Ok(())
+    }
+
+    fn predeclare_script_var_name(&mut self, name: &str, added: &mut bool) {
+        if !self.globals.contains_key(name)
+            && (self.global_this.is_undefined() || !self.has_property_str(self.global_this, name))
+        {
+            self.globals.insert(name.to_owned(), JsValue::undefined());
+            *added = true;
         }
     }
 
-    fn predeclare_script_vars_stmt(&mut self, stmt: &crate::ast::Stmt, added: &mut bool) {
+    fn predeclare_script_fn_name(&mut self, name: &str, added: &mut bool) -> EcmaResult<()> {
+        if let Some(gt) = self.global_this.as_handle()
+            && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
+            && !desc.attrs.configurable
+            && (matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+                || !desc.attrs.writable)
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot redefine non-configurable property '{name}'"
+            )));
+        }
+        self.predeclare_script_var_name(name, added);
+        Ok(())
+    }
+
+    fn predeclare_script_vars_stmt(
+        &mut self,
+        stmt: &crate::ast::Stmt,
+        added: &mut bool,
+    ) -> EcmaResult<()> {
         use crate::ast::{ForInit, Stmt, VarKind};
         match stmt {
             Stmt::VarDecl {
@@ -1311,29 +1353,29 @@ impl Vm {
                 ..
             } => self.predeclare_script_var_pattern(pattern, added),
             Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
-                self.predeclare_script_vars_stmts(decls, added);
+                self.predeclare_script_vars_stmts(decls, added)?;
             }
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                self.predeclare_script_vars_stmt(then_branch, added);
+                self.predeclare_script_vars_stmt(then_branch, added)?;
                 if let Some(els) = else_branch {
-                    self.predeclare_script_vars_stmt(els, added);
+                    self.predeclare_script_vars_stmt(els, added)?;
                 }
             }
             Stmt::While { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
-            | Stmt::With { body, .. } => self.predeclare_script_vars_stmt(body, added),
+            | Stmt::With { body, .. } => self.predeclare_script_vars_stmt(body, added)?,
             Stmt::For { init, body, .. } => {
                 if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
                     for (pattern, _) in decls {
                         self.predeclare_script_var_pattern(pattern, added);
                     }
                 }
-                self.predeclare_script_vars_stmt(body, added);
+                self.predeclare_script_vars_stmt(body, added)?;
             }
             Stmt::ForIn {
                 kind,
@@ -1350,38 +1392,31 @@ impl Vm {
                 if *kind == Some(VarKind::Var) {
                     self.predeclare_script_var_pattern(pattern, added);
                 }
-                self.predeclare_script_vars_stmt(body, added);
+                self.predeclare_script_vars_stmt(body, added)?;
             }
             Stmt::Switch { cases, .. } => {
                 for case in cases {
-                    self.predeclare_script_vars_stmts(&case.body, added);
+                    self.predeclare_script_vars_stmts(&case.body, added)?;
                 }
             }
             Stmt::Try(try_stmt) => {
-                self.predeclare_script_vars_stmts(&try_stmt.block, added);
+                self.predeclare_script_vars_stmts(&try_stmt.block, added)?;
                 if let Some(catch_body) = &try_stmt.catch_body {
-                    self.predeclare_script_vars_stmts(catch_body, added);
+                    self.predeclare_script_vars_stmts(catch_body, added)?;
                 }
                 if let Some(finally_body) = &try_stmt.finally_body {
-                    self.predeclare_script_vars_stmts(finally_body, added);
+                    self.predeclare_script_vars_stmts(finally_body, added)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn predeclare_script_var_pattern(&mut self, pattern: &crate::ast::Pattern, added: &mut bool) {
         use crate::ast::{ObjectPatProp, Pattern};
         match pattern {
-            Pattern::Ident(name) => {
-                if !self.globals.contains_key(name.as_str())
-                    && (self.global_this.is_undefined()
-                        || !self.has_property_str(self.global_this, name))
-                {
-                    self.globals.insert(name.clone(), JsValue::undefined());
-                    *added = true;
-                }
-            }
+            Pattern::Ident(name) => self.predeclare_script_var_name(name, added),
             Pattern::Array(elems) => {
                 for elem in elems {
                     if let Some(pat) = &elem.pattern {
@@ -1395,15 +1430,7 @@ impl Vm {
                         ObjectPatProp::Key { pattern, .. } => {
                             self.predeclare_script_var_pattern(pattern, added);
                         }
-                        ObjectPatProp::Rest(name) => {
-                            if !self.globals.contains_key(name.as_str())
-                                && (self.global_this.is_undefined()
-                                    || !self.has_property_str(self.global_this, name))
-                            {
-                                self.globals.insert(name.clone(), JsValue::undefined());
-                                *added = true;
-                            }
-                        }
+                        ObjectPatProp::Rest(name) => self.predeclare_script_var_name(name, added),
                     }
                 }
             }

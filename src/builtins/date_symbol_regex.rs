@@ -1310,13 +1310,14 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let flags_val = get_regexp_flags(vm, this)?;
-    let flags = to_string_checked(vm, flags_val)?;
-    if !flags.contains('g') {
+    let global_val = get_regexp_prop(vm, this, "global")?;
+    let global = vm.is_truthy(global_val);
+    if !global {
         return regexp_exec_abstract(vm, this, s_val);
     }
 
-    let full_unicode = flags.contains('u') || flags.contains('v');
+    let unicode_val = get_regexp_prop(vm, this, "unicode")?;
+    let full_unicode = vm.is_truthy(unicode_val);
     set_last_index_strict(vm, this, JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
@@ -1504,11 +1505,11 @@ pub(super) fn regexp_symbol_replace(
         Some(to_string_checked(vm, replace_arg)?)
     };
 
-    let flags_val = get_regexp_flags(vm, this)?;
-    let flags = to_string_checked(vm, flags_val)?;
-    let global = flags.contains('g');
+    let global_val = get_regexp_prop(vm, this, "global")?;
+    let global = vm.is_truthy(global_val);
     let full_unicode = if global {
-        let full_unicode = flags.contains('u') || flags.contains('v');
+        let unicode_val = get_regexp_prop(vm, this, "unicode")?;
+        let full_unicode = vm.is_truthy(unicode_val);
         set_last_index_strict(vm, this, JsValue::from_int(0))?;
         full_unicode
     } else {
@@ -6782,7 +6783,9 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             .as_handle()
             .filter(|ah| ah.kind() == crate::value::HeapKind::String)
     {
-        let fast_hit = if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&h);
+        let fast_hit = if !has_own_props
+            && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
@@ -6884,7 +6887,8 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
             return Ok(JsValue::from_handle(arr_h));
         }
-        if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        if !has_own_props
+            && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
@@ -6914,27 +6918,9 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
         }
     }
-    let (regex, global, sticky, has_indices, full_unicode, last_index, flags) = match vm.heap.get(h)
-    {
-        Some(HeapObject::RegExp(re)) => (
-            Arc::clone(&re.regex),
-            re.global,
-            re.sticky,
-            re.flags.contains('d'),
-            re.flags.contains('u') || re.flags.contains('v'),
-            re.last_index,
-            if re.sticky {
-                re.flags.clone()
-            } else {
-                String::new()
-            },
-        ),
+    let raw_last_index = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => re.last_index,
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
-    };
-    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
-        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
-    } else {
-        None
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
     let str_handle = arg0
@@ -7034,13 +7020,31 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         },
     }
 
-    let stateful = global || sticky;
-    let last_index = if stateful {
-        get_regexp_last_index(vm, this, h, last_index)?
-    } else {
-        let _ = get_regexp_last_index(vm, this, h, last_index)?;
-        0
+    // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
+    // snapshotting internal slots so `compile()` side-effects are observed.
+    let raw_li = get_regexp_last_index(vm, this, h, raw_last_index)?;
+    let (regex, global, sticky, has_indices, full_unicode, flags) = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => (
+            Arc::clone(&re.regex),
+            re.global,
+            re.sticky,
+            re.flags.contains('d'),
+            re.flags.contains('u') || re.flags.contains('v'),
+            if re.sticky {
+                re.flags.clone()
+            } else {
+                String::new()
+            },
+        ),
+        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
+    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
+        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
+    } else {
+        None
+    };
+    let stateful = global || sticky;
+    let last_index = if stateful { raw_li } else { 0 };
     let outcome = {
         let input_str = if owned_input.is_some() {
             None
@@ -7373,8 +7377,10 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         };
         items.push(val);
     }
-    let named_indices = if regex.capture_names().next().is_some() {
-        collect_named_group_indices(regex.as_str())
+    let named_indices = if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        && re.has_named_groups
+    {
+        collect_named_group_indices(&re.source)
     } else {
         Vec::new()
     };
@@ -7722,7 +7728,11 @@ fn collect_named_group_indices(pattern: &str) -> Vec<(String, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            i = (i + 2).min(bytes.len());
+            if let Some(ch) = pattern[i + 1..].chars().next() {
+                i += 1 + ch.len_utf8();
+            } else {
+                i = bytes.len();
+            }
             continue;
         }
         if b == b'[' {

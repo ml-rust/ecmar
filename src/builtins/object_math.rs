@@ -294,7 +294,11 @@ fn obj_proto_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     has_own_key_impl(vm, this, key)
 }
 
-fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn obj_proto_to_string(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if this.is_undefined() {
         return vm.heap.alloc_string("[object Undefined]");
     }
@@ -2685,10 +2689,65 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
                 set_array_backing_length(vm, arr_h, idx as usize + 1)?;
             }
         } else {
+            ensure_fn_meta_prop(vm, target, target_h, &key)?;
             apply_define_property(vm, target_h, &key, desc)?;
         }
     }
     Ok(target)
+}
+
+fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> EcmaResult<()> {
+    if key != "length" && key != "name" {
+        return Ok(());
+    }
+    let Some(orig_h) = orig.as_handle() else {
+        return Ok(());
+    };
+    if orig_h.kind() != HeapKind::Function {
+        return Ok(());
+    }
+    if vm
+        .heap
+        .get_property_descriptor(bag, key, &vm.shapes)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let del_marker = if key == "length" {
+        "__ecmar_del_length"
+    } else {
+        "__ecmar_del_name"
+    };
+    if vm
+        .heap
+        .get_own_property(bag, del_marker, &vm.shapes)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let Some(HeapObject::Function(closure)) = vm.heap.get(orig_h) else {
+        return Ok(());
+    };
+    let proto_id = closure.proto_id;
+    let val = if key == "length" {
+        let arity = vm
+            .protos
+            .get(proto_id as usize)
+            .map_or(0, |p| p.param_count);
+        JsValue::from_int(i32::from(arity))
+    } else {
+        let fn_name = vm
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.name.clone())
+            .unwrap_or_default();
+        vm.heap.alloc_string(fn_name)?
+    };
+    let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let _ = vm
+        .heap
+        .define_property(bag, key, val, meta_desc, &mut vm.shapes)?;
+    Ok(())
 }
 
 fn build_property_descriptor(

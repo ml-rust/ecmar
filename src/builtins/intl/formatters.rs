@@ -2868,10 +2868,18 @@ fn format_datetime_parts(
     } else {
         None
     };
+    let eff_fsd = if allow_time {
+        cfg.fractional_second_digits
+    } else {
+        None
+    };
     let has_date =
         wd_style.is_some() || m_style.is_some() || d_style.is_some() || y_style.is_some();
-    let has_time =
-        eff_hour.is_some() || eff_min.is_some() || eff_sec.is_some() || eff_day_period.is_some();
+    let has_time = eff_hour.is_some()
+        || eff_min.is_some()
+        || eff_sec.is_some()
+        || eff_day_period.is_some()
+        || eff_fsd.is_some();
 
     if has_explicit_any && !has_date && !has_time {
         return Err(EcmaError::TypeError(
@@ -3121,17 +3129,20 @@ fn format_datetime_parts(
                 s.to_string()
             };
             parts.push(("second", sv));
-            if let Some(fsd) = cfg.fractional_second_digits {
-                let full = format!("{ms:03}");
-                let frac = &full[..fsd.min(3)];
+            emitted_time_num = true;
+        }
+        if let Some(fsd) = eff_fsd {
+            let full = format!("{ms:03}");
+            let frac = &full[..fsd.min(3)];
+            if eff_sec.is_some() {
                 let dec_sep = if cfg.numbering_system == "arab" {
                     "\u{066b}"
                 } else {
                     "."
                 };
                 parts.push(("literal", dec_sep.to_owned()));
-                parts.push(("fractionalSecond", frac.to_owned()));
             }
+            parts.push(("fractionalSecond", frac.to_owned()));
             emitted_time_num = true;
         }
         if let Some(dp_style) = eff_day_period {

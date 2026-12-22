@@ -1134,22 +1134,61 @@ fn epoch_days_to_indian(days: i64) -> (i32, u8, u8) {
     (cy, cm, (doy + 1) as u8)
 }
 
-// --- Persian (Solar Hijri / Jalali, Birashk 2820-year cycle, continuous astronomical years) ---
+// --- Persian (Solar Hijri / Jalali: Iranian authority table 1206-1498 AP, Birashk elsewhere) ---
+
+const PERSIAN_AUTH_START_YEAR: i32 = 1206;
+const PERSIAN_AUTH_END_YEAR: i32 = 1498;
+const PERSIAN_AUTH_START_RD: i64 = 667_013; // 1206-01-01 AP = 1827-03-22 CE
+const PERSIAN_AUTH_END_RD: i64 = 774_029; // 1499-01-01 AP = 2120-03-21 CE
+// Iranian calendar authority leap years for 1206..=1498 AP (bit i = year 1206 + i).
+// Joins seamlessly with the Birashk 2820-year cycle at both 1206 and 1499 (diff = 0).
+const PERSIAN_AUTH_LEAP_BITS: [u64; 5] = [
+    0x2222_2221_1111_1110,
+    0x8888_8884_4444_4442,
+    0x2222_2211_1111_1108,
+    0x8888_8844_4444_4422,
+    0x0000_0011_1111_1088,
+];
+
+fn persian_auth_leap_before(offset: usize) -> i64 {
+    let mut count = 0u32;
+    let full = offset / 64;
+    let rem = offset % 64;
+    for &word in &PERSIAN_AUTH_LEAP_BITS[..full] {
+        count += word.count_ones();
+    }
+    if rem > 0 {
+        count += (PERSIAN_AUTH_LEAP_BITS[full] & ((1u64 << rem) - 1)).count_ones();
+    }
+    i64::from(count)
+}
 
 fn persian_is_leap_year(cal_y: i32) -> bool {
+    if (PERSIAN_AUTH_START_YEAR..=PERSIAN_AUTH_END_YEAR).contains(&cal_y) {
+        let idx = (cal_y - PERSIAN_AUTH_START_YEAR) as usize;
+        return (PERSIAN_AUTH_LEAP_BITS[idx / 64] >> (idx % 64)) & 1 != 0;
+    }
     let epbase = i64::from(cal_y) - 474;
     let y_mod = 474 + epbase.rem_euclid(2820);
     ((y_mod + 38) * 682).rem_euclid(2816) < 682
 }
 
 fn persian_to_rd(cal_y: i32, cal_m: u8, cal_d: u8) -> i64 {
-    let epbase = i64::from(cal_y) - 474;
-    let epyear = 474 + epbase.rem_euclid(2820);
     let mdays = if cal_m <= 7 {
         i64::from(cal_m - 1) * 31
     } else {
         i64::from(cal_m - 1) * 30 + 6
     };
+    if (PERSIAN_AUTH_START_YEAR..=PERSIAN_AUTH_END_YEAR).contains(&cal_y) {
+        let off = (cal_y - PERSIAN_AUTH_START_YEAR) as usize;
+        return PERSIAN_AUTH_START_RD
+            + (off as i64) * 365
+            + persian_auth_leap_before(off)
+            + mdays
+            + i64::from(cal_d - 1);
+    }
+    let epbase = i64::from(cal_y) - 474;
+    let epyear = 474 + epbase.rem_euclid(2820);
     226_895
         + i64::from(cal_d)
         + mdays
@@ -1164,17 +1203,31 @@ fn persian_to_epoch_days(cal_y: i32, cal_m: u8, cal_d: u8) -> i64 {
 
 fn epoch_days_to_persian(days: i64) -> (i32, u8, u8) {
     let rd = days + UNIX_EPOCH_RD;
-    let d0 = rd - PERSIAN_475_RD;
-    let n2820 = d0.div_euclid(1_029_983);
-    let d1 = d0.rem_euclid(1_029_983);
-    let ycycle = if d1 == 1_029_982 {
-        2820
+    let cy = if (PERSIAN_AUTH_START_RD..PERSIAN_AUTH_END_RD).contains(&rd) {
+        let mut lo = PERSIAN_AUTH_START_YEAR;
+        let mut hi = PERSIAN_AUTH_END_YEAR;
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if persian_to_rd(mid, 1, 1) <= rd {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
     } else {
-        let aux1 = d1.div_euclid(366);
-        let aux2 = d1.rem_euclid(366);
-        (2134 * aux1 + 2816 * aux2 + 2815).div_euclid(1_028_522) + aux1 + 1
+        let d0 = rd - PERSIAN_475_RD;
+        let n2820 = d0.div_euclid(1_029_983);
+        let d1 = d0.rem_euclid(1_029_983);
+        let ycycle = if d1 == 1_029_982 {
+            2820
+        } else {
+            let aux1 = d1.div_euclid(366);
+            let aux2 = d1.rem_euclid(366);
+            (2134 * aux1 + 2816 * aux2 + 2815).div_euclid(1_028_522) + aux1 + 1
+        };
+        (ycycle + 2820 * n2820 + 474) as i32
     };
-    let cy = (ycycle + 2820 * n2820 + 474) as i32;
     let yday = rd - persian_to_rd(cy, 1, 1);
     let (cm, cd) = if yday < 186 {
         (
@@ -6082,6 +6135,25 @@ fn to_plain_month_day_data_with_overflow(
                     }
                 }
             }
+            // Rare leap months (M09L, M10L, M11L) did not occur in 1873..=1972;
+            // search forward for the earliest occurrence after 1972.
+            for y in 1973..=2035 {
+                let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
+                for m in 1..=n_months {
+                    if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
+                        let ep = lunisolar_to_epoch_days(y, m, day, tz);
+                        let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                        if iso_y >= 1973 {
+                            return Some(TemporalPlainMonthDayData {
+                                month: iso_m,
+                                day: iso_d,
+                                ref_year: iso_y,
+                                calendar: calendar.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             None
         };
         if let Some(found) = find_ref(&target_mc) {
@@ -9182,7 +9254,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ym.calendar.as_str(),
             ISO_CALENDAR | "gregory" | "buddhist" | "roc" | "japanese"
         );
-        let base = if duration_sign(&dur) < 0 && !is_solar_12 {
+        if duration_sign(&dur) < 0 && !is_solar_12 {
             let one_month = TemporalDurationData {
                 months: 1.0,
                 ..Default::default()
@@ -9193,17 +9265,8 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&end_of_month_days) {
                 return Err(EcmaError::RangeError("Resulting date out of range".into()));
             }
-            let (ey, em, ed) = ymd_from_epoch_days(end_of_month_days);
-            TemporalPlainDateData {
-                year: ey,
-                month: em,
-                day: ed,
-                calendar: ym.calendar.clone(),
-            }
-        } else {
-            first_of_month
-        };
-        let end = add_date_duration(&base, &dur, overflow)?;
+        }
+        let end = add_date_duration(&first_of_month, &dur, overflow)?;
         let (ry, rm, _) = iso_to_cal_ymd(&ym.calendar, end.year, end.month, end.day);
         let (year, month, ref_day) = cal_to_iso_ymd(&ym.calendar, ry, rm, 1);
         validate_iso_year_month(year, month, ref_day)?;
@@ -9260,7 +9323,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ym.calendar.as_str(),
             ISO_CALENDAR | "gregory" | "buddhist" | "roc" | "japanese"
         );
-        let base = if duration_sign(&dur) < 0 && !is_solar_12 {
+        if duration_sign(&dur) < 0 && !is_solar_12 {
             let one_month = TemporalDurationData {
                 months: 1.0,
                 ..Default::default()
@@ -9271,17 +9334,8 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&end_of_month_days) {
                 return Err(EcmaError::RangeError("Resulting date out of range".into()));
             }
-            let (ey, em, ed) = ymd_from_epoch_days(end_of_month_days);
-            TemporalPlainDateData {
-                year: ey,
-                month: em,
-                day: ed,
-                calendar: ym.calendar.clone(),
-            }
-        } else {
-            first_of_month
-        };
-        let end = add_date_duration(&base, &dur, overflow)?;
+        }
+        let end = add_date_duration(&first_of_month, &dur, overflow)?;
         let (ry, rm, _) = iso_to_cal_ymd(&ym.calendar, end.year, end.month, end.day);
         let (year, month, ref_day) = cal_to_iso_ymd(&ym.calendar, ry, rm, 1);
         validate_iso_year_month(year, month, ref_day)?;
@@ -9306,9 +9360,13 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ));
         }
         let opts = parse_diff_options(vm, arg(args, 1), "year", "month", 8, 9)?;
+        let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
+        let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
+        let (ay, am, ad) = cal_to_iso_ymd(&a.calendar, acy, acm, 1);
+        let (by, bm, bd) = cal_to_iso_ymd(&b.calendar, bcy, bcm, 1);
+        validate_iso_date(ay, am, ad)?;
+        validate_iso_date(by, bm, bd)?;
         let (years, months) = if eth_epoch_day(&a.calendar).is_some() {
-            let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
-            let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
             let diff =
                 (i64::from(bcy) * 13 + i64::from(bcm)) - (i64::from(acy) * 13 + i64::from(acm));
             if opts.largest_unit == "month" {
@@ -9331,10 +9389,6 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
                 ((m / 13) as f64, (m % 13) as f64)
             }
         } else if is_arithmetic_calendar(&a.calendar) {
-            let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
-            let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
-            let (ay, am, ad) = cal_to_iso_ymd(&a.calendar, acy, acm, 1);
-            let (by, bm, bd) = cal_to_iso_ymd(&b.calendar, bcy, bcm, 1);
             let d = difference_calendar_date(
                 &TemporalPlainDateData {
                     year: ay,
@@ -9394,9 +9448,13 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ));
         }
         let opts = parse_diff_options(vm, arg(args, 1), "year", "month", 8, 9)?;
+        let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
+        let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
+        let (ay, am, ad) = cal_to_iso_ymd(&a.calendar, acy, acm, 1);
+        let (by, bm, bd) = cal_to_iso_ymd(&b.calendar, bcy, bcm, 1);
+        validate_iso_date(ay, am, ad)?;
+        validate_iso_date(by, bm, bd)?;
         let (years, months) = if eth_epoch_day(&a.calendar).is_some() {
-            let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
-            let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
             let diff =
                 (i64::from(acy) * 13 + i64::from(acm)) - (i64::from(bcy) * 13 + i64::from(bcm));
             if opts.largest_unit == "month" {
@@ -9419,10 +9477,6 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
                 ((m / 13) as f64, (m % 13) as f64)
             }
         } else if is_arithmetic_calendar(&a.calendar) {
-            let (acy, acm, _) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.ref_day);
-            let (bcy, bcm, _) = iso_to_cal_ymd(&b.calendar, b.year, b.month, b.ref_day);
-            let (ay, am, ad) = cal_to_iso_ymd(&a.calendar, acy, acm, 1);
-            let (by, bm, bd) = cal_to_iso_ymd(&b.calendar, bcy, bcm, 1);
             let d = difference_calendar_date(
                 &TemporalPlainDateData {
                     year: ay,
@@ -9845,11 +9899,37 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_static(vm, cid, "from", 1, |vm, _, args| {
         let opts = arg(args, 1);
         let item = arg(args, 0);
-        let z = if vm.heap.as_str(item).is_some() {
+        let z = if let Some(s) = vm.heap.as_str(item).map(std::borrow::Cow::into_owned) {
+            let (date, time, offset_ns, tz_ann) = parse_iso_datetime_full(&s)?;
+            let raw_tz = tz_ann.ok_or_else(|| {
+                EcmaError::RangeError("ZonedDateTime string must include [TimeZone]".into())
+            })?;
+            let (time_zone, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
             let _ = parse_disambiguation(vm, opts)?;
             let offset_opt = parse_offset_option(vm, opts)?;
             let _ = parse_overflow(vm, opts)?;
-            to_zoned_date_time_data_with_offset(vm, item, offset_opt, "constrain")?
+            if matches!(offset_opt, "prefer" | "reject") {
+                let ep = epoch_days_from_ymd(date.year, date.month, date.day);
+                if !(-100_000_000..=100_000_000).contains(&ep) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime wall-clock time is outside the representable range".into(),
+                    ));
+                }
+            }
+            if offset_opt == "reject" {
+                validate_offset_matches_tz_annotation(&s)?;
+            }
+            let off = match (offset_ns, offset_opt) {
+                (Some(o), "use") => o,
+                (Some(o), "reject") => o,
+                _ => tz_off,
+            };
+            let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone,
+                calendar: date.calendar,
+            }
         } else if !is_js_object(item) {
             return Err(EcmaError::TypeError("Invalid ZonedDateTime value".into()));
         } else {

@@ -2677,14 +2677,7 @@ fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     if Vm::is_callable_value(func) {
         return vm.call_value(func, array, &[]);
     }
-    let obj_ctor = vm
-        .globals
-        .get("Object")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    let obj_proto = vm.get_property(obj_ctor, "prototype")?;
-    let fallback = vm.get_property(obj_proto, "toString")?;
-    vm.call_value(fallback, array, &[])
+    super::object_math::obj_proto_to_string(vm, array, &[])
 }
 
 fn arr_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

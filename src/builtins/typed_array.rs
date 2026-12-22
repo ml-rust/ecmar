@@ -274,7 +274,16 @@ fn dv_get_byte_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
         _ => return Err(EcmaError::TypeError("Expected DataView receiver".into())),
     };
     if typed_array_buffer_detached(&vm.heap, dv.buffer) {
-        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        return Ok(JsValue::from_f64(0.0));
+    }
+    let buf_len = vm.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
+    if dv.byte_offset > buf_len
+        || dv
+            .byte_offset
+            .checked_add(dv.byte_length)
+            .is_none_or(|e| e > buf_len)
+    {
+        return Ok(JsValue::from_f64(0.0));
     }
     Ok(JsValue::from_f64(dv.byte_offset as f64))
 }
@@ -901,11 +910,52 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         prototype: dv_proto,
     });
     let dv_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(dv_ctor_id))?);
+    set_fn_meta(vm, dv_ctor, "DataView", 1)?;
+    let _ = vm
+        .heap
+        .define_property(dv_proto, "constructor", dv_ctor, non_enum, &mut vm.shapes)?;
+    let tag_key = vm
+        .globals
+        .get("Symbol")
+        .copied()
+        .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
+        .filter(|sym| {
+            sym.as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        })
+        .map(|sym| vm.to_property_key(sym).into_owned());
+    if let Some(tk) = &tag_key {
+        let dv_tag = vm.heap.alloc_string("DataView")?;
+        let tag_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm
+            .heap
+            .define_property(dv_proto, tk, dv_tag, tag_desc, &mut vm.shapes)?;
+    }
     if let Some(nid) = dv_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(dv_proto))?;
+        let bag = match vm.native_props.get(&nid).copied() {
+            Some(h) => h,
+            None => {
+                let h = vm.heap.alloc_object(vm.object_proto)?;
+                vm.native_props.insert(nid, h);
+                vm.bump_proto_epoch();
+                h
+            }
+        };
+        let proto_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(dv_proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
     }
     vm.globals.insert("DataView".into(), dv_ctor);
 
@@ -3824,6 +3874,12 @@ fn dv_set(
         Some(HeapObject::DataView(dv)) => *dv,
         _ => return Err(EcmaError::TypeError("Expected DataView receiver".into())),
     };
+    if matches!(
+        vm.heap.get(dv.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    ) {
+        return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
+    }
     let offset = parse_byte_length(vm, args.first().copied())?;
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (num, bi) = if kind.is_bigint() {
@@ -3838,12 +3894,6 @@ fn dv_set(
         Some(HeapObject::ArrayBuffer(b)) if b.detached
     ) {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-    }
-    if matches!(
-        vm.heap.get(dv.buffer),
-        Some(HeapObject::ArrayBuffer(b)) if b.immutable
-    ) {
-        return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
     }
     let buf_len = vm
         .heap

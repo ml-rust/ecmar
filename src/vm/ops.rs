@@ -2624,6 +2624,30 @@ impl Vm {
             return self.set_index(obj, key_val, val);
         }
         if let Some(handle) = obj.as_handle()
+            && handle.kind() == HeapKind::Array
+            && let Some(i) = key.as_int()
+            && i >= 0
+        {
+            let idx = i as usize;
+            let is_hole = match self.heap.get(handle) {
+                Some(HeapObject::Array(a)) => a.get(idx).is_none_or(|v| v.is_empty()),
+                _ => false,
+            };
+            if is_hole {
+                let name = idx.to_string();
+                if let Some(setter_opt) = self.find_accessor_setter(self.array_proto, &name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                        return Ok(());
+                    }
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot set property '{name}' which has only a getter{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+            }
+        }
+        if let Some(handle) = obj.as_handle()
             && matches!(handle.kind(), HeapKind::Function | HeapKind::NativeFn)
         {
             let name = self.to_property_key(key).into_owned();

@@ -51,6 +51,7 @@ const STRING_ITER_PROTO_KEY: &str = "\0[[StringIteratorPrototype]]";
 const MAP_ITER_PROTO_KEY: &str = "\0[[MapIteratorPrototype]]";
 const SET_ITER_PROTO_KEY: &str = "\0[[SetIteratorPrototype]]";
 const ITER_HELPER_PROTO_KEY: &str = "\0[[IteratorHelperPrototype]]";
+const WRAP_FOR_VALID_ITER_PROTO_KEY: &str = "\0[[WrapForValidIteratorPrototype]]";
 
 fn alloc_iter_sub_proto(
     vm: &mut Vm,
@@ -224,6 +225,20 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     {
         define_proto_method(vm, helper_proto, "return", iter_return_method, 0)?;
     }
+    let wrap_proto = vm.heap.alloc_object(Some(proto))?;
+    vm.heap.mark_as_prototype(wrap_proto);
+    define_proto_method(vm, wrap_proto, "next", wrap_for_valid_iterator_next, 0)?;
+    define_proto_method(vm, wrap_proto, "return", wrap_for_valid_iterator_return, 0)?;
+    let slot_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, false),
+    );
+    let _ = vm.heap.define_property(
+        proto,
+        WRAP_FOR_VALID_ITER_PROTO_KEY,
+        JsValue::from_handle(wrap_proto),
+        slot_desc,
+        &mut vm.shapes,
+    )?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
@@ -906,6 +921,14 @@ fn iterator_helper_proto_handle(vm: &mut Vm) -> Option<Handle> {
         .or(Some(iter_proto))
 }
 
+fn wrap_for_valid_iterator_proto_handle(vm: &mut Vm) -> Option<Handle> {
+    let iter_proto = iterator_proto_handle(vm)?;
+    vm.heap
+        .get_own_property(iter_proto, WRAP_FOR_VALID_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+        .or(Some(iter_proto))
+}
+
 fn is_js_object(val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         !matches!(
@@ -922,11 +945,8 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             "Iterator.from requires an object or string".into(),
         ));
     };
-    if h.kind() == HeapKind::String {
-        let iter_h = make_iterator_handle(vm, val)?;
-        return Ok(JsValue::from_handle(iter_h));
-    }
-    if !is_js_object(val) {
+    let is_string = h.kind() == HeapKind::String;
+    if !is_string && !is_js_object(val) {
         return Err(EcmaError::TypeError(
             "Iterator.from requires an object or string".into(),
         ));
@@ -934,7 +954,41 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     if h.kind() == HeapKind::Iterator {
         return Ok(val);
     }
-    let target = if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
+    let target = if is_string {
+        let sym_key = vm
+            .globals
+            .get("Symbol")
+            .copied()
+            .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
+            .filter(|sym| !sym.is_undefined())
+            .map(|sym| vm.to_property_key(sym).into_owned());
+        if let Some(key) = sym_key.as_deref() {
+            let method = vm.get_prop_ic(val, key, u32::MAX, 0)?;
+            if method.is_nullish() {
+                return Err(EcmaError::TypeError(
+                    "Iterator.from string is not iterable".into(),
+                ));
+            }
+            if !Vm::is_callable_value(method) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.iterator is not a function".into(),
+                ));
+            }
+            let iter = vm.call_value(method, val, &[])?;
+            let Some(ih) = iter.as_handle().filter(|_| is_js_object(iter)) else {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            };
+            if ih.kind() == HeapKind::Iterator {
+                return Ok(iter);
+            }
+            iter
+        } else {
+            let iter_h = make_iterator_handle(vm, val)?;
+            return Ok(JsValue::from_handle(iter_h));
+        }
+    } else if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
         let Some(ih) = iter.as_handle().filter(|_| is_js_object(iter)) else {
             return Err(EcmaError::TypeError(
                 "Iterator result is not an object".into(),
@@ -948,16 +1002,8 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         val
     };
     let next_method = vm.get_prop_ic(target, "next", u32::MAX, 0)?;
-    let proto = iterator_proto_handle(vm);
+    let proto = wrap_for_valid_iterator_proto_handle(vm);
     let wrapper = vm.heap.alloc_object(proto)?;
-    let next_fn = vm.alloc_builtin(wrap_for_valid_iterator_next)?;
-    let _ = vm
-        .heap
-        .set_property(wrapper, "next", next_fn, &mut vm.shapes)?;
-    let return_fn = vm.alloc_builtin(wrap_for_valid_iterator_return)?;
-    let _ = vm
-        .heap
-        .set_property(wrapper, "return", return_fn, &mut vm.shapes)?;
     let _ = vm
         .heap
         .set_property(wrapper, ITER_FROM_TARGET, target, &mut vm.shapes)?;
@@ -1020,7 +1066,7 @@ fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     }
     let items_arr = vm.heap.alloc_array(items)?;
     let methods_arr = vm.heap.alloc_array(methods)?;
-    let proto = iterator_proto_handle(vm);
+    let proto = iterator_helper_proto_handle(vm);
     let wrapper = vm.heap.alloc_object(proto)?;
     let next_fn = vm.alloc_builtin(iterator_concat_next)?;
     set_fn_meta(vm, next_fn, "next", 0)?;
@@ -1361,41 +1407,56 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
         return Ok(());
     };
     if th.kind() == HeapKind::Iterator {
-        let src = match vm.heap.get_mut(th) {
-            Some(HeapObject::Iterator(it)) => std::mem::replace(
-                &mut it.source,
-                IteratorSource::Wrapped(JsValue::undefined()),
-            ),
-            _ => return Ok(()),
-        };
-        match src {
-            IteratorSource::Wrapped(val) => {
-                if !val.is_undefined() {
-                    iterator_close_value(vm, val)?;
+        let is_builtin_no_return = matches!(
+            vm.heap.get(th),
+            Some(HeapObject::Iterator(it))
+                if matches!(
+                    it.source,
+                    IteratorSource::Array { .. }
+                        | IteratorSource::ArrayLike { .. }
+                        | IteratorSource::TypedArray { .. }
+                        | IteratorSource::String { .. }
+                        | IteratorSource::Map { .. }
+                        | IteratorSource::Set { .. }
+                )
+        );
+        if !is_builtin_no_return {
+            let src = match vm.heap.get_mut(th) {
+                Some(HeapObject::Iterator(it)) => std::mem::replace(
+                    &mut it.source,
+                    IteratorSource::Wrapped(JsValue::undefined()),
+                ),
+                _ => return Ok(()),
+            };
+            match src {
+                IteratorSource::Wrapped(val) => {
+                    if !val.is_undefined() {
+                        iterator_close_value(vm, val)?;
+                    }
                 }
-            }
-            IteratorSource::MapOp { source, .. }
-            | IteratorSource::FilterOp { source, .. }
-            | IteratorSource::TakeOp { source, .. }
-            | IteratorSource::DropOp { source, .. } => {
-                iterator_close_value(vm, JsValue::from_handle(source))?;
-            }
-            IteratorSource::FlatMapOp { source, inner, .. } => {
-                if let Some(in_val) = inner
-                    && let Err(e) = iterator_close_value(vm, in_val)
-                {
-                    return iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                IteratorSource::MapOp { source, .. }
+                | IteratorSource::FilterOp { source, .. }
+                | IteratorSource::TakeOp { source, .. }
+                | IteratorSource::DropOp { source, .. } => {
+                    iterator_close_value(vm, JsValue::from_handle(source))?;
                 }
-                iterator_close_value(vm, JsValue::from_handle(source))?;
+                IteratorSource::FlatMapOp { source, inner, .. } => {
+                    if let Some(in_val) = inner
+                        && let Err(e) = iterator_close_value(vm, in_val)
+                    {
+                        return iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                    }
+                    iterator_close_value(vm, JsValue::from_handle(source))?;
+                }
+                IteratorSource::Array { .. }
+                | IteratorSource::ArrayLike { .. }
+                | IteratorSource::TypedArray { .. }
+                | IteratorSource::String { .. }
+                | IteratorSource::Map { .. }
+                | IteratorSource::Set { .. } => {}
             }
-            IteratorSource::Array { .. }
-            | IteratorSource::ArrayLike { .. }
-            | IteratorSource::TypedArray { .. }
-            | IteratorSource::String { .. }
-            | IteratorSource::Map { .. }
-            | IteratorSource::Set { .. } => {}
+            return Ok(());
         }
-        return Ok(());
     }
     let return_method = vm.get_prop_ic(target, "return", u32::MAX, 0)?;
     if !return_method.is_nullish() {
@@ -2897,7 +2958,11 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "return method called on incompatible Iterator".into(),
         ));
     };
-    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
+    if ACTIVE_ITER_HELPERS.with(|s| s.borrow().contains(&wh)) {
+        return Err(EcmaError::TypeError(
+            "Generator is already executing".into(),
+        ));
+    }
     let done = vm
         .get_prop_ic(this, ITER_ZIP_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))

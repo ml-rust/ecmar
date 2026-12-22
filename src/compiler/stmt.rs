@@ -7,8 +7,8 @@ use crate::ast::{
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
-    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, pattern_binds_name, stmt_has_closure,
-    stmts_mention_ident,
+    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, params_mention_ident,
+    pattern_binds_name, stmt_has_closure, stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -1709,6 +1709,19 @@ impl Compiler {
                 dst: derived_this_reg,
             });
         }
+        let param_shadows_arguments = func
+            .params
+            .iter()
+            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        if !func.is_arrow
+            && !param_shadows_arguments
+            && (params_mention_ident(&func.params, "arguments")
+                || stmts_mention_ident(&func.body, "arguments"))
+        {
+            let args_reg = self.declare_local("arguments", false)?;
+            self.cur_mut()?.arguments_reg = Some(args_reg);
+        }
+
         if has_param_inits {
             for &(reg, _, _, _) in &param_inits {
                 self.set_local_tdz(reg, true);
@@ -1731,18 +1744,6 @@ impl Compiler {
                 dst: init_reg,
                 src: init_reg,
             });
-        }
-
-        let param_shadows_arguments = func
-            .params
-            .iter()
-            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
-        if !func.is_arrow
-            && !param_shadows_arguments
-            && stmts_mention_ident(&func.body, "arguments")
-        {
-            let args_reg = self.declare_local("arguments", false)?;
-            self.cur_mut()?.arguments_reg = Some(args_reg);
         }
 
         if let Some(self_name) = bind_this_as {
@@ -2123,6 +2124,19 @@ impl Compiler {
             }
             param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
         }
+        let param_shadows_arguments = lazy
+            .params
+            .iter()
+            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        if !lazy.is_arrow
+            && !param_shadows_arguments
+            && (params_mention_ident(&lazy.params, "arguments")
+                || stmts_mention_ident(&lazy.body, "arguments"))
+        {
+            let args_reg = compiler.declare_local("arguments", false)?;
+            compiler.cur_mut()?.arguments_reg = Some(args_reg);
+        }
+
         if has_param_inits {
             for &(reg, _, _, _) in &param_inits {
                 compiler.set_local_tdz(reg, true);
@@ -2136,18 +2150,6 @@ impl Compiler {
                 }
                 compiler.set_local_tdz(reg, false);
             }
-        }
-
-        let param_shadows_arguments = lazy
-            .params
-            .iter()
-            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
-        if !lazy.is_arrow
-            && !param_shadows_arguments
-            && stmts_mention_ident(&lazy.body, "arguments")
-        {
-            let args_reg = compiler.declare_local("arguments", false)?;
-            compiler.cur_mut()?.arguments_reg = Some(args_reg);
         }
 
         let desugared_body = desugar_using_stmts(&lazy.body);
@@ -3088,7 +3090,10 @@ impl Compiler {
                 },
                 body.clone(),
             ]);
-            return self.compile_for_of_with_result(
+            self.push_scope()?;
+            let tdz_reg = self.declare_local(name, true)?;
+            self.set_local_tdz(tdz_reg, true);
+            let res = self.compile_for_of_with_result(
                 Some(VarKind::Const),
                 &Pattern::Ident(tmp_name),
                 iterable,
@@ -3096,29 +3101,18 @@ impl Compiler {
                 is_await,
                 result_reg,
             );
+            res?;
+            return self.pop_scope();
         }
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         if let Some(r) = result_reg {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
         }
         self.push_scope()?;
-        let src_reg = self.alloc_temp()?;
-        self.compile_expr(iterable, src_reg)?;
-        let iter_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::GetIterator {
-            dst: iter_reg,
-            src: src_reg,
-            is_async: is_await,
-        });
-        let undef_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
-        let step_reg = self.alloc_temp()?;
-        let done_reg = self.alloc_temp()?;
-        let done_name = self.cur_mut()?.add_string_const("done")?;
-        let done_ic = self.cur_mut()?.add_ic()?;
-        let val_name = self.cur_mut()?.add_string_const("value")?;
-        let val_ic = self.cur_mut()?.add_ic()?;
-
+        let is_lexical = matches!(
+            kind,
+            Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+        );
         let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
             if !self.cur()?.is_script || k != VarKind::Var {
                 if k == VarKind::Var {
@@ -3140,6 +3134,46 @@ impl Compiler {
         } else {
             None
         };
+        let mut tdz_regs: Vec<u16> = Vec::new();
+        if is_lexical {
+            if let Some(r) = item_reg {
+                self.set_local_tdz(r, true);
+                tdz_regs.push(r);
+            } else if !self.cur()?.is_script {
+                let mut names = std::collections::HashSet::new();
+                super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+                for name in names {
+                    let r = self.declare_local(
+                        name,
+                        matches!(
+                            kind,
+                            Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                        ),
+                    )?;
+                    self.set_local_tdz(r, true);
+                    tdz_regs.push(r);
+                }
+            }
+        }
+        let src_reg = self.alloc_temp()?;
+        self.compile_expr(iterable, src_reg)?;
+        for r in tdz_regs {
+            self.set_local_tdz(r, false);
+        }
+        let iter_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetIterator {
+            dst: iter_reg,
+            src: src_reg,
+            is_async: is_await,
+        });
+        let undef_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+        let step_reg = self.alloc_temp()?;
+        let done_reg = self.alloc_temp()?;
+        let done_name = self.cur_mut()?.add_string_const("done")?;
+        let done_ic = self.cur_mut()?.add_ic()?;
+        let val_name = self.cur_mut()?.add_string_const("value")?;
+        let val_ic = self.cur_mut()?.add_ic()?;
 
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
@@ -3251,8 +3285,43 @@ impl Compiler {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
         }
         self.push_scope()?;
+        let is_lexical = matches!(
+            kind,
+            Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+        );
+        let mut tdz_regs: Vec<u16> = Vec::new();
+        if is_lexical {
+            if let Pattern::Ident(name) = pattern {
+                let r = self.declare_local(
+                    name,
+                    matches!(
+                        kind,
+                        Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                    ),
+                )?;
+                self.set_local_tdz(r, true);
+                tdz_regs.push(r);
+            } else if !self.cur()?.is_script {
+                let mut names = std::collections::HashSet::new();
+                super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+                for name in names {
+                    let r = self.declare_local(
+                        name,
+                        matches!(
+                            kind,
+                            Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                        ),
+                    )?;
+                    self.set_local_tdz(r, true);
+                    tdz_regs.push(r);
+                }
+            }
+        }
         let obj_reg = self.alloc_temp()?;
         self.compile_expr(object, obj_reg)?;
+        for r in tdz_regs {
+            self.set_local_tdz(r, false);
+        }
         let keys_reg = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::ObjectKeys {
             dst: keys_reg,
@@ -3295,6 +3364,8 @@ impl Compiler {
                     } else {
                         Some(self.declare_local(name, false)?)
                     }
+                } else if let Some((r, _)) = self.lookup_local_in_scope(name) {
+                    Some(r)
                 } else {
                     Some(self.declare_local(
                         name,
