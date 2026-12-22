@@ -828,19 +828,26 @@ mod tests {
     }
 
     #[test]
-    fn arena_budget_exhaustion_does_not_leak() {
+    fn arena_budget_exhaustion_does_not_leak() -> Result<(), String> {
         if !probe_wx_support() {
-            return;
+            return Ok(());
         }
-        let baseline = TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire);
         let mut arena = CodeArena::new(MIN_SLAB_BYTES);
-        let _ok = arena.alloc(&[0xC3; 16], 0);
+        let mem = arena.alloc(&[0xC3; 16], 0)?;
+        let weak = match &mem.backing {
+            ExecMemBacking::Slab { slab, .. } => Arc::downgrade(slab),
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing for 16-byte allocation".into());
+            }
+        };
+        let allocated_before_fail = arena.allocated_bytes();
         let err = arena.alloc(&vec![0x90u8; MIN_SLAB_BYTES], 0);
         assert!(err.is_err());
-        assert_eq!(arena.allocated_bytes(), MIN_SLAB_BYTES);
-        drop(_ok);
+        assert_eq!(arena.allocated_bytes(), allocated_before_fail);
+        drop(mem);
         drop(arena);
-        assert!(TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire) <= baseline);
+        assert!(weak.upgrade().is_none());
+        Ok(())
     }
 
     #[test]

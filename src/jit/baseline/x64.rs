@@ -75,6 +75,8 @@ pub enum Cond {
     Ae = 0x3,
     /// Unsigned below (`CF = 1`).
     B = 0x2,
+    /// Unsigned below or equal (`CF = 1 || ZF = 1`).
+    Be = 0x6,
     /// Signed overflow (`OF = 1`).
     O = 0x0,
     /// No signed overflow (`OF = 0`).
@@ -215,6 +217,21 @@ impl X64Asm {
         self.emit_rex(false, src, base);
         self.emit_u8(0x89);
         self.emit_mem_disp32(src.idx(), base, disp);
+    }
+
+    /// `movzx dst_32, byte ptr [base + disp32]` (zero-extends byte to 64-bit).
+    pub fn movzx_rm8(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(false, dst, base);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB6);
+        self.emit_mem_disp32(dst.idx(), base, disp);
+    }
+
+    /// `lea dst, [base + disp32]` (64-bit effective address).
+    pub fn lea_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(true, dst, base);
+        self.emit_u8(0x8D);
+        self.emit_mem_disp32(dst.idx(), base, disp);
     }
 
     /// `add dst, src` (64-bit).
@@ -466,5 +483,41 @@ mod tests {
         a.patch_rel32(j, target);
         // add_rr32 is 2 bytes (0x01 0xC8), so rel32 must be 2.
         assert_eq!(&a.code[0..6], &[0x0F, 0x84, 0x02, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn encodes_movzx_rm8_and_lea_rm() {
+        let mut a = X64Asm::new();
+        // movzx eax, byte ptr [rsp + 0x08]
+        a.movzx_rm8(Reg::Rax, Reg::Rsp, 0x08);
+        assert_eq!(a.code, &[0x0F, 0xB6, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00]);
+
+        a.code.clear();
+        // movzx r8d, byte ptr [r12 + 0x10]: REX.RB (0x45)
+        a.movzx_rm8(Reg::R8, Reg::R12, 0x10);
+        assert_eq!(
+            a.code,
+            &[0x45, 0x0F, 0xB6, 0x84, 0x24, 0x10, 0x00, 0x00, 0x00]
+        );
+
+        a.code.clear();
+        // movzx ecx, byte ptr [r13 + 0]: REX.B (0x41)
+        a.movzx_rm8(Reg::Rcx, Reg::R13, 0);
+        assert_eq!(a.code, &[0x41, 0x0F, 0xB6, 0x8D, 0x00, 0x00, 0x00, 0x00]);
+
+        a.code.clear();
+        // lea rax, [rsp + 0]: REX.W (0x48), 0x8D, ModRM(10, 0, 4), SIB=0x24, disp32=0
+        a.lea_rm(Reg::Rax, Reg::Rsp, 0);
+        assert_eq!(a.code, &[0x48, 0x8D, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00]);
+
+        a.code.clear();
+        // lea rcx, [r12 + 0x20]: REX.WB (0x49)
+        a.lea_rm(Reg::Rcx, Reg::R12, 0x20);
+        assert_eq!(a.code, &[0x49, 0x8D, 0x8C, 0x24, 0x20, 0x00, 0x00, 0x00]);
+
+        a.code.clear();
+        // lea r14, [r13 + 0x08]: REX.WRB (0x4D)
+        a.lea_rm(Reg::R14, Reg::R13, 0x08);
+        assert_eq!(a.code, &[0x4D, 0x8D, 0xB5, 0x08, 0x00, 0x00, 0x00]);
     }
 }

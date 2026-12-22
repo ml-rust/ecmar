@@ -3796,6 +3796,129 @@ fn baseline_jit_arithmetic_control_flow_and_try_catch() -> ecmar::EcmaResult<()>
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[test]
+fn baseline_jit_props_index_globals_calls_and_write_barrier() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(ecmar::vm::VmConfig {
+        baseline_threshold: 1,
+        hot_threshold: 1000,
+        sync_jit: true,
+        ..ecmar::vm::VmConfig::default()
+    })?;
+
+    let host_obj = realm.eval("var hostObj = { base: 10 }; hostObj;")?;
+    let host_handle = host_obj
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("expected host object handle".into()))?;
+    realm.register_host_method(
+        host_handle,
+        "addToBase",
+        Box::new(|vm, this_val, args| {
+            let base = vm.get_property(this_val, "base")?.as_int().unwrap_or(0);
+            let delta = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+            Ok(JsValue::from_int(base + delta))
+        }),
+    )?;
+
+    let src = r#"
+        var gVal = 5;
+        function readGlobal() { return gVal; }
+        function writeGlobal(v) { gVal = v; }
+
+        function readProps(o) { return o.a + o.e; }
+        function writeProps(o, v) { o.a = v; o.e = v + 10; }
+
+        function readIdx(a, i) { return a[i]; }
+        function writeIdx(a, i, v) { a[i] = v; }
+
+        function callHost(o, x) { return o.addToBase(x); }
+        function getLabel() { return "ok"; }
+        function getThisVal() { return this.a; }
+
+        function storeChild(parent, arr, v) {
+            parent.child = { nested: v };
+            arr[0] = { nested: v + 1 };
+        }
+
+        var fail = 0;
+        var obj = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+        if (readProps(obj) !== 6) fail |= 1;
+        writeProps(obj, 20);
+        if (readProps(obj) !== 50) fail |= 2;
+        if (getThisVal.call(obj) !== 20) fail |= 4;
+        if (getLabel() !== "ok") fail |= 8;
+
+        // Frozen object: read still succeeds, write must not mutate.
+        var frozen = Object.freeze({ a: 7, b: 8, c: 9, d: 10, e: 11 });
+        if (readProps(frozen) !== 18) fail |= 16;
+        writeProps(frozen, 99);
+        if ((frozen.a !== 7) || (frozen.e !== 11)) fail |= 32;
+
+        // Dense array, sparse hole, and frozen array.
+        var arr = [10, 20, 30];
+        if (readIdx(arr, 1) !== 20) fail |= 64;
+        writeIdx(arr, 1, 42);
+        if (readIdx(arr, 1) !== 42) fail |= 128;
+        var sparse = [1, , 3];
+        if ((readIdx(sparse, 1) !== undefined) || (readIdx(sparse, 2) !== 3)) fail |= 256;
+        var frozenArr = Object.freeze([100, 200]);
+        writeIdx(frozenArr, 0, 999);
+        if (frozenArr[0] !== 100) fail |= 512;
+
+        // Global get/set + epoch invalidation.
+        if (readGlobal() !== 5) fail |= 1024;
+        writeGlobal(17);
+        if (readGlobal() !== 17) fail |= 2048;
+        var dynamicGlobal = 33;
+        gVal = dynamicGlobal;
+        if (readGlobal() !== 33) fail |= 4096;
+
+        // HostMethod monomorphic call.
+        var sum = 0;
+        for (var i = 0; i < 6; i++) {
+            sum = sum + callHost(hostObj, i);
+        }
+        // 6*10 + (0+1+2+3+4+5) = 75
+        if (sum !== 75) fail |= 8192;
+
+        // Prepare tenured objects for old-to-young write barrier test.
+        var tenuredParent = { child: null };
+        var tenuredArr = [null];
+        fail;
+    "#;
+    assert_eq!(
+        realm.eval(src)?.as_int(),
+        Some(0),
+        "baseline JIT test failed with diagnostic bitmask"
+    );
+
+    // Promote `tenuredParent` and `tenuredArr` to the old generation.
+    let _ = realm.collect_garbage();
+
+    // Warm up and baseline-compile `storeChild`, then store young objects into old slots.
+    let wb_ok = realm.eval(
+        r#"
+        storeChild(tenuredParent, tenuredArr, 41);
+        storeChild(tenuredParent, tenuredArr, 77);
+        (tenuredParent.child.nested === 77) && (tenuredArr[0].nested === 78);
+        "#,
+    )?;
+    assert_eq!(wb_ok.as_bool(), Some(true));
+
+    // Run GC again; remembered-set entries must keep both young objects alive.
+    let _ = realm.collect_garbage();
+    let after_gc =
+        realm.eval("(tenuredParent.child.nested === 77) && (tenuredArr[0].nested === 78);")?;
+    assert_eq!(after_gc.as_bool(), Some(true));
+
+    assert!(
+        realm.stats().jit_baseline_compiles > 0,
+        "expected baseline JIT compilations, got {:?}",
+        realm.stats()
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
 fn baseline_jit_compile_speed_under_50us() {
     use ecmar::bytecode::{FunctionProto, OpCode, Tier};
 

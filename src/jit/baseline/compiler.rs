@@ -27,6 +27,11 @@ mod x86_64_impl {
     use std::mem::offset_of;
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
+    use crate::heap::{
+        FAST_META_ARRAY, FAST_META_READONLY_BIT, FastSlotMeta, GEN_OLD, GEN_YOUNG,
+        INLINE_PROP_SLOTS,
+    };
+    use crate::ic::CallTarget;
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm};
     use crate::jit::cranelift::{
@@ -35,6 +40,7 @@ mod x86_64_impl {
     };
     use crate::jit::runtime::{JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK};
     use crate::value::JsValue;
+    use crate::vm::GlobalIcEntry;
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
 
@@ -43,6 +49,9 @@ mod x86_64_impl {
     const TAG_BOOL: u64 = 0xfffa_0000_0000_0000;
     const TAG_NULL: u64 = 0xfffb_0000_0000_0000;
     const TAG_UNDEFINED: u64 = 0xfffc_0000_0000_0000;
+    const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
+    const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
+    const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
 
     // Fixed callee-saved register assignments matching the System V ABI contract.
     const CTX: Reg = Reg::Rbx;
@@ -51,17 +60,45 @@ mod x86_64_impl {
     const INLINE_SLOTS: Reg = Reg::R14;
     const FUEL: Reg = Reg::R15;
 
+    const OFF_HAS_ERROR: i32 = offset_of!(JitContext, has_error) as i32;
     const OFF_REGS_PTR: i32 = offset_of!(JitContext, regs_ptr) as i32;
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
+    const OFF_FAST_META_LEN: i32 = offset_of!(JitContext, fast_meta_len) as i32;
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
+    const OFF_SLOT_GEN_PTR: i32 = offset_of!(JitContext, slot_gen_ptr) as i32;
+    const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
+    const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
+    const OFF_GLOBAL_ICS_PTR: i32 = offset_of!(JitContext, global_ics_ptr) as i32;
+    const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
+    const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
     const OFF_OUT_BITS: i32 = offset_of!(JitContext, out_bits) as i32;
     const OFF_RESUME_PC: i32 = offset_of!(JitContext, resume_pc) as i32;
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
+
     const OFF_EXEC_SINGLE_OP: i32 = offset_of!(JitHelpers, exec_single_op) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
     const OFF_GET_UPVALUE: i32 = offset_of!(JitHelpers, get_upvalue) as i32;
     const OFF_SET_UPVALUE: i32 = offset_of!(JitHelpers, set_upvalue) as i32;
+    const OFF_LOAD_CONST_STR: i32 = offset_of!(JitHelpers, load_const_str) as i32;
+    const OFF_GET_GLOBAL: i32 = offset_of!(JitHelpers, get_global) as i32;
+    const OFF_SET_GLOBAL: i32 = offset_of!(JitHelpers, set_global) as i32;
+    const OFF_GET_PROP: i32 = offset_of!(JitHelpers, get_prop) as i32;
+    const OFF_SET_PROP: i32 = offset_of!(JitHelpers, set_prop) as i32;
+    const OFF_GET_INDEX: i32 = offset_of!(JitHelpers, get_index) as i32;
+    const OFF_SET_INDEX: i32 = offset_of!(JitHelpers, set_index) as i32;
+    const OFF_CALL: i32 = offset_of!(JitHelpers, call) as i32;
+    const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
+    const OFF_WRITE_BARRIER: i32 = offset_of!(JitHelpers, write_barrier) as i32;
+
+    const OFF_FM_SHAPE: i32 = offset_of!(FastSlotMeta, shape_or_tag) as i32;
+    const OFF_FM_LEN: i32 = offset_of!(FastSlotMeta, len) as i32;
+    const OFF_FM_PROTO_INDEX: i32 = offset_of!(FastSlotMeta, proto_index) as i32;
+    const OFF_FM_DATA_PTR: i32 = offset_of!(FastSlotMeta, data_ptr) as i32;
+
+    const OFF_GIC_EPOCH: i32 = offset_of!(GlobalIcEntry, epoch) as i32;
+    const OFF_GIC_VALUE: i32 = offset_of!(GlobalIcEntry, value) as i32;
+    const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcEntry>();
 
     #[inline]
     fn reg_off(reg: u16) -> i32 {
@@ -106,14 +143,15 @@ mod x86_64_impl {
             self.a.push(Reg::R13);
             self.a.push(Reg::R14);
             self.a.push(Reg::R15);
-            // Entry RSP % 16 == 8; 6 pushes = 48 bytes; sub 24 aligns RSP % 16 == 0.
-            self.a.sub_ri64(Reg::Rsp, 24);
+            // Entry RSP % 16 == 8; 6 pushes = 48 bytes; sub 88 aligns RSP % 16 == 0
+            // and reserves `[rsp + 0..64]` as an inline `args: [u64; 8]` call buffer.
+            self.a.sub_ri64(Reg::Rsp, 88);
             self.a.mov_rr(CTX, Reg::Rdi);
             reload_cached_ptrs(&mut self.a);
         }
 
         fn emit_epilogue_restore_ret(&mut self) {
-            self.a.add_ri64(Reg::Rsp, 24);
+            self.a.add_ri64(Reg::Rsp, 88);
             self.a.pop(Reg::R15);
             self.a.pop(Reg::R14);
             self.a.pop(Reg::R13);
@@ -218,6 +256,499 @@ mod x86_64_impl {
             self.a.test_rr32(Reg::Rax, Reg::Rax);
             let err = self.a.jcc_rel32(Cond::Ne);
             self.exit_error_patches.push(err);
+        }
+
+        /// Checks `ctx.has_error != 0` without clobbering `rax`; sets `resume_pc = pc` on error.
+        fn emit_check_has_error(&mut self, pc: u32) {
+            self.a.mov_rm32(Reg::Rcx, CTX, OFF_HAS_ERROR);
+            self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+            let ok = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri32(Reg::Rcx, pc);
+            self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
+            let j_err = self.a.jmp_rel32();
+            self.exit_error_patches.push(j_err);
+            let ok_pos = self.a.pos();
+            self.a.patch_rel32(ok, ok_pos);
+        }
+
+        /// Checks `eax != 0` after an `i32`-returning helper; sets `resume_pc = pc` on error.
+        fn emit_check_i32_error(&mut self, pc: u32) {
+            self.a.test_rr32(Reg::Rax, Reg::Rax);
+            let ok = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri32(Reg::Rcx, pc);
+            self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
+            let j_err = self.a.jmp_rel32();
+            self.exit_error_patches.push(j_err);
+            let ok_pos = self.a.pos();
+            self.a.patch_rel32(ok, ok_pos);
+        }
+
+        /// Emits an inline generational write barrier after storing `val` (`Rcx`) into `obj_idx` (`R8`).
+        /// Preserves `CTX`, `REGS`, `FAST_META`, `INLINE_SLOTS`, and `FUEL`.
+        fn emit_write_barrier(&mut self, obj_idx: Reg, val: Reg) {
+            // Skip unless `(val & 0xffff_0000_0000_0000) == TAG_HANDLE`.
+            self.a.mov_rr(Reg::Rax, val);
+            self.a.shr_ri8(Reg::Rax, 48);
+            self.a.cmp_ri32(Reg::Rax, 0xfffd);
+            let skip1 = self.a.jcc_rel32(Cond::Ne);
+
+            // Load slot generation table; skip unless `sg[obj_idx] == GEN_OLD`.
+            self.a.mov_rm(Reg::Rdx, CTX, OFF_SLOT_GEN_PTR);
+            self.a.mov_rr(Reg::R9, Reg::Rdx);
+            self.a.add_rr(Reg::R9, obj_idx);
+            self.a.movzx_rm8(Reg::Rax, Reg::R9, 0);
+            self.a.cmp_ri32(Reg::Rax, i32::from(GEN_OLD));
+            let skip2 = self.a.jcc_rel32(Cond::Ne);
+
+            // Skip unless `sg[val as u32] == GEN_YOUNG`.
+            self.a.mov_rr(Reg::R9, val);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.add_rr(Reg::R9, Reg::Rdx);
+            self.a.movzx_rm8(Reg::Rax, Reg::R9, 0);
+            self.a.cmp_ri32(Reg::Rax, i32::from(GEN_YOUNG));
+            let skip3 = self.a.jcc_rel32(Cond::Ne);
+
+            // `write_barrier` cannot throw or trigger GC: no fuel flush / pointer reload needed.
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rr(Reg::Rsi, obj_idx);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_WRITE_BARRIER);
+            self.a.call_r(Reg::Rax);
+
+            let done = self.a.pos();
+            self.a.patch_rel32(skip1, done);
+            self.a.patch_rel32(skip2, done);
+            self.a.patch_rel32(skip3, done);
+        }
+
+        /// Checks `obj_v` (`Rax`) matches `prefix` and `obj_idx < fast_meta_len`.
+        /// On hit, leaves zero-extended `obj_idx` in `R8` and `&fast_meta[obj_idx]` in `Rdx`.
+        fn emit_load_fast_meta_addr(&mut self, prefix: u64, miss: &mut Vec<usize>) {
+            self.a.mov_rr(Reg::R9, Reg::Rax);
+            self.a.shr_ri8(Reg::R9, 32);
+            self.a.mov_ri32(Reg::R10, prefix as u32);
+            self.a.cmp_rr(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R8, Reg::Rax);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R8, Reg::R10);
+
+            self.a.mov_rm(Reg::R9, CTX, OFF_FAST_META_LEN);
+            self.a.cmp_rr(Reg::R8, Reg::R9);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            // FastSlotMeta is 24 bytes on x86-64: obj_idx * 24 = (obj_idx * 3) << 3.
+            self.a.mov_rr(Reg::Rdx, Reg::R8);
+            self.a.shl_ri8(Reg::Rdx, 1);
+            self.a.add_rr(Reg::Rdx, Reg::R8);
+            self.a.shl_ri8(Reg::Rdx, 3);
+            self.a.add_rr(Reg::Rdx, FAST_META);
+        }
+
+        fn emit_load_const_str(&mut self, pc: u32, dst: u16, idx: u16) {
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_ri32(Reg::Rsi, u32::from(idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_LOAD_CONST_STR);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+        }
+
+        fn emit_get_global(&mut self, pc: u32, dst: u16, name_idx: u16) {
+            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_LEN);
+            self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
+            self.a.cmp_rr(Reg::Rcx, Reg::Rax);
+            let s1 = self.a.jcc_rel32(Cond::Ae);
+
+            self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_EPOCH_PTR);
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            let s2 = self.a.jcc_rel32(Cond::E);
+
+            let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
+            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
+            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_EPOCH);
+            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+            let s3 = self.a.jcc_rel32(Cond::Ne);
+
+            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_VALUE);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s2, slow_pos);
+            self.a.patch_rel32(s3, slow_pos);
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_ri32(Reg::Rsi, u32::from(name_idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_GET_GLOBAL);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_ri32(Reg::Rsi, u32::from(name_idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_GLOBAL);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_i32_error(pc);
+        }
+
+        fn emit_get_prop_ic(
+            &mut self,
+            proto: &FunctionProto,
+            pc: u32,
+            dst: u16,
+            obj: u16,
+            name_idx: u16,
+            ic_idx: u16,
+        ) {
+            let mut j_done = None;
+            let mut miss = Vec::new();
+            if let Some(entry) = proto
+                .ics
+                .get(usize::from(ic_idx))
+                .and_then(|ic| ic.monomorphic_entry())
+                && entry
+                    .slot
+                    .checked_mul(8)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .is_some()
+            {
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+                self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_ri32(Reg::R10, !FAST_META_READONLY_BIT);
+                self.a.and_rr32(Reg::Rcx, Reg::R10);
+                self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                miss.push(self.a.jcc_rel32(Cond::Be));
+
+                if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                    self.a.mov_rr(Reg::R9, Reg::R8);
+                    self.a.shl_ri8(Reg::R9, 5);
+                    self.a.add_rr(Reg::R9, INLINE_SLOTS);
+                    self.a.mov_rm(Reg::Rax, Reg::R9, (entry.slot * 8) as i32);
+                } else {
+                    self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.test_rr(Reg::R9, Reg::R9);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                    let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
+                    self.a.mov_rm(Reg::Rax, Reg::R9, ovf_off);
+                }
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                j_done = Some(self.a.jmp_rel32());
+            }
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_ri32(Reg::Rdx, u32::from(name_idx));
+            self.a.mov_ri32(Reg::Rcx, u32::from(ic_idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_GET_PROP);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            if let Some(j) = j_done {
+                let done_pos = self.a.pos();
+                self.a.patch_rel32(j, done_pos);
+            }
+        }
+
+        fn emit_set_prop_ic(
+            &mut self,
+            proto: &FunctionProto,
+            pc: u32,
+            obj: u16,
+            name_idx: u16,
+            val: u16,
+            ic_idx: u16,
+        ) {
+            let mut j_done = None;
+            let mut miss = Vec::new();
+            if let Some(entry) = proto
+                .ics
+                .get(usize::from(ic_idx))
+                .and_then(|ic| ic.monomorphic_entry())
+                && entry
+                    .slot
+                    .checked_mul(8)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .is_some()
+            {
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+                self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+
+                // Do NOT mask `FAST_META_READONLY_BIT` on writes.
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                // Reject prototype objects (`FAST_META_IS_PROTOTYPE_BIT` sets sign bit 31).
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_PROTO_INDEX);
+                self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::L));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                miss.push(self.a.jcc_rel32(Cond::Be));
+
+                self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+                if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                    self.a.mov_rr(Reg::R9, Reg::R8);
+                    self.a.shl_ri8(Reg::R9, 5);
+                    self.a.add_rr(Reg::R9, INLINE_SLOTS);
+                    self.a.mov_mr(Reg::R9, (entry.slot * 8) as i32, Reg::Rcx);
+                } else {
+                    self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.test_rr(Reg::R9, Reg::R9);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                    let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
+                    self.a.mov_mr(Reg::R9, ovf_off, Reg::Rcx);
+                }
+                self.emit_write_barrier(Reg::R8, Reg::Rcx);
+                j_done = Some(self.a.jmp_rel32());
+            }
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_ri32(Reg::Rdx, u32::from(name_idx));
+            self.a.mov_ri32(Reg::R8, u32::from(ic_idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_PROP);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_i32_error(pc);
+
+            if let Some(j) = j_done {
+                let done_pos = self.a.pos();
+                self.a.patch_rel32(j, done_pos);
+            }
+        }
+
+        fn emit_get_index(&mut self, pc: u32, dst: u16, obj: u16, key: u16) {
+            let mut miss = Vec::new();
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut miss);
+
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
+
+            self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+            self.a.cmp_ri32(Reg::R9, FAST_META_ARRAY as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.shl_ri8(Reg::R9, 3);
+            self.a.add_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_rm(Reg::Rax, Reg::Rdx, 0);
+            self.a.mov_ri64(Reg::R10, TAG_EMPTY);
+            self.a.cmp_rr(Reg::Rax, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(key));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_GET_INDEX);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        fn emit_set_index(&mut self, pc: u32, obj: u16, key: u16, val: u16) {
+            let mut miss = Vec::new();
+            self.a.mov_rm(Reg::Rax, CTX, OFF_ARRAY_PROPS_LEN_PTR);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, 0);
+            self.a.test_rr(Reg::Rax, Reg::Rax);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut miss);
+
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
+
+            self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+            self.a.cmp_ri32(Reg::R9, FAST_META_ARRAY as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+            self.a.mov_ri64(Reg::R10, TAG_EMPTY);
+            self.a.cmp_rr(Reg::Rcx, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.shl_ri8(Reg::R9, 3);
+            self.a.add_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_mr(Reg::Rdx, 0, Reg::Rcx);
+            self.emit_write_barrier(Reg::R8, Reg::Rcx);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(key));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_INDEX);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_i32_error(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn emit_call_op(
+            &mut self,
+            proto: &FunctionProto,
+            pc: u32,
+            dst: u16,
+            this_reg: Option<u16>,
+            callee: u16,
+            base: u16,
+            argc: u16,
+            call_ic_idx: u16,
+        ) {
+            if argc > 8 {
+                self.emit_single_op(pc);
+                return;
+            }
+            for i in 0..argc {
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(base + i));
+                self.a.mov_mr(Reg::Rsp, i32::from(i) * 8, Reg::Rax);
+            }
+
+            let mut j_after_host = None;
+            let mut j_miss = None;
+            if let Some(CallTarget::HostMethod {
+                native_id,
+                callee_bits,
+            }) = proto
+                .call_ics
+                .get(usize::from(call_ic_idx))
+                .map(|ic| ic.target)
+            {
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.a.mov_ri64(Reg::Rcx, callee_bits);
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                j_miss = Some(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+                if let Some(tr) = this_reg {
+                    self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));
+                } else {
+                    self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+                }
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_ri32(Reg::Rsi, native_id);
+                self.a.lea_rm(Reg::Rcx, Reg::Rsp, 0);
+                self.a.mov_ri32(Reg::R8, u32::from(argc));
+                self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_CALL_HOST_METHOD);
+                self.a.call_r(Reg::Rax);
+                j_after_host = Some(self.a.jmp_rel32());
+            }
+
+            let generic_pos = self.a.pos();
+            if let Some(jm) = j_miss {
+                self.a.patch_rel32(jm, generic_pos);
+            }
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            if let Some(tr) = this_reg {
+                self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));
+            } else {
+                self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+            }
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(callee));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.lea_rm(Reg::Rcx, Reg::Rsp, 0);
+            self.a.mov_ri32(Reg::R8, u32::from(argc));
+            self.a.mov_ri32(Reg::R9, u32::from(call_ic_idx));
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_CALL);
+            self.a.call_r(Reg::Rax);
+
+            let after_pos = self.a.pos();
+            if let Some(ja) = j_after_host {
+                self.a.patch_rel32(ja, after_pos);
+            }
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
         fn emit_load_bits(&mut self, dst: u16, bits: u64) {
@@ -573,15 +1104,22 @@ mod x86_64_impl {
             | OpCode::LoadBool { dst, .. }
             | OpCode::LoadSmi { dst, .. }
             | OpCode::LoadConst { dst, .. }
+            | OpCode::LoadThis { dst }
+            | OpCode::GetGlobal { dst, .. }
+            | OpCode::SetGlobal { src: dst, .. }
             | OpCode::GetUpvalue { dst, .. }
             | OpCode::SetUpvalue { src: dst, .. }
             | OpCode::IncLocal { dst }
             | OpCode::Return { src: dst }
             | OpCode::JumpIfFalse { cond: dst, .. }
             | OpCode::JumpIfTrue { cond: dst, .. } => has(dst),
-            OpCode::Move { dst, src } | OpCode::Not { dst, src } | OpCode::Neg { dst, src } => {
-                has(dst) || has(src)
-            }
+            OpCode::Move { dst, src }
+            | OpCode::Not { dst, src }
+            | OpCode::Neg { dst, src }
+            | OpCode::GetPropIc { dst, obj: src, .. }
+            | OpCode::SetPropIc {
+                obj: dst, val: src, ..
+            } => has(dst) || has(src),
             OpCode::Add { dst, a, b }
             | OpCode::AddInt { dst, a, b }
             | OpCode::Sub { dst, a, b }
@@ -595,7 +1133,37 @@ mod x86_64_impl {
             | OpCode::Gt { dst, a, b }
             | OpCode::GtEq { dst, a, b }
             | OpCode::StrictEq { dst, a, b }
-            | OpCode::StrictNe { dst, a, b } => has(dst) || has(a) || has(b),
+            | OpCode::StrictNe { dst, a, b }
+            | OpCode::GetIndex {
+                dst,
+                obj: a,
+                key: b,
+            }
+            | OpCode::SetIndex {
+                obj: dst,
+                key: a,
+                val: b,
+            } => has(dst) || has(a) || has(b),
+            OpCode::Call {
+                dst,
+                callee,
+                base,
+                argc,
+                ..
+            } => has(dst) || has(callee) || (0..argc).any(|i| has(base.saturating_add(i))),
+            OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc,
+                ..
+            } => {
+                has(dst)
+                    || has(this_reg)
+                    || has(callee)
+                    || (0..argc).any(|i| has(base.saturating_add(i)))
+            }
             _ => false,
         }
     }
@@ -644,11 +1212,58 @@ mod x86_64_impl {
                     Some(Constant::Number(n)) => {
                         e.emit_load_bits(dst, JsValue::from_f64(*n).to_bits());
                     }
+                    Some(Constant::String(_)) => e.emit_load_const_str(pc, dst, idx),
                     _ => e.emit_single_op(pc),
                 },
+                OpCode::LoadThis { dst } => {
+                    e.a.mov_rm(Reg::Rax, CTX, OFF_THIS_BITS);
+                    e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                }
                 OpCode::Move { dst, src } => {
                     e.a.mov_rm(Reg::Rax, REGS, reg_off(src));
                     e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                }
+                OpCode::GetGlobal { dst, name_idx } => e.emit_get_global(pc, dst, name_idx),
+                OpCode::SetGlobal { name_idx, src } => e.emit_set_global(pc, name_idx, src),
+                OpCode::GetPropIc {
+                    dst,
+                    obj,
+                    name_idx,
+                    ic_idx,
+                } => e.emit_get_prop_ic(proto, pc, dst, obj, name_idx, ic_idx),
+                OpCode::SetPropIc {
+                    obj,
+                    name_idx,
+                    val,
+                    ic_idx,
+                } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx),
+                OpCode::GetIndex { dst, obj, key } => e.emit_get_index(pc, dst, obj, key),
+                OpCode::SetIndex { obj, key, val } => e.emit_set_index(pc, obj, key, val),
+                OpCode::Call {
+                    dst,
+                    callee,
+                    base,
+                    argc,
+                    call_ic_idx,
+                } => e.emit_call_op(proto, pc, dst, None, callee, base, argc, call_ic_idx),
+                OpCode::CallMethod {
+                    dst,
+                    this_reg,
+                    callee,
+                    base,
+                    argc,
+                    call_ic_idx,
+                } => {
+                    e.emit_call_op(
+                        proto,
+                        pc,
+                        dst,
+                        Some(this_reg),
+                        callee,
+                        base,
+                        argc,
+                        call_ic_idx,
+                    );
                 }
                 OpCode::GetUpvalue { dst, idx } => e.emit_get_upvalue(dst, idx),
                 OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(idx, src),
