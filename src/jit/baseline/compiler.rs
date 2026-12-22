@@ -138,7 +138,7 @@ mod x86_64_impl {
         FAST_META_ARRAY, FAST_META_DIRECT_FN_TAG, FAST_META_NO_PROTO, FAST_META_READONLY_BIT,
         FAST_META_TA_F32, FAST_META_TA_I32, FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
-    use crate::ic::{BuiltinId, CallTarget, LiveProtoIc};
+    use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
@@ -594,17 +594,21 @@ mod x86_64_impl {
             name_idx: u16,
             ic_idx: u16,
         ) {
-            let mut j_done = None;
+            let mut j_done = Vec::new();
             let mut miss = Vec::new();
-            if let Some(entry) = proto
+            if let Some(entries) = proto
                 .ics
                 .get(usize::from(ic_idx))
-                .and_then(|ic| ic.monomorphic_entry())
-                && entry
-                    .slot
-                    .checked_mul(8)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .is_some()
+                .filter(|ic| ic.state() != IcState::Megamorphic && !ic.entries().is_empty())
+                .map(|ic| ic.entries())
+                .filter(|entries| {
+                    entries.iter().all(|e| {
+                        e.slot
+                            .checked_mul(8)
+                            .and_then(|v| i32::try_from(v).ok())
+                            .is_some()
+                    })
+                })
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                 self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
@@ -612,30 +616,40 @@ mod x86_64_impl {
                 self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
                 self.a.mov_ri32(Reg::R10, !FAST_META_READONLY_BIT);
                 self.a.and_rr32(Reg::Rcx, Reg::R10);
-                self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
 
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
-                self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
-                miss.push(self.a.jcc_rel32(Cond::Be));
+                for (i, entry) in entries.iter().enumerate() {
+                    self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
+                    let j_next = self.a.jcc_rel32(Cond::Ne);
 
-                if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                    self.a.mov_rr(Reg::R9, Reg::R8);
-                    self.a.shl_ri8(Reg::R9, 5);
-                    self.a.add_rr(Reg::R9, INLINE_SLOTS);
-                    self.a.mov_rm(Reg::Rax, Reg::R9, (entry.slot * 8) as i32);
-                } else {
-                    self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
-                    self.a.test_rr(Reg::R9, Reg::R9);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-                    let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
-                    self.a.mov_rm(Reg::Rax, Reg::R9, ovf_off);
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                    self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                    miss.push(self.a.jcc_rel32(Cond::Be));
+
+                    if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                        self.a.mov_rr(Reg::R9, Reg::R8);
+                        self.a.shl_ri8(Reg::R9, 5);
+                        self.a.add_rr(Reg::R9, INLINE_SLOTS);
+                        self.a.mov_rm(Reg::Rax, Reg::R9, (entry.slot * 8) as i32);
+                    } else {
+                        self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
+                        self.a.test_rr(Reg::R9, Reg::R9);
+                        miss.push(self.a.jcc_rel32(Cond::E));
+                        let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
+                        self.a.mov_rm(Reg::Rax, Reg::R9, ovf_off);
+                    }
+                    self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                    self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
+                    self.a.add_ri64(Reg::R9, 1);
+                    self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
+                    j_done.push(self.a.jmp_rel32());
+
+                    if i + 1 < entries.len() {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(j_next, next_pos);
+                    } else {
+                        miss.push(j_next);
+                    }
                 }
-                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
-                self.a.add_ri64(Reg::R9, 1);
-                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
-                j_done = Some(self.a.jmp_rel32());
             } else if let Some(entry) = proto
                 .ics
                 .get(usize::from(ic_idx))
@@ -761,7 +775,7 @@ mod x86_64_impl {
                             self.a.test_rr32(Reg::Rcx, Reg::Rcx);
                             miss.push(self.a.jcc_rel32(Cond::Ne));
                             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                            j_done = Some(self.a.jmp_rel32());
+                            j_done.push(self.a.jmp_rel32());
                         } else {
                             // Plain prototype data/method slot load from holder object.
                             if live_ic_addr.is_some() {
@@ -814,7 +828,7 @@ mod x86_64_impl {
                             let store_pos = self.a.pos();
                             self.a.patch_rel32(j_store, store_pos);
                             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                            j_done = Some(self.a.jmp_rel32());
+                            j_done.push(self.a.jmp_rel32());
                         }
                     }
                 }
@@ -836,9 +850,11 @@ mod x86_64_impl {
             self.emit_check_has_error(pc);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
 
-            if let Some(j) = j_done {
+            if !j_done.is_empty() {
                 let done_pos = self.a.pos();
-                self.a.patch_rel32(j, done_pos);
+                for j in j_done {
+                    self.a.patch_rel32(j, done_pos);
+                }
             }
         }
 
@@ -851,53 +867,67 @@ mod x86_64_impl {
             val: u16,
             ic_idx: u16,
         ) {
-            let mut j_done = None;
+            let mut j_done = Vec::new();
             let mut miss = Vec::new();
-            if let Some(entry) = proto
+            if let Some(entries) = proto
                 .ics
                 .get(usize::from(ic_idx))
-                .and_then(|ic| ic.monomorphic_entry())
-                && entry
-                    .slot
-                    .checked_mul(8)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .is_some()
+                .filter(|ic| ic.state() != IcState::Megamorphic && !ic.entries().is_empty())
+                .map(|ic| ic.entries())
+                .filter(|entries| {
+                    entries.iter().all(|e| {
+                        e.slot
+                            .checked_mul(8)
+                            .and_then(|v| i32::try_from(v).ok())
+                            .is_some()
+                    })
+                })
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                 self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
-
-                // Do NOT mask `FAST_META_READONLY_BIT` on writes.
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
-                self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
 
                 // Reject prototype objects (`FAST_META_IS_PROTOTYPE_BIT` sets sign bit 31).
                 self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_PROTO_INDEX);
                 self.a.test_rr32(Reg::Rcx, Reg::Rcx);
                 miss.push(self.a.jcc_rel32(Cond::L));
 
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
-                self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
-                miss.push(self.a.jcc_rel32(Cond::Be));
+                // Do NOT mask `FAST_META_READONLY_BIT` on writes so readonly objects miss.
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
 
-                self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
-                if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                    self.a.mov_rr(Reg::R9, Reg::R8);
-                    self.a.shl_ri8(Reg::R9, 5);
-                    self.a.add_rr(Reg::R9, INLINE_SLOTS);
-                    self.a.mov_mr(Reg::R9, (entry.slot * 8) as i32, Reg::Rcx);
-                } else {
-                    self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
-                    self.a.test_rr(Reg::R9, Reg::R9);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-                    let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
-                    self.a.mov_mr(Reg::R9, ovf_off, Reg::Rcx);
+                for (i, entry) in entries.iter().enumerate() {
+                    self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
+                    let j_next = self.a.jcc_rel32(Cond::Ne);
+
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                    self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                    miss.push(self.a.jcc_rel32(Cond::Be));
+
+                    self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+                    if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                        self.a.mov_rr(Reg::R9, Reg::R8);
+                        self.a.shl_ri8(Reg::R9, 5);
+                        self.a.add_rr(Reg::R9, INLINE_SLOTS);
+                        self.a.mov_mr(Reg::R9, (entry.slot * 8) as i32, Reg::Rcx);
+                    } else {
+                        self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
+                        self.a.test_rr(Reg::R9, Reg::R9);
+                        miss.push(self.a.jcc_rel32(Cond::E));
+                        let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
+                        self.a.mov_mr(Reg::R9, ovf_off, Reg::Rcx);
+                    }
+                    self.emit_write_barrier(Reg::R8, Reg::Rcx);
+                    self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
+                    self.a.add_ri64(Reg::R9, 1);
+                    self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
+                    j_done.push(self.a.jmp_rel32());
+
+                    if i + 1 < entries.len() {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(j_next, next_pos);
+                    } else {
+                        miss.push(j_next);
+                    }
                 }
-                self.emit_write_barrier(Reg::R8, Reg::Rcx);
-                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
-                self.a.add_ri64(Reg::R9, 1);
-                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
-                j_done = Some(self.a.jmp_rel32());
             }
 
             let slow_pos = self.a.pos();
@@ -916,9 +946,11 @@ mod x86_64_impl {
             reload_cached_ptrs(&mut self.a);
             self.emit_check_i32_error(pc);
 
-            if let Some(j) = j_done {
+            if !j_done.is_empty() {
                 let done_pos = self.a.pos();
-                self.a.patch_rel32(j, done_pos);
+                for j in j_done {
+                    self.a.patch_rel32(j, done_pos);
+                }
             }
         }
 
