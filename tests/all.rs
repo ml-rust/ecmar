@@ -1207,6 +1207,25 @@ fn real_error_objects_stack_cause_and_is_error() -> EcmaResult<()> {
 }
 
 #[test]
+fn replace_passes_named_groups_to_template_and_function() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+            [
+                "2026-12".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"),
+                "a1b2".replace(/(?<l>[a-z])(?<d>\d)/g, "$<d>$<l>"),
+                "a1".replace(/(?<l>[a-z])(?<d>\d)/, "[$<none>]$2"),
+                "a1".replace(/(?<l>[a-z])(?<d>\d)/, (...args) => args.at(-1).d),
+                "a1b2".replace(/(?<l>[a-z])(?<d>\d)/g, (...args) => args.at(-1).l),
+                "a1".replace(/([a-z])(\d)/, "$<l>"),
+            ].join("|");
+        "#,
+    )?;
+    assert_eq!(realm.format_value(result), "12/2026|1a2b|[]1|1|ab|$<l>");
+    Ok(())
+}
+
+#[test]
 fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(

@@ -1369,7 +1369,11 @@ fn get_substitution(
     Ok(out)
 }
 
-fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn regexp_symbol_replace(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if !is_object_value(this) {
         return Err(EcmaError::TypeError(
             "RegExp.prototype[Symbol.replace] called on non-object".into(),

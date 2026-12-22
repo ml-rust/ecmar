@@ -1921,6 +1921,10 @@ pub(crate) fn str_replace_plain(
     if let Some(handle) = search.as_handle().filter(|h| h.kind() == HeapKind::RegExp)
         && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
     {
+        // The paths below do not pass named groups to `$<name>` or to a replacer function.
+        if re.regex.capture_names().next().is_some() {
+            return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
+        }
         let global = re.global;
         let sticky = re.sticky;
         if !global && !sticky && !is_callable(rep_arg) {
