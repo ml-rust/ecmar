@@ -3833,9 +3833,9 @@ mod tests {
     #[test]
     fn major_gc_reuses_native_slots_and_truncates_trailing_dead_protos() -> EcmaResult<()> {
         let mut realm = crate::Realm::new()?;
-        realm.vm.collect_garbage();
-        let base_protos = realm.vm.protos.len();
-        let base_natives = realm.vm.natives.len();
+        realm.vm_mut().collect_garbage();
+        let base_protos = realm.vm().protos.len();
+        let base_natives = realm.vm().natives.len();
 
         let mut iter1_protos = 0usize;
         let mut iter1_natives = 0usize;
@@ -3854,18 +3854,18 @@ mod tests {
                 "#,
             )?;
             assert_eq!(sum, JsValue::from_int(2080));
-            realm.vm.collect_garbage();
+            realm.vm_mut().collect_garbage();
             if iter == 0 {
-                iter1_protos = realm.vm.protos.len();
-                iter1_natives = realm.vm.natives.len();
+                iter1_protos = realm.vm().protos.len();
+                iter1_natives = realm.vm().natives.len();
             } else {
                 assert_eq!(
-                    realm.vm.protos.len(),
+                    realm.vm().protos.len(),
                     base_protos,
                     "trailing dead protos must be truncated back to baseline on iter {iter}"
                 );
                 assert_eq!(
-                    realm.vm.natives.len(),
+                    realm.vm().natives.len(),
                     iter1_natives,
                     "dead Bound native slots must be reused instead of growing Vm::natives on iter {iter}"
                 );
