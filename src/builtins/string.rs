@@ -783,7 +783,11 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         if let Some((matched, spans)) = cache_update {
             if !global
                 && !sticky
-                && let Some(s) = vm.heap.flatten_string(receiver_handle).map(str::to_owned)
+                && let Some(s) = vm
+                    .heap
+                    .flatten_string(receiver_handle)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
             {
                 vm.store_regexp_results_cache(&regex, &s, 0, matched, spans.clone());
             }

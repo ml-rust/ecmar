@@ -899,7 +899,12 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched)) = cache_update
                 && let Some(ih) = str_handle
             {
-                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                if let Some(s) = vm
+                    .heap
+                    .flatten_string(ih)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
+                {
                     vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
                 }
                 vm.store_regex_exec_cache(regex, ih, start_byte, matched, None);
@@ -917,7 +922,12 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((cache_start, matched)) = cache_update
                 && let Some(ih) = str_handle
             {
-                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                if let Some(s) = vm
+                    .heap
+                    .flatten_string(ih)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
+                {
                     vm.store_regexp_results_cache(&regex, &s, cache_start, matched, None);
                 }
                 vm.store_regex_exec_cache(Arc::clone(&regex), ih, cache_start, matched, None);
@@ -1238,7 +1248,12 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched, cached_spans)) = cache_update
                 && let Some(ih) = str_handle
             {
-                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                if let Some(s) = vm
+                    .heap
+                    .flatten_string(ih)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
+                {
                     vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
                 }
                 vm.store_regex_exec_cache(regex, ih, start_byte, matched, cached_spans);
@@ -1267,7 +1282,12 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched, cached_spans)) = cache_update
                 && let Some(ih) = str_handle
             {
-                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                if let Some(s) = vm
+                    .heap
+                    .flatten_string(ih)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
+                {
                     vm.store_regexp_results_cache(
                         &regex,
                         &s,
