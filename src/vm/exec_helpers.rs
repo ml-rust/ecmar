@@ -3836,6 +3836,22 @@ impl Vm {
         {
             return;
         }
+        if self
+            .protos
+            .get(idx)
+            .is_some_and(|p| p.tier != crate::bytecode::Tier::Tier1)
+        {
+            let captured = self.collect_captured_local_regs(proto_id);
+            if let Some(proto) = self.protos.get_mut(idx) {
+                if crate::tier1::optimize_proto(proto, &captured) {
+                    self.stats.tier1_compilations += 1;
+                }
+                proto.has_loop = proto
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+            }
+        }
         let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
             return;
         };
