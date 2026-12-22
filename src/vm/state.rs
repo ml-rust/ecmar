@@ -3694,7 +3694,7 @@ mod tests {
 
     #[test]
     fn classic_script_hoists_global_vars_without_clobbering() -> EcmaResult<()> {
-        let mut realm = crate::Realm::new(VmConfig::default())?;
+        let mut realm = crate::Realm::new()?;
         // 1. Strict classic script self-referencing var initializer (BMark THREE / Backbone app).
         let r1 = realm.eval("\"use strict\"; var X = X || 42; X")?;
         assert_eq!(r1, JsValue::from_int(42));
