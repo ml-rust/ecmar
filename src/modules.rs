@@ -165,6 +165,52 @@ fn is_export_ambiguous(vm_id: usize, module_url: &str, export_name: &str) -> boo
     )
 }
 
+fn collect_module_export_names(vm_id: usize, module_url: &str) -> Vec<String> {
+    let mut names = HashSet::new();
+    let mut visited = HashSet::new();
+    collect_export_names_inner(vm_id, module_url, &mut visited, &mut names, false);
+    names
+        .into_iter()
+        .filter(|name| !is_export_ambiguous(vm_id, module_url, name))
+        .collect()
+}
+
+fn collect_export_names_inner(
+    vm_id: usize,
+    module_url: &str,
+    visited: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+    from_star: bool,
+) {
+    if !visited.insert(module_url.to_owned()) {
+        return;
+    }
+    let (local_keys, indirect_keys, star_exports) = MODULE_EXPORT_META.with(|map| {
+        let map = map.borrow();
+        let Some(meta) = map.get(&(vm_id, module_url.to_owned())) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        (
+            meta.local_exports.keys().cloned().collect(),
+            meta.indirect_exports.keys().cloned().collect(),
+            meta.star_exports.clone(),
+        )
+    });
+    for k in local_keys {
+        if !(from_star && k == "default") {
+            out.insert(k);
+        }
+    }
+    for k in indirect_keys {
+        if !(from_star && k == "default") {
+            out.insert(k);
+        }
+    }
+    for star in star_exports {
+        collect_export_names_inner(vm_id, &star, visited, out, true);
+    }
+}
+
 /// Host-provided ES module resolver and source loader.
 pub trait ModuleLoader {
     /// Resolves a module `specifier` relative to the importing module `referrer`.
@@ -274,23 +320,29 @@ impl Vm {
         if let Some(existing) = self.modules.get(&ns_key).copied() {
             return Ok(existing);
         }
-        let proxy_h = self.alloc_module_namespace(raw_ns)?;
+        let proxy_h = self.alloc_module_namespace(resolved, raw_ns)?;
         self.modules.insert(ns_key, proxy_h);
         Ok(proxy_h)
     }
 
-    fn alloc_module_namespace(&mut self, raw_ns: Handle) -> EcmaResult<Handle> {
+    fn alloc_module_namespace(&mut self, resolved: &str, raw_ns: Handle) -> EcmaResult<Handle> {
         let target_h = self.heap.alloc_object(None)?;
         let tag_sym = symbol_to_string_tag(self);
         let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
 
-        let mut export_keys: Vec<String> = self
+        let vm_id = std::ptr::from_ref(self) as usize;
+        let mut export_set: HashSet<String> = self
             .own_keys(JsValue::from_handle(raw_ns))
             .into_iter()
             .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
             .collect();
+        for name in collect_module_export_names(vm_id, resolved) {
+            if !Vm::is_symbol_key(&name) && tag_key.as_deref() != Some(name.as_str()) {
+                export_set.insert(name);
+            }
+        }
+        let mut export_keys: Vec<String> = export_set.iter().cloned().collect();
         export_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        let export_set: HashSet<String> = export_keys.iter().cloned().collect();
 
         for key in &export_keys {
             let val = self
@@ -321,10 +373,7 @@ impl Vm {
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     let key_str = vm.to_property_key(key).into_owned();
-                    let is_sym = key
-                        .as_handle()
-                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
-                    if is_sym {
+                    if Vm::is_symbol_key(&key_str) {
                         if tk.as_deref() == Some(key_str.as_str()) {
                             return vm.heap.alloc_string("Module");
                         }
@@ -350,10 +399,7 @@ impl Vm {
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     let key_str = vm.to_property_key(key).into_owned();
-                    let is_sym = key
-                        .as_handle()
-                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
-                    if is_sym {
+                    if Vm::is_symbol_key(&key_str) {
                         return Ok(JsValue::from_bool(tk.as_deref() == Some(key_str.as_str())));
                     }
                     Ok(JsValue::from_bool(es.contains(&key_str)))
@@ -373,10 +419,7 @@ impl Vm {
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     let key_str = vm.to_property_key(key).into_owned();
-                    let is_sym = key
-                        .as_handle()
-                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
-                    if is_sym {
+                    if Vm::is_symbol_key(&key_str) {
                         if tk.as_deref() == Some(key_str.as_str()) {
                             let val = vm.heap.alloc_string("Module")?;
                             return make_data_desc_obj(vm, val, false, false, false);
@@ -442,9 +485,7 @@ impl Vm {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
                     let key_str = vm.to_property_key(key).into_owned();
-                    let is_sym = key
-                        .as_handle()
-                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    let is_sym = Vm::is_symbol_key(&key_str);
                     let is_tag = is_sym && tk.as_deref() == Some(key_str.as_str());
                     let is_export = !is_sym && es.contains(&key_str);
                     if !is_tag && !is_export {
@@ -512,10 +553,7 @@ impl Vm {
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     let key_str = vm.to_property_key(key).into_owned();
-                    let is_sym = key
-                        .as_handle()
-                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
-                    if is_sym {
+                    if Vm::is_symbol_key(&key_str) {
                         return Ok(JsValue::from_bool(tk.as_deref() != Some(key_str.as_str())));
                     }
                     Ok(JsValue::from_bool(!es.contains(&key_str)))
@@ -571,7 +609,16 @@ impl Vm {
         let source = loader
             .load(&resolved, import_type)
             .map_err(|e| (EvalPhase::Resolution, e))?;
-        let handle = self.load_and_eval_module(&resolved, &source, import_type)?;
+        let handle = self
+            .load_and_eval_module(&resolved, &source, import_type)
+            .map_err(|(phase, e)| {
+                let phase = if phase == EvalPhase::Parse {
+                    EvalPhase::Resolution
+                } else {
+                    phase
+                };
+                (phase, e)
+            })?;
         Ok((resolved, handle))
     }
 
@@ -602,7 +649,7 @@ impl Vm {
         let vm_id = std::ptr::from_ref(self) as usize;
         if import_type == Some("json") {
             let _ = crate::builtins::parse_json_str(self, &source)
-                .map_err(|e| (EvalPhase::Parse, e))?;
+                .map_err(|e| (EvalPhase::Resolution, e))?;
             let mut meta = ModuleExportMeta::default();
             meta.local_exports
                 .insert("default".into(), "default".into());
@@ -611,7 +658,7 @@ impl Vm {
             });
         } else {
             let program =
-                Parser::parse_module_source(&source).map_err(|e| (EvalPhase::Parse, e))?;
+                Parser::parse_module_source(&source).map_err(|e| (EvalPhase::Resolution, e))?;
             self.register_module_meta(vm_id, &resolved, &program);
         }
         let proxy_h = self
@@ -1181,11 +1228,14 @@ impl Vm {
         let key_owned = source_key.to_owned();
         let getter = self.alloc_host_method_rooted(
             Box::new(move |vm, _this, _args| {
-                let val = vm
+                if vm
                     .heap
                     .get_own_property(source_ns, &key_owned, &vm.shapes)
-                    .unwrap_or_else(JsValue::undefined);
-                Ok(val)
+                    .is_some()
+                {
+                    return vm.get_property(JsValue::from_handle(source_ns), &key_owned);
+                }
+                Ok(JsValue::undefined())
             }),
             &[JsValue::from_handle(source_ns)],
         )?;
@@ -1234,7 +1284,9 @@ fn is_symbol_like_namespace_key(vm: &Vm, key: JsValue) -> bool {
     {
         return true;
     }
-    vm.heap.as_str(key).is_some_and(|s| s == "then")
+    vm.heap
+        .as_str(key)
+        .is_some_and(|s| s == "then" || Vm::is_symbol_key(&s))
 }
 
 fn symbol_to_string_tag(vm: &mut Vm) -> Option<JsValue> {

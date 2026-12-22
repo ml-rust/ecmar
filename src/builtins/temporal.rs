@@ -1541,6 +1541,17 @@ fn lunisolar_month_code(cal_y: i32, cal_m: u8, tz_hours: f64) -> String {
     }
 }
 
+fn lunisolar_month_code_key(cal_y: i32, cal_m: u8, tz_hours: f64) -> (u8, bool) {
+    let (_, _, leap, _) = lunisolar_year_info(cal_y, tz_hours);
+    if leap == 0 || cal_m <= leap {
+        (cal_m, false)
+    } else if cal_m == leap + 1 {
+        (leap, true)
+    } else {
+        (cal_m - 1, false)
+    }
+}
+
 fn lunisolar_to_epoch_days(cal_y: i32, cal_m: u8, cal_d: u8, tz_hours: f64) -> i64 {
     let (start, n_months, _, lens) = lunisolar_year_info(cal_y, tz_hours);
     let m_idx = usize::from(cal_m.saturating_sub(1)).min(usize::from(n_months) - 1);
@@ -3293,7 +3304,7 @@ fn difference_calendar_date(
         }),
         "year" | "month" => {
             let sign: i64 = if diff_days > 0 { 1 } else { -1 };
-            let (ay, _, ad) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.day);
+            let (ay, am, ad) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.day);
             let (by, bm, bd) = iso_to_cal_ymd(&a.calendar, b.year, b.month, b.day);
             // Per TC39 CalendarDateUntil, a clamped year/month-end probe whose day matches `b`
             // still overshoots if `b.day` did not reach `a.day` in direction `sign`
@@ -3303,6 +3314,19 @@ fn difference_calendar_date(
             let mut years: i64 = 0;
             if largest_unit == "year" {
                 years = i64::from(by - ay);
+                // For lunisolar calendars, compare (monthCode, day) directly so e.g.
+                // M04L -> M04 (+1y) is 0y 12mo rather than 1y 0mo via constrain.
+                if years != 0
+                    && let Some(tz) = lunisolar_tz_hours(&a.calendar)
+                {
+                    let a_key = lunisolar_month_code_key(ay, am, tz);
+                    let b_key = lunisolar_month_code_key(by, bm, tz);
+                    if (sign > 0 && (b_key, bd) < (a_key, ad))
+                        || (sign < 0 && (b_key, bd) > (a_key, ad))
+                    {
+                        years -= sign;
+                    }
+                }
                 // Adjust if adding `years` overshoots `b` in direction `sign`.
                 while years != 0 {
                     let probe = match add_date_duration(
@@ -5924,6 +5948,11 @@ fn to_plain_month_day_data_with_overflow(
             let (date, _, _, _) = parse_iso_datetime_full_inner(raw, true)?;
             (date.month, date.day)
         } else if parts.len() == 2 {
+            if calendar != ISO_CALENDAR {
+                return Err(EcmaError::RangeError(format!(
+                    "Non-ISO calendar requires a year component in PlainMonthDay string: {s}"
+                )));
+            }
             (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8)
         } else {
             return Err(EcmaError::RangeError(format!(
@@ -6172,7 +6201,11 @@ fn to_plain_month_day_data_with_overflow(
     } else {
         raw_day as u8
     };
-    let ref_year = if eth_epoch_day(&calendar).is_some() && month == 13 && day == 6 {
+    let ref_year = if (eth_epoch_day(&calendar).is_some() && month == 13 && day == 6)
+        || (matches!(calendar.as_str(), "islamic-civil" | "islamic-tbla")
+            && month == 12
+            && day == 30)
+    {
         1971
     } else {
         1972
@@ -8649,7 +8682,12 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let ns = round_i128_mode(ymd_time_to_ns_unchecked(&dt.date, &dt.time)?, inc, r_mode);
+        let tod = time_to_ns(&dt.time);
+        let rounded_tod = round_i128_mode(tod, inc, r_mode);
+        let extra_days = (rounded_tod / NS_PER_DAY) as i64;
+        let new_tod = rounded_tod % NS_PER_DAY;
+        let days = epoch_days_from_ymd(dt.date.year, dt.date.month, dt.date.day) + extra_days;
+        let ns = i128::from(days) * NS_PER_DAY + new_tod;
         validate_iso_datetime_ns(ns)?;
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
@@ -9034,11 +9072,32 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let overflow = parse_overflow(vm, arg(args, 1))?;
         let (cy, cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
         let (iy, im, id) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
-        let base = TemporalPlainDateData {
+        let first_of_month = TemporalPlainDateData {
             year: iy,
             month: im,
             day: id,
             calendar: ym.calendar.clone(),
+        };
+        let base = if duration_sign(&dur) < 0 {
+            let one_month = TemporalDurationData {
+                months: 1.0,
+                ..Default::default()
+            };
+            let next_month = add_date_duration(&first_of_month, &one_month, "constrain")?;
+            let end_of_month_days =
+                epoch_days_from_ymd(next_month.year, next_month.month, next_month.day) - 1;
+            if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&end_of_month_days) {
+                return Err(EcmaError::RangeError("Resulting date out of range".into()));
+            }
+            let (ey, em, ed) = ymd_from_epoch_days(end_of_month_days);
+            TemporalPlainDateData {
+                year: ey,
+                month: em,
+                day: ed,
+                calendar: ym.calendar.clone(),
+            }
+        } else {
+            first_of_month
         };
         let end = add_date_duration(&base, &dur, overflow)?;
         let (ry, rm, _) = iso_to_cal_ymd(&ym.calendar, end.year, end.month, end.day);
@@ -9066,11 +9125,32 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let overflow = parse_overflow(vm, arg(args, 1))?;
         let (cy, cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
         let (iy, im, id) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
-        let base = TemporalPlainDateData {
+        let first_of_month = TemporalPlainDateData {
             year: iy,
             month: im,
             day: id,
             calendar: ym.calendar.clone(),
+        };
+        let base = if duration_sign(&dur) < 0 {
+            let one_month = TemporalDurationData {
+                months: 1.0,
+                ..Default::default()
+            };
+            let next_month = add_date_duration(&first_of_month, &one_month, "constrain")?;
+            let end_of_month_days =
+                epoch_days_from_ymd(next_month.year, next_month.month, next_month.day) - 1;
+            if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&end_of_month_days) {
+                return Err(EcmaError::RangeError("Resulting date out of range".into()));
+            }
+            let (ey, em, ed) = ymd_from_epoch_days(end_of_month_days);
+            TemporalPlainDateData {
+                year: ey,
+                month: em,
+                day: ed,
+                calendar: ym.calendar.clone(),
+            }
+        } else {
+            first_of_month
         };
         let end = add_date_duration(&base, &dur, overflow)?;
         let (ry, rm, _) = iso_to_cal_ymd(&ym.calendar, end.year, end.month, end.day);
@@ -9216,20 +9296,20 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             let (by, bm, bd) = cal_to_iso_ymd(&b.calendar, bcy, bcm, 1);
             let d = difference_calendar_date(
                 &TemporalPlainDateData {
-                    year: by,
-                    month: bm,
-                    day: bd,
-                    calendar: b.calendar.clone(),
-                },
-                &TemporalPlainDateData {
                     year: ay,
                     month: am,
                     day: ad,
                     calendar: a.calendar.clone(),
                 },
+                &TemporalPlainDateData {
+                    year: by,
+                    month: bm,
+                    day: bd,
+                    calendar: b.calendar.clone(),
+                },
                 opts.largest_unit,
             )?;
-            (d.years, d.months)
+            (neg_val(d.years), neg_val(d.months))
         } else {
             let diff = (i64::from(a.year) * 12 + i64::from(a.month))
                 - (i64::from(b.year) * 12 + i64::from(b.month));
@@ -9751,8 +9831,21 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         Ok(JsValue::from_bool(cal_is_leap_year(&d.calendar, cy)))
     })?;
     define_getter(vm, proto, "hoursInDay", |vm, t, _| {
-        let _ = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
-        Ok(JsValue::from_int(24))
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let (date, _, off) = zdt_parts(z)?;
+        let today_ns = ymd_time_to_epoch_ns(&date, &TemporalPlainTimeData::default(), off)?;
+        let tomorrow_days = epoch_days_from_ymd(date.year, date.month, date.day) + 1;
+        let (ty, tm, td) = ymd_from_epoch_days(tomorrow_days);
+        let tomorrow = TemporalPlainDateData {
+            year: ty,
+            month: tm,
+            day: td,
+            calendar: date.calendar,
+        };
+        let tomorrow_ns = ymd_time_to_epoch_ns(&tomorrow, &TemporalPlainTimeData::default(), off)?;
+        Ok(JsValue::from_f64(
+            ((tomorrow_ns - today_ns) as f64) / (NS_PER_HOUR as f64),
+        ))
     })?;
 
     define_method(vm, proto, "with", 1, |vm, this, args| {

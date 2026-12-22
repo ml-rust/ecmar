@@ -34,12 +34,57 @@ const REGEX_BACKTRACK_LIMIT: u64 = 50_000;
 /// Maximum number of compiled `RegExp` entries retained in [`Vm::regex_cache`].
 const REGEX_CACHE_LIMIT: usize = 512;
 
+/// Internal `[[SymbolData]]` slot attached to boxed `Symbol` wrapper objects.
+pub(crate) struct SymbolData(pub Handle);
+
+impl crate::property::HostData for SymbolData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.0));
+    }
+}
+
+fn this_symbol_value(vm: &Vm, this: JsValue) -> EcmaResult<Handle> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected Symbol receiver".into()));
+    };
+    if matches!(vm.heap.get(h), Some(HeapObject::Symbol(_))) {
+        return Ok(h);
+    }
+    if let Some(sd) = vm.heap.host_data::<SymbolData>(h)
+        && matches!(vm.heap.get(sd.0), Some(HeapObject::Symbol(_)))
+    {
+        return Ok(sd.0);
+    }
+    Err(EcmaError::TypeError("Expected Symbol receiver".into()))
+}
+
 /// Installs the global `Symbol` function, well-known symbols, registry, and prototype methods.
 pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let to_string_fn = vm.alloc_builtin(symbol_to_string)?;
+    set_fn_meta(vm, to_string_fn, "toString", 0)?;
+    let _ =
+        vm.heap
+            .define_property(proto, "toString", to_string_fn, method_desc, &mut vm.shapes)?;
+    let value_of_fn = vm.alloc_builtin(symbol_value_of)?;
+    set_fn_meta(vm, value_of_fn, "valueOf", 0)?;
     let _ = vm
         .heap
-        .set_property(proto, "toString", to_string_fn, &mut vm.shapes)?;
+        .define_property(proto, "valueOf", value_of_fn, method_desc, &mut vm.shapes)?;
+    let desc_getter = vm.alloc_builtin(symbol_get_description)?;
+    set_getter_meta(vm, desc_getter, "get description")?;
+    let getter_attrs = crate::property::PropertyAttributes::new(false, false, true);
+    vm.define_accessor(proto, "description", Some(desc_getter), None, getter_attrs)?;
 
     let ctor = vm.alloc_builtin(symbol_ctor)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
@@ -81,6 +126,21 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.set_native_prop(nid, "for", for_fn)?;
         vm.set_native_prop(nid, "keyFor", key_for_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    }
+    if let Ok(to_prim_sym) = vm.get_property(ctor, "toPrimitive")
+        && to_prim_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(to_prim_sym).into_owned();
+        let to_prim_fn = vm.alloc_builtin(symbol_to_primitive)?;
+        set_fn_meta(vm, to_prim_fn, "[Symbol.toPrimitive]", 1)?;
+        let to_prim_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm
+            .heap
+            .define_property(proto, &key, to_prim_fn, to_prim_desc, &mut vm.shapes)?;
     }
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
@@ -141,10 +201,8 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError("Expected Symbol receiver".into()));
-    };
-    let text = match vm.heap.get(h) {
+    let sym_h = this_symbol_value(vm, this)?;
+    let text = match vm.heap.get(sym_h) {
         Some(HeapObject::Symbol(sym)) => match &sym.description {
             Some(desc) => format!("Symbol({desc})"),
             None => "Symbol()".into(),
@@ -152,6 +210,28 @@ fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         _ => return Err(EcmaError::TypeError("Expected Symbol receiver".into())),
     };
     vm.heap.alloc_string(text)
+}
+
+fn symbol_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let sym_h = this_symbol_value(vm, this)?;
+    Ok(JsValue::from_handle(sym_h))
+}
+
+fn symbol_to_primitive(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let sym_h = this_symbol_value(vm, this)?;
+    Ok(JsValue::from_handle(sym_h))
+}
+
+fn symbol_get_description(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let sym_h = this_symbol_value(vm, this)?;
+    let desc = match vm.heap.get(sym_h) {
+        Some(HeapObject::Symbol(sym)) => sym.description.clone(),
+        _ => return Err(EcmaError::TypeError("Expected Symbol receiver".into())),
+    };
+    match desc {
+        Some(d) => vm.heap.alloc_string(d),
+        None => Ok(JsValue::undefined()),
+    }
 }
 
 /// Installs the global `RegExp` constructor and prototype methods.

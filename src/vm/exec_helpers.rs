@@ -690,7 +690,7 @@ impl Vm {
     }
 
     /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `key`.
-    fn find_proto_proxy_for_has(&self, start: Handle, key: &str) -> Option<Handle> {
+    pub(crate) fn find_proto_proxy_for_has(&self, start: Handle, key: &str) -> Option<Handle> {
         let mut cur = match start.kind() {
             HeapKind::Proxy => return Some(start),
             HeapKind::Object => {

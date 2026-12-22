@@ -3617,7 +3617,7 @@ impl Vm {
                 )
             }
             Some(HeapObject::Function(f)) => {
-                if key_str == "prototype" || key_str == "name" {
+                if key_str == "prototype" || key_str == "name" || key_str == "length" {
                     return true;
                 }
                 if let Some(props) = f.props
@@ -3666,7 +3666,7 @@ impl Vm {
                     cur = o.proto;
                 }
                 Some(HeapObject::Function(f)) => {
-                    if key_str == "prototype" || key_str == "name" {
+                    if key_str == "prototype" || key_str == "name" || key_str == "length" {
                         return true;
                     }
                     if let Some(props) = f.props
@@ -3678,6 +3678,9 @@ impl Vm {
                         return true;
                     }
                     cur = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::Proxy(px)) if !px.revoked => {
+                    cur = px.target.as_handle();
                 }
                 Some(HeapObject::Array(a)) => {
                     if key_str == "length" {

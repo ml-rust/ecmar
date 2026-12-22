@@ -228,7 +228,15 @@ fn install_segmenter(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRes
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "Segmenter", proto, move |vm, this, args| {
         let obj = require_ctor_instance::<SegmenterData>(vm, this, proto, "Segmenter")?;
-        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let locales_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+        let tags = super::parse_requested_locales(vm, locales_arg)?;
+        let selected = tags
+            .iter()
+            .find(|t| {
+                super::parse_bcp47(t).is_ok_and(|p| !matches!(p.language.as_str(), "xyz" | "zxx"))
+            })
+            .map_or("en-US", String::as_str);
+        let loc = super::parse_bcp47(selected)?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
@@ -758,18 +766,27 @@ fn lookup_display_name(kind: &str, code: &str) -> Option<&'static str> {
             _ => None,
         },
         "currency" => match code.to_ascii_uppercase().as_str() {
-            "USD" => Some("US Dollar"),
+            "AUD" => Some("Australian Dollar"),
+            "BRL" => Some("Brazilian Real"),
+            "CAD" => Some("Canadian Dollar"),
+            "CHF" => Some("Swiss Franc"),
+            "CNY" => Some("Chinese Yuan"),
             "EUR" => Some("Euro"),
             "GBP" => Some("British Pound"),
-            "JPY" => Some("Japanese Yen"),
-            "CNY" => Some("Chinese Yuan"),
-            "MYR" => Some("Malaysian Ringgit"),
-            "SGD" => Some("Singapore Dollar"),
+            "HKD" => Some("Hong Kong Dollar"),
             "IDR" => Some("Indonesian Rupiah"),
-            "KRW" => Some("South Korean Won"),
             "INR" => Some("Indian Rupee"),
-            "AUD" => Some("Australian Dollar"),
-            "CAD" => Some("Canadian Dollar"),
+            "JPY" => Some("Japanese Yen"),
+            "KRW" => Some("South Korean Won"),
+            "MXN" => Some("Mexican Peso"),
+            "MYR" => Some("Malaysian Ringgit"),
+            "NZD" => Some("New Zealand Dollar"),
+            "RUB" => Some("Russian Ruble"),
+            "SEK" => Some("Swedish Krona"),
+            "SGD" => Some("Singapore Dollar"),
+            "THB" => Some("Thai Baht"),
+            "USD" => Some("US Dollar"),
+            "ZAR" => Some("South African Rand"),
             _ => None,
         },
         _ => None,
@@ -910,8 +927,11 @@ fn dn_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
             d.kind
         )));
     }
-    let name = lookup_display_name(&d.kind, &code).unwrap_or(&code);
-    vm.heap.alloc_string(name)
+    match lookup_display_name(&d.kind, &code) {
+        Some(name) => vm.heap.alloc_string(name),
+        None if d.fallback == "none" => Ok(JsValue::undefined()),
+        None => vm.heap.alloc_string(&code),
+    }
 }
 
 fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

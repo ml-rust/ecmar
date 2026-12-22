@@ -63,10 +63,12 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::Typeof { dst, .. }
         | OpCode::ToString { dst, .. }
         | OpCode::Call { dst, .. }
+        | OpCode::DirectCall { dst, .. }
         | OpCode::CallMethod { dst, .. }
         | OpCode::SuperCall { dst, .. }
         | OpCode::New { dst, .. }
         | OpCode::CallSpread { dst, .. }
+        | OpCode::DirectCallSpread { dst, .. }
         | OpCode::CallMethodSpread { dst, .. }
         | OpCode::SuperCallSpread { dst, .. }
         | OpCode::NewSpread { dst, .. }
@@ -185,6 +187,7 @@ impl Vm {
         args: &[JsValue],
         new_target: JsValue,
     ) -> EcmaResult<JsValue> {
+        let is_direct_eval = std::mem::take(&mut self.direct_eval_call);
         self.consume_fuel()?;
         let active_depth = self.frames.len() + self.active_jit_frames_len();
         if active_depth >= self.max_call_depth {
@@ -208,7 +211,17 @@ impl Vm {
                 // Fast path: stateless builtin function pointers are Copy and re-entrancy safe.
                 if let Some(NativeCallable::Builtin(f, _)) = self.natives.get(id) {
                     let f = *f;
-                    return f(self, this_val, args);
+                    if is_direct_eval
+                        && std::ptr::fn_addr_eq(
+                            f,
+                                crate::builtins::global_eval as crate::vm::BuiltinFn,
+                        )
+                    {
+                        self.direct_eval_call = true;
+                    }
+                    let r = f(self, this_val, args);
+                    self.direct_eval_call = false;
+                    return r;
                 }
                 if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id)
                 {
@@ -375,9 +388,11 @@ impl Vm {
             let callee_reg = match proto.code.get(call_ip) {
                 Some(
                     OpCode::Call { callee, .. }
+                    | OpCode::DirectCall { callee, .. }
                     | OpCode::CallMethod { callee, .. }
                     | OpCode::SuperCall { callee, .. }
                     | OpCode::CallSpread { callee, .. }
+                    | OpCode::DirectCallSpread { callee, .. }
                     | OpCode::CallMethodSpread { callee, .. }
                     | OpCode::SuperCallSpread { callee, .. }
                     | OpCode::New { callee, .. },
@@ -1801,10 +1816,12 @@ impl Vm {
                     }
                 }
                 OpCode::Call { .. }
+                | OpCode::DirectCall { .. }
                 | OpCode::CallMethod { .. }
                 | OpCode::SuperCall { .. }
                 | OpCode::New { .. }
                 | OpCode::CallSpread { .. }
+                | OpCode::DirectCallSpread { .. }
                 | OpCode::CallMethodSpread { .. }
                 | OpCode::SuperCallSpread { .. }
                 | OpCode::NewSpread { .. } => {
@@ -2222,6 +2239,33 @@ impl Vm {
                 };
                 self.write_reg(frame_idx, dst, out);
             }
+            OpCode::DirectCall {
+                dst,
+                callee,
+                base,
+                argc,
+                call_ic_idx,
+            } => {
+                let f = self.read_reg(frame_idx, callee);
+                self.record_call_ic(self.frames[frame_idx].proto_id, call_ic_idx, f);
+                let n = argc as usize;
+                self.direct_eval_call = true;
+                let res = if n <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, base + i as u16);
+                    }
+                    self.call_value(f, JsValue::undefined(), &buf[..n])
+                } else {
+                    let mut args = Vec::with_capacity(n);
+                    for i in 0..argc {
+                        args.push(self.read_reg(frame_idx, base + i));
+                    }
+                    self.call_value(f, JsValue::undefined(), &args)
+                };
+                self.direct_eval_call = false;
+                self.write_reg(frame_idx, dst, res?);
+            }
             OpCode::CallMethod {
                 dst,
                 this_reg,
@@ -2357,6 +2401,30 @@ impl Vm {
                     _ => self.call_value(f, JsValue::undefined(), &[])?,
                 };
                 self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::DirectCallSpread {
+                dst,
+                callee,
+                args_arr,
+            } => {
+                let f = self.read_reg(frame_idx, callee);
+                let arr_v = self.read_reg(frame_idx, args_arr);
+                let mut buf = [JsValue::undefined(); 8];
+                self.direct_eval_call = true;
+                let res = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        self.call_value(f, JsValue::undefined(), &buf[..len])
+                    }
+                    Some(HeapObject::Array(vec)) => {
+                        let args = vec.clone();
+                        self.call_value(f, JsValue::undefined(), &args)
+                    }
+                    _ => self.call_value(f, JsValue::undefined(), &[]),
+                };
+                self.direct_eval_call = false;
+                self.write_reg(frame_idx, dst, res?);
             }
             OpCode::CallMethodSpread {
                 dst,
@@ -3359,10 +3427,12 @@ impl Vm {
                 }
             }
             OpCode::Call { .. }
+            | OpCode::DirectCall { .. }
             | OpCode::CallMethod { .. }
             | OpCode::SuperCall { .. }
             | OpCode::New { .. }
             | OpCode::CallSpread { .. }
+            | OpCode::DirectCallSpread { .. }
             | OpCode::CallMethodSpread { .. }
             | OpCode::SuperCallSpread { .. }
             | OpCode::NewSpread { .. } => {

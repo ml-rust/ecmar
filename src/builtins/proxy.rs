@@ -559,29 +559,135 @@ fn is_user_own_key(k: &str) -> bool {
     true
 }
 
+fn parse_array_index_key(s: &str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    let idx = s.parse::<u32>().ok()?;
+    (idx != u32::MAX).then_some(idx)
+}
+
+fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
+    let mut indices = Vec::new();
+    let mut strings = Vec::new();
+    let mut symbols = Vec::new();
+    for k in keys {
+        if k.starts_with("\u{0001}__sym_") {
+            symbols.push(k);
+        } else if let Some(idx) = parse_array_index_key(&k) {
+            indices.push((idx, k));
+        } else {
+            strings.push(k);
+        }
+    }
+    indices.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut out = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
+    out.extend(indices.into_iter().map(|(_, k)| k));
+    out.extend(strings);
+    out.extend(symbols);
+    out
+}
+
+fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
+    let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+        return Vec::new();
+    };
+    if let Some(dict) = o.dict.as_ref() {
+        return dict
+            .entries
+            .iter()
+            .map(|(k, _, _)| k)
+            .filter(|k| is_user_own_key(k))
+            .cloned()
+            .collect();
+    }
+    vm.shapes
+        .keys(o.shape)
+        .iter()
+        .filter(|k| is_user_own_key(k))
+        .map(|k| k.to_string())
+        .collect()
+}
+
 fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
     let Some(h) = target.as_handle() else {
         return Vec::new();
     };
-    if let Some(HeapObject::Object(o)) = vm.heap.get(h) {
-        if let Some(dict) = o.dict.as_ref() {
-            return dict
-                .entries
-                .iter()
-                .map(|(k, _, _)| k)
-                .filter(|k| is_user_own_key(k))
-                .cloned()
-                .collect();
+    let keys = match vm.heap.get(h) {
+        Some(HeapObject::Object(_)) => collect_obj_all_own_keys(vm, h),
+        Some(HeapObject::Array(a)) => {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (i, v) in a.iter().enumerate() {
+                if !v.is_empty() {
+                    let k = i.to_string();
+                    seen.insert(k.clone());
+                    out.push(k);
+                }
+            }
+            seen.insert("length".to_string());
+            out.push("length".to_string());
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            {
+                for k in collect_obj_all_own_keys(vm, bag) {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+            }
+            out
         }
-        return vm
-            .shapes
-            .keys(o.shape)
-            .iter()
-            .filter(|k| is_user_own_key(k))
-            .map(|k| k.to_string())
-            .collect();
-    }
-    vm.own_keys(target)
+        Some(HeapObject::Function(f)) => {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(p) = f.props {
+                for k in collect_obj_all_own_keys(vm, p) {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+            }
+            for builtin_k in ["length", "name"] {
+                if seen.insert(builtin_k.to_string()) {
+                    out.push(builtin_k.to_string());
+                }
+            }
+            out
+        }
+        Some(HeapObject::NativeFn(id)) => {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(p) = vm.native_props.get(&id.0).copied() {
+                for k in collect_obj_all_own_keys(vm, p) {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+            }
+            for builtin_k in ["length", "name"] {
+                if seen.insert(builtin_k.to_string()) {
+                    out.push(builtin_k.to_string());
+                }
+            }
+            out
+        }
+        _ => {
+            let mut out = vm.own_keys(target);
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            {
+                let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+                for k in collect_obj_all_own_keys(vm, bag) {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+            }
+            out
+        }
+    };
+    sort_own_property_keys(keys)
 }
 
 /// Dispatches `Proxy` `ownKeys` trap or forwards to `target`.
@@ -594,7 +700,7 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
             {
                 proxy_own_keys(vm, th)
             } else {
-                Ok(vm.own_keys(target))
+                Ok(target_all_own_keys(vm, target))
             };
         };
         let trap_result_array = vm.call_value(trap, handler, &[target])?;
@@ -1415,6 +1521,69 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         let ok = proxy_define_property(vm, h, key, desc)?;
         return Ok(JsValue::from_bool(ok));
     }
+    // ECMA-262 §6.2.5.5 ToPropertyDescriptor: evaluate attributes once and
+    // propagate abrupt completions before calling Object.defineProperty.
+    let norm = vm.heap.alloc_object(None)?;
+    let norm_val = JsValue::from_handle(norm);
+    let mut has_data = false;
+    let mut has_accessor = false;
+
+    let enum_key = vm.heap.alloc_string("enumerable")?;
+    if vm.has_property(desc, enum_key) {
+        let v = vm.get_property(desc, "enumerable")?;
+        let b = vm.is_truthy(v);
+        let _ = vm
+            .heap
+            .set_property(norm, "enumerable", JsValue::from_bool(b), &mut vm.shapes)?;
+    }
+    let cfg_key = vm.heap.alloc_string("configurable")?;
+    if vm.has_property(desc, cfg_key) {
+        let v = vm.get_property(desc, "configurable")?;
+        let b = vm.is_truthy(v);
+        let _ =
+            vm.heap
+                .set_property(norm, "configurable", JsValue::from_bool(b), &mut vm.shapes)?;
+    }
+    let val_key = vm.heap.alloc_string("value")?;
+    if vm.has_property(desc, val_key) {
+        has_data = true;
+        let v = vm.get_property(desc, "value")?;
+        let _ = vm.heap.set_property(norm, "value", v, &mut vm.shapes)?;
+    }
+    let wr_key = vm.heap.alloc_string("writable")?;
+    if vm.has_property(desc, wr_key) {
+        has_data = true;
+        let v = vm.get_property(desc, "writable")?;
+        let b = vm.is_truthy(v);
+        let _ = vm
+            .heap
+            .set_property(norm, "writable", JsValue::from_bool(b), &mut vm.shapes)?;
+    }
+    let get_key = vm.heap.alloc_string("get")?;
+    if vm.has_property(desc, get_key) {
+        has_accessor = true;
+        let g = vm.get_property(desc, "get")?;
+        if !g.is_undefined() && !is_callable(g) {
+            return Err(EcmaError::TypeError("Getter must be a function".into()));
+        }
+        let _ = vm.heap.set_property(norm, "get", g, &mut vm.shapes)?;
+    }
+    let set_key = vm.heap.alloc_string("set")?;
+    if vm.has_property(desc, set_key) {
+        has_accessor = true;
+        let s = vm.get_property(desc, "set")?;
+        if !s.is_undefined() && !is_callable(s) {
+            return Err(EcmaError::TypeError("Setter must be a function".into()));
+        }
+        let _ = vm.heap.set_property(norm, "set", s, &mut vm.shapes)?;
+    }
+    if has_accessor && has_data {
+        return Err(EcmaError::TypeError(
+            "Invalid property descriptor. Cannot both specify accessors and a value or a attribute"
+                .into(),
+        ));
+    }
+
     let obj = vm
         .globals
         .get("Object")
@@ -1422,7 +1591,7 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         .unwrap_or_else(JsValue::undefined);
     let def_fn = vm.get_prop_ic(obj, "defineProperty", u32::MAX, 0)?;
     if is_callable(def_fn) {
-        let ok = vm.call_value(def_fn, obj, &[target, key, desc]).is_ok();
+        let ok = vm.call_value(def_fn, obj, &[target, key, norm_val]).is_ok();
         return Ok(JsValue::from_bool(ok));
     }
     Ok(JsValue::from_bool(false))

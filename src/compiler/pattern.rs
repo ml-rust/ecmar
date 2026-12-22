@@ -19,7 +19,28 @@ impl Compiler {
         match pattern {
             Pattern::Ident(name) => match kind {
                 Some(k) => self.emit_declare_and_store(k, name, val_reg),
-                None => self.emit_assign_ident(name, val_reg),
+                None => {
+                    if self.is_enclosing_script_tdz(name)
+                        && let Some(uv_idx) = self.resolve_script_tdz_flag_upvalue(name)
+                    {
+                        self.with_saved_regs(|c| {
+                            let flag_reg = c.alloc_temp()?;
+                            c.cur_mut()?.emit(OpCode::GetUpvalue {
+                                dst: flag_reg,
+                                idx: uv_idx,
+                            });
+                            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                                cond: flag_reg,
+                                target: 0,
+                            });
+                            c.emit_throw_tdz(name)?;
+                            let ok_pc = c.cur()?.code.len() as u32;
+                            c.cur_mut()?.patch_jump(j_ok, ok_pc);
+                            Ok(())
+                        })?;
+                    }
+                    self.emit_assign_ident(name, val_reg)
+                }
             },
             Pattern::Array(elems) => self.emit_bind_array(elems, val_reg, kind),
             Pattern::Object(props) => self.emit_bind_object(props, val_reg, kind),

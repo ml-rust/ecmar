@@ -97,6 +97,9 @@ pub(super) struct FuncState {
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
     /// Top-level lexical names still in TDZ while compiling a script body.
     pub(super) script_tdz: HashSet<String>,
+    /// Frame-0 boolean registers tracking whether each top-level script lexical binding
+    /// has been initialized (`false` while in TDZ, `true` after declaration executes).
+    pub(super) script_tdz_flags: HashMap<String, u16>,
     /// Pointers (`*const FuncDecl as usize`) to block-level `FunctionDeclaration` AST nodes
     /// eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
     pub(super) annex_b_fn_ptrs: HashSet<usize>,
@@ -149,6 +152,7 @@ impl FuncState {
             eval_param_names: Vec::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
+            script_tdz_flags: HashMap::new(),
             annex_b_fn_ptrs: HashSet::new(),
             annex_b_hoisted_names: Vec::new(),
         }
@@ -370,6 +374,7 @@ impl Compiler {
             compiler.predeclare_bindings(prog_body)?;
         } else {
             compiler.predeclare_script_tdz(prog_body);
+            compiler.init_script_tdz_flags()?;
             if !is_strict {
                 let empty_params = HashSet::new();
                 let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &empty_params);
@@ -471,6 +476,27 @@ impl Compiler {
             Stmt::Switch { discr, cases } => {
                 self.compile_switch_with_result(discr, cases, Some(result_reg))
             }
+            Stmt::Labeled { label, body } => {
+                self.compile_labeled_with_result(label, body, Some(result_reg))
+            }
+            Stmt::While { cond, body } => {
+                self.compile_while_with_result(cond, body, Some(result_reg))
+            }
+            Stmt::DoWhile { body, cond } => {
+                self.compile_do_while_with_result(body, cond, Some(result_reg))
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => self.compile_for_with_result(
+                init.as_ref(),
+                cond.as_ref(),
+                update.as_ref(),
+                body,
+                Some(result_reg),
+            ),
             Stmt::Block(stmts) => {
                 if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
                     if !stmts.iter().all(stmt_has_empty_completion) {
@@ -587,10 +613,70 @@ impl Compiler {
             .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
     }
 
+    pub(super) fn init_script_tdz_flags(&mut self) -> EcmaResult<()> {
+        let names: Vec<String> = match self.funcs.last() {
+            Some(state) if state.is_script && !state.script_tdz.is_empty() => {
+                state.script_tdz.iter().cloned().collect()
+            }
+            _ => return Ok(()),
+        };
+        for name in names {
+            let state = self.cur_mut()?;
+            let flag_reg = state.alloc_reg()?;
+            state.emit(OpCode::LoadBool {
+                dst: flag_reg,
+                val: false,
+            });
+            state.script_tdz_flags.insert(name, flag_reg);
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_script_tdz(&mut self, name: &str) {
         if let Some(state) = self.funcs.last_mut() {
             state.script_tdz.remove(name);
+            if state.is_script
+                && let Some(&flag_reg) = state.script_tdz_flags.get(name)
+            {
+                state.emit(OpCode::LoadBool {
+                    dst: flag_reg,
+                    val: true,
+                });
+            }
         }
+    }
+
+    pub(super) fn is_enclosing_script_tdz(&self, name: &str) -> bool {
+        if self.funcs.len() <= 1 || self.funcs.iter().any(|s| s.with_depth > 0) {
+            return false;
+        }
+        let Some(root) = self.funcs.first() else {
+            return false;
+        };
+        if !root.is_script
+            || !root.script_tdz.contains(name)
+            || !root.script_tdz_flags.contains_key(name)
+        {
+            return false;
+        }
+        for idx in 0..self.funcs.len() {
+            if self.resolve_local_at(idx, name).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn resolve_script_tdz_flag_upvalue(&mut self, name: &str) -> Option<u16> {
+        if self.funcs.len() <= 1 {
+            return None;
+        }
+        let flag_reg = self.funcs.first()?.script_tdz_flags.get(name).copied()?;
+        let mut prev_uv = self.add_upvalue(1, UpvalueDesc::Local(flag_reg))?;
+        for idx in 2..self.funcs.len() {
+            prev_uv = self.add_upvalue(idx, UpvalueDesc::Upvalue(prev_uv))?;
+        }
+        Some(prev_uv)
     }
 
     pub(super) fn predeclare_script_tdz(&mut self, stmts: &[Stmt]) {

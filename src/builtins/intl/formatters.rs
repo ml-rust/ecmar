@@ -4084,6 +4084,7 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 "Invalid usage value '{usage}'"
             )));
         }
+        loc.u_attributes.clear();
         loc.u_extra.clear();
         loc.calendar = None;
         loc.first_day_of_week = None;
@@ -4093,7 +4094,7 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         let is_supported_col = |s: &str| {
             matches!(
                 (loc.language.as_str(), s),
-                (_, "eor" | "emoji") | ("de", "phonebk") | ("zh", "pinyin") | ("th", "dict")
+                (_, "eor" | "emoji") | ("de", "phonebk") | ("zh", "pinyin") | ("si" | "th", "dict")
             )
         };
         let loc_col_valid = loc

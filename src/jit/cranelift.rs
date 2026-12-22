@@ -590,7 +590,9 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::ObjectRest { .. }
             | OpCode::Pow { .. }
             | OpCode::LoadNewTarget { .. }
+            | OpCode::DirectCall { .. }
             | OpCode::CallSpread { .. }
+            | OpCode::DirectCallSpread { .. }
             | OpCode::CallMethodSpread { .. }
             | OpCode::NewSpread { .. }
             | OpCode::GetTemplateObject { .. }
@@ -661,6 +663,13 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             base,
             argc,
             ..
+        }
+        | OpCode::DirectCall {
+            dst,
+            callee,
+            base,
+            argc,
+            ..
         } => {
             valid_reg(dst)
                 && valid_reg(callee)
@@ -722,6 +731,11 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             exclude_arr: b,
         }
         | OpCode::CallSpread {
+            dst,
+            callee: a,
+            args_arr: b,
+        }
+        | OpCode::DirectCallSpread {
             dst,
             callee: a,
             args_arr: b,
@@ -2063,6 +2077,13 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             argc,
             ..
         }
+        | OpCode::DirectCall {
+            dst,
+            callee,
+            base,
+            argc,
+            ..
+        }
         | OpCode::New {
             dst,
             callee,
@@ -2090,6 +2111,11 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         ),
 
         OpCode::CallSpread {
+            dst,
+            callee,
+            args_arr,
+        }
+        | OpCode::DirectCallSpread {
             dst,
             callee,
             args_arr,
@@ -3471,7 +3497,9 @@ fn emit_op(
         | OpCode::ObjectRest { dst, .. }
         | OpCode::Pow { dst, .. }
         | OpCode::LoadNewTarget { dst }
+        | OpCode::DirectCall { dst, .. }
         | OpCode::CallSpread { dst, .. }
+        | OpCode::DirectCallSpread { dst, .. }
         | OpCode::CallMethodSpread { dst, .. }
         | OpCode::NewSpread { dst, .. }
         | OpCode::GetTemplateObject { dst, .. }
@@ -6593,6 +6621,7 @@ fn scan_block_max_const_ta_idx(
             | OpCode::Throw { .. }
             | OpCode::ThrowTypeError { .. }
             | OpCode::Call { .. }
+            | OpCode::DirectCall { .. }
             | OpCode::CallMethod { .. }
             | OpCode::New { .. }
             | OpCode::SuperCall { .. }

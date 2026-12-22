@@ -271,6 +271,16 @@ impl ParsedLocale {
                     next.script = Some("Latn".to_owned());
                     return next;
                 }
+                (None, Some("CW")) => {
+                    next.language = "pap".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
+                (None, Some("US")) => {
+                    next.language = "en".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
                 _ => {}
             }
         }
@@ -295,14 +305,26 @@ impl ParsedLocale {
     /// Removes redundant `script` and `region` subtags that match likely defaults.
     pub(crate) fn minimized(&self) -> Self {
         let max = self.maximized();
-        let (def_script, _) = likely_subtags(&max.language, None, None);
-        let (_, def_region) = likely_subtags(&max.language, max.script.as_deref(), None);
         let mut next = max.clone();
-        if next.script.as_deref() == def_script {
+        let (s0, r0) = likely_subtags(&max.language, None, None);
+        if max.script.as_deref() == s0 && max.region.as_deref() == r0 {
             next.script = None;
-        }
-        if next.region.as_deref() == def_region {
             next.region = None;
+            return next;
+        }
+        if max.region.is_some() {
+            let (sr, _) = likely_subtags(&max.language, None, max.region.as_deref());
+            if max.script.as_deref() == sr {
+                next.script = None;
+                return next;
+            }
+        }
+        if max.script.is_some() {
+            let (_, rs) = likely_subtags(&max.language, max.script.as_deref(), None);
+            if max.region.as_deref() == rs {
+                next.region = None;
+                return next;
+            }
         }
         next
     }
@@ -332,10 +354,13 @@ fn likely_subtags(
             Some("Shaw") => (Some("Shaw"), Some("GB")),
             _ => (Some("Latn"), Some("US")),
         },
-        "zh" => match region {
-            Some("TW" | "HK" | "MO") => (Some("Hant"), Some("TW")),
+        "zh" => match (script, region) {
+            (_, Some("TW" | "HK" | "MO")) | (Some("Hant"), None) => (Some("Hant"), Some("TW")),
+            (Some("Hani"), _) => (Some("Hani"), Some("CN")),
             _ => (Some("Hans"), Some("CN")),
         },
+        "aae" => (Some("Latn"), Some("IT")),
+        "pap" => (Some("Latn"), Some("CW")),
         "ja" => (Some("Jpan"), Some("JP")),
         "ko" => (Some("Kore"), Some("KR")),
         "ar" => (Some("Arab"), Some("EG")),
@@ -1218,9 +1243,9 @@ fn locale_get_collations(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         return string_array(vm, &[col]);
     }
     let list: &[&str] = match loc.language.as_str() {
-        "zh" => &["big5han", "gb2312", "pinyin", "stroke", "unihan", "zhuyin"],
+        "zh" => &["pinyin"],
         "de" => &["emoji", "eor", "phonebk"],
-        "es" => &["emoji", "eor", "trad"],
+        "si" | "th" => &["dict", "emoji", "eor"],
         _ => &["emoji", "eor"],
     };
     string_array(vm, list)

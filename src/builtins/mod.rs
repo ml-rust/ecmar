@@ -32,6 +32,7 @@ pub(crate) use date_symbol_regex::{
 #[cfg(feature = "jit")]
 pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};
 pub(crate) use error_builtins::{alloc_error_object, format_error_object};
+pub(crate) use eval_fn::global_eval;
 pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
 pub(crate) use iterator::{collect_iterable, iterator_instance_proto};

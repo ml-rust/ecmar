@@ -719,8 +719,30 @@ pub enum OpCode {
         /// Number of arguments.
         argc: u16,
     },
+    /// Calls `callee` with a syntactic direct `eval(...)` call site.
+    DirectCall {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Callee register.
+        callee: u16,
+        /// First argument register.
+        base: u16,
+        /// Number of arguments.
+        argc: u16,
+        /// Call-site inline cache index in `FunctionProto::call_ics`.
+        call_ic_idx: u16,
+    },
     /// Calls `callee` with arguments expanded from array register `args_arr`.
     CallSpread {
+        /// Destination register receiving return value.
+        dst: u16,
+        /// Callee register.
+        callee: u16,
+        /// Array register holding call arguments.
+        args_arr: u16,
+    },
+    /// Calls `callee` with spread arguments at a syntactic direct `eval(...args)` call site.
+    DirectCallSpread {
         /// Destination register receiving return value.
         dst: u16,
         /// Callee register.

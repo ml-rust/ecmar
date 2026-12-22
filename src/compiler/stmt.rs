@@ -589,6 +589,15 @@ impl Compiler {
     }
 
     fn compile_labeled(&mut self, label: &str, body: &Stmt) -> EcmaResult<()> {
+        self.compile_labeled_with_result(label, body, None)
+    }
+
+    pub(super) fn compile_labeled_with_result(
+        &mut self,
+        label: &str,
+        body: &Stmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let is_breakable_target = matches!(
             body,
             Stmt::While { .. }
@@ -601,7 +610,10 @@ impl Compiler {
         );
         if is_breakable_target {
             self.cur_mut()?.pending_labels.push(label.to_owned());
-            let res = self.compile_stmt(body);
+            let res = match result_reg {
+                Some(r) => self.compile_script_stmt(body, r),
+                None => self.compile_stmt(body),
+            };
             self.cur_mut()?.pending_labels.clear();
             return res;
         }
@@ -615,7 +627,10 @@ impl Compiler {
             continue_jumps: Vec::new(),
             scope_depth,
         });
-        let res = self.compile_stmt(body);
+        let res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         let end = self.cur()?.code.len() as u32;
         if let Some(ctx) = self.cur_mut()?.loops.pop() {
             for j in ctx.break_jumps {
@@ -2619,7 +2634,19 @@ impl Compiler {
     }
 
     fn compile_while(&mut self, cond: &crate::ast::Expr, body: &Stmt) -> EcmaResult<()> {
+        self.compile_while_with_result(cond, body, None)
+    }
+
+    pub(super) fn compile_while_with_result(
+        &mut self,
+        cond: &crate::ast::Expr,
+        body: &Stmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
@@ -2643,7 +2670,10 @@ impl Compiler {
             state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
-        let body_res = self.compile_stmt(body);
+        let body_res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         if has_cl {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
@@ -2666,7 +2696,19 @@ impl Compiler {
     }
 
     fn compile_do_while(&mut self, body: &Stmt, cond: &crate::ast::Expr) -> EcmaResult<()> {
+        self.compile_do_while_with_result(body, cond, None)
+    }
+
+    pub(super) fn compile_do_while_with_result(
+        &mut self,
+        body: &Stmt,
+        cond: &crate::ast::Expr,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
@@ -2684,7 +2726,10 @@ impl Compiler {
             state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
-        let body_res = self.compile_stmt(body);
+        let body_res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         if has_cl {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
@@ -2720,6 +2765,17 @@ impl Compiler {
         update: Option<&crate::ast::Expr>,
         body: &Stmt,
     ) -> EcmaResult<()> {
+        self.compile_for_with_result(init, cond, update, body, None)
+    }
+
+    pub(super) fn compile_for_with_result(
+        &mut self,
+        init: Option<&ForInit>,
+        cond: Option<&crate::ast::Expr>,
+        update: Option<&crate::ast::Expr>,
+        body: &Stmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         if let Some(ForInit::Vars(k @ (VarKind::Using | VarKind::AwaitUsing), decls)) = init {
             let mut block_stmts = Vec::with_capacity(decls.len() + 1);
             for (pat, init_expr) in decls {
@@ -2735,7 +2791,10 @@ impl Compiler {
                 update: update.cloned(),
                 body: Box::new(body.clone()),
             });
-            return self.compile_stmt(&Stmt::Block(block_stmts));
+            return match result_reg {
+                Some(r) => self.compile_script_stmt(&Stmt::Block(block_stmts), r),
+                None => self.compile_stmt(&Stmt::Block(block_stmts)),
+            };
         }
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         self.push_scope()?;
@@ -2773,6 +2832,9 @@ impl Compiler {
             Vec::new()
         };
 
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
@@ -2801,7 +2863,10 @@ impl Compiler {
             state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
-        let body_res = self.compile_stmt(body);
+        let body_res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         if has_cl {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);

@@ -220,27 +220,31 @@ fn read_own_prop_with_getter(
 /// Implements global `eval(source)`.
 ///
 /// Non-string arguments are returned unchanged per ECMAScript spec.
-fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let is_direct = std::mem::take(&mut vm.direct_eval_call);
     let Some(first) = args.first().copied() else {
         return Ok(JsValue::undefined());
     };
     let Some(source) = vm.heap.as_str(first).map(std::borrow::Cow::into_owned) else {
         return Ok(first);
     };
-    let caller_ctx = vm
-        .frames
-        .last()
-        .and_then(|f| vm.protos.get(f.proto_id as usize))
-        .map(|p| {
-            (
-                p.is_strict,
-                p.eval_allow_super_property,
-                p.eval_allow_super_call,
-                p.eval_allow_new_target,
-                p.eval_in_class_field_init,
-                p.eval_param_names.clone(),
-            )
-        });
+    let caller_ctx = if is_direct {
+        vm.frames
+            .last()
+            .and_then(|f| vm.protos.get(f.proto_id as usize))
+            .map(|p| {
+                (
+                    p.is_strict,
+                    p.eval_allow_super_property,
+                    p.eval_allow_super_call,
+                    p.eval_allow_new_target,
+                    p.eval_in_class_field_init,
+                    p.eval_param_names.clone(),
+                )
+            })
+    } else {
+        None
+    };
     let caller_strict = caller_ctx.as_ref().is_some_and(|(s, ..)| *s);
     if let Some((
         strict,

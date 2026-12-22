@@ -1681,6 +1681,13 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(b) = val.as_bool() {
         vm.heap.set_host_data(obj, Box::new(BooleanData(b)))?;
+    } else if let Some(h) = val.as_handle()
+        && h.kind() == HeapKind::Symbol
+    {
+        vm.heap.set_host_data(
+            obj,
+            Box::new(crate::builtins::date_symbol_regex::SymbolData(h)),
+        )?;
     } else if let Some(bi) = vm.heap.as_bigint(val) {
         vm.heap
             .set_host_data(obj, Box::new(crate::builtins::bigint::BigIntData(bi)))?;

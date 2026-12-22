@@ -2692,14 +2692,24 @@ impl Compiler {
                 } else {
                     None
                 };
+                let is_direct_eval = !optional && name == "eval";
                 if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
-                    self.cur_mut()?.emit(OpCode::CallSpread {
-                        dst,
-                        callee: fn_reg,
-                        args_arr,
-                    });
+                    let op = if is_direct_eval {
+                        OpCode::DirectCallSpread {
+                            dst,
+                            callee: fn_reg,
+                            args_arr,
+                        }
+                    } else {
+                        OpCode::CallSpread {
+                            dst,
+                            callee: fn_reg,
+                            args_arr,
+                        }
+                    };
+                    self.cur_mut()?.emit(op);
                 } else {
                     let base = self.cur()?.next_reg;
                     for arg in args {
@@ -2709,13 +2719,24 @@ impl Compiler {
                         }
                     }
                     let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-                    self.cur_mut()?.emit(OpCode::Call {
-                        dst,
-                        callee: fn_reg,
-                        base,
-                        argc: args.len() as u16,
-                        call_ic_idx,
-                    });
+                    let op = if is_direct_eval {
+                        OpCode::DirectCall {
+                            dst,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        }
+                    } else {
+                        OpCode::Call {
+                            dst,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        }
+                    };
+                    self.cur_mut()?.emit(op);
                     self.cur_mut()?.restore_regs(base);
                 }
                 if j_hit_null.is_some() || j_miss_null.is_some() {
@@ -3095,14 +3116,25 @@ impl Compiler {
                 } else {
                     None
                 };
+                let is_direct_eval =
+                    !optional && matches!(callee, Expr::Ident(name) if name == "eval");
                 if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
-                    self.cur_mut()?.emit(OpCode::CallSpread {
-                        dst,
-                        callee: fn_reg,
-                        args_arr,
-                    });
+                    let op = if is_direct_eval {
+                        OpCode::DirectCallSpread {
+                            dst,
+                            callee: fn_reg,
+                            args_arr,
+                        }
+                    } else {
+                        OpCode::CallSpread {
+                            dst,
+                            callee: fn_reg,
+                            args_arr,
+                        }
+                    };
+                    self.cur_mut()?.emit(op);
                 } else {
                     let base = self.cur()?.next_reg;
                     for arg in args {
@@ -3112,13 +3144,24 @@ impl Compiler {
                         }
                     }
                     let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-                    self.cur_mut()?.emit(OpCode::Call {
-                        dst,
-                        callee: fn_reg,
-                        base,
-                        argc: args.len() as u16,
-                        call_ic_idx,
-                    });
+                    let op = if is_direct_eval {
+                        OpCode::DirectCall {
+                            dst,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        }
+                    } else {
+                        OpCode::Call {
+                            dst,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        }
+                    };
+                    self.cur_mut()?.emit(op);
                     self.cur_mut()?.restore_regs(base);
                 }
                 if let Some(j) = j_null {

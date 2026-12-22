@@ -733,6 +733,8 @@ pub struct Vm {
     pub(crate) regexp_results_cache: Vec<Option<RegExpResultCacheEntry>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
+    /// Set only while invoking intrinsic `eval` from a syntactic direct `eval(...)` call site.
+    pub(crate) direct_eval_call: bool,
     /// Saved `async` function frames awaiting pending promises.
     pub(crate) async_continuations: FxHashMap<u64, AsyncContinuation>,
     /// Monotonic counter for allocating `async_continuations` identifiers.
@@ -1019,6 +1021,7 @@ impl Vm {
             last_regexp_hit: None,
             regexp_results_cache: Vec::new(),
             pending_exception: None,
+            direct_eval_call: false,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
             module_loader: None,
