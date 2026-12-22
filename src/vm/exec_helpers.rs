@@ -2513,7 +2513,7 @@ impl Vm {
             });
         }
         self.update_direct_call_target(proto_id);
-        if compiled_ok && !is_large_fn {
+        if compiled_ok && !is_large_fn && self.jit_bg_pending < 8 {
             let bg_key = crate::jit::cranelift::BgJobKey::Func(proto_id);
             if !self.jit_bg_in_flight.contains(&bg_key) {
                 self.submit_bg_tier2(
