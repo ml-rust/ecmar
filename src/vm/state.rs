@@ -29,6 +29,47 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
 /// Maximum number of slots permitted on the contiguous VM register stack (1 MiB of `JsValue`).
 pub(crate) const MAX_REG_STACK: usize = 131_072;
 
+/// Property bag backing named own properties on `Array` instances.
+///
+/// `RegExp.exec` results avoid allocating a heap `Object` bag until a named property
+/// is mutated, deleted, or otherwise requires a real object handle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ArrayPropBag {
+    /// Materialized property bag object.
+    Obj(Handle),
+    /// Lazy `{ index, input, groups }` bag for a `RegExp.exec` result array.
+    RegExpMatch {
+        /// Match start UTF-16 code unit index.
+        index: u32,
+        /// Input string value.
+        input: JsValue,
+        /// Named capture groups value (`undefined` when none).
+        groups: JsValue,
+    },
+}
+
+impl ArrayPropBag {
+    /// Resolves a lazy `RegExp.exec` property (`"index"`, `"input"`, or `"groups"`).
+    #[inline]
+    pub(crate) fn regexp_prop(
+        index: u32,
+        input: JsValue,
+        groups: JsValue,
+        key: &str,
+    ) -> Option<JsValue> {
+        match key {
+            "index" => Some(
+                i32::try_from(index)
+                    .map(JsValue::from_int)
+                    .unwrap_or_else(|_| JsValue::from_f64(f64::from(index))),
+            ),
+            "input" => Some(input),
+            "groups" => Some(groups),
+            _ => None,
+        }
+    }
+}
+
 /// Maximum number of entries retained in [`Vm::console`].
 pub const MAX_CONSOLE_ENTRIES: usize = 1024;
 
@@ -487,7 +528,7 @@ pub struct Vm {
     /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
     pub(crate) native_protos: FxHashMap<u32, Handle>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
-    pub(crate) array_props: FxHashMap<Handle, Handle>,
+    pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
@@ -1245,11 +1286,35 @@ impl Vm {
                 Ok(bag)
             }
             crate::value::HeapKind::Array => {
-                if let Some(bag) = self.array_props.get(&obj).copied() {
-                    return Ok(bag);
+                match self.array_props.get(&obj).copied() {
+                    Some(ArrayPropBag::Obj(bag)) => return Ok(bag),
+                    Some(ArrayPropBag::RegExpMatch {
+                        index,
+                        input,
+                        groups,
+                    }) => {
+                        let shape = self.regexp_match_bag_shape()?;
+                        let index_val = i32::try_from(index)
+                            .map(JsValue::from_int)
+                            .unwrap_or_else(|_| JsValue::from_f64(f64::from(index)));
+                        let saved = self.save_roots();
+                        self.push_root(input);
+                        self.push_root(groups);
+                        let bag = self.heap.alloc_object_with_inline_3(
+                            self.object_proto,
+                            shape,
+                            [index_val, input, groups],
+                        );
+                        self.restore_roots(saved);
+                        let bag = bag?;
+                        self.array_props.insert(obj, ArrayPropBag::Obj(bag));
+                        self.heap.write_barrier(obj.index() as usize);
+                        return Ok(bag);
+                    }
+                    None => {}
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
-                self.array_props.insert(obj, bag);
+                self.array_props.insert(obj, ArrayPropBag::Obj(bag));
                 self.heap.write_barrier(obj.index() as usize);
                 self.array_props_len = self.array_props.len() as u64;
                 Ok(bag)

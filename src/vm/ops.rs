@@ -4,7 +4,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::state::{NativeCallable, SYMBOL_KEY_PREFIX, Vm};
+use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm};
 
 impl Vm {
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
@@ -567,10 +567,18 @@ impl Vm {
                         .filter(|v| !v.is_empty())
                         .unwrap_or_else(JsValue::undefined));
                 }
-                if let Some(bag) = self.array_props.get(&handle).copied()
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
-                {
-                    return Ok(val);
+                if let Some(entry) = self.array_props.get(&handle).copied() {
+                    let hit = match entry {
+                        ArrayPropBag::Obj(bag) => self.read_bag_property(bag, name, obj)?,
+                        ArrayPropBag::RegExpMatch {
+                            index,
+                            input,
+                            groups,
+                        } => ArrayPropBag::regexp_prop(index, input, groups, name),
+                    };
+                    if let Some(val) = hit {
+                        return Ok(val);
+                    }
                 }
                 if !self.array_props.contains_key(&handle) {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1340,10 +1348,18 @@ impl Vm {
                         .filter(|v| !v.is_empty())
                         .unwrap_or_else(JsValue::undefined));
                 }
-                if let Some(bag) = self.array_props.get(&handle).copied()
-                    && let Some(val) = self.read_bag_property(bag, &name, obj)?
-                {
-                    return Ok(val);
+                if let Some(entry) = self.array_props.get(&handle).copied() {
+                    let hit = match entry {
+                        ArrayPropBag::Obj(bag) => self.read_bag_property(bag, &name, obj)?,
+                        ArrayPropBag::RegExpMatch {
+                            index,
+                            input,
+                            groups,
+                        } => ArrayPropBag::regexp_prop(index, input, groups, &name),
+                    };
+                    if let Some(val) = hit {
+                        return Ok(val);
+                    }
                 }
                 self.get_proto_property(self.array_proto, obj, &name)
             }
@@ -1810,7 +1826,17 @@ impl Vm {
                     self.heap.refresh_fast_meta(h);
                     return Ok(true);
                 }
-                if let Some(bag) = self.array_props.get(&h).copied() {
+                if let Some(entry) = self.array_props.get(&h).copied() {
+                    let bag = match entry {
+                        ArrayPropBag::Obj(bag) => bag,
+                        ArrayPropBag::RegExpMatch { .. } => {
+                            if matches!(name.as_ref(), "index" | "input" | "groups") {
+                                self.resolve_prop_target(h)?
+                            } else {
+                                return Ok(true);
+                            }
+                        }
+                    };
                     let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
                     if deleted
                         && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.is_prototype)

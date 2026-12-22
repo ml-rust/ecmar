@@ -1378,22 +1378,19 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     }
     let arr = vm.heap.alloc_array(items)?;
     let arr_val = JsValue::from_handle(arr);
-    let index_val = i32::try_from(match_index_u16)
-        .map(JsValue::from_int)
-        .unwrap_or_else(|_| JsValue::from_f64(match_index_u16 as f64));
     if let Some((a_start, a_end, groups, last_paren)) = statics
         && let Some(ih) = input_val.as_handle()
     {
         vm.record_regexp_match(ih, a_start, a_end, groups, last_paren);
     }
-    let bag_shape = vm.regexp_match_bag_shape()?;
-    let bag_h = vm.heap.alloc_object_with_inline_3(
-        vm.object_proto,
-        bag_shape,
-        [index_val, input_val, JsValue::undefined()],
-    )?;
-    vm.array_props.insert(arr, bag_h);
-    vm.heap.write_barrier(arr.index() as usize);
+    vm.array_props.insert(
+        arr,
+        crate::vm::ArrayPropBag::RegExpMatch {
+            index: u32::try_from(match_index_u16).unwrap_or(u32::MAX),
+            input: input_val,
+            groups: JsValue::undefined(),
+        },
+    );
     vm.array_props_len = vm.array_props.len() as u64;
     Ok(arr_val)
 }
@@ -1802,6 +1799,62 @@ mod tests {
             1,
             "only the rooted match bag should remain after GC"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_lazy_match_props_read_gc_and_materialize() -> Result<(), Box<dyn std::error::Error>> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            r#"
+                const re = /([a-z]+)-(\d+)/;
+                const s = "item" + "-42";
+                var __m = re.exec(s);
+                const d = Object.getOwnPropertyDescriptor(__m, "index");
+                __m.index === 0
+                    && __m.input === "item-42"
+                    && __m.groups === undefined
+                    && __m.hasOwnProperty("index")
+                    && __m.hasOwnProperty("input")
+                    && __m.hasOwnProperty("groups")
+                    && !__m.hasOwnProperty("missing")
+                    && d.value === 0
+                    && d.writable === true
+                    && d.enumerable === true
+                    && d.configurable === true;
+            "#,
+        )?;
+        assert_eq!(realm.format_value(res), "true");
+        let m_handle = realm
+            .eval("__m")?
+            .as_handle()
+            .ok_or("expected array handle")?;
+        assert!(matches!(
+            realm.vm().array_props.get(&m_handle),
+            Some(crate::vm::ArrayPropBag::RegExpMatch { index: 0, .. })
+        ));
+        let _ = realm.eval(
+            "for (let i = 0; i < 6000; i++) { globalThis.__churn = { a: i, b: 'x' + i }; }",
+        )?;
+        realm.vm_mut().collect_garbage();
+        assert!(matches!(
+            realm.vm().array_props.get(&m_handle),
+            Some(crate::vm::ArrayPropBag::RegExpMatch { index: 0, .. })
+        ));
+        let after_gc = realm.eval(r#"__m.index === 0 && __m.input === "item-42""#)?;
+        assert_eq!(realm.format_value(after_gc), "true");
+        let mutated = realm.eval(
+            r#"
+                __m.index = 99;
+                delete __m.input;
+                __m.index === 99 && __m.input === undefined && !__m.hasOwnProperty("input");
+            "#,
+        )?;
+        assert_eq!(realm.format_value(mutated), "true");
+        assert!(matches!(
+            realm.vm().array_props.get(&m_handle),
+            Some(crate::vm::ArrayPropBag::Obj(_))
+        ));
         Ok(())
     }
 }

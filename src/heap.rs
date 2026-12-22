@@ -3364,7 +3364,7 @@ impl Heap {
         &mut self,
         roots: &[JsValue],
         root_upvalues: &[UpvalueId],
-        array_props: &FxHashMap<Handle, Handle>,
+        array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
@@ -3595,7 +3595,7 @@ impl Heap {
     pub(crate) fn collect_minor_garbage(
         &mut self,
         roots: &[JsValue],
-        array_props: &FxHashMap<Handle, Handle>,
+        array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) -> usize {
         if !self.can_minor_collect() {
             return 0;
@@ -3649,9 +3649,20 @@ impl Heap {
                 }
                 if !array_props.is_empty()
                     && matches!(obj, HeapObject::Array(_))
-                    && let Some(&bag) = array_props.get(&Handle::new(HeapKind::Array, old_idx_u32))
+                    && let Some(&entry) =
+                        array_props.get(&Handle::new(HeapKind::Array, old_idx_u32))
                 {
-                    trace_buf.push(bag);
+                    match entry {
+                        crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
+                        crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
+                            if let Some(h) = input.as_handle() {
+                                trace_buf.push(h);
+                            }
+                            if let Some(h) = groups.as_handle() {
+                                trace_buf.push(h);
+                            }
+                        }
+                    }
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -3683,9 +3694,19 @@ impl Heap {
                 }
                 if !array_props.is_empty()
                     && matches!(obj, HeapObject::Array(_))
-                    && let Some(&bag) = array_props.get(&Handle::new(HeapKind::Array, idx as u32))
+                    && let Some(&entry) = array_props.get(&Handle::new(HeapKind::Array, idx as u32))
                 {
-                    trace_buf.push(bag);
+                    match entry {
+                        crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
+                        crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
+                            if let Some(h) = input.as_handle() {
+                                trace_buf.push(h);
+                            }
+                            if let Some(h) = groups.as_handle() {
+                                trace_buf.push(h);
+                            }
+                        }
+                    }
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -3757,7 +3778,7 @@ impl Heap {
         weak_sets: &mut Vec<Handle>,
         weak_refs: &mut Vec<Handle>,
         finalizers: &mut Vec<Handle>,
-        array_props: &FxHashMap<Handle, Handle>,
+        array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) {
         while let Some(handle) = worklist.pop() {
             let idx = handle.index() as usize;
@@ -3797,9 +3818,19 @@ impl Heap {
                     }
                     HeapObject::Array(_) => {
                         if !array_props.is_empty()
-                            && let Some(&bag) = array_props.get(&handle)
+                            && let Some(&entry) = array_props.get(&handle)
                         {
-                            worklist.push(bag);
+                            match entry {
+                                crate::vm::ArrayPropBag::Obj(bag) => worklist.push(bag),
+                                crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
+                                    if let Some(h) = input.as_handle() {
+                                        worklist.push(h);
+                                    }
+                                    if let Some(h) = groups.as_handle() {
+                                        worklist.push(h);
+                                    }
+                                }
+                            }
                         }
                         Self::trace_object(
                             obj,

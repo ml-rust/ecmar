@@ -320,7 +320,7 @@ fn resolve_idx(n: f64, len: usize) -> usize {
 fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
         if !args.is_empty()
-            && let Some(&bag) = vm.array_props.get(&h)
+            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
             && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
             && (o.frozen || !o.extensible)
         {
@@ -354,7 +354,7 @@ fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
             Some(HeapObject::Array(elems)) if !elems.is_empty()
         );
         if non_empty
-            && let Some(&bag) = vm.array_props.get(&h)
+            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
             && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
             && o.frozen
         {
