@@ -140,6 +140,8 @@ pub struct JitContext {
     pub deopt_site_id: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
+    /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
+    pub baseline_osr_budget: u64,
 }
 
 /// Function-pointer table of `extern "C"` helpers called from Cranelift-generated code.

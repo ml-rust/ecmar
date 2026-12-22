@@ -386,6 +386,8 @@ pub(crate) struct CallFrame {
     pub(crate) async_promise: Option<Handle>,
     /// Owning generator handle when executing a generator or async generator frame.
     pub(crate) generator: Option<Handle>,
+    /// True while executing a derived class constructor frame.
+    pub(crate) is_derived_ctor: bool,
 }
 
 impl CallFrame {
@@ -411,6 +413,7 @@ impl CallFrame {
             pending_throws: Vec::new(),
             async_promise: None,
             generator: None,
+            is_derived_ctor: false,
         }
     }
 }
@@ -3353,6 +3356,37 @@ mod tests {
         realm.drain_microtasks()?;
         assert_eq!(realm.eval("__result")?, JsValue::from_int(1031));
         assert!(realm.vm().async_continuations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn derived_ctor_early_return_preserves_this() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            class DataModelObject {
+              static ensureSingleton(id, obj) { return new (this)(id, obj); }
+              constructor(id) { this._id = id; }
+            }
+            class CommitSet extends DataModelObject {
+              constructor(id) {
+                super(id);
+                this._repositoryToCommitMap = new Map();
+                if (id > 0) return;
+                this._extra = 1;
+              }
+            }
+            class MeasurementCommitSet extends CommitSet {
+              constructor(id, val) {
+                super(id);
+                this._repositoryToCommitMap.set("k", val);
+              }
+            }
+            const m = MeasurementCommitSet.ensureSingleton(1, 42);
+            m._id === 1 && m._repositoryToCommitMap.get("k") === 42 && (m instanceof MeasurementCommitSet)
+            "#,
+        )?;
+        assert_eq!(ok, JsValue::from_bool(true));
         Ok(())
     }
 }

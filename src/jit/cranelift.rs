@@ -10949,6 +10949,7 @@ mod tests {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
+            baseline_osr_budget: u64::MAX,
         };
         let outcome = compiled.execute(&mut ctx);
         (vm, outcome)
@@ -11388,6 +11389,7 @@ mod tests {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
+            baseline_osr_budget: u64::MAX,
         };
         let outcome = compiled.execute(&mut ctx);
         vm.pop_frame();

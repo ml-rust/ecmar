@@ -1031,7 +1031,9 @@ impl Vm {
             )));
         }
         let ctor_proto = self.ensure_fn_prototype(ch)?;
-        let proto = if let Some(nt) = new_target {
+        let proto = if let Some(nt) = new_target
+            && !nt.is_nullish()
+        {
             self.get_property(nt, "prototype")?
                 .as_handle()
                 .filter(|h| h.kind() == HeapKind::Object)
@@ -2213,8 +2215,9 @@ impl Vm {
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
+        const BASELINE_OSR_TIER_UP_SLICE: u64 = 2_048;
         let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
-        let compiled = if let Some(boxed) = &boxed_key {
+        let (compiled, is_unopt_osr) = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
             let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
@@ -2456,10 +2459,11 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
-            if !entry.optimized {
+            let is_unopt = !entry.optimized;
+            if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
             }
-            compiled
+            (compiled, is_unopt)
         } else {
             let key = (proto_id, target);
             let needs_tier_up = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
@@ -2703,10 +2707,11 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
-            if !entry.optimized {
+            let is_unopt = !entry.optimized;
+            if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
             }
-            compiled
+            (compiled, is_unopt)
         };
         let Some(typeof_bits) = self.ensure_typeof_bits() else {
             return OsrOutcome::Skip;
@@ -2734,6 +2739,12 @@ impl Vm {
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         let global_this_bits = self.global_this.to_bits();
         let vm_ptr = std::ptr::from_mut(self);
+        let tier_up_capped = is_unopt_osr && !is_large_fn;
+        let baseline_osr_budget = if tier_up_capped {
+            BASELINE_OSR_TIER_UP_SLICE
+        } else {
+            u64::MAX
+        };
         let mut ctx = crate::jit::JitContext {
             vm: vm_ptr,
             frame_idx,
@@ -2778,6 +2789,7 @@ impl Vm {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
+            baseline_osr_budget,
         };
         let outcome = compiled.execute(&mut ctx);
         self.fuel = ctx.fuel;
@@ -2835,7 +2847,11 @@ impl Vm {
             }
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
-                OsrOutcome::Error(EcmaError::FuelExhausted)
+                if tier_up_capped && ctx.baseline_osr_budget == 0 && ctx.fuel != 0 {
+                    OsrOutcome::Deopt
+                } else {
+                    OsrOutcome::Error(EcmaError::FuelExhausted)
+                }
             }
             crate::jit::JitOutcome::Error { resume_pc } => {
                 restore_frame(self, resume_pc);
@@ -3425,6 +3441,7 @@ impl Vm {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
+            baseline_osr_budget: u64::MAX,
         };
         let outcome = compiled.execute(&mut ctx);
         self.fuel = ctx.fuel;
@@ -3711,6 +3728,7 @@ impl Vm {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
+            baseline_osr_budget: u64::MAX,
         };
         Some(FastJsComparator {
             proto_id,
@@ -6562,6 +6580,67 @@ mod jit_deopt_tests {
             }
         }
         assert_eq!(res.as_number(), Some((expected * 100.0).round()));
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_baseline_osr_tier_up_slice_and_fuel() -> EcmaResult<()> {
+        let cfg = |fuel| crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 8,
+            baseline_threshold: 4,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            fuel,
+            ..crate::vm::VmConfig::default()
+        };
+
+        // Short loop finishes inside Baseline OSR without triggering Tier-2.
+        let mut short_realm = crate::Realm::with_config(cfg(u64::MAX))?;
+        if short_realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let short_val =
+            short_realm.eval("let s = 0; for (let i = 0; i < 500; i++) { s = s + i; } s;")?;
+        assert_eq!(short_val.as_number(), Some(124_750.0));
+        assert!(short_realm.stats().jit_baseline_compiles >= 1);
+        assert_eq!(short_realm.stats().jit_tier2_compiles, 0);
+
+        // Long single-call loop exits Baseline OSR at the slice and promotes to Tier-2.
+        let mut long_realm = crate::Realm::with_config(cfg(u64::MAX))?;
+        let long_val =
+            long_realm.eval("let s = 0; for (let i = 0; i < 10000; i++) { s = s + i; } s;")?;
+        assert_eq!(long_val.as_number(), Some(49_995_000.0));
+        assert!(long_realm.stats().jit_baseline_compiles >= 1);
+        assert!(long_realm.stats().jit_tier2_compiles >= 1);
+        for entry in long_realm.vm().osr_unboxed_cache.values() {
+            assert_eq!(entry.deopt_count, 0);
+        }
+
+        // Finite fuel below and above the slice still exhausts fuel accurately.
+        for fuel in [500_u64, 5_000_u64] {
+            let mut fuel_realm = crate::Realm::with_config(cfg(fuel))?;
+            let err =
+                fuel_realm.eval("let s = 0; for (let i = 0; i < 10000; i++) { s = s + i; } s;");
+            assert!(
+                matches!(err, Err(EcmaError::FuelExhausted)),
+                "expected FuelExhausted for fuel={fuel}, got {err:?}"
+            );
+        }
+
+        // Long single-call loop calling a helper JS function inside the loop body
+        // completes without FuelExhausted and promotes to Tier-2.
+        let mut call_realm = crate::Realm::with_config(cfg(u64::MAX))?;
+        let call_val = call_realm.eval(
+            "function addOne(x) { return x + 1; } \
+             let s = 0; for (let i = 0; i < 10000; i++) { s = s + addOne(i); } s;",
+        )?;
+        assert_eq!(call_val.as_number(), Some(50_005_000.0));
+        assert!(call_realm.stats().jit_baseline_compiles >= 1);
+        assert!(call_realm.stats().jit_tier2_compiles >= 1);
+        for entry in call_realm.vm().osr_unboxed_cache.values() {
+            assert_eq!(entry.deopt_count, 0);
+        }
         Ok(())
     }
 }

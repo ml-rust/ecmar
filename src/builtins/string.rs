@@ -742,6 +742,118 @@ fn lookup_symbol_split(vm: &mut Vm, sep: JsValue) -> EcmaResult<Option<JsValue>>
     }
 }
 
+fn is_default_regexp_split(vm: &mut Vm) -> bool {
+    let default_sym_split = vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolSplit.index()];
+    let default_exec = vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
+    if default_sym_split == 0 || default_exec == 0 {
+        return false;
+    }
+    let Some(proto) = vm.regexp_proto else {
+        return false;
+    };
+    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+        return false;
+    };
+    let Ok(sym) = vm.get_property(sym_ctor, "split") else {
+        return false;
+    };
+    if !sym
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return false;
+    }
+    let key = vm.to_property_key(sym).into_owned();
+    let proto_val = JsValue::from_handle(proto);
+    let Ok(sym_split) = vm.get_property(proto_val, &key) else {
+        return false;
+    };
+    let Ok(exec_fn) = vm.get_property(proto_val, "exec") else {
+        return false;
+    };
+    sym_split.to_bits() == default_sym_split && exec_fn.to_bits() == default_exec
+}
+
+fn str_split_regex_plain(
+    vm: &mut Vm,
+    s: &str,
+    regex: &regexr::Regex,
+    limit: u32,
+) -> EcmaResult<JsValue> {
+    if limit == 0 {
+        let h = vm.heap.alloc_array(Vec::new())?;
+        return Ok(JsValue::from_handle(h));
+    }
+    if s.is_empty() {
+        let matched = regex
+            .try_find(s)
+            .map_err(|_| EcmaError::RangeError("RegExp backtracking limit exceeded".into()))?
+            .is_some();
+        let items = if matched {
+            Vec::new()
+        } else {
+            vec![vm.heap.alloc_string(String::new())?]
+        };
+        let h = vm.heap.alloc_array(items)?;
+        return Ok(JsValue::from_handle(h));
+    }
+    let lim = limit as usize;
+    let mut out = Vec::new();
+    let mut p = 0_usize;
+    let mut search_from = 0_usize;
+    while search_from < s.len() {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
+        let caps = match regex.try_captures(&s[search_from..]) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(EcmaError::RangeError(
+                    "RegExp backtracking limit exceeded".into(),
+                ));
+            }
+        };
+        let Some(m0) = caps.get(0) else {
+            break;
+        };
+        let abs_start = search_from + m0.start();
+        let abs_end = search_from + m0.end();
+        if abs_end == p {
+            search_from = ceil_char_boundary(s, search_from.saturating_add(1));
+            continue;
+        }
+        out.push(vm.heap.alloc_string(&s[p..abs_start])?);
+        if out.len() == lim {
+            let h = vm.heap.alloc_array(out)?;
+            return Ok(JsValue::from_handle(h));
+        }
+        p = abs_end;
+        for i in 1..caps.len() {
+            let val = match caps.get(i) {
+                Some(cm) => {
+                    let cs = search_from + cm.start();
+                    let ce = search_from + cm.end();
+                    vm.heap.alloc_string(&s[cs..ce])?
+                }
+                None => JsValue::undefined(),
+            };
+            out.push(val);
+            if out.len() == lim {
+                let h = vm.heap.alloc_array(out)?;
+                return Ok(JsValue::from_handle(h));
+            }
+        }
+        if abs_end == abs_start {
+            search_from = ceil_char_boundary(s, abs_end.saturating_add(1));
+        } else {
+            search_from = abs_end;
+        }
+    }
+    out.push(vm.heap.alloc_string(&s[p..])?);
+    let h = vm.heap.alloc_array(out)?;
+    Ok(JsValue::from_handle(h))
+}
+
 fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
@@ -750,6 +862,34 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     let sep_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if let Some(sh) = sep_arg.as_handle()
+        && sh.kind() == HeapKind::RegExp
+    {
+        let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
+        if !has_own_props
+            && is_default_regexp_split(vm)
+            && let Some((regex, _, _, _)) = extract_regexp(vm, sep_arg)
+            && !crate::builtins::date_symbol_regex::has_left_context_assertion(regex.as_str())
+        {
+            let this_str_val = require_string_this(vm, this)?;
+            let lim: u32 = if limit_arg.is_undefined() {
+                u32::MAX
+            } else {
+                let n = vm.to_number(limit_arg);
+                if !n.is_finite() || n == 0.0 {
+                    0
+                } else {
+                    (n.trunc() as i64) as u32
+                }
+            };
+            if lim == 0 {
+                let h = vm.heap.alloc_array(Vec::new())?;
+                return Ok(JsValue::from_handle(h));
+            }
+            let s = receiver_str_info(vm, this_str_val)?.0.into_owned();
+            return str_split_regex_plain(vm, &s, &regex, lim);
+        }
+    }
     if !sep_arg.is_undefined()
         && !sep_arg.is_null()
         && let Some(splitter) = lookup_symbol_split(vm, sep_arg)?
@@ -2748,6 +2888,47 @@ mod tests {
             out + ":" + calls
         "#;
         assert_eq!(eval_str(src), "item:42:1");
+    }
+
+    #[test]
+    fn regexp_sticky_negated_class_is_linear_and_exact() {
+        let src = r#"
+            const text = "word1 word2 ".repeat(850);
+            const re = /[^\s]+/y;
+            let count = 0;
+            let pos = 0;
+            while (pos < text.length) {
+                re.lastIndex = pos;
+                const m = re.exec(text);
+                if (m) {
+                    count++;
+                    pos = re.lastIndex;
+                } else {
+                    pos++;
+                }
+            }
+            count
+        "#;
+        assert_eq!(eval_str(src), "1700");
+    }
+
+    #[test]
+    fn string_split_regex_captures_limit_and_exec_override() {
+        let src = r#"
+            const full = "a1b22c".split(/(\d+)/).join("|");
+            const limited = "a1b22c".split(/(\d+)/, 3).join("|");
+            const zero = "a1b22c".split(/(\d+)/, 0).length;
+            const origExec = RegExp.prototype.exec;
+            let calls = 0;
+            RegExp.prototype.exec = function(s) {
+                calls++;
+                return origExec.call(this, s);
+            };
+            const overridden = "a1b22c".split(/(\d+)/).join("|");
+            RegExp.prototype.exec = origExec;
+            [full, limited, zero, overridden, calls > 0].join(";")
+        "#;
+        assert_eq!(eval_str(src), "a|1|b|22|c;a|1|b;0;a|1|b|22|c;true");
     }
 
     #[test]

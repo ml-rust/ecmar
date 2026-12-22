@@ -189,8 +189,10 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             {
                 let key = vm.to_property_key(sym).into_owned();
                 let func = vm.alloc_builtin(fn_ptr)?;
-                if sym_name == "replace" {
-                    vm.tag_builtin(func, crate::ic::BuiltinId::RegExpSymbolReplace);
+                match sym_name {
+                    "replace" => vm.tag_builtin(func, crate::ic::BuiltinId::RegExpSymbolReplace),
+                    "split" => vm.tag_builtin(func, crate::ic::BuiltinId::RegExpSymbolSplit),
+                    _ => {}
                 }
                 set_fn_meta(vm, func, fn_name, len)?;
                 let _ = vm
@@ -457,16 +459,8 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
     })
 }
 
-fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
-    let has_u_or_v = parsed.unicode || parsed.unicode_sets;
-    let preprocessed = preprocess_unicode_property_escapes(source, has_u_or_v)?;
-    let effective = build_effective_pattern(
-        &preprocessed,
-        parsed.ignore_case,
-        parsed.multiline,
-        parsed.dot_all,
-    );
-    RegexBuilder::new(&effective)
+fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
+    RegexBuilder::new(effective)
         .size_limit(REGEX_SIZE_LIMIT)
         .nest_limit(REGEX_NEST_LIMIT)
         .backtrack_limit(REGEX_BACKTRACK_LIMIT)
@@ -475,7 +469,7 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
         .or_else(|err| {
             let msg = err.to_string();
             if msg.contains("JIT") || msg.contains("jit") || msg.contains("unsupported") {
-                RegexBuilder::new(&effective)
+                RegexBuilder::new(effective)
                     .size_limit(REGEX_SIZE_LIMIT)
                     .nest_limit(REGEX_NEST_LIMIT)
                     .backtrack_limit(REGEX_BACKTRACK_LIMIT)
@@ -485,6 +479,37 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
             }
         })
         .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))
+}
+
+fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
+    let has_u_or_v = parsed.unicode || parsed.unicode_sets;
+    let preprocessed = preprocess_unicode_property_escapes(source, has_u_or_v)?;
+    let effective = build_effective_pattern(
+        &preprocessed,
+        parsed.ignore_case,
+        parsed.multiline,
+        parsed.dot_all,
+    );
+    compile_regex_with_limits(&effective)
+}
+
+fn get_or_compile_sticky_anchored(
+    vm: &mut Vm,
+    regex: &regexr::Regex,
+    canonical_flags: &str,
+) -> EcmaResult<Arc<regexr::Regex>> {
+    let raw = regex.as_str();
+    let cache_key = (format!("\0sticky:{raw}"), canonical_flags.to_owned());
+    if let Some(cached) = vm.regex_cache.get(&cache_key) {
+        return Ok(Arc::clone(cached));
+    }
+    let anchored = format!(r"\A(?:{raw})");
+    let compiled = compile_regex_with_limits(&anchored)?;
+    let arc = Arc::new(compiled);
+    if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
+        vm.regex_cache.insert(cache_key, Arc::clone(&arc));
+    }
+    Ok(arc)
 }
 
 /// Validates a RegExp literal pattern and flags at parse time.
@@ -865,6 +890,8 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
         let result = regexp_exec_abstract(vm, this, s_val)?;
         if result.is_null() {
             if matches.is_empty() {
@@ -1053,6 +1080,8 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 
     let mut results = Vec::new();
     loop {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
         let result = regexp_exec_abstract(vm, this, s_val)?;
         if result.is_null() {
             break;
@@ -1344,6 +1373,8 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let mut p = 0_usize;
     let mut q = 0_usize;
     while q < size {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
         vm.set_property(splitter, "lastIndex", JsValue::from_f64(q as f64))?;
         let z = regexp_exec_abstract(vm, splitter, s_val)?;
         if z.is_null() {
@@ -2307,10 +2338,30 @@ fn left_context_kind(pattern: &str) -> LeftContextKind {
     if pattern.contains("(?<=") || pattern.contains("(?<!") {
         return LeftContextKind::Full;
     }
-    if pattern.contains('^') || pattern.contains("\\b") || pattern.contains("\\B") {
-        return LeftContextKind::PrevChar;
+    let bytes = pattern.as_bytes();
+    let mut in_class = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if escaped {
+            escaped = false;
+            if !in_class && (b == b'b' || b == b'B') {
+                return LeftContextKind::PrevChar;
+            }
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'^' if !in_class => return LeftContextKind::PrevChar,
+            _ => {}
+        }
     }
     LeftContextKind::None
+}
+
+pub(crate) fn has_left_context_assertion(pattern: &str) -> bool {
+    left_context_kind(pattern) != LeftContextKind::None
 }
 
 #[inline]
@@ -2415,11 +2466,24 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, sticky, last_index) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => {
-            (Arc::clone(&re.regex), re.global, re.sticky, re.last_index)
-        }
+    let (regex, global, sticky, last_index, flags) = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => (
+            Arc::clone(&re.regex),
+            re.global,
+            re.sticky,
+            re.last_index,
+            if re.sticky {
+                re.flags.clone()
+            } else {
+                String::new()
+            },
+        ),
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    };
+    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
+        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
+    } else {
+        None
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
     let str_handle = arg0
@@ -2562,7 +2626,14 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     cache_update: None,
                 },
                 None => {
-                    let found = find_from_offset(&regex, input, start, sticky);
+                    let found = if let Some(anchored) = &sticky_anchored {
+                        anchored
+                            .try_find(&input[start..])
+                            .map(|opt| opt.map(|m| (start + m.start(), start + m.end())))
+                            .map_err(|_| ())
+                    } else {
+                        find_from_offset(&regex, input, start, sticky)
+                    };
                     match found {
                         Ok(Some((abs_start, abs_end))) if !sticky || abs_start == start => {
                             TestOutcome::Match {
@@ -2662,11 +2733,24 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, sticky, last_index) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => {
-            (Arc::clone(&re.regex), re.global, re.sticky, re.last_index)
-        }
+    let (regex, global, sticky, last_index, flags) = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => (
+            Arc::clone(&re.regex),
+            re.global,
+            re.sticky,
+            re.last_index,
+            if re.sticky {
+                re.flags.clone()
+            } else {
+                String::new()
+            },
+        ),
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    };
+    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
+        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
+    } else {
+        None
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
     let str_handle = arg0
@@ -2891,7 +2975,14 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     }
                 }
                 None => {
-                    let found = captures_from_offset(&regex, input, start, sticky);
+                    let found = if let Some(anchored) = &sticky_anchored {
+                        anchored
+                            .try_captures(&input[start..])
+                            .map(|opt| opt.map(|c| (c, start)))
+                            .map_err(|_| ())
+                    } else {
+                        captures_from_offset(&regex, input, start, sticky)
+                    };
                     match found {
                         Ok(Some((caps, base))) => {
                             if let Some(m0) = caps.get(0) {

@@ -531,6 +531,7 @@ impl Vm {
 
         let mut frame = CallFrame::new(proto_id, 0, reg_count as usize, upvalues, effective_this);
         frame.new_target = effective_new_target;
+        frame.is_derived_ctor = is_derived_ctor;
         let async_promise = if is_async {
             let p = self.heap.alloc_promise()?;
             frame.async_promise = Some(p);
@@ -1626,10 +1627,16 @@ impl Vm {
                     } else {
                         self.read_reg(frame_idx, src)
                     };
-                    if val.is_undefined() && self.frames[frame_idx].this_val.is_empty() {
-                        Err(EcmaError::ReferenceError(
-                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
-                        ))
+                    if val.is_undefined() {
+                        if self.frames[frame_idx].this_val.is_empty() {
+                            Err(EcmaError::ReferenceError(
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                            ))
+                        } else if self.frames[frame_idx].is_derived_ctor {
+                            return Ok(FrameExit::Return(self.frames[frame_idx].this_val));
+                        } else {
+                            return Ok(FrameExit::Return(val));
+                        }
                     } else {
                         return Ok(FrameExit::Return(val));
                     }

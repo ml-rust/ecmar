@@ -187,6 +187,7 @@ mod x86_64_impl {
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
     const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
+    const OFF_OSR_BUDGET: i32 = offset_of!(JitContext, baseline_osr_budget) as i32;
     const OFF_IC_HITS: i32 = offset_of!(JitContext, ic_hits) as i32;
     const OFF_OUT_BITS: i32 = offset_of!(JitContext, out_bits) as i32;
     const OFF_RESUME_PC: i32 = offset_of!(JitContext, resume_pc) as i32;
@@ -1830,13 +1831,28 @@ mod x86_64_impl {
             let exhausted1 = self.a.jcc_rel32(Cond::E);
             self.a.sub_ri64(FUEL, 1);
 
+            let osr_check_pos = self.a.pos();
+            self.a.patch_rel32(skip_dec, osr_check_pos);
+
+            // Check synthetic Baseline OSR tier-up budget (`u64::MAX` = unlimited).
+            self.a.mov_rm(Reg::Rax, CTX, OFF_OSR_BUDGET);
+            self.a.mov_ri64(Reg::Rcx, u64::MAX);
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            let skip_osr_dec = self.a.jcc_rel32(Cond::E);
+
+            self.a.test_rr(Reg::Rax, Reg::Rax);
+            let exhausted2 = self.a.jcc_rel32(Cond::E);
+            self.a.sub_ri64(Reg::Rax, 1);
+            self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::Rax);
+
             let do_jmp_pos = self.a.pos();
-            self.a.patch_rel32(skip_dec, do_jmp_pos);
+            self.a.patch_rel32(skip_osr_dec, do_jmp_pos);
             let j_target = self.a.jmp_rel32();
             self.pc_patches.push((j_target, target));
 
             let ex_pos = self.a.pos();
             self.a.patch_rel32(exhausted1, ex_pos);
+            self.a.patch_rel32(exhausted2, ex_pos);
             self.a.mov_ri32(Reg::Rax, target);
             self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rax);
             let j_fuel = self.a.jmp_rel32();
