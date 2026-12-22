@@ -2007,6 +2007,63 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
         return fallback;
     }
+    let cache_hit = if let (Some(HeapObject::RegExp(re)), Some(HeapObject::String(s_obj))) =
+        (vm.heap.get(re_h), vm.heap.get(arg_h))
+        && !re.global
+        && !re.sticky
+        && let Some(s) = s_obj.as_flat_str()
+        && let Some((matched, spans)) =
+            crate::vm::lookup_regexp_results_cache_slice(&vm.regexp_results_cache, &re.regex, s, 0)
+    {
+        if !matched {
+            return JsValue::from_bool(false).to_bits();
+        }
+        let regex_ptr = std::ptr::from_ref(re.regex.as_ref()) as usize;
+        let (has_spans, spans_len, raw_spans) = match spans {
+            Some(sl) if sl.len() <= 8 => {
+                let mut arr = [crate::vm::OptCaptureSpan::NONE; 8];
+                for (i, sp) in sl.iter().enumerate() {
+                    arr[i] = *sp;
+                }
+                (true, sl.len() as u8, arr)
+            }
+            _ => (false, 0, [crate::vm::OptCaptureSpan::NONE; 8]),
+        };
+        let need_arc = !vm.last_regexp_match.as_ref().is_some_and(|m| {
+            m.pending_regex
+                .as_ref()
+                .is_some_and(|(r, sb)| std::ptr::from_ref(r.as_ref()) as usize == regex_ptr && *sb == 0)
+        });
+        let re_arc = if need_arc {
+            Some(std::sync::Arc::clone(&re.regex))
+        } else {
+            None
+        };
+        Some((regex_ptr, has_spans, spans_len, raw_spans, re_arc))
+    } else {
+        None
+    };
+    if let Some((regex_ptr, has_spans, spans_len, raw_spans, re_arc)) = cache_hit {
+        vm.store_last_regexp_hit_raw(
+            regex_ptr,
+            arg_h,
+            0,
+            true,
+            has_spans,
+            spans_len,
+            raw_spans,
+        );
+        if let Some(arc) = re_arc {
+            vm.record_regexp_match_lazy(arg_h, arc, 0);
+        } else if let Some(m) = vm.last_regexp_match.as_mut() {
+            m.input = arg_h;
+            m.start = 0;
+            m.end = 0;
+            m.groups = [None; 10];
+            m.last_paren = None;
+        }
+        return JsValue::from_bool(true).to_bits();
+    }
     match crate::builtins::regexp_test(vm, re_val, &[arg_val]) {
         Ok(v) => v.to_bits(),
         Err(_) => fallback,
@@ -2167,8 +2224,123 @@ pub extern "C" fn jit_string_replace(
                 }
             }
         }
-    } else if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
-        return fallback;
+    } else {
+        if !vm.heap.should_collect()
+            && vm.regexp_proto_replace_epoch == vm.proto_epoch
+            && !vm.regexp_proto_has_custom_replace
+            && (vm.array_props_len == 0 || !vm.array_props.contains_key(&search_h))
+            && let Some(HeapObject::RegExp(re)) = vm.heap.get(search_h)
+            && !re.global
+            && !re.sticky
+        {
+            let regex_ptr = std::ptr::from_ref(re.regex.as_ref()) as usize;
+            if let Some(hit) = vm.last_regexp_hit.as_ref()
+                && hit.regex_ptr == regex_ptr
+                && hit.input == str_h
+                && hit.start_byte == 0
+            {
+                if !hit.matched {
+                    return str_bits;
+                }
+                if hit.has_spans
+                    && hit.spans_len > 0
+                    && let (Some(HeapObject::String(s_obj)), Some(HeapObject::String(rep_obj))) =
+                        (vm.heap.get(str_h), vm.heap.get(repl_h))
+                    && let (Some(s), Some(rep)) = (s_obj.as_flat_str(), rep_obj.as_flat_str())
+                    && s.is_ascii()
+                    && rep.is_ascii()
+                {
+                    let m0 = hit.spans[0];
+                    if m0.is_some() {
+                        let m0_start = m0.start as usize;
+                        let m0_end = m0.end as usize;
+                        let s_bytes = s.as_bytes();
+                        let r_bytes = rep.as_bytes();
+                        if m0_start <= m0_end && m0_end <= s_bytes.len() {
+                            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                            let mut out_len = 0usize;
+                            let mut ok = m0_start <= buf.len();
+                            if ok {
+                                buf[..m0_start].copy_from_slice(&s_bytes[..m0_start]);
+                                out_len = m0_start;
+                            }
+                            let mut ri = 0usize;
+                            while ok && ri < r_bytes.len() {
+                                let b = r_bytes[ri];
+                                if b == b'$' {
+                                    if ri + 1 >= r_bytes.len() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let d = r_bytes[ri + 1];
+                                    if (b'1'..=b'9').contains(&d)
+                                        && (ri + 2 >= r_bytes.len()
+                                            || !r_bytes[ri + 2].is_ascii_digit())
+                                    {
+                                        let idx = (d - b'0') as usize;
+                                        if idx < hit.spans_len as usize {
+                                            let sp = hit.spans[idx];
+                                            if sp.is_some() {
+                                                let sp_s = sp.start as usize;
+                                                let sp_e = sp.end as usize;
+                                                if sp_s <= sp_e && sp_e <= s_bytes.len() {
+                                                    let len = sp_e - sp_s;
+                                                    if out_len + len <= buf.len() {
+                                                        buf[out_len..out_len + len]
+                                                            .copy_from_slice(&s_bytes[sp_s..sp_e]);
+                                                        out_len += len;
+                                                    } else {
+                                                        ok = false;
+                                                    }
+                                                } else {
+                                                    ok = false;
+                                                }
+                                            }
+                                        }
+                                        ri += 2;
+                                    } else {
+                                        ok = false;
+                                    }
+                                } else if out_len < buf.len() {
+                                    buf[out_len] = b;
+                                    out_len += 1;
+                                    ri += 1;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            let tail_len = s_bytes.len() - m0_end;
+                            if ok && out_len + tail_len <= buf.len() {
+                                buf[out_len..out_len + tail_len]
+                                    .copy_from_slice(&s_bytes[m0_end..]);
+                                out_len += tail_len;
+                                if let Ok(out_str) = std::str::from_utf8(&buf[..out_len]) {
+                                    let (old_fm_ptr, old_fm_len) =
+                                        unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                                    if let Ok(out_h) = vm.heap.alloc_str(out_str) {
+                                        let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                                        if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                                            let inline_slots_ptr = vm.heap.inline_slots_raw();
+                                            let slot_gen_ptr = vm.heap.slot_gen_raw();
+                                            unsafe {
+                                                (*ctx).fast_meta_ptr = fm_ptr;
+                                                (*ctx).fast_meta_len = fm_len;
+                                                (*ctx).inline_slots_ptr = inline_slots_ptr;
+                                                (*ctx).slot_gen_ptr = slot_gen_ptr;
+                                            }
+                                        }
+                                        return JsValue::from_handle(out_h).to_bits();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
+            return fallback;
+        }
     }
     let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
     let did_gc = vm.heap.should_collect();
