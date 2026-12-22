@@ -540,6 +540,8 @@ pub struct Vm {
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
     pub(crate) natives: Vec<NativeCallable>,
+    /// Free-list of tombstoned indices in [`Vm::natives`] available for reuse.
+    pub(crate) free_natives: Vec<u32>,
     /// FIFO Promise microtask queue.
     pub(crate) microtasks: VecDeque<Microtask>,
     /// Captured console messages.
@@ -870,6 +872,7 @@ impl Vm {
             virtual_alloc_clean_cache: std::cell::Cell::new((u64::MAX, false)),
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
+            free_natives: Vec::new(),
             microtasks: VecDeque::new(),
             console: Vec::new(),
             stats: VmStats::default(),
@@ -1500,10 +1503,28 @@ impl Vm {
         Ok(())
     }
 
+    /// Inserts `callable` into a free slot of [`Vm::natives`] (reusing tombstoned slots)
+    /// and returns its [`crate::heap::NativeFnId`].
+    pub(crate) fn alloc_native(
+        &mut self,
+        callable: NativeCallable,
+    ) -> EcmaResult<crate::heap::NativeFnId> {
+        while let Some(id) = self.free_natives.pop() {
+            if let Some(slot) = self.natives.get_mut(id as usize)
+                && matches!(slot, NativeCallable::Dead)
+            {
+                *slot = callable;
+                return Ok(crate::heap::NativeFnId(id));
+            }
+        }
+        let id = u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        self.natives.push(callable);
+        Ok(crate::heap::NativeFnId(id))
+    }
+
     /// Registers a builtin native function and returns its callable [`JsValue`].
     pub(crate) fn alloc_builtin(&mut self, f: BuiltinFn) -> EcmaResult<JsValue> {
-        let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives.push(NativeCallable::Builtin(f, None));
+        let id = self.alloc_native(NativeCallable::Builtin(f, None))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
     }
@@ -1565,8 +1586,7 @@ impl Vm {
 
     /// Allocates a host function callable and returns its [`JsValue`].
     pub fn alloc_host_fn(&mut self, f: HostFn) -> EcmaResult<JsValue> {
-        let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives.push(NativeCallable::Host(f));
+        let id = self.alloc_native(NativeCallable::Host(f))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
     }
@@ -1671,8 +1691,7 @@ impl Vm {
 
     /// Allocates a `this`-receiving host method callable and returns its [`JsValue`].
     pub fn alloc_host_method(&mut self, f: HostMethodFn) -> EcmaResult<JsValue> {
-        let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives.push(NativeCallable::HostMethod(f));
+        let id = self.alloc_native(NativeCallable::HostMethod(f))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
     }
@@ -1684,8 +1703,7 @@ impl Vm {
         f: HostMethodFn,
         roots: &[JsValue],
     ) -> EcmaResult<JsValue> {
-        let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives.push(NativeCallable::HostMethod(f));
+        let id = self.alloc_native(NativeCallable::HostMethod(f))?;
         let handle = self
             .heap
             .alloc_native_fn_rooted(id, roots.to_vec().into_boxed_slice())?;
@@ -1807,17 +1825,13 @@ impl Vm {
         slow: HostMethodFn,
         fast: FastHostSpec,
     ) -> EcmaResult<JsValue> {
-        let fallback_native_id =
-            u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
         let fast_id = u32::try_from(self.fast_hosts.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        let fallback_native_id = self.alloc_native(NativeCallable::HostMethodFast {
+            f: slow,
+            fast_id,
+        })?;
         self.fast_hosts.push(fast);
-        self.natives
-            .push(NativeCallable::HostMethodFast { f: slow, fast_id });
-        let handle = self
-            .heap
-            .alloc(HeapObject::NativeFn(crate::heap::NativeFnId(
-                fallback_native_id,
-            )))?;
+        let handle = self.heap.alloc(HeapObject::NativeFn(fallback_native_id))?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -1854,17 +1868,14 @@ impl Vm {
         slow: HostMethodFn,
         fast: FastGetterSpec,
     ) -> EcmaResult<JsValue> {
-        let native_id = u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
         let fast_getter_id =
             u32::try_from(self.fast_getters.len()).map_err(|_| EcmaError::OutOfMemory)?;
-        self.fast_getters.push(fast);
-        self.natives.push(NativeCallable::HostGetterFast {
+        let native_id = self.alloc_native(NativeCallable::HostGetterFast {
             f: slow,
             fast_getter_id,
-        });
-        let handle = self
-            .heap
-            .alloc(HeapObject::NativeFn(crate::heap::NativeFnId(native_id)))?;
+        })?;
+        self.fast_getters.push(fast);
+        let handle = self.heap.alloc(HeapObject::NativeFn(native_id))?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -1873,9 +1884,7 @@ impl Vm {
     /// Returns `(constructor_handle, prototype_handle)`.
     pub fn create_constructor(&mut self, ctor: HostMethodFn) -> EcmaResult<(Handle, Handle)> {
         let prototype = self.heap.alloc_object(self.object_proto)?;
-        let id = crate::heap::NativeFnId(self.natives.len() as u32);
-        self.natives
-            .push(NativeCallable::HostCtor { ctor, prototype });
+        let id = self.alloc_native(NativeCallable::HostCtor { ctor, prototype })?;
         let ctor_handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok((ctor_handle, prototype))
     }
@@ -2436,7 +2445,9 @@ impl Vm {
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
         let mut cleared_proto_ic = false;
-        for proto in &mut self.protos {
+        #[cfg(feature = "jit")]
+        let jit_active = self.jit_frames_len > 0;
+        for (pid, proto) in self.protos.iter_mut().enumerate() {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 if let Some(entry) = ic.proto_entry() {
                     let holder_dead = self.heap.get(entry.holder_handle).is_none();
@@ -2456,6 +2467,40 @@ impl Vm {
                     }
                 }
             }
+            let mut cleared_call_ic = false;
+            for call_ic in &mut proto.call_ics {
+                let dead_callee = match call_ic.target {
+                    crate::ic::CallTarget::HostMethod { callee_bits, .. }
+                    | crate::ic::CallTarget::FastHost { callee_bits, .. } => {
+                        JsValue::from_bits(callee_bits)
+                            .as_handle()
+                            .is_some_and(|h| self.heap.get(h).is_none())
+                    }
+                    _ => false,
+                };
+                if dead_callee {
+                    call_ic.target = crate::ic::CallTarget::Uninitialized;
+                    cleared_call_ic = true;
+                }
+            }
+            if cleared_call_ic {
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                #[cfg(feature = "jit")]
+                {
+                    if let Some(slot) = self.jit_table.get_mut(pid)
+                        && let Some(entry) = slot.take()
+                        && let Some(code) = entry.compiled
+                        && jit_active
+                    {
+                        self.jit_retired_code.push(code);
+                    }
+                    if let Some(target) = self.jit_direct_targets.get_mut(pid) {
+                        *target = crate::jit::runtime::DirectCallTarget::default();
+                    }
+                }
+            }
+            #[cfg(not(feature = "jit"))]
+            let _ = pid;
         }
         if cleared_proto_ic {
             self.bump_proto_epoch();
@@ -2476,6 +2521,34 @@ impl Vm {
         let mut reclaimed_any = false;
         for (pid, &is_live) in live_protos.iter().enumerate() {
             if is_live {
+                let mut cleared_call_ic = false;
+                if let Some(proto) = self.protos.get_mut(pid) {
+                    for call_ic in &mut proto.call_ics {
+                        if let crate::ic::CallTarget::JsProto { proto_id: target_pid } =
+                            call_ic.target
+                            && !live_protos.get(target_pid as usize).copied().unwrap_or(false)
+                        {
+                            call_ic.target = crate::ic::CallTarget::Uninitialized;
+                            cleared_call_ic = true;
+                        }
+                    }
+                    if cleared_call_ic {
+                        proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                    }
+                }
+                #[cfg(feature = "jit")]
+                if cleared_call_ic {
+                    if let Some(slot) = self.jit_table.get_mut(pid)
+                        && let Some(entry) = slot.take()
+                        && let Some(code) = entry.compiled
+                        && self.jit_frames_len > 0
+                    {
+                        self.jit_retired_code.push(code);
+                    }
+                    if let Some(target) = self.jit_direct_targets.get_mut(pid) {
+                        *target = crate::jit::runtime::DirectCallTarget::default();
+                    }
+                }
                 continue;
             }
             let Some(proto) = self.protos.get_mut(pid) else {
@@ -2543,23 +2616,52 @@ impl Vm {
             if self.jit_frames_len == 0 && !self.jit_retired_code.is_empty() {
                 self.jit_retired_code.clear();
             }
+            if self.jit_frames_len == 0 {
+                self.code_arena.release_unused_slab();
+            }
+        }
+        let mut truncated = false;
+        while self.protos.last().is_some_and(FunctionProto::is_dead) {
+            let new_len = self.protos.len() - 1;
+            self.protos.pop();
+            if self.proto_str_cache.len() > new_len {
+                self.proto_str_cache.truncate(new_len);
+            }
+            if self.proto_global_ic.len() > new_len {
+                self.proto_global_ic.truncate(new_len);
+            }
+            #[cfg(feature = "jit")]
+            {
+                if self.jit_table.len() > new_len {
+                    self.jit_table.truncate(new_len);
+                }
+                if self.jit_direct_targets.len() > new_len {
+                    self.jit_direct_targets.truncate(new_len);
+                }
+            }
+            truncated = true;
+        }
+        if truncated {
+            self.bump_proto_epoch();
         }
         let _ = reclaimed_any;
     }
 
-    /// Tombstones unreachable `NativeCallable` slots and removes their `native_props`
-    /// and `native_protos` entries so dead `.bind()` / host closures do not leak.
+    /// Tombstones unreachable `NativeCallable` slots, returns them to [`Vm::free_natives`],
+    /// and removes their `native_props` and `native_protos` entries so dead `.bind()` / host
+    /// closures do not leak or grow `Vm::natives` monotonically.
     fn reclaim_dead_natives(&mut self, live_natives: &[bool]) {
         for (id, &is_live) in live_natives.iter().enumerate() {
             if is_live {
                 continue;
             }
+            let id_u32 = id as u32;
             if let Some(slot) = self.natives.get_mut(id)
                 && !matches!(slot, NativeCallable::Dead)
             {
                 *slot = NativeCallable::Dead;
+                self.free_natives.push(id_u32);
             }
-            let id_u32 = id as u32;
             self.native_props.remove(&id_u32);
             self.native_protos.remove(&id_u32);
         }
@@ -3723,6 +3825,52 @@ mod tests {
             "\"use strict\"; var { p, q } = (p === undefined && q === undefined) ? { p: 3, q: 4 } : { p: 0, q: 0 }; p + q",
         )?;
         assert_eq!(r6, JsValue::from_int(7));
+        Ok(())
+    }
+
+    #[test]
+    fn major_gc_reuses_native_slots_and_truncates_trailing_dead_protos() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.vm.collect_garbage();
+        let base_protos = realm.vm.protos.len();
+        let base_natives = realm.vm.natives.len();
+
+        let mut iter1_protos = 0usize;
+        let mut iter1_natives = 0usize;
+        for iter in 0..10 {
+            let sum = realm.eval(
+                r#"
+                (function() {
+                    function f(x) { return x + this.v; }
+                    let acc = 0;
+                    for (let i = 0; i < 64; i++) {
+                        const b = f.bind({ v: i });
+                        acc += b(1);
+                    }
+                    return acc;
+                })()
+                "#,
+            )?;
+            assert_eq!(sum, JsValue::from_int(2080));
+            realm.vm.collect_garbage();
+            if iter == 0 {
+                iter1_protos = realm.vm.protos.len();
+                iter1_natives = realm.vm.natives.len();
+            } else {
+                assert_eq!(
+                    realm.vm.protos.len(),
+                    base_protos,
+                    "trailing dead protos must be truncated back to baseline on iter {iter}"
+                );
+                assert_eq!(
+                    realm.vm.natives.len(),
+                    iter1_natives,
+                    "dead Bound native slots must be reused instead of growing Vm::natives on iter {iter}"
+                );
+            }
+        }
+        assert_eq!(iter1_protos, base_protos);
+        assert!(iter1_natives <= base_natives + 64);
         Ok(())
     }
 }

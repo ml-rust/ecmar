@@ -751,12 +751,11 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         String::new()
     };
     let bound_name = format!("bound {target_name}");
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.natives.push(crate::vm::NativeCallable::Bound {
+    let id = vm.alloc_native(crate::vm::NativeCallable::Bound {
         target: this,
         this_arg,
         bound_args,
-    });
+    })?;
     let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bag = vm.resolve_prop_target(h)?;
     let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));

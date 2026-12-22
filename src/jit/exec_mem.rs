@@ -147,6 +147,7 @@ pub type JitEntryFn = unsafe extern "C" fn(ctx: *mut crate::jit::JitContext) -> 
 struct CodeSlab {
     base: *mut u8,
     cap: usize,
+    arena_bytes: Option<Arc<AtomicUsize>>,
 }
 
 // SAFETY: Every slice handed out via `ExecMem` is sealed `PROT_READ | PROT_EXEC` before
@@ -157,7 +158,7 @@ unsafe impl Sync for CodeSlab {}
 
 impl CodeSlab {
     #[cfg(unix)]
-    fn new(cap: usize) -> Result<(Self, usize), String> {
+    fn new(cap: usize, arena_bytes: Option<Arc<AtomicUsize>>) -> Result<(Self, usize), String> {
         let page_size = os_page_size()?;
         let alloc_cap = align_up(cap, page_size)?;
         if alloc_cap == 0 {
@@ -185,13 +186,14 @@ impl CodeSlab {
             Self {
                 base: mapped.cast::<u8>(),
                 cap: alloc_cap,
+                arena_bytes,
             },
             page_size,
         ))
     }
 
     #[cfg(not(unix))]
-    fn new(_cap: usize) -> Result<(Self, usize), String> {
+    fn new(_cap: usize, _arena_bytes: Option<Arc<AtomicUsize>>) -> Result<(Self, usize), String> {
         Err("executable memory mapping is only supported on Unix platforms".into())
     }
 }
@@ -205,6 +207,9 @@ impl Drop for CodeSlab {
                 let _ = libc::munmap(self.base.cast::<libc::c_void>(), self.cap);
             }
             release_total_jit_bytes(self.cap);
+            if let Some(ab) = &self.arena_bytes {
+                ab.fetch_sub(self.cap, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -214,6 +219,7 @@ enum ExecMemBacking {
     Dedicated {
         ptr: *mut u8,
         len: usize,
+        arena_bytes: Option<Arc<AtomicUsize>>,
     },
     Slab {
         slab: Arc<CodeSlab>,
@@ -307,6 +313,7 @@ impl ExecMem {
             backing: ExecMemBacking::Dedicated {
                 ptr,
                 len: alloc_len,
+                arena_bytes: None,
             },
             param_count,
         })
@@ -364,7 +371,11 @@ impl ExecMem {
 impl Drop for ExecMem {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let ExecMemBacking::Dedicated { ptr, len } = self.backing
+        if let ExecMemBacking::Dedicated {
+            ptr,
+            len,
+            ref arena_bytes,
+        } = self.backing
             && !ptr.is_null()
             && len > 0
         {
@@ -373,6 +384,9 @@ impl Drop for ExecMem {
                 let _ = libc::munmap(ptr.cast::<libc::c_void>(), len);
             }
             release_total_jit_bytes(len);
+            if let Some(ab) = arena_bytes {
+                ab.fetch_sub(len, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -389,7 +403,7 @@ pub struct CodeArena {
     sealed_end: usize,
     page_size: usize,
     next_slab_cap: usize,
-    allocated_bytes: usize,
+    allocated_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
 }
 
@@ -402,15 +416,15 @@ impl CodeArena {
             sealed_end: 0,
             page_size: 0,
             next_slab_cap: MIN_SLAB_BYTES,
-            allocated_bytes: 0,
+            allocated_bytes: Arc::new(AtomicUsize::new(0)),
             max_bytes,
         }
     }
 
-    /// Returns total bytes currently charged to this arena (slabs plus dedicated mappings).
+    /// Returns total live bytes currently backed by this arena (slabs plus dedicated mappings).
     #[inline]
     pub fn allocated_bytes(&self) -> usize {
-        self.allocated_bytes
+        self.allocated_bytes.load(Ordering::Acquire)
     }
 
     /// Returns the configured maximum byte capacity for this arena.
@@ -419,26 +433,49 @@ impl CodeArena {
         self.max_bytes
     }
 
+    /// Releases the active slab if no compiled [`ExecMem`] still references it,
+    /// reclaiming its backing pages and arena byte budget immediately.
+    pub fn release_unused_slab(&mut self) {
+        if let Some(slab) = &self.current_slab
+            && Arc::strong_count(slab) == 1
+        {
+            self.current_slab = None;
+            self.cursor = 0;
+            self.sealed_end = 0;
+        }
+        if self.allocated_bytes() == 0 {
+            self.next_slab_cap = MIN_SLAB_BYTES;
+        }
+    }
+
     fn ensure_slab_for(&mut self, len: usize) -> Result<usize, String> {
         if let Some(slab) = &self.current_slab {
             let aligned = align_up(self.cursor, CODE_ALIGN)?;
             if aligned.checked_add(len).is_some_and(|end| end <= slab.cap) {
                 return Ok(aligned);
             }
+            // Drop the arena's handle on a full slab before checking budget so
+            // any slab whose functions were already GC'd is reclaimed first.
+            self.current_slab = None;
+            self.cursor = 0;
+            self.sealed_end = 0;
         }
 
+        let current_bytes = self.allocated_bytes();
+        if current_bytes == 0 {
+            self.next_slab_cap = MIN_SLAB_BYTES;
+        }
         let next_cap = self.next_slab_cap.max(len);
-        let next_total = self
-            .allocated_bytes
+        if current_bytes
             .checked_add(next_cap)
-            .filter(|&n| n <= self.max_bytes)
-            .ok_or_else(|| {
-                format!(
-                    "arena JIT code size {} + {next_cap} exceeds max_jit_code_bytes ({})",
-                    self.allocated_bytes, self.max_bytes
-                )
-            })?;
-        let (slab, page_size) = CodeSlab::new(next_cap)?;
+            .is_none_or(|n| n > self.max_bytes)
+        {
+            return Err(format!(
+                "arena JIT code size {current_bytes} + {next_cap} exceeds max_jit_code_bytes ({})",
+                self.max_bytes
+            ));
+        }
+        let (mut slab, page_size) = CodeSlab::new(next_cap, None)?;
         let actual_cap = slab.cap;
         if actual_cap < len {
             drop(slab);
@@ -446,25 +483,20 @@ impl CodeArena {
                 "allocated JIT code slab capacity {actual_cap} is smaller than requested {len}"
             ));
         }
-        if actual_cap > next_cap {
-            let checked = self
-                .allocated_bytes
+        if actual_cap > next_cap
+            && current_bytes
                 .checked_add(actual_cap)
-                .filter(|&n| n <= self.max_bytes);
-            if checked.is_none() {
-                drop(slab);
-                return Err(format!(
-                    "arena JIT code size {} + {actual_cap} exceeds max_jit_code_bytes ({})",
-                    self.allocated_bytes, self.max_bytes
-                ));
-            }
+                .is_none_or(|n| n > self.max_bytes)
+        {
+            drop(slab);
+            return Err(format!(
+                "arena JIT code size {current_bytes} + {actual_cap} exceeds max_jit_code_bytes ({})",
+                self.max_bytes
+            ));
         }
+        self.allocated_bytes.fetch_add(actual_cap, Ordering::AcqRel);
+        slab.arena_bytes = Some(Arc::clone(&self.allocated_bytes));
         self.page_size = page_size;
-        self.allocated_bytes = if actual_cap > next_cap {
-            self.allocated_bytes + actual_cap
-        } else {
-            next_total
-        };
         self.next_slab_cap = (self.next_slab_cap.saturating_mul(2))
             .max(actual_cap)
             .min(MAX_SLAB_BYTES);
@@ -505,6 +537,11 @@ impl CodeArena {
         flush_icache(seal_ptr, seal_len);
         self.sealed_end = new_sealed_end;
         self.cursor = new_sealed_end;
+        if self.sealed_end >= slab.cap {
+            self.current_slab = None;
+            self.cursor = 0;
+            self.sealed_end = 0;
+        }
         Ok(())
     }
 
@@ -522,18 +559,21 @@ impl CodeArena {
             ps
         };
         let aligned_len = align_up(bytes.len(), page_size)?;
-        let next_total = self
-            .allocated_bytes
+        let current_bytes = self.allocated_bytes();
+        if current_bytes
             .checked_add(aligned_len)
-            .filter(|&n| n <= self.max_bytes)
-            .ok_or_else(|| {
-                format!(
-                    "arena JIT code size {} + {aligned_len} exceeds max_jit_code_bytes ({})",
-                    self.allocated_bytes, self.max_bytes
-                )
-            })?;
-        let mem = ExecMem::from_code(bytes, param_count)?;
-        self.allocated_bytes = next_total;
+            .is_none_or(|n| n > self.max_bytes)
+        {
+            return Err(format!(
+                "arena JIT code size {current_bytes} + {aligned_len} exceeds max_jit_code_bytes ({})",
+                self.max_bytes
+            ));
+        }
+        let mut mem = ExecMem::from_code(bytes, param_count)?;
+        self.allocated_bytes.fetch_add(aligned_len, Ordering::AcqRel);
+        if let ExecMemBacking::Dedicated { arena_bytes, .. } = &mut mem.backing {
+            *arena_bytes = Some(Arc::clone(&self.allocated_bytes));
+        }
         Ok(mem)
     }
 
@@ -590,12 +630,10 @@ impl CodeArena {
         }
 
         let mut out: Vec<ExecMem> = Vec::with_capacity(items.len());
-        let mut dedicated_charged: usize = 0;
         let result = (|| -> Result<(), String> {
             for &(bytes, param_count) in items {
                 if bytes.len() > OVERSIZED_FN_THRESHOLD {
                     let mem = self.alloc_dedicated(bytes, param_count)?;
-                    dedicated_charged = dedicated_charged.saturating_add(mem.len());
                     out.push(mem);
                     continue;
                 }
@@ -638,7 +676,8 @@ impl CodeArena {
             Ok(())
         })();
         if let Err(err) = result {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(dedicated_charged);
+            drop(out);
+            self.release_unused_slab();
             return Err(err);
         }
         Ok(out)
@@ -897,6 +936,40 @@ mod tests {
             ExecMemBacking::Dedicated { .. } => {
                 return Err("expected slab backing".into());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arena_reclaims_allocated_bytes_after_exec_mem_drop() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let page_size = os_page_size()?;
+        let max_bytes = MIN_SLAB_BYTES.max(page_size) * 2;
+        let mut arena = CodeArena::new(max_bytes);
+        let stub = const_ret_stub(1);
+        let oversized = vec![0xC3u8; OVERSIZED_FN_THRESHOLD + 64];
+
+        for _ in 0..8 {
+            let slab_mem = arena.alloc(&stub, 0)?;
+            assert!(arena.allocated_bytes() > 0);
+            drop(slab_mem);
+            arena.release_unused_slab();
+            assert_eq!(
+                arena.allocated_bytes(),
+                0,
+                "slab bytes must be reclaimed after ExecMem drop + release_unused_slab"
+            );
+
+            let ded_mem = arena.alloc(&oversized, 0)?;
+            assert!(arena.allocated_bytes() >= oversized.len());
+            drop(ded_mem);
+            assert_eq!(
+                arena.allocated_bytes(),
+                0,
+                "dedicated bytes must be reclaimed immediately on ExecMem drop"
+            );
         }
         Ok(())
     }
