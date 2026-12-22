@@ -767,7 +767,8 @@ impl Vm {
                 {
                     return Ok(v);
                 }
-                if entry.is_none() {
+                let arr_proto = self.effective_builtin_proto(handle, self.array_proto);
+                if entry.is_none() && arr_proto == self.array_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -781,7 +782,7 @@ impl Vm {
                         ic_idx,
                     );
                 }
-                self.get_proto_property(self.array_proto, obj, name)
+                self.get_proto_property(arr_proto, obj, name)
             }
             HeapKind::String => {
                 if name == "length" {
@@ -808,7 +809,11 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.promise_proto, obj, name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(handle, self.promise_proto),
+                    obj,
+                    name,
+                )
             }
             HeapKind::Map => {
                 if name == "size" {
@@ -818,7 +823,11 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.map_proto, obj, name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(handle, self.map_proto),
+                    obj,
+                    name,
+                )
             }
             HeapKind::Set => {
                 if name == "size" {
@@ -828,7 +837,11 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(self.set_proto, obj, name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(handle, self.set_proto),
+                    obj,
+                    name,
+                )
             }
             HeapKind::Symbol => {
                 if name == "description" {
@@ -864,7 +877,14 @@ impl Vm {
                         return Ok(Self::number_to_value(max as f64));
                     }
                 }
-                self.get_proto_property(self.array_buffer_proto.or(self.object_proto), obj, name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(
+                        handle,
+                        self.array_buffer_proto.or(self.object_proto),
+                    ),
+                    obj,
+                    name,
+                )
             }
             HeapKind::SharedArrayBuffer => {
                 if name == "byteLength" {
@@ -875,7 +895,10 @@ impl Vm {
                     return Ok(Self::number_to_value(len as f64));
                 }
                 self.get_proto_property(
-                    self.shared_array_buffer_proto.or(self.object_proto),
+                    self.effective_builtin_proto(
+                        handle,
+                        self.shared_array_buffer_proto.or(self.object_proto),
+                    ),
                     obj,
                     name,
                 )
@@ -907,7 +930,14 @@ impl Vm {
                         _ => {}
                     }
                 }
-                self.get_proto_property(self.data_view_proto.or(self.object_proto), obj, name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(
+                        handle,
+                        self.data_view_proto.or(self.object_proto),
+                    ),
+                    obj,
+                    name,
+                )
             }
             HeapKind::TypedArray => {
                 if self.array_props_len > 0
@@ -955,7 +985,7 @@ impl Vm {
                         .or(self.typed_array_proto),
                     _ => self.typed_array_proto,
                 };
-                self.get_proto_property(ta_proto, obj, name)
+                self.get_proto_property(self.effective_builtin_proto(handle, ta_proto), obj, name)
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
@@ -1001,7 +1031,8 @@ impl Vm {
                         _ => {}
                     }
                 }
-                if own_bag.is_none() {
+                let re_proto = self.effective_builtin_proto(handle, self.regexp_proto);
+                if own_bag.is_none() && re_proto == self.regexp_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -1015,7 +1046,7 @@ impl Vm {
                         ic_idx,
                     );
                 }
-                self.get_proto_property(self.regexp_proto, obj, name)
+                self.get_proto_property(re_proto, obj, name)
             }
             HeapKind::Generator => {
                 let is_async = match self.heap.get(handle) {
@@ -1869,7 +1900,11 @@ impl Vm {
                 {
                     return Ok(v);
                 }
-                self.get_proto_property(self.array_proto, obj, &name)
+                self.get_proto_property(
+                    self.effective_builtin_proto(handle, self.array_proto),
+                    obj,
+                    &name,
+                )
             }
             HeapKind::String => {
                 if let Some(num) = key.as_number()
@@ -1954,7 +1989,7 @@ impl Vm {
                         .or(self.typed_array_proto),
                     _ => self.typed_array_proto,
                 };
-                self.get_proto_property(ta_proto, obj, &name)
+                self.get_proto_property(self.effective_builtin_proto(handle, ta_proto), obj, &name)
             }
             HeapKind::Object => {
                 let name = self.to_property_key(key);
@@ -2039,6 +2074,42 @@ impl Vm {
                 self.bump_proto_epoch();
             }
             return Ok(());
+        }
+        if let Some(handle) = obj.as_handle()
+            && handle.kind() == HeapKind::Array
+            && self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+        {
+            if matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen) {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot assign to read only property of frozen array{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            let name = self.to_property_key(key).into_owned();
+            if let Some((_, desc)) = self.heap.get_property_descriptor(bag, &name, &self.shapes) {
+                match desc.kind {
+                    PropertyKind::Accessor { setter, .. } => {
+                        if let Some(setter) = setter {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                            return Ok(());
+                        }
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    PropertyKind::Data if !desc.attrs.writable => {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    PropertyKind::Data => {}
+                }
+            }
+            let key_val = self.heap.alloc_string(&name)?;
+            return self.set_index(obj, key_val, val);
         }
         self.set_index(obj, key, val)
     }
@@ -2544,7 +2615,7 @@ impl Vm {
                 {
                     return true;
                 }
-                self.array_proto
+                self.effective_builtin_proto(handle, self.array_proto)
             }
             Some(HeapObject::Promise(_)) => {
                 if self.array_props_len > 0
@@ -2556,8 +2627,21 @@ impl Vm {
                 {
                     return true;
                 }
-                self.promise_proto
+                self.effective_builtin_proto(handle, self.promise_proto)
             }
+            Some(HeapObject::ArrayBuffer(_)) => {
+                self.effective_builtin_proto(handle, self.array_buffer_proto.or(self.object_proto))
+            }
+            Some(HeapObject::SharedArrayBuffer(_)) => self.effective_builtin_proto(
+                handle,
+                self.shared_array_buffer_proto.or(self.object_proto),
+            ),
+            Some(HeapObject::DataView(_)) => {
+                self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
+            }
+            Some(HeapObject::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
+            Some(HeapObject::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
+            Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(handle, self.regexp_proto),
             Some(HeapObject::TypedArray(ta)) => {
                 if let Some(n) = canonical_numeric_index_string(&key_str) {
                     return typed_array_valid_index(&self.heap, handle, n).is_some();
@@ -2571,11 +2655,14 @@ impl Vm {
                 {
                     return true;
                 }
-                self.typed_array_protos
-                    .get(ta.kind as usize)
-                    .copied()
-                    .flatten()
-                    .or(self.typed_array_proto)
+                self.effective_builtin_proto(
+                    handle,
+                    self.typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto),
+                )
             }
             Some(HeapObject::Function(f)) => {
                 if key_str == "prototype" || key_str == "name" {

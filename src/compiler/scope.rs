@@ -364,8 +364,11 @@ impl Compiler {
                 }
                 _ => {}
             }
-            let is_last = i + 1 == len;
-            if is_last && let Stmt::Expr(expr) = stmt {
+            if !program.is_module {
+                compiler.compile_script_stmt(stmt, result_reg)?;
+            } else if i + 1 == len
+                && let Stmt::Expr(expr) = stmt
+            {
                 compiler.compile_expr(expr, result_reg)?;
             } else {
                 compiler.compile_stmt(stmt)?;
@@ -380,6 +383,36 @@ impl Compiler {
         let entry_id = compiler.finished.len() as u32;
         compiler.finished.push(entry_state.finish());
         Ok((compiler.finished, entry_id))
+    }
+
+    fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
+        match stmt {
+            Stmt::Expr(expr) => self.compile_expr(expr, result_reg),
+            Stmt::Block(stmts) => {
+                if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
+                    if !stmts.iter().all(stmt_has_empty_completion) {
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: result_reg });
+                    }
+                    self.push_scope()?;
+                    for s in &desugared {
+                        self.compile_stmt(s)?;
+                    }
+                    self.pop_scope()
+                } else {
+                    self.push_scope()?;
+                    self.predeclare_bindings(stmts)?;
+                    for s in stmts {
+                        self.compile_script_stmt(s, result_reg)?;
+                    }
+                    self.pop_scope()
+                }
+            }
+            other if stmt_has_empty_completion(other) => self.compile_stmt(other),
+            other => {
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: result_reg });
+                self.compile_stmt(other)
+            }
+        }
     }
 
     pub(super) fn cur(&self) -> EcmaResult<&FuncState> {
@@ -1712,5 +1745,17 @@ fn pattern_has_closure(pattern: &crate::ast::Pattern) -> bool {
             }
             crate::ast::ObjectPatProp::Rest(_) => false,
         }),
+    }
+}
+
+fn stmt_has_empty_completion(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty
+        | Stmt::VarDecl { .. }
+        | Stmt::VarDeclList(_)
+        | Stmt::Function(_)
+        | Stmt::Class(_) => true,
+        Stmt::Block(stmts) => stmts.iter().all(stmt_has_empty_completion),
+        _ => false,
     }
 }

@@ -144,6 +144,8 @@ fn iterator_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 thread_local! {
     static ACTIVE_MAKE_ITER: std::cell::RefCell<Vec<Handle>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_ITER_HELPERS: std::cell::RefCell<Vec<Handle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct ActiveMakeIterGuard;
@@ -153,6 +155,78 @@ impl Drop for ActiveMakeIterGuard {
         ACTIVE_MAKE_ITER.with(|s| {
             let _ = s.borrow_mut().pop();
         });
+    }
+}
+
+struct ActiveIterHelperGuard(Handle);
+
+impl ActiveIterHelperGuard {
+    fn enter(h: Handle) -> EcmaResult<Self> {
+        let already = ACTIVE_ITER_HELPERS.with(|s| s.borrow().contains(&h));
+        if already {
+            return Err(EcmaError::TypeError(
+                "Generator is already executing".into(),
+            ));
+        }
+        ACTIVE_ITER_HELPERS.with(|s| s.borrow_mut().push(h));
+        Ok(Self(h))
+    }
+}
+
+impl Drop for ActiveIterHelperGuard {
+    fn drop(&mut self) {
+        ACTIVE_ITER_HELPERS.with(|s| {
+            let mut v = s.borrow_mut();
+            if let Some(pos) = v.iter().rposition(|&x| x == self.0) {
+                v.remove(pos);
+            }
+        });
+    }
+}
+
+fn is_iter_helper(src: &IteratorSource) -> bool {
+    matches!(
+        src,
+        IteratorSource::MapOp { .. }
+            | IteratorSource::FilterOp { .. }
+            | IteratorSource::TakeOp { .. }
+            | IteratorSource::DropOp { .. }
+            | IteratorSource::FlatMapOp { .. }
+    )
+}
+
+fn typed_array_iter_length(
+    heap: &crate::heap::Heap,
+    ta: crate::heap::JsTypedArray,
+) -> EcmaResult<usize> {
+    let detached = matches!(
+        heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.detached
+    );
+    if detached {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    }
+    let Some(buf_len) = heap.buffer_bytes(ta.buffer).map(<[u8]>::len) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
+    let width = ta.kind.byte_width();
+    if ta.auto_length {
+        if ta.byte_offset > buf_len {
+            return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+        }
+        Ok((buf_len - ta.byte_offset) / width)
+    } else {
+        let Some(end) = ta
+            .length
+            .checked_mul(width)
+            .and_then(|byte_len| ta.byte_offset.checked_add(byte_len))
+        else {
+            return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+        };
+        if end > buf_len {
+            return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+        }
+        Ok(ta.length)
     }
 }
 
@@ -275,10 +349,11 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
             }
         }
         IteratorSource::TypedArray { array, index } => {
-            let len = match vm.heap.get(array) {
-                Some(HeapObject::TypedArray(ta)) => ta.length,
-                _ => 0,
+            let ta = match vm.heap.get(array) {
+                Some(HeapObject::TypedArray(ta)) => *ta,
+                _ => return Ok(None),
             };
+            let len = typed_array_iter_length(&vm.heap, ta)?;
             if index < len {
                 let v = crate::builtins::typed_array_get_mut(&mut vm.heap, array, index)
                     .unwrap_or_else(JsValue::undefined);
@@ -306,28 +381,7 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                 && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
             {
                 let ta = *ta;
-                let detached = matches!(
-                    vm.heap.get(ta.buffer),
-                    Some(HeapObject::ArrayBuffer(b)) if b.detached
-                );
-                if detached {
-                    return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-                }
-                let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) else {
-                    return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-                };
-                let width = ta.kind.byte_width();
-                let Some(end) = ta
-                    .length
-                    .checked_mul(width)
-                    .and_then(|byte_len| ta.byte_offset.checked_add(byte_len))
-                else {
-                    return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
-                };
-                if end > buf_len {
-                    return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
-                }
-                ta.length
+                typed_array_iter_length(&vm.heap, ta)?
             } else {
                 let len_val = vm.get_property(target, "length")?;
                 let raw = vm.to_number_checked(len_val)?;
@@ -839,6 +893,7 @@ fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             "next method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let items_val = vm.get_prop_ic(this, ITER_CONCAT_ITEMS, u32::MAX, 0)?;
     let methods_val = vm.get_prop_ic(this, ITER_CONCAT_METHODS, u32::MAX, 0)?;
     let Some(items_h) = items_val.as_handle() else {
@@ -1048,6 +1103,7 @@ fn iterator_concat_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
             "return method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let inner = vm.get_prop_ic(this, ITER_CONCAT_INNER, u32::MAX, 0)?;
     let _ = vm
         .heap
@@ -1073,20 +1129,30 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
             "next method called on incompatible Iterator".into(),
         ));
     };
+    if ACTIVE_ITER_HELPERS.with(|s| s.borrow().contains(&h)) {
+        return Err(EcmaError::TypeError(
+            "Generator is already executing".into(),
+        ));
+    }
+    let is_helper = matches!(
+        vm.heap.get(h),
+        Some(HeapObject::Iterator(it)) if is_iter_helper(&it.source)
+    );
+    let _exec_guard = if is_helper {
+        Some(ActiveIterHelperGuard::enter(h)?)
+    } else {
+        None
+    };
     match next_iterator_value(vm, h) {
         Ok(Some(v)) => make_iter_result(vm, v, false),
-        Ok(None) => make_iter_result(vm, JsValue::undefined(), true),
+        Ok(None) => {
+            if is_helper && let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
+                it.source = IteratorSource::Wrapped(JsValue::undefined());
+            }
+            make_iter_result(vm, JsValue::undefined(), true)
+        }
         Err(e) => {
-            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h)
-                && matches!(
-                    it.source,
-                    IteratorSource::MapOp { .. }
-                        | IteratorSource::FilterOp { .. }
-                        | IteratorSource::TakeOp { .. }
-                        | IteratorSource::DropOp { .. }
-                        | IteratorSource::FlatMapOp { .. }
-                )
-            {
+            if is_helper && let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
                 it.source = IteratorSource::Wrapped(JsValue::undefined());
             }
             Err(e)
@@ -1099,6 +1165,20 @@ fn iter_return_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
         return Err(EcmaError::TypeError(
             "return method called on incompatible Iterator".into(),
         ));
+    };
+    if ACTIVE_ITER_HELPERS.with(|s| s.borrow().contains(&h)) {
+        return Err(EcmaError::TypeError(
+            "Generator is already executing".into(),
+        ));
+    }
+    let is_helper = matches!(
+        vm.heap.get(h),
+        Some(HeapObject::Iterator(it)) if is_iter_helper(&it.source)
+    );
+    let _exec_guard = if is_helper {
+        Some(ActiveIterHelperGuard::enter(h)?)
+    } else {
+        None
     };
     iterator_close_value(vm, JsValue::from_handle(h))?;
     make_iter_result(vm, JsValue::undefined(), true)

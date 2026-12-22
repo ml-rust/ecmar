@@ -39,6 +39,7 @@ struct NumberFormatData {
     locale: String,
     lang: String,
     region: Option<String>,
+    numbering_system: String,
     style: String,
     currency: Option<String>,
     currency_display: String,
@@ -50,7 +51,9 @@ struct NumberFormatData {
     max_frac: usize,
     use_grouping: bool,
     notation: String,
+    compact_display: Option<String>,
     sign_display: String,
+    rounding_mode: String,
     bound_format: Option<JsValue>,
 }
 
@@ -492,22 +495,22 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid signDisplay value '{sign_display}'"
             )));
         }
-        if let Some(rm) = get_opt_str(vm, opts, "roundingMode")?
-            && !matches!(
-                rm.as_str(),
-                "ceil"
-                    | "floor"
-                    | "expand"
-                    | "trunc"
-                    | "halfCeil"
-                    | "halfFloor"
-                    | "halfExpand"
-                    | "halfTrunc"
-                    | "halfEven"
-            )
-        {
+        let rounding_mode =
+            get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
+        if !matches!(
+            rounding_mode.as_str(),
+            "ceil"
+                | "floor"
+                | "expand"
+                | "trunc"
+                | "halfCeil"
+                | "halfFloor"
+                | "halfExpand"
+                | "halfTrunc"
+                | "halfEven"
+        ) {
             return Err(EcmaError::RangeError(format!(
-                "Invalid roundingMode value '{rm}'"
+                "Invalid roundingMode value '{rounding_mode}'"
             )));
         }
         if let Some(rp) = get_opt_str(vm, opts, "roundingPriority")?
@@ -517,13 +520,38 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid roundingPriority value '{rp}'"
             )));
         }
-        if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")?
-            && !super::locale::is_valid_unicode_type(&nu)
+        let nu_opt = get_opt_str(vm, opts, "numberingSystem")?;
+        if let Some(nu) = &nu_opt
+            && !super::locale::is_valid_unicode_type(nu)
         {
             return Err(EcmaError::RangeError(format!(
                 "Invalid numberingSystem value '{nu}'"
             )));
         }
+        let is_supported_nu = |s: &str| {
+            matches!(
+                s,
+                "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
+            )
+        };
+        let numbering_system = match nu_opt.as_deref() {
+            Some(nu) if is_supported_nu(nu) => nu.to_owned(),
+            _ => match loc.numbering_system.as_deref() {
+                Some(nu) if is_supported_nu(nu) => nu.to_owned(),
+                _ => "latn".to_owned(),
+            },
+        };
+        let compact_display = if notation == "compact" {
+            let cd = get_opt_str(vm, opts, "compactDisplay")?.unwrap_or_else(|| "short".to_owned());
+            if !matches!(cd.as_str(), "short" | "long") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid compactDisplay value '{cd}'"
+                )));
+            }
+            Some(cd)
+        } else {
+            None
+        };
         if let Some(tzd) = get_opt_str(vm, opts, "trailingZeroDisplay")?
             && !matches!(tzd.as_str(), "auto" | "stripIfInteger")
         {
@@ -607,6 +635,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 locale: loc.to_tag(),
                 lang: loc.language,
                 region: loc.region,
+                numbering_system,
                 style,
                 currency,
                 currency_display,
@@ -618,7 +647,9 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 max_frac,
                 use_grouping,
                 notation,
+                compact_display,
                 sign_display,
+                rounding_mode,
                 bound_format: None,
             }),
         )?;
@@ -799,37 +830,44 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let d = nf_data(vm, this)?;
     let (
         locale,
+        numbering_system,
         style,
         currency,
         currency_display,
         currency_sign,
         unit,
+        unit_display,
         min_int,
         min_frac,
         max_frac,
         use_grouping,
         notation,
+        compact_display,
         sign_display,
+        rounding_mode,
     ) = (
         d.locale.clone(),
+        d.numbering_system.clone(),
         d.style.clone(),
         d.currency.clone(),
         d.currency_display.clone(),
         d.currency_sign.clone(),
         d.unit.clone(),
+        d.unit_display.clone(),
         d.min_int,
         d.min_frac,
         d.max_frac,
         d.use_grouping,
         d.notation.clone(),
+        d.compact_display.clone(),
         d.sign_display.clone(),
+        d.rounding_mode.clone(),
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
+        ("numberingSystem", numbering_system),
         ("style", style),
-        ("notation", notation),
-        ("signDisplay", sign_display),
     ] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
@@ -849,6 +887,10 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     if let Some(u) = unit {
         let s = vm.heap.alloc_string(u)?;
         let _ = vm.heap.set_property(obj, "unit", s, &mut vm.shapes)?;
+        let ud = vm.heap.alloc_string(unit_display)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "unitDisplay", ud, &mut vm.shapes)?;
     }
     let _ = vm.heap.set_property(
         obj,
@@ -868,12 +910,30 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         JsValue::from_int(max_frac as i32),
         &mut vm.shapes,
     )?;
-    let _ = vm.heap.set_property(
-        obj,
-        "useGrouping",
-        JsValue::from_bool(use_grouping),
-        &mut vm.shapes,
-    )?;
+    let ug_val = if use_grouping {
+        vm.heap.alloc_string("auto")?
+    } else {
+        JsValue::from_bool(false)
+    };
+    let _ = vm
+        .heap
+        .set_property(obj, "useGrouping", ug_val, &mut vm.shapes)?;
+    let n_s = vm.heap.alloc_string(notation)?;
+    let _ = vm.heap.set_property(obj, "notation", n_s, &mut vm.shapes)?;
+    if let Some(cd) = compact_display {
+        let cd_s = vm.heap.alloc_string(cd)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "compactDisplay", cd_s, &mut vm.shapes)?;
+    }
+    let sd_s = vm.heap.alloc_string(sign_display)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "signDisplay", sd_s, &mut vm.shapes)?;
+    let rm_s = vm.heap.alloc_string(rounding_mode)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "roundingMode", rm_s, &mut vm.shapes)?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -1648,11 +1708,43 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid calendar value '{c}'"
             )));
         }
-        let calendar = opt_cal
-            .map(|c| canonicalize_calendar(&c.to_ascii_lowercase()).to_owned())
-            .or_else(|| loc.calendar.clone().filter(|c| !c.is_empty()))
-            .map(|c| canonicalize_calendar(&c).to_owned())
-            .unwrap_or_else(|| "gregory".to_owned());
+        let is_supported_cal = |c: &str| {
+            matches!(
+                c,
+                "buddhist"
+                    | "chinese"
+                    | "coptic"
+                    | "dangi"
+                    | "ethioaa"
+                    | "ethiopic"
+                    | "gregory"
+                    | "hebrew"
+                    | "indian"
+                    | "islamic"
+                    | "islamic-civil"
+                    | "islamic-tbla"
+                    | "islamic-umalqura"
+                    | "iso8601"
+                    | "japanese"
+                    | "persian"
+                    | "roc"
+            )
+        };
+        let calendar = match opt_cal.as_deref().map(|c| {
+            let low = c.to_ascii_lowercase();
+            canonicalize_calendar(&low).to_owned()
+        }) {
+            Some(c) if is_supported_cal(&c) => c,
+            _ => match loc
+                .calendar
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .map(canonicalize_calendar)
+            {
+                Some(c) if is_supported_cal(c) => c.to_owned(),
+                _ => "gregory".to_owned(),
+            },
+        };
         let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
         if let Some(nu) = &opt_nu
             && !super::locale::is_valid_unicode_type(nu)
@@ -1661,10 +1753,19 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid numberingSystem value '{nu}'"
             )));
         }
-        let numbering_system = opt_nu
-            .map(|nu| nu.to_ascii_lowercase())
-            .or_else(|| loc.numbering_system.clone().filter(|nu| !nu.is_empty()))
-            .unwrap_or_else(|| "latn".to_owned());
+        let is_supported_nu = |s: &str| {
+            matches!(
+                s,
+                "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
+            )
+        };
+        let numbering_system = match opt_nu.as_deref() {
+            Some(nu) if is_supported_nu(&nu.to_ascii_lowercase()) => nu.to_ascii_lowercase(),
+            _ => match loc.numbering_system.as_deref() {
+                Some(nu) if is_supported_nu(nu) => nu.to_owned(),
+                _ => "latn".to_owned(),
+            },
+        };
         let has_hour_component = time_style.is_some() || hour.is_some();
         let (hour_cycle, hour12) = if has_hour_component {
             let hc = match opt_hour12 {
@@ -1682,6 +1783,28 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             (Some(hc), h12)
         } else {
             (None, opt_hour12.unwrap_or(true))
+        };
+        let no_explicit_fields = date_style.is_none()
+            && time_style.is_none()
+            && weekday.is_none()
+            && era.is_none()
+            && year.is_none()
+            && month.is_none()
+            && day.is_none()
+            && day_period.is_none()
+            && hour.is_none()
+            && minute.is_none()
+            && second.is_none()
+            && fractional_second_digits.is_none()
+            && time_zone_name.is_none();
+        let (year, month, day) = if no_explicit_fields {
+            (
+                Some("numeric".to_owned()),
+                Some("numeric".to_owned()),
+                Some("numeric".to_owned()),
+            )
+        } else {
+            (year, month, day)
         };
         let data = DateTimeFormatData {
             locale: loc.to_tag(),
@@ -1898,11 +2021,16 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         hour12,
         date_style,
         time_style,
+        weekday,
         era,
+        year,
+        month,
+        day,
         day_period,
         hour,
         minute,
         second,
+        fractional_second_digits,
     ) = (
         d.locale.clone(),
         d.calendar.clone(),
@@ -1913,11 +2041,16 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         d.hour12,
         d.date_style.clone(),
         d.time_style.clone(),
+        d.weekday.clone(),
         d.era.clone(),
+        d.year.clone(),
+        d.month.clone(),
+        d.day.clone(),
         d.day_period.clone(),
         d.hour.clone(),
         d.minute.clone(),
         d.second.clone(),
+        d.fractional_second_digits,
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let loc_s = vm.heap.alloc_string(locale)?;
@@ -1949,9 +2082,25 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         let s = vm.heap.alloc_string(ts)?;
         let _ = vm.heap.set_property(obj, "timeStyle", s, &mut vm.shapes)?;
     }
+    if let Some(wd) = weekday {
+        let s = vm.heap.alloc_string(wd)?;
+        let _ = vm.heap.set_property(obj, "weekday", s, &mut vm.shapes)?;
+    }
     if let Some(e) = era {
         let s = vm.heap.alloc_string(e)?;
         let _ = vm.heap.set_property(obj, "era", s, &mut vm.shapes)?;
+    }
+    if let Some(y) = year {
+        let s = vm.heap.alloc_string(y)?;
+        let _ = vm.heap.set_property(obj, "year", s, &mut vm.shapes)?;
+    }
+    if let Some(mo) = month {
+        let s = vm.heap.alloc_string(mo)?;
+        let _ = vm.heap.set_property(obj, "month", s, &mut vm.shapes)?;
+    }
+    if let Some(dy) = day {
+        let s = vm.heap.alloc_string(dy)?;
+        let _ = vm.heap.set_property(obj, "day", s, &mut vm.shapes)?;
     }
     if let Some(dp) = day_period {
         let s = vm.heap.alloc_string(dp)?;
@@ -1969,6 +2118,14 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         let s = vm.heap.alloc_string(sec)?;
         let _ = vm.heap.set_property(obj, "second", s, &mut vm.shapes)?;
     }
+    if let Some(fsd) = fractional_second_digits {
+        let _ = vm.heap.set_property(
+            obj,
+            "fractionalSecondDigits",
+            JsValue::from_int(fsd as i32),
+            &mut vm.shapes,
+        )?;
+    }
     if let Some(tzn) = time_zone_name {
         let s = vm.heap.alloc_string(tzn)?;
         let _ = vm
@@ -1984,9 +2141,11 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 
 struct CollatorData {
     locale: String,
+    usage: String,
     sensitivity: String,
     numeric: bool,
     ignore_punctuation: bool,
+    collation: String,
     case_first: String,
     bound_compare: Option<JsValue>,
 }
@@ -2147,13 +2306,22 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 "Invalid localeMatcher value '{lm}'"
             )));
         }
-        if let Some(usage) = get_opt_str(vm, opts, "usage")?
-            && !matches!(usage.as_str(), "sort" | "search")
-        {
+        let usage = get_opt_str(vm, opts, "usage")?.unwrap_or_else(|| "sort".to_owned());
+        if !matches!(usage.as_str(), "sort" | "search") {
             return Err(EcmaError::RangeError(format!(
                 "Invalid usage value '{usage}'"
             )));
         }
+        let col_opt = get_opt_str(vm, opts, "collation")?;
+        let is_supported_col =
+            |s: &str| matches!(s, "dict" | "emoji" | "eor" | "phonebk" | "pinyin");
+        let collation = match col_opt.as_deref() {
+            Some(c) if is_supported_col(c) => c.to_owned(),
+            _ => match loc.collation.as_deref() {
+                Some(c) if is_supported_col(c) => c.to_owned(),
+                _ => "default".to_owned(),
+            },
+        };
         let sensitivity =
             get_opt_str(vm, opts, "sensitivity")?.unwrap_or_else(|| "variant".to_owned());
         if !matches!(sensitivity.as_str(), "base" | "accent" | "case" | "variant") {
@@ -2164,7 +2332,9 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         let numeric = get_opt_bool(vm, opts, "numeric")?
             .or(loc.numeric)
             .unwrap_or(false);
-        let ignore_punctuation = get_opt_bool(vm, opts, "ignorePunctuation")?.unwrap_or(false);
+        let default_ignore_punct = loc.language == "th";
+        let ignore_punctuation =
+            get_opt_bool(vm, opts, "ignorePunctuation")?.unwrap_or(default_ignore_punct);
         let case_first = get_opt_str(vm, opts, "caseFirst")?
             .or_else(|| loc.case_first.clone())
             .unwrap_or_else(|| "false".to_owned());
@@ -2178,9 +2348,11 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
             obj,
             Box::new(CollatorData {
                 locale: loc.to_tag(),
+                usage,
                 sensitivity,
                 numeric,
                 ignore_punctuation,
+                collation,
                 case_first,
                 bound_compare: None,
             }),
@@ -2263,31 +2435,41 @@ fn collator_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
             "Expected Intl.Collator receiver".into(),
         ));
     };
-    let (locale, sensitivity, numeric, ignore_punct, case_first) = (
+    let (locale, usage, sensitivity, numeric, ignore_punct, collation, case_first) = (
         d.locale.clone(),
+        d.usage.clone(),
         d.sensitivity.clone(),
         d.numeric,
         d.ignore_punctuation,
+        d.collation.clone(),
         d.case_first.clone(),
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
+        ("usage", usage),
         ("sensitivity", sensitivity),
-        ("caseFirst", case_first),
     ] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
     }
-    let _ = vm
-        .heap
-        .set_property(obj, "numeric", JsValue::from_bool(numeric), &mut vm.shapes)?;
     let _ = vm.heap.set_property(
         obj,
         "ignorePunctuation",
         JsValue::from_bool(ignore_punct),
         &mut vm.shapes,
     )?;
+    let col_s = vm.heap.alloc_string(collation)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "collation", col_s, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "numeric", JsValue::from_bool(numeric), &mut vm.shapes)?;
+    let cf_s = vm.heap.alloc_string(case_first)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "caseFirst", cf_s, &mut vm.shapes)?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -2299,6 +2481,12 @@ struct PluralRulesData {
     locale: String,
     lang: String,
     kind: String,
+    notation: String,
+    min_int: usize,
+    min_frac: Option<usize>,
+    max_frac: Option<usize>,
+    min_sig: Option<usize>,
+    max_sig: Option<usize>,
 }
 
 impl HostData for PluralRulesData {
@@ -2394,12 +2582,42 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
                 "Invalid type value '{kind}' for PluralRules"
             )));
         }
+        let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
+        if !matches!(
+            notation.as_str(),
+            "standard" | "scientific" | "engineering" | "compact"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid notation value '{notation}'"
+            )));
+        }
+        let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
+        let min_sig = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
+        let max_sig = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
+        let (min_frac, max_frac, min_sig, max_sig) = if min_sig.is_some() || max_sig.is_some() {
+            (
+                None,
+                None,
+                Some(min_sig.unwrap_or(1)),
+                Some(max_sig.unwrap_or(21)),
+            )
+        } else {
+            let mn = get_opt_usize(vm, opts, "minimumFractionDigits")?.unwrap_or(0);
+            let mx = get_opt_usize(vm, opts, "maximumFractionDigits")?.unwrap_or_else(|| 3.max(mn));
+            (Some(mn), Some(mx), None, None)
+        };
         vm.heap.set_host_data(
             obj,
             Box::new(PluralRulesData {
                 locale: loc.to_tag(),
                 lang: loc.language,
                 kind,
+                notation,
+                min_int,
+                min_frac,
+                max_frac,
+                min_sig,
+                max_sig,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -2505,12 +2723,77 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let (locale, kind) = (d.locale.clone(), d.kind.clone());
+    let (locale, lang, kind, notation, min_int, min_frac, max_frac, min_sig, max_sig) = (
+        d.locale.clone(),
+        d.lang.clone(),
+        d.kind.clone(),
+        d.notation.clone(),
+        d.min_int,
+        d.min_frac,
+        d.max_frac,
+        d.min_sig,
+        d.max_sig,
+    );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let ls = vm.heap.alloc_string(locale)?;
-    let ts = vm.heap.alloc_string(kind)?;
+    let ts = vm.heap.alloc_string(kind.clone())?;
+    let ns = vm.heap.alloc_string(notation)?;
     let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
     let _ = vm.heap.set_property(obj, "type", ts, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(obj, "notation", ns, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "minimumIntegerDigits",
+        JsValue::from_int(min_int as i32),
+        &mut vm.shapes,
+    )?;
+    if let (Some(mn), Some(mx)) = (min_sig, max_sig) {
+        let _ = vm.heap.set_property(
+            obj,
+            "minimumSignificantDigits",
+            JsValue::from_int(mn as i32),
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.set_property(
+            obj,
+            "maximumSignificantDigits",
+            JsValue::from_int(mx as i32),
+            &mut vm.shapes,
+        )?;
+    } else if let (Some(mn), Some(mx)) = (min_frac, max_frac) {
+        let _ = vm.heap.set_property(
+            obj,
+            "minimumFractionDigits",
+            JsValue::from_int(mn as i32),
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.set_property(
+            obj,
+            "maximumFractionDigits",
+            JsValue::from_int(mx as i32),
+            &mut vm.shapes,
+        )?;
+    }
+    let cats: &[&str] = match (kind.as_str(), lang.as_str()) {
+        ("ordinal", "en") => &["one", "two", "few", "other"],
+        ("ordinal", _) => &["other"],
+        ("cardinal", "ar") => &["zero", "one", "two", "few", "many", "other"],
+        ("cardinal", "ja" | "zh" | "ko" | "th" | "vi" | "id" | "ms") => &["other"],
+        ("cardinal", "ru" | "uk" | "pl") => &["one", "few", "many", "other"],
+        ("cardinal", _) => &["one", "other"],
+        _ => &["other"],
+    };
+    let mut arr = Vec::with_capacity(cats.len());
+    for c in cats {
+        arr.push(vm.heap.alloc_string(*c)?);
+    }
+    let cats_arr = vm.heap.alloc_array(arr)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "pluralCategories",
+        JsValue::from_handle(cats_arr),
+        &mut vm.shapes,
+    )?;
     Ok(JsValue::from_handle(obj))
 }
 

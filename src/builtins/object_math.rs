@@ -857,29 +857,32 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             Some(HeapObject::Object(o)) => o.proto,
             _ => None,
         },
-        HeapKind::Array => vm.array_proto,
+        HeapKind::Array => vm.effective_builtin_proto(h, vm.array_proto),
         HeapKind::String => vm.string_proto,
-        HeapKind::Promise => vm.promise_proto,
-        HeapKind::Map => vm.map_proto,
-        HeapKind::Set => vm.set_proto,
+        HeapKind::Promise => vm.effective_builtin_proto(h, vm.promise_proto),
+        HeapKind::Map => vm.effective_builtin_proto(h, vm.map_proto),
+        HeapKind::Set => vm.effective_builtin_proto(h, vm.set_proto),
         HeapKind::Symbol => vm.symbol_proto,
-        HeapKind::TypedArray => match vm.heap.get(h) {
-            Some(HeapObject::TypedArray(ta)) => vm
-                .typed_array_protos
-                .get(ta.kind as usize)
-                .copied()
-                .flatten()
-                .or(vm.typed_array_proto),
-            _ => vm.typed_array_proto,
-        },
-        HeapKind::RegExp => vm.regexp_proto,
+        HeapKind::TypedArray => {
+            let default = match vm.heap.get(h) {
+                Some(HeapObject::TypedArray(ta)) => vm
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(vm.typed_array_proto),
+                _ => vm.typed_array_proto,
+            };
+            vm.effective_builtin_proto(h, default)
+        }
+        HeapKind::RegExp => vm.effective_builtin_proto(h, vm.regexp_proto),
         HeapKind::Generator => match vm.heap.get(h) {
             Some(HeapObject::Generator(g)) if g.is_async => vm.async_generator_proto,
             _ => vm.generator_proto,
         },
-        HeapKind::ArrayBuffer => vm.array_buffer_proto,
-        HeapKind::SharedArrayBuffer => vm.shared_array_buffer_proto,
-        HeapKind::DataView => vm.data_view_proto,
+        HeapKind::ArrayBuffer => vm.effective_builtin_proto(h, vm.array_buffer_proto),
+        HeapKind::SharedArrayBuffer => vm.effective_builtin_proto(h, vm.shared_array_buffer_proto),
+        HeapKind::DataView => vm.effective_builtin_proto(h, vm.data_view_proto),
         HeapKind::WeakMap => vm.weak_map_proto,
         HeapKind::WeakSet => vm.weak_set_proto,
         HeapKind::WeakRef => vm.weak_ref_proto,
@@ -3688,6 +3691,25 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
             Some(HeapObject::Object(o)) => Some((o.proto, o.frozen || !o.extensible)),
             Some(HeapObject::Function(f)) => Some((f.proto, false)),
             Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
+            Some(
+                HeapObject::Array(_)
+                | HeapObject::ArrayBuffer(_)
+                | HeapObject::SharedArrayBuffer(_)
+                | HeapObject::TypedArray(_)
+                | HeapObject::DataView(_)
+                | HeapObject::Map(_)
+                | HeapObject::Set(_)
+                | HeapObject::Promise(_)
+                | HeapObject::RegExp(_),
+            ) => {
+                let non_ext = vm.array_props_len > 0
+                    && matches!(
+                        vm.array_props.get(&th),
+                        Some(crate::vm::ArrayPropBag::Obj(bag))
+                            if matches!(vm.heap.get(*bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
+                    );
+                Some((get_proto_handle(vm, th), non_ext))
+            }
             _ => None,
         };
         if let Some((cur_proto, non_extensible)) = current {
@@ -3709,12 +3731,7 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                     break;
                 }
                 guard += 1;
-                walk = match vm.heap.get(p) {
-                    Some(HeapObject::Object(o)) => o.proto,
-                    Some(HeapObject::Function(f)) => f.proto,
-                    Some(HeapObject::NativeFn(id)) => vm.native_protos.get(&id.0).copied(),
-                    _ => None,
-                };
+                walk = get_proto_handle(vm, p);
             }
             if let Some(p) = proto {
                 vm.heap.mark_as_prototype(p);
@@ -3734,6 +3751,19 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                     } else {
                         vm.native_protos.remove(&nid);
                     }
+                }
+                Some(
+                    HeapObject::Array(_)
+                    | HeapObject::ArrayBuffer(_)
+                    | HeapObject::SharedArrayBuffer(_)
+                    | HeapObject::TypedArray(_)
+                    | HeapObject::DataView(_)
+                    | HeapObject::Map(_)
+                    | HeapObject::Set(_)
+                    | HeapObject::Promise(_)
+                    | HeapObject::RegExp(_),
+                ) => {
+                    vm.instance_protos.insert(th, proto);
                 }
                 _ => {}
             }

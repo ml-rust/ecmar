@@ -564,7 +564,14 @@ impl Compiler {
                     computed,
                 } => {
                     let val_reg = self.alloc_temp()?;
-                    self.compile_expr(value, val_reg)?;
+                    if !computed
+                        && let Expr::String(name) = key
+                        && name != "__proto__"
+                    {
+                        self.compile_expr_named(value, val_reg, name)?;
+                    } else {
+                        self.compile_expr(value, val_reg)?;
+                    }
                     if !computed && let Expr::String(name) = key {
                         if name == "__proto__" {
                             self.cur_mut()?.emit(OpCode::DefineObjectProto {
@@ -600,7 +607,16 @@ impl Compiler {
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(key, key_reg)?;
                     let fn_reg = self.alloc_temp()?;
-                    self.compile_func_value(func, fn_reg)?;
+                    if let Expr::String(name) = key
+                        && func.name.as_deref().is_none_or(str::is_empty)
+                    {
+                        let mut named = func.clone();
+                        let prefix = if *is_setter { "set " } else { "get " };
+                        named.name = Some(format!("{prefix}{name}"));
+                        self.compile_func_value(&named, fn_reg)?;
+                    } else {
+                        self.compile_func_value(func, fn_reg)?;
+                    }
                     self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
                         obj: dst,
                         key: key_reg,
@@ -1013,7 +1029,7 @@ impl Compiler {
         // before evaluating AssignmentExpression (RHS).
         match target {
             Expr::Ident(name) => {
-                self.compile_expr(value, dst)?;
+                self.compile_expr_named(value, dst, name)?;
                 self.emit_assign_ident(name, dst)
             }
             Expr::Member {

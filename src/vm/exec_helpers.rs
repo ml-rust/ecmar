@@ -898,26 +898,32 @@ impl Vm {
         };
         let mut cur = match self.heap.get(ih) {
             Some(HeapObject::Object(o)) => o.proto,
-            Some(HeapObject::Array(_)) => self.array_proto,
+            Some(HeapObject::Array(_)) => self.effective_builtin_proto(ih, self.array_proto),
             Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
             Some(HeapObject::NativeFn(id)) => self
                 .native_protos
                 .get(&id.0)
                 .copied()
                 .or(self.function_proto),
-            Some(HeapObject::Map(_)) => self.map_proto,
-            Some(HeapObject::Set(_)) => self.set_proto,
-            Some(HeapObject::RegExp(_)) => self.regexp_proto,
-            Some(HeapObject::Promise(_)) => self.promise_proto,
-            Some(HeapObject::ArrayBuffer(_)) => self.array_buffer_proto,
-            Some(HeapObject::SharedArrayBuffer(_)) => self.shared_array_buffer_proto,
-            Some(HeapObject::DataView(_)) => self.data_view_proto,
-            Some(HeapObject::TypedArray(ta)) => self
-                .typed_array_protos
-                .get(ta.kind as usize)
-                .copied()
-                .flatten()
-                .or(self.typed_array_proto),
+            Some(HeapObject::Map(_)) => self.effective_builtin_proto(ih, self.map_proto),
+            Some(HeapObject::Set(_)) => self.effective_builtin_proto(ih, self.set_proto),
+            Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(ih, self.regexp_proto),
+            Some(HeapObject::Promise(_)) => self.effective_builtin_proto(ih, self.promise_proto),
+            Some(HeapObject::ArrayBuffer(_)) => {
+                self.effective_builtin_proto(ih, self.array_buffer_proto)
+            }
+            Some(HeapObject::SharedArrayBuffer(_)) => {
+                self.effective_builtin_proto(ih, self.shared_array_buffer_proto)
+            }
+            Some(HeapObject::DataView(_)) => self.effective_builtin_proto(ih, self.data_view_proto),
+            Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
+                ih,
+                self.typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(self.typed_array_proto),
+            ),
             _ => None,
         };
         let mut guard = 0usize;
@@ -1149,6 +1155,20 @@ impl Vm {
                             if f.proto == Some(proto) || f.proto.is_none() =>
                         {
                             f.proto = Some(final_proto);
+                            self.bump_proto_epoch();
+                        }
+                        Some(
+                            HeapObject::Array(_)
+                            | HeapObject::ArrayBuffer(_)
+                            | HeapObject::SharedArrayBuffer(_)
+                            | HeapObject::TypedArray(_)
+                            | HeapObject::DataView(_)
+                            | HeapObject::Map(_)
+                            | HeapObject::Set(_)
+                            | HeapObject::Promise(_)
+                            | HeapObject::RegExp(_),
+                        ) => {
+                            self.instance_protos.insert(oh, Some(final_proto));
                             self.bump_proto_epoch();
                         }
                         _ => {}

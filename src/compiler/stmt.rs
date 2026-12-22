@@ -45,22 +45,45 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
             kind: VarKind::Using | VarKind::AwaitUsing,
             pattern,
             init,
-        } => Stmt::VarDecl {
-            kind: VarKind::Const,
-            pattern: pattern.clone(),
-            init: Some(Expr::Call {
-                callee: Box::new(Expr::Member {
-                    object: Box::new(Expr::Ident(stack_name.into())),
-                    property: "use".into(),
-                    optional: false,
-                }),
-                args: vec![CallArg::Value(
-                    init.clone()
-                        .unwrap_or_else(|| Expr::Ident("undefined".into())),
-                )],
-                optional: false,
-            }),
-        },
+        } => {
+            let init_expr = init
+                .clone()
+                .unwrap_or_else(|| Expr::Ident("undefined".into()));
+            if let Pattern::Ident(name) = pattern {
+                // Keep the initializer unwrapped so NamedEvaluation sets `.name` on
+                // anonymous functions/classes before registering the resource.
+                Stmt::VarDeclList(vec![
+                    Stmt::VarDecl {
+                        kind: VarKind::Const,
+                        pattern: Pattern::Ident(name.clone()),
+                        init: Some(init_expr),
+                    },
+                    Stmt::Expr(Expr::Call {
+                        callee: Box::new(Expr::Member {
+                            object: Box::new(Expr::Ident(stack_name.into())),
+                            property: "use".into(),
+                            optional: false,
+                        }),
+                        args: vec![CallArg::Value(Expr::Ident(name.clone()))],
+                        optional: false,
+                    }),
+                ])
+            } else {
+                Stmt::VarDecl {
+                    kind: VarKind::Const,
+                    pattern: pattern.clone(),
+                    init: Some(Expr::Call {
+                        callee: Box::new(Expr::Member {
+                            object: Box::new(Expr::Ident(stack_name.into())),
+                            property: "use".into(),
+                            optional: false,
+                        }),
+                        args: vec![CallArg::Value(init_expr)],
+                        optional: false,
+                    }),
+                }
+            }
+        }
         Stmt::VarDeclList(decls) => Stmt::VarDeclList(
             decls
                 .iter()
@@ -673,6 +696,31 @@ impl Compiler {
         }
     }
 
+    pub(super) fn compile_expr_named(
+        &mut self,
+        expr: &Expr,
+        dst: u16,
+        inferred_name: &str,
+    ) -> EcmaResult<()> {
+        match expr {
+            Expr::Function(func) if func.name.as_deref().is_none_or(str::is_empty) => {
+                let mut named = func.clone();
+                named.name = Some(inferred_name.to_owned());
+                self.compile_func_value(&named, dst)
+            }
+            Expr::Class(class) if class.name.as_deref().is_none_or(str::is_empty) => {
+                let has_static_name = class.methods.iter().any(|m| {
+                    m.is_static && !m.is_private && m.computed_key.is_none() && m.name == "name"
+                }) || class.fields.iter().any(|f| {
+                    f.is_static && !f.is_private && f.computed_key.is_none() && f.name == "name"
+                });
+                let class_name = (!has_static_name).then_some(inferred_name);
+                self.compile_class_value_named(class, dst, class_name)
+            }
+            _ => self.compile_expr(expr, dst),
+        }
+    }
+
     fn compile_var_decl(
         &mut self,
         kind: VarKind,
@@ -687,7 +735,7 @@ impl Compiler {
                 let res = self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
                     if let Some(e) = init {
-                        c.compile_expr(e, tmp)?;
+                        c.compile_expr_named(e, tmp, name)?;
                     } else {
                         c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
                     }
@@ -736,7 +784,7 @@ impl Compiler {
                 self.emit_box_local(reg)?;
             }
             if let Some(e) = init {
-                self.compile_expr(e, reg)?;
+                self.compile_expr_named(e, reg, name)?;
             } else if !existed {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
             }

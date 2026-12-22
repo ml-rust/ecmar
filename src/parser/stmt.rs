@@ -456,6 +456,7 @@ impl Parser {
                 | TokenKind::Static
                 | TokenKind::Await
                 | TokenKind::Yield
+                | TokenKind::Let
         )
     }
 
@@ -467,6 +468,7 @@ impl Parser {
             TokenKind::Static => Ok("static".into()),
             TokenKind::Await => Ok("await".into()),
             TokenKind::Yield => Ok("yield".into()),
+            TokenKind::Let => Ok("let".into()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected identifier, got {other:?}"
             ))),
@@ -543,6 +545,25 @@ impl Parser {
             && self.is_using_binding_start(2)
     }
 
+    fn is_let_binding_start(&self, offset: usize) -> bool {
+        matches!(
+            self.peek_at(offset),
+            TokenKind::Ident(_)
+                | TokenKind::LBrace
+                | TokenKind::LBracket
+                | TokenKind::Await
+                | TokenKind::Yield
+                | TokenKind::Async
+                | TokenKind::Of
+                | TokenKind::Static
+                | TokenKind::Let
+        )
+    }
+
+    fn is_let_decl_ahead(&self) -> bool {
+        matches!(self.peek(), TokenKind::Let) && (self.is_strict || self.is_let_binding_start(1))
+    }
+
     pub(super) fn parse_stmt(&mut self) -> EcmaResult<Stmt> {
         self.with_depth(|p| p.parse_stmt_inner())
     }
@@ -554,7 +575,20 @@ impl Parser {
             ));
         }
         match self.peek() {
-            TokenKind::Let | TokenKind::Const => {
+            TokenKind::Let => {
+                if self.is_strict
+                    || matches!(self.peek_at(1), TokenKind::LBracket)
+                    || (self.peek_line_at(1) == self.current_line() && self.is_let_binding_start(1))
+                {
+                    return Err(EcmaError::SyntaxError(
+                        "Lexical declaration cannot appear in a single-statement context".into(),
+                    ));
+                }
+                let expr = self.parse_expr()?;
+                self.eat_semi()?;
+                return Ok(Stmt::Expr(expr));
+            }
+            TokenKind::Const => {
                 return Err(EcmaError::SyntaxError(
                     "Lexical declaration cannot appear in a single-statement context".into(),
                 ));
@@ -604,7 +638,7 @@ impl Parser {
                 validate_block_redeclarations(&stmts, self.is_strict)?;
                 Ok(Stmt::Block(stmts))
             }
-            TokenKind::Let => self.parse_var_stmt(VarKind::Let),
+            TokenKind::Let if self.is_let_decl_ahead() => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
             TokenKind::Await if self.is_await_using_decl_ahead() => {
@@ -763,7 +797,15 @@ impl Parser {
         let mut decls = Vec::new();
         loop {
             let pattern = self.parse_pattern()?;
-            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+            if matches!(kind, VarKind::Let | VarKind::Const) {
+                let mut bound = Vec::new();
+                collect_pattern_bound_names(&pattern, &mut bound);
+                if bound.iter().any(|n| n == "let") {
+                    return Err(EcmaError::SyntaxError(
+                        "'let' is disallowed as a lexically bound name".into(),
+                    ));
+                }
+            } else if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
                 match &pattern {
                     Pattern::Ident(name) if name == "let" => {
                         return Err(EcmaError::SyntaxError(
@@ -1353,7 +1395,7 @@ impl Parser {
             return self.parse_for_tail(None);
         }
         let kind = match self.peek() {
-            TokenKind::Let => Some(VarKind::Let),
+            TokenKind::Let if self.is_let_decl_ahead() => Some(VarKind::Let),
             TokenKind::Const => Some(VarKind::Const),
             TokenKind::Var => Some(VarKind::Var),
             _ if self.is_await_using_decl_ahead() => {
@@ -1845,7 +1887,10 @@ impl Parser {
                 TokenKind::Function => {
                     crate::ast::Expr::Function(self.parse_func_decl(false, false)?)
                 }
-                TokenKind::Async if matches!(self.peek_at(1), TokenKind::Function) => {
+                TokenKind::Async
+                    if matches!(self.peek_at(1), TokenKind::Function)
+                        && self.peek_line_at(1) == self.current_line() =>
+                {
                     self.advance();
                     crate::ast::Expr::Function(self.parse_func_decl(true, false)?)
                 }

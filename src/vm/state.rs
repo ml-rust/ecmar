@@ -664,6 +664,8 @@ pub struct Vm {
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
+    /// Per-instance custom `[[Prototype]]` for non-`Object` built-ins (`Array`, `RegExp`, `Map`, etc.).
+    pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
     pub(crate) template_cache: FxHashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
@@ -947,6 +949,7 @@ impl Vm {
             native_protos: FxHashMap::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
+            instance_protos: FxHashMap::default(),
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
             regexp_match_bag_shape: None,
@@ -2398,6 +2401,9 @@ impl Vm {
         for proto in self.error_protos.values() {
             roots.push(JsValue::from_handle(*proto));
         }
+        for proto in self.instance_protos.values().copied().flatten() {
+            roots.push(JsValue::from_handle(proto));
+        }
         if include_proto_caches {
             for bag in self.native_props.values() {
                 roots.push(JsValue::from_handle(*bag));
@@ -2437,11 +2443,27 @@ impl Vm {
         }
     }
 
+    /// Returns the effective `[[Prototype]]` for a non-`Object` built-in instance,
+    /// consulting `instance_protos` only when non-empty.
+    #[inline]
+    pub(crate) fn effective_builtin_proto(
+        &self,
+        h: Handle,
+        default: Option<Handle>,
+    ) -> Option<Handle> {
+        if self.instance_protos.is_empty() {
+            return default;
+        }
+        self.instance_protos.get(&h).copied().unwrap_or(default)
+    }
+
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
         self.regex_exec_cache = None;
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
+        self.instance_protos
+            .retain(|h, _| self.heap.get(*h).is_some());
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
         let jit_active = self.jit_frames_len > 0;

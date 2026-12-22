@@ -27,7 +27,7 @@ fn canonicalize_calendar(cal: &str) -> &str {
     }
 }
 
-fn canonicalize_region(region: &str) -> String {
+fn canonicalize_region_with_context(region: &str, lang: &str, script: Option<&str>) -> String {
     let upper = region.to_ascii_uppercase();
     match upper.as_str() {
         "554" => "NZ".to_owned(),
@@ -43,11 +43,76 @@ fn canonicalize_region(region: &str) -> String {
         "CS" => "RS".to_owned(),
         "DD" => "DE".to_owned(),
         "FX" => "FR".to_owned(),
-        "SU" => "RU".to_owned(),
+        "NT" => "SA".to_owned(),
+        "SU" | "810" => {
+            if lang == "hy" || script == Some("Armn") {
+                "AM".to_owned()
+            } else {
+                "RU".to_owned()
+            }
+        }
         "TP" => "TL".to_owned(),
         "YU" => "RS".to_owned(),
         "ZR" => "CD".to_owned(),
         _ => upper,
+    }
+}
+
+fn canonicalize_region(region: &str) -> String {
+    canonicalize_region_with_context(region, "", None)
+}
+
+fn canonicalize_subdivision(val: &str) -> &str {
+    match val {
+        "no23" => "no50",
+        "cn11" => "cnbj",
+        "cz10a" => "cz110",
+        "fra" | "frg" => "frges",
+        "lud" => "lucl",
+        _ => val,
+    }
+}
+
+fn canonicalize_u_tz(val: &str) -> &str {
+    match val {
+        "cnckg" => "cnsha",
+        "eire" => "iedub",
+        "est" => "papty",
+        "gmt0" => "gmt",
+        "uct" | "zulu" => "utc",
+        _ => val,
+    }
+}
+
+fn canonicalize_u_key_value(key: &str, val: Option<&str>) -> Option<String> {
+    match key {
+        "kb" | "kc" | "kh" | "kk" | "kn" => match val {
+            None | Some("true") | Some("yes") => None,
+            Some(v) => Some(v.to_owned()),
+        },
+        "ks" => match val {
+            None | Some("true") => None,
+            Some("primary") => Some("level1".to_owned()),
+            Some("tertiary") => Some("level3".to_owned()),
+            Some(v) => Some(v.to_owned()),
+        },
+        "ms" => match val {
+            None | Some("true") => None,
+            Some("imperial") => Some("uksystem".to_owned()),
+            Some(v) => Some(v.to_owned()),
+        },
+        "rg" | "sd" => match val {
+            None | Some("true") => None,
+            Some(v) => Some(canonicalize_subdivision(v).to_owned()),
+        },
+        "tz" => match val {
+            None | Some("true") => None,
+            Some(v) => Some(canonicalize_u_tz(v).to_owned()),
+        },
+        _ => match val {
+            None | Some("true") => None,
+            Some(v) => Some(v.to_owned()),
+        },
     }
 }
 
@@ -88,6 +153,10 @@ pub(crate) struct ParsedLocale {
     pub(crate) case_first: Option<String>,
     pub(crate) region_override: Option<String>,
     pub(crate) subdivision: Option<String>,
+    pub(crate) u_attributes: Vec<String>,
+    pub(crate) u_extra: Vec<(String, Option<String>)>,
+    pub(crate) other_extensions: Vec<(u8, String)>,
+    pub(crate) private_use: Option<String>,
 }
 
 impl ParsedLocale {
@@ -109,54 +178,55 @@ impl ParsedLocale {
         out
     }
 
-    /// Formats the canonical BCP 47 tag including sorted `-u-` extension keys.
+    /// Formats the canonical BCP 47 tag including sorted extensions and private use.
     pub(crate) fn to_tag(&self) -> String {
         let mut out = self.base_name();
-        let mut ext = Vec::new();
+        let mut u_keys: Vec<(String, Option<String>)> = self.u_extra.clone();
         if let Some(cal) = &self.calendar {
-            if cal.is_empty() {
-                ext.push("ca".to_owned());
-            } else {
-                ext.push(format!("ca-{cal}"));
-            }
+            u_keys.push(("ca".to_owned(), (!cal.is_empty()).then(|| cal.clone())));
         }
         if let Some(col) = &self.collation {
-            if col.is_empty() {
-                ext.push("co".to_owned());
-            } else {
-                ext.push(format!("co-{col}"));
-            }
+            u_keys.push(("co".to_owned(), (!col.is_empty()).then(|| col.clone())));
         }
         if let Some(fw) = &self.first_day_of_week {
-            if fw.is_empty() {
-                ext.push("fw".to_owned());
-            } else {
-                ext.push(format!("fw-{fw}"));
-            }
+            u_keys.push(("fw".to_owned(), (!fw.is_empty()).then(|| fw.clone())));
         }
         if let Some(hc) = &self.hour_cycle {
-            ext.push(format!("hc-{hc}"));
+            u_keys.push(("hc".to_owned(), (!hc.is_empty()).then(|| hc.clone())));
         }
         if let Some(kf) = &self.case_first {
-            ext.push(format!("kf-{kf}"));
+            u_keys.push(("kf".to_owned(), (!kf.is_empty()).then(|| kf.clone())));
         }
         if let Some(kn) = self.numeric {
-            ext.push(if kn {
-                "kn".to_owned()
-            } else {
-                "kn-false".to_owned()
-            });
+            u_keys.push(("kn".to_owned(), (!kn).then(|| "false".to_owned())));
         }
         if let Some(nu) = &self.numbering_system {
-            if nu.is_empty() {
-                ext.push("nu".to_owned());
-            } else {
-                ext.push(format!("nu-{nu}"));
-            }
+            u_keys.push(("nu".to_owned(), (!nu.is_empty()).then(|| nu.clone())));
         }
-        if !ext.is_empty() {
-            out.push_str("-u-");
-            out.push_str(&ext.join("-"));
+        u_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut all_exts: Vec<(u8, String)> = self.other_extensions.clone();
+        if !self.u_attributes.is_empty() || !u_keys.is_empty() {
+            let mut u_parts: Vec<String> = self.u_attributes.clone();
+            for (k, v) in u_keys {
+                if let Some(val) = v {
+                    u_parts.push(format!("{k}-{val}"));
+                } else {
+                    u_parts.push(k);
+                }
+            }
+            all_exts.push((b'u', u_parts.join("-")));
+        }
+        all_exts.sort_by_key(|(s, _)| *s);
+        for (singleton, body) in all_exts {
+            out.push('-');
+            out.push(singleton as char);
+            out.push('-');
+            out.push_str(&body);
+        }
+        if let Some(priv_use) = &self.private_use {
+            out.push_str("-x-");
+            out.push_str(priv_use);
         }
         out
     }
@@ -289,6 +359,7 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     let raw_lower = raw.to_ascii_lowercase();
     if let Some(mapped) = match raw_lower.as_str() {
         "art-lojban" => Some("jbo"),
+        "cel-gaulish" => Some("xtg"),
         "zh-guoyu" | "zh-cmn" => Some("zh"),
         "zh-hakka" | "i-hak" => Some("hak"),
         "zh-xiang" => Some("hsn"),
@@ -319,13 +390,15 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     }
     let mut default_script: Option<&'static str> = None;
     let mut default_region: Option<&'static str> = None;
-    let lang = match raw_lang.as_str() {
+    let mut lang = match raw_lang.as_str() {
         "aar" => "aa".to_owned(),
+        "ces" => "cs".to_owned(),
         "cmn" => "zh".to_owned(),
         "cnr" => {
             default_region = Some("ME");
             "sr".to_owned()
         }
+        "heb" => "he".to_owned(),
         "mo" => "ro".to_owned(),
         "in" => "id".to_owned(),
         "iw" => "he".to_owned(),
@@ -351,7 +424,11 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     if let Some(&p) = parts.get(idx)
         && is_valid_region_subtag(p)
     {
-        region = Some(canonicalize_region(p));
+        region = Some(canonicalize_region_with_context(
+            p,
+            &lang,
+            script.as_deref(),
+        ));
         idx += 1;
     }
 
@@ -392,6 +469,15 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
             seen_variants.push("alalc97".to_owned());
         }
     }
+    if lang == "hy" {
+        if seen_variants.iter().any(|v| v == "arevela") {
+            seen_variants.retain(|v| v != "arevela");
+        }
+        if seen_variants.iter().any(|v| v == "arevmda") {
+            seen_variants.retain(|v| v != "arevmda");
+            lang = "hyw".to_owned();
+        }
+    }
     seen_variants.sort();
 
     let mut locale = ParsedLocale {
@@ -408,6 +494,10 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         case_first: None,
         region_override: None,
         subdivision: None,
+        u_attributes: Vec::new(),
+        u_extra: Vec::new(),
+        other_extensions: Vec::new(),
+        private_use: None,
     };
 
     let mut seen_singletons: Vec<u8> = Vec::new();
@@ -428,21 +518,22 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         idx += 1;
 
         if sb == b'x' {
-            let mut count = 0usize;
+            let mut priv_parts = Vec::new();
             while let Some(&p) = parts.get(idx) {
                 if !is_valid_subtag(p) {
                     return Err(EcmaError::RangeError(format!(
                         "Invalid private use subtag '{p}' in '{raw}'"
                     )));
                 }
-                count += 1;
+                priv_parts.push(p.to_ascii_lowercase());
                 idx += 1;
             }
-            if count == 0 {
+            if priv_parts.is_empty() {
                 return Err(EcmaError::RangeError(format!(
                     "Empty private use extension in '{raw}'"
                 )));
             }
+            locale.private_use = Some(priv_parts.join("-"));
             break;
         }
 
@@ -482,9 +573,14 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                         apply_u_ext(&mut locale, &key, val.as_deref());
                     }
                 } else {
+                    let attr = sub.to_ascii_lowercase();
+                    if !locale.u_attributes.contains(&attr) {
+                        locale.u_attributes.push(attr);
+                    }
                     idx += 1;
                 }
             }
+            locale.u_attributes.sort();
             if idx == start {
                 return Err(EcmaError::RangeError(format!(
                     "Empty Unicode extension in '{raw}'"
@@ -492,25 +588,38 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
             }
         } else {
             let start = idx;
+            let mut ext_parts: Vec<String> = Vec::new();
             let mut t_lang_variants: Vec<String> = Vec::new();
+            let mut t_lang_prefix: Vec<String> = Vec::new();
             let mut in_t_lang_variants = false;
             if sb == b't'
                 && let Some(&first) = parts.get(idx)
                 && is_valid_language_subtag(first)
             {
+                let t_lang = first.to_ascii_lowercase();
+                if t_lang == "root" {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid transformed language subtag '{first}' in '{raw}'"
+                    )));
+                }
+                t_lang_prefix.push(t_lang);
                 idx += 1;
                 if let Some(&s) = parts.get(idx)
                     && is_valid_script_subtag(s)
                 {
+                    t_lang_prefix.push(s.to_ascii_lowercase());
                     idx += 1;
                 }
                 if let Some(&r) = parts.get(idx)
                     && is_valid_region_subtag(r)
                 {
+                    t_lang_prefix.push(r.to_ascii_lowercase());
                     idx += 1;
                 }
                 in_t_lang_variants = true;
             }
+            let mut t_fields: Vec<(String, Vec<String>)> = Vec::new();
+            let mut other_parts: Vec<String> = Vec::new();
             while idx < parts.len() && parts[idx].len() != 1 {
                 let sub = parts[idx];
                 if sub.len() < 2 {
@@ -518,19 +627,37 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                         "Invalid extension subtag '{sub}' in '{raw}'"
                     )));
                 }
-                if in_t_lang_variants {
-                    if sub.len() == 2 {
-                        in_t_lang_variants = false;
-                    } else if is_valid_variant_subtag(sub) {
-                        let lower = sub.to_ascii_lowercase();
-                        if t_lang_variants.contains(&lower) {
-                            return Err(EcmaError::RangeError(format!(
-                                "Duplicate variant subtag '{sub}' in tlang of '{raw}'"
-                            )));
+                if sb == b't' {
+                    if in_t_lang_variants && sub.len() != 2 {
+                        if is_valid_variant_subtag(sub) {
+                            let lower = sub.to_ascii_lowercase();
+                            if t_lang_variants.contains(&lower) {
+                                return Err(EcmaError::RangeError(format!(
+                                    "Duplicate variant subtag '{sub}' in tlang of '{raw}'"
+                                )));
+                            }
+                            t_lang_variants.push(lower);
                         }
-                        t_lang_variants.push(lower);
+                        idx += 1;
+                        continue;
+                    }
+                    in_t_lang_variants = false;
+                    if sub.len() == 2 {
+                        let key = sub.to_ascii_lowercase();
+                        let mut vals = Vec::new();
+                        idx += 1;
+                        while idx < parts.len() && parts[idx].len() >= 3 {
+                            let v = parts[idx].to_ascii_lowercase();
+                            if v != "true" {
+                                vals.push(v);
+                            }
+                            idx += 1;
+                        }
+                        t_fields.push((key, vals));
+                        continue;
                     }
                 }
+                other_parts.push(sub.to_ascii_lowercase());
                 idx += 1;
             }
             if idx == start {
@@ -538,6 +665,20 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                     "Empty extension '{singleton}' in '{raw}'"
                 )));
             }
+            if sb == b't' {
+                t_lang_variants.sort();
+                t_fields.sort_by(|a, b| a.0.cmp(&b.0));
+                ext_parts.extend(t_lang_prefix);
+                ext_parts.extend(t_lang_variants);
+                for (k, vs) in t_fields {
+                    ext_parts.push(k);
+                    ext_parts.extend(vs);
+                }
+                ext_parts.extend(other_parts);
+            } else {
+                ext_parts = other_parts;
+            }
+            locale.other_extensions.push((sb, ext_parts.join("-")));
         }
     }
 
@@ -564,14 +705,24 @@ fn apply_u_ext(locale: &mut ParsedLocale, key: &str, val: Option<&str>) {
                 Some(v) => v.to_owned(),
             });
         }
-        "hc" => locale.hour_cycle = val.map(str::to_owned),
+        "hc" => {
+            locale.hour_cycle = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => v.to_owned(),
+            });
+        }
         "nu" => {
             locale.numbering_system = Some(match val {
                 None | Some("true") => String::new(),
                 Some(v) => v.to_owned(),
             });
         }
-        "kf" => locale.case_first = val.map(str::to_owned),
+        "kf" => {
+            locale.case_first = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => v.to_owned(),
+            });
+        }
         "kn" => {
             locale.numeric = match val {
                 Some("false") => Some(false),
@@ -582,13 +733,20 @@ fn apply_u_ext(locale: &mut ParsedLocale, key: &str, val: Option<&str>) {
             locale.region_override = val
                 .filter(|v| v.len() >= 2 && v.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic))
                 .map(|v| v[..2].to_ascii_uppercase());
+            let canon = canonicalize_u_key_value("rg", val);
+            locale.u_extra.push(("rg".to_owned(), canon));
         }
         "sd" => {
             locale.subdivision = val
                 .filter(|v| v.len() >= 2 && v.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic))
                 .map(|v| v[..2].to_ascii_uppercase());
+            let canon = canonicalize_u_key_value("sd", val);
+            locale.u_extra.push(("sd".to_owned(), canon));
         }
-        _ => {}
+        other => {
+            let canon = canonicalize_u_key_value(other, val);
+            locale.u_extra.push((other.to_owned(), canon));
+        }
     }
 }
 

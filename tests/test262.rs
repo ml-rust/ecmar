@@ -398,7 +398,7 @@ const EMBEDDED_SUITE: &[EmbeddedCase] = &[
     },
     EmbeddedCase {
         id: "language/statements/negative-syntax-error",
-        src: "/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nlet = 123;",
+        src: "/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nconst = 123;",
     },
     EmbeddedCase {
         id: "language/expressions/negative-mixed-bigint-typeerror",

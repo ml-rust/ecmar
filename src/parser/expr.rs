@@ -275,6 +275,7 @@ impl Parser {
 
         let enclosing_async = self.in_async;
         let enclosing_generator = self.in_generator;
+        let enclosing_static_block = self.in_static_block;
         let saved_param_async = self.in_async;
         let saved_param_async_params = self.in_async_params;
         if is_async {
@@ -309,6 +310,7 @@ impl Parser {
             self.in_async = is_async;
             self.in_async_params = false;
             self.in_generator = false;
+            self.in_static_block = false;
             self.in_function = true;
             self.loop_depth = 0;
             self.switch_depth = 0;
@@ -325,7 +327,7 @@ impl Parser {
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(
                     &params,
-                    is_async || enclosing_async || self.in_static_block,
+                    is_async || enclosing_async || enclosing_static_block,
                     enclosing_generator,
                     true,
                     false,
@@ -1016,6 +1018,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Ident("static".into()))
             }
+            TokenKind::Let if !self.is_strict => {
+                self.advance();
+                Ok(Expr::Ident("let".into()))
+            }
             TokenKind::LParen => {
                 self.advance();
                 let expr = self.parse_expr()?;
@@ -1025,7 +1031,10 @@ impl Parser {
             TokenKind::LBracket => self.parse_array_literal(),
             TokenKind::LBrace => self.parse_object_literal(),
             TokenKind::Function => Ok(Expr::Function(self.parse_func_decl(false, false)?)),
-            TokenKind::Async if matches!(self.peek_at(1), TokenKind::Function) => {
+            TokenKind::Async
+                if matches!(self.peek_at(1), TokenKind::Function)
+                    && self.peek_line_at(1) == self.current_line() =>
+            {
                 self.advance();
                 Ok(Expr::Function(self.parse_func_decl(true, false)?))
             }

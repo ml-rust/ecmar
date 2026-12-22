@@ -526,7 +526,22 @@ fn intl_supported_values_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
     let key = vm.format_value(prim_key);
     let items: &[&str] = match key.as_str() {
         "calendar" => &[
-            "buddhist", "chinese", "gregory", "hebrew", "islamic", "japanese",
+            "buddhist",
+            "chinese",
+            "coptic",
+            "dangi",
+            "ethioaa",
+            "ethiopic",
+            "gregory",
+            "hebrew",
+            "indian",
+            "islamic-civil",
+            "islamic-tbla",
+            "islamic-umalqura",
+            "iso8601",
+            "japanese",
+            "persian",
+            "roc",
         ],
         "collation" => &["dict", "emoji", "eor", "phonebk", "pinyin"],
         "currency" => &[
