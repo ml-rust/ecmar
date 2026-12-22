@@ -268,6 +268,9 @@ impl Vm {
                 .get_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto(entry))
         {
+            if let Some(live) = proto.live_proto_ics.get_mut(ic_idx as usize) {
+                *live = crate::ic::LiveProtoIc::from_entry(&entry);
+            }
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
         }
     }

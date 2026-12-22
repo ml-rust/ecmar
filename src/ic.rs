@@ -49,6 +49,62 @@ pub struct ProtoIcEntry {
     pub proto_epoch: u64,
 }
 
+/// Pointer-stable `#[repr(C)]` live mirror of [`ProtoIcEntry`] read directly by JIT code
+/// so fresh `Object.create(proto)` instances update `expected_proto_idx`/`holder_idx` in place
+/// without recompiling.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveProtoIc {
+    /// Global prototype epoch at which this entry was recorded (`u64::MAX` when empty/cleared).
+    pub proto_epoch: u64,
+    /// Expected direct prototype handle index (`FAST_META_NO_PROTO` when `None`).
+    pub expected_proto_idx: u32,
+    /// Prototype holder handle index.
+    pub holder_idx: u32,
+    /// Slot index inside `holder_idx` (unused for accessor getters).
+    pub holder_slot: u32,
+    /// `FunctionProto` ID of pure getter, or `u32::MAX` strictly for plain data slots.
+    pub getter_proto_id: u32,
+    /// Expected receiver `ShapeId` (`receiver_shape.0`).
+    pub receiver_shape: u32,
+}
+
+impl LiveProtoIc {
+    /// Sentinel value representing an empty or GC-cleared prototype IC slot.
+    pub const EMPTY: Self = Self {
+        proto_epoch: u64::MAX,
+        expected_proto_idx: 0,
+        holder_idx: 0,
+        holder_slot: 0,
+        getter_proto_id: u32::MAX,
+        receiver_shape: 0,
+    };
+
+    /// Builds a live mirror from a recorded [`ProtoIcEntry`].
+    #[inline]
+    pub const fn from_entry(entry: &ProtoIcEntry) -> Self {
+        if entry.getter.is_some() && entry.getter_proto_id.is_none() {
+            return Self::EMPTY;
+        }
+        let expected_proto_idx = match entry.expected_proto {
+            Some(h) => h.index(),
+            None => crate::heap::FAST_META_NO_PROTO,
+        };
+        let getter_proto_id = match entry.getter_proto_id {
+            Some(id) => id,
+            None => u32::MAX,
+        };
+        Self {
+            proto_epoch: entry.proto_epoch,
+            expected_proto_idx,
+            holder_idx: entry.holder_handle.index(),
+            holder_slot: entry.holder_slot,
+            getter_proto_id,
+            receiver_shape: entry.receiver_shape.0,
+        }
+    }
+}
+
 /// Cached shape-transition entry for adding a new inline own property to an ordinary object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransitionIcEntry {

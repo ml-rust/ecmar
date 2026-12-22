@@ -201,6 +201,7 @@ mod tests {
             constants: Vec::new(),
             upvalues: Vec::new(),
             ics: Vec::new(),
+            live_proto_ics: Box::new([]),
             call_ics: Vec::new(),
             template_sites: Vec::new(),
             tier: Tier::Tier0,

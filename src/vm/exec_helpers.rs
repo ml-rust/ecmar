@@ -4884,4 +4884,49 @@ mod jit_deopt_tests {
         assert_eq!(short_ok.as_bool(), Some(true));
         Ok(())
     }
+
+    #[test]
+    fn jit_live_proto_ic_fresh_object_create_hits_without_recompile() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        realm.eval(
+            "function run(proto) { \
+                 var obj = Object.create(proto); \
+                 obj.off = 3; \
+                 var s = 0; \
+                 for (var i = 0; i < 500; i++) s += obj.val; \
+                 return s; \
+             } \
+             var p1 = { base: 7 }; \
+             Object.defineProperty(p1, 'val', { get: function() { return (this.base + this.off) | 0; } });",
+        )?;
+        for _ in 0..5 {
+            let v = realm.eval("run(p1)")?;
+            assert_eq!(v.as_number(), Some(5000.0));
+        }
+        let v2 = realm.eval(
+            "var p2 = { base: 7 }; \
+             Object.defineProperty(p2, 'val', { get: function() { return 99; } }); \
+             run(p2)",
+        )?;
+        assert_eq!(v2.as_number(), Some(49500.0));
+        realm.eval(
+            "function runData(proto) { \
+                 var obj = Object.create(proto); \
+                 var s = 0; \
+                 for (var i = 0; i < 500; i++) s += obj.x; \
+                 return s; \
+             } \
+             var pData = { x: 10 }; \
+             let k = 7; \
+             var pClosure = {}; \
+             Object.defineProperty(pClosure, 'x', { get() { return k + 100; } });",
+        )?;
+        for _ in 0..5 {
+            let v = realm.eval("runData(pData)")?;
+            assert_eq!(v.as_number(), Some(5000.0));
+        }
+        let v3 = realm.eval("runData(pClosure)")?;
+        assert_eq!(v3.as_number(), Some(107.0 * 500.0));
+        Ok(())
+    }
 }

@@ -1424,14 +1424,13 @@ impl Heap {
                     d.values()
                         .any(|desc| matches!(desc.kind, PropertyKind::Accessor { .. }))
                 });
-                if has_accessor {
-                    return FastSlotMeta::default();
-                }
                 let all_writable = !o.frozen
                     && o.descriptors
                         .as_ref()
                         .is_none_or(|d| d.values().all(|desc| desc.attrs.writable));
-                let shape_or_tag = if all_writable {
+                let shape_or_tag = if has_accessor {
+                    FAST_META_SLOW
+                } else if all_writable {
                     o.shape.0
                 } else {
                     o.shape.0 | FAST_META_READONLY_BIT

@@ -223,6 +223,11 @@ impl FuncState {
             code: self.code,
             constants: self.constants,
             upvalues: self.upvalues,
+            live_proto_ics: if self.ics.is_empty() {
+                Box::new([])
+            } else {
+                vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice()
+            },
             ics: self.ics,
             call_ics: self.call_ics,
             template_sites: self.template_sites,

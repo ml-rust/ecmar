@@ -1737,7 +1737,7 @@ impl Vm {
         self.array_props_len = self.array_props.len() as u64;
         let mut cleared_proto_ic = false;
         for proto in &mut self.protos {
-            for ic in &mut proto.ics {
+            for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 if let Some(entry) = ic.proto_entry() {
                     let holder_dead = self.heap.get(entry.holder_handle).is_none();
                     let expected_proto_dead = entry
@@ -1749,6 +1749,9 @@ impl Vm {
                         .is_some_and(|h| self.heap.get(h).is_none());
                     if holder_dead || expected_proto_dead || getter_dead {
                         ic.clear_proto();
+                        if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
+                            *live = crate::ic::LiveProtoIc::EMPTY;
+                        }
                         cleared_proto_ic = true;
                     }
                 }

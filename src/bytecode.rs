@@ -906,6 +906,8 @@ pub struct FunctionProto {
     pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.
     pub ics: Vec<PropertyIc>,
+    /// Pointer-stable live mirrors of prototype IC entries, indexed by `ic_idx`.
+    pub live_proto_ics: Box<[crate::ic::LiveProtoIc]>,
     /// Call-site feedback inline caches indexed by `call_ic_idx`.
     pub call_ics: Vec<crate::ic::CallIc>,
     /// Tagged template site descriptors indexed by `OpCode::GetTemplateObject::idx`.
