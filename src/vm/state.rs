@@ -180,7 +180,10 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
-            baseline_threshold: if cfg!(all(feature = "jit", target_arch = "x86_64")) {
+            baseline_threshold: if cfg!(all(
+                feature = "jit",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
                 8
             } else {
                 u32::MAX

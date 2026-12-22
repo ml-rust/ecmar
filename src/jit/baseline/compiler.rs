@@ -1,6 +1,6 @@
 //! Single-pass linear baseline JIT compiler (Sparkplug-style).
 
-use crate::bytecode::FunctionProto;
+use crate::bytecode::{FunctionProto, OpCode};
 use crate::jit::CodeArena;
 use crate::jit::cranelift::CompiledNativeFn;
 
@@ -15,10 +15,91 @@ pub fn compile_baseline(
     {
         x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let bytes = super::arm64::compile_baseline_arm64_bytes(proto, extra_boxed)?;
+        let boxed_regs = crate::jit::cranelift::collect_boxed_regs(proto, extra_boxed);
+        CompiledNativeFn::from_bytes(&bytes, usize::from(proto.param_count), boxed_regs, arena)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (proto, extra_boxed, arena);
         None
+    }
+}
+
+pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
+    if boxed.is_empty() {
+        return false;
+    }
+    let has = |r: u16| boxed.binary_search(&r).is_ok();
+    match op {
+        OpCode::LoadUndef { dst }
+        | OpCode::LoadNull { dst }
+        | OpCode::LoadBool { dst, .. }
+        | OpCode::LoadSmi { dst, .. }
+        | OpCode::LoadConst { dst, .. }
+        | OpCode::LoadThis { dst }
+        | OpCode::GetGlobal { dst, .. }
+        | OpCode::SetGlobal { src: dst, .. }
+        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::SetUpvalue { src: dst, .. }
+        | OpCode::IncLocal { dst }
+        | OpCode::Return { src: dst }
+        | OpCode::JumpIfFalse { cond: dst, .. }
+        | OpCode::JumpIfTrue { cond: dst, .. } => has(dst),
+        OpCode::Move { dst, src }
+        | OpCode::Not { dst, src }
+        | OpCode::Neg { dst, src }
+        | OpCode::GetPropIc { dst, obj: src, .. }
+        | OpCode::SetPropIc {
+            obj: dst, val: src, ..
+        } => has(dst) || has(src),
+        OpCode::Add { dst, a, b }
+        | OpCode::AddInt { dst, a, b }
+        | OpCode::Sub { dst, a, b }
+        | OpCode::Mul { dst, a, b }
+        | OpCode::BitOr { dst, a, b }
+        | OpCode::BitAnd { dst, a, b }
+        | OpCode::BitXor { dst, a, b }
+        | OpCode::Lt { dst, a, b }
+        | OpCode::LessInt { dst, a, b }
+        | OpCode::LtEq { dst, a, b }
+        | OpCode::Gt { dst, a, b }
+        | OpCode::GtEq { dst, a, b }
+        | OpCode::StrictEq { dst, a, b }
+        | OpCode::StrictNe { dst, a, b }
+        | OpCode::GetIndex {
+            dst,
+            obj: a,
+            key: b,
+        }
+        | OpCode::SetIndex {
+            obj: dst,
+            key: a,
+            val: b,
+        } => has(dst) || has(a) || has(b),
+        OpCode::Call {
+            dst,
+            callee,
+            base,
+            argc,
+            ..
+        } => has(dst) || has(callee) || (0..argc).any(|i| has(base.saturating_add(i))),
+        OpCode::CallMethod {
+            dst,
+            this_reg,
+            callee,
+            base,
+            argc,
+            ..
+        } => {
+            has(dst)
+                || has(this_reg)
+                || has(callee)
+                || (0..argc).any(|i| has(base.saturating_add(i)))
+        }
+        _ => false,
     }
 }
 
@@ -1093,81 +1174,6 @@ mod x86_64_impl {
         }
     }
 
-    fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
-        if boxed.is_empty() {
-            return false;
-        }
-        let has = |r: u16| boxed.binary_search(&r).is_ok();
-        match op {
-            OpCode::LoadUndef { dst }
-            | OpCode::LoadNull { dst }
-            | OpCode::LoadBool { dst, .. }
-            | OpCode::LoadSmi { dst, .. }
-            | OpCode::LoadConst { dst, .. }
-            | OpCode::LoadThis { dst }
-            | OpCode::GetGlobal { dst, .. }
-            | OpCode::SetGlobal { src: dst, .. }
-            | OpCode::GetUpvalue { dst, .. }
-            | OpCode::SetUpvalue { src: dst, .. }
-            | OpCode::IncLocal { dst }
-            | OpCode::Return { src: dst }
-            | OpCode::JumpIfFalse { cond: dst, .. }
-            | OpCode::JumpIfTrue { cond: dst, .. } => has(dst),
-            OpCode::Move { dst, src }
-            | OpCode::Not { dst, src }
-            | OpCode::Neg { dst, src }
-            | OpCode::GetPropIc { dst, obj: src, .. }
-            | OpCode::SetPropIc {
-                obj: dst, val: src, ..
-            } => has(dst) || has(src),
-            OpCode::Add { dst, a, b }
-            | OpCode::AddInt { dst, a, b }
-            | OpCode::Sub { dst, a, b }
-            | OpCode::Mul { dst, a, b }
-            | OpCode::BitOr { dst, a, b }
-            | OpCode::BitAnd { dst, a, b }
-            | OpCode::BitXor { dst, a, b }
-            | OpCode::Lt { dst, a, b }
-            | OpCode::LessInt { dst, a, b }
-            | OpCode::LtEq { dst, a, b }
-            | OpCode::Gt { dst, a, b }
-            | OpCode::GtEq { dst, a, b }
-            | OpCode::StrictEq { dst, a, b }
-            | OpCode::StrictNe { dst, a, b }
-            | OpCode::GetIndex {
-                dst,
-                obj: a,
-                key: b,
-            }
-            | OpCode::SetIndex {
-                obj: dst,
-                key: a,
-                val: b,
-            } => has(dst) || has(a) || has(b),
-            OpCode::Call {
-                dst,
-                callee,
-                base,
-                argc,
-                ..
-            } => has(dst) || has(callee) || (0..argc).any(|i| has(base.saturating_add(i))),
-            OpCode::CallMethod {
-                dst,
-                this_reg,
-                callee,
-                base,
-                argc,
-                ..
-            } => {
-                has(dst)
-                    || has(this_reg)
-                    || has(callee)
-                    || (0..argc).any(|i| has(base.saturating_add(i)))
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn compile_baseline_x64(
         proto: &FunctionProto,
         extra_boxed: &[u16],
@@ -1190,7 +1196,7 @@ mod x86_64_impl {
         for (pc_usize, &op) in proto.code.iter().enumerate() {
             pc_offsets.push(e.a.pos());
             let pc = pc_usize as u32;
-            if touches_boxed(op, &boxed_regs) {
+            if super::touches_boxed(op, &boxed_regs) {
                 e.emit_single_op(pc);
                 continue;
             }
