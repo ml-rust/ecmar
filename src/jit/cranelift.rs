@@ -3552,11 +3552,13 @@ fn emit_op(
         }
         _ => None,
     };
-    let mut def_mask = op_use_def(op, 0).1;
-    while def_mask != 0 {
-        let r = def_mask.trailing_zeros() as u16;
-        def_mask &= def_mask - 1;
-        state.clear_local_const_smi(r);
+    if !matches!(op, OpCode::LoadSmi { .. }) {
+        let mut def_mask = op_use_def(op, 0).1;
+        while def_mask != 0 {
+            let r = def_mask.trailing_zeros() as u16;
+            def_mask &= def_mask - 1;
+            state.clear_local_const_smi(r);
+        }
     }
     result
 }
