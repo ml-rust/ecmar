@@ -1162,6 +1162,7 @@ fn resolve_define_target(
         HeapKind::Function | HeapKind::NativeFn | HeapKind::Array => {
             vm.resolve_prop_target(h).map(Some)
         }
+        HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),
         HeapKind::Proxy => {
             let inner = match vm.heap.get(h) {
                 Some(HeapObject::Proxy(p)) => p.target,
@@ -1710,6 +1711,14 @@ fn get_own_descriptor_for(
             }
             Ok(None)
         }
+        HeapKind::Promise => {
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
+            {
+                return Ok(vm.heap.get_property_descriptor(bag, key, &vm.shapes));
+            }
+            Ok(None)
+        }
         HeapKind::Function => {
             let (props, proto_id) = match vm.heap.get(target_h) {
                 Some(HeapObject::Function(f)) => (f.props, f.proto_id),
@@ -2219,7 +2228,7 @@ fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
     match h.kind() {
         HeapKind::Object => Some(h),
-        HeapKind::Array => match vm.array_props.get(&h).copied() {
+        HeapKind::Array | HeapKind::Promise => match vm.array_props.get(&h).copied() {
             Some(crate::vm::ArrayPropBag::Obj(bag)) => Some(bag),
             Some(crate::vm::ArrayPropBag::RegExpMatch { .. }) | None => None,
         },
@@ -2244,11 +2253,10 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
         HeapKind::String | HeapKind::Symbol | HeapKind::BigInt => Ok(false),
         HeapKind::Proxy => crate::builtins::proxy_is_extensible(vm, h),
         HeapKind::Object => Ok(vm.heap.is_extensible(h)),
-        HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+        HeapKind::Array | HeapKind::Promise | HeapKind::Function | HeapKind::NativeFn => {
             Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
         }
-        HeapKind::Promise
-        | HeapKind::Map
+        HeapKind::Map
         | HeapKind::Set
         | HeapKind::ArrayBuffer
         | HeapKind::TypedArray
@@ -2697,8 +2705,16 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
             !desc.is_undefined()
         }
-        HeapKind::Promise
-        | HeapKind::WeakMap
+        HeapKind::Promise => {
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            {
+                vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+            } else {
+                false
+            }
+        }
+        HeapKind::WeakMap
         | HeapKind::WeakSet
         | HeapKind::WeakRef
         | HeapKind::FinalizationRegistry

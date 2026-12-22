@@ -921,34 +921,49 @@ fn get_substitution(
     let s_u16_len = s.encode_utf16().count();
     let match_u16_len = matched.encode_utf16().count();
     let tail_pos = position.saturating_add(match_u16_len).min(s_u16_len);
+    let max_len = vm.heap.max_heap_bytes();
+    let push_str_checked = |out: &mut String, part: &str| -> EcmaResult<()> {
+        if out.len().saturating_add(part.len()) > max_len {
+            return Err(EcmaError::RangeError("Invalid string length".into()));
+        }
+        out.push_str(part);
+        Ok(())
+    };
+    let push_char_checked = |out: &mut String, ch: char| -> EcmaResult<()> {
+        if out.len().saturating_add(ch.len_utf8()) > max_len {
+            return Err(EcmaError::RangeError("Invalid string length".into()));
+        }
+        out.push(ch);
+        Ok(())
+    };
     let bytes = replacement.as_bytes();
-    let mut out = String::with_capacity(replacement.len());
+    let mut out = String::with_capacity(replacement.len().min(max_len));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'$' || i + 1 >= bytes.len() {
             let Some(ch) = replacement[i..].chars().next() else {
                 break;
             };
-            out.push(ch);
+            push_char_checked(&mut out, ch)?;
             i += ch.len_utf8();
             continue;
         }
         let next = bytes[i + 1];
         match next {
             b'$' => {
-                out.push('$');
+                push_char_checked(&mut out, '$')?;
                 i += 2;
             }
             b'&' => {
-                out.push_str(matched);
+                push_str_checked(&mut out, matched)?;
                 i += 2;
             }
             b'`' => {
-                out.push_str(utf16_slice(s, 0, position));
+                push_str_checked(&mut out, utf16_slice(s, 0, position))?;
                 i += 2;
             }
             b'\'' => {
-                out.push_str(utf16_slice(s, tail_pos, s_u16_len));
+                push_str_checked(&mut out, utf16_slice(s, tail_pos, s_u16_len))?;
                 i += 2;
             }
             b'<' if !named_captures.is_undefined() => {
@@ -957,11 +972,11 @@ fn get_substitution(
                     let cap_val = vm.get_property(named_captures, group_name)?;
                     if !cap_val.is_undefined() {
                         let cap_str = vm.to_js_string(cap_val)?;
-                        out.push_str(&cap_str);
+                        push_str_checked(&mut out, &cap_str)?;
                     }
                     i += rel_end + 3;
                 } else {
-                    out.push_str("$<");
+                    push_str_checked(&mut out, "$<")?;
                     i += 2;
                 }
             }
@@ -973,7 +988,7 @@ fn get_substitution(
                     let idx2 = d1 * 10 + d2;
                     if idx2 >= 1 && idx2 <= captures.len() {
                         if let Some(cap) = captures[idx2 - 1].as_deref() {
-                            out.push_str(cap);
+                            push_str_checked(&mut out, cap)?;
                         }
                         i += 3;
                         consumed = true;
@@ -982,22 +997,22 @@ fn get_substitution(
                 if !consumed {
                     if d1 >= 1 && d1 <= captures.len() {
                         if let Some(cap) = captures[d1 - 1].as_deref() {
-                            out.push_str(cap);
+                            push_str_checked(&mut out, cap)?;
                         }
                         i += 2;
                     } else {
-                        out.push('$');
-                        out.push(next as char);
+                        push_char_checked(&mut out, '$')?;
+                        push_char_checked(&mut out, next as char)?;
                         i += 2;
                     }
                 }
             }
             _ => {
-                out.push('$');
+                push_char_checked(&mut out, '$')?;
                 let Some(ch) = replacement[i + 1..].chars().next() else {
                     break;
                 };
-                out.push(ch);
+                push_char_checked(&mut out, ch)?;
                 i += 1 + ch.len_utf8();
             }
         }
@@ -1112,13 +1127,26 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         };
 
         if position >= next_source_pos {
-            accumulated.push_str(utf16_slice(&s, next_source_pos, position));
+            let max_len = vm.heap.max_heap_bytes();
+            let prefix = utf16_slice(&s, next_source_pos, position);
+            if accumulated.len().saturating_add(prefix.len()) > max_len {
+                return Err(EcmaError::RangeError("Invalid string length".into()));
+            }
+            accumulated.push_str(prefix);
+            if accumulated.len().saturating_add(replacement.len()) > max_len {
+                return Err(EcmaError::RangeError("Invalid string length".into()));
+            }
             accumulated.push_str(&replacement);
             next_source_pos = position.saturating_add(match_u16_len);
         }
     }
     if next_source_pos < length_s {
-        accumulated.push_str(utf16_slice(&s, next_source_pos, length_s));
+        let max_len = vm.heap.max_heap_bytes();
+        let tail = utf16_slice(&s, next_source_pos, length_s);
+        if accumulated.len().saturating_add(tail.len()) > max_len {
+            return Err(EcmaError::RangeError("Invalid string length".into()));
+        }
+        accumulated.push_str(tail);
     }
     vm.heap.alloc_string(accumulated)
 }
@@ -1554,6 +1582,10 @@ fn try_unicode_prop_alias(
     Some((mapped, len))
 }
 
+const JS_WHITESPACE_CLASS_BODY: &str = "\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}";
+const JS_WHITESPACE_CLASS: &str = "[\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
+const JS_NON_WHITESPACE_CLASS: &str = "[^\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
+
 fn translate_js_pattern(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
@@ -1592,6 +1624,9 @@ fn translate_js_pattern(source: &str) -> String {
                     if next == '/' {
                         out.push('/');
                         after_shorthand = false;
+                    } else if next == 's' {
+                        out.push_str(JS_WHITESPACE_CLASS_BODY);
+                        after_shorthand = true;
                     } else {
                         out.push('\\');
                         out.push(next);
@@ -1649,6 +1684,12 @@ fn translate_js_pattern(source: &str) -> String {
                     if next == '/' {
                         out.push('/');
                         i += 2;
+                    } else if next == 's' {
+                        out.push_str(JS_WHITESPACE_CLASS);
+                        i += 2;
+                    } else if next == 'S' {
+                        out.push_str(JS_NON_WHITESPACE_CLASS);
+                        i += 2;
                     } else if matches!(next, 'p' | 'P' | 'u')
                         && i + 2 < chars.len()
                         && chars[i + 2] == '{'
@@ -1684,6 +1725,21 @@ fn translate_js_pattern(source: &str) -> String {
                     } else if i + 2 < chars.len() && chars[i + 1] == '^' && chars[i + 2] == ']' {
                         out.push_str("[\\s\\S]");
                         i += 3;
+                    } else if i + 3 < chars.len()
+                        && chars[i + 1] == '\\'
+                        && chars[i + 2] == 'S'
+                        && chars[i + 3] == ']'
+                    {
+                        out.push_str(JS_NON_WHITESPACE_CLASS);
+                        i += 4;
+                    } else if i + 4 < chars.len()
+                        && chars[i + 1] == '^'
+                        && chars[i + 2] == '\\'
+                        && chars[i + 3] == 'S'
+                        && chars[i + 4] == ']'
+                    {
+                        out.push_str(JS_WHITESPACE_CLASS);
+                        i += 5;
                     } else if i + 1 < chars.len() && chars[i + 1] == '^' {
                         in_class = true;
                         at_class_start = true;

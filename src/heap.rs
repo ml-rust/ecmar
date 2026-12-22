@@ -3566,6 +3566,7 @@ impl Heap {
         let mut weak_sets = Vec::new();
         let mut weak_refs = Vec::new();
         let mut finalizers = Vec::new();
+        let mut pending_ephemerons: FxHashMap<u32, Vec<Handle>> = FxHashMap::default();
 
         for root in roots {
             if let Some(handle) = root.as_handle() {
@@ -3579,63 +3580,59 @@ impl Heap {
             &mut weak_sets,
             &mut weak_refs,
             &mut finalizers,
+            &mut pending_ephemerons,
             array_props,
             native_tables,
         );
 
-        // Ephemeron fixed-point: for every reachable WeakMap, mark values whose keys are marked.
-        // Track maps that still have unmarked keys so converged maps are skipped on later passes.
-        let mut weak_map_active = vec![true; weak_maps.len()];
-        loop {
-            let mut newly_marked = false;
-            for (wm_i, &wm_h) in weak_maps.iter().enumerate() {
-                if !weak_map_active.get(wm_i).copied().unwrap_or(true) {
-                    continue;
-                }
+        // Ephemeron fixed-point: scan each discovered WeakMap once and register
+        // unmarked-key entries in `pending_ephemerons` so marking a key wakes its
+        // dependent values immediately in O(N) total time.
+        let mut processed_wms = 0usize;
+        while processed_wms < weak_maps.len() || !worklist.is_empty() {
+            while let Some(&wm_h) = weak_maps.get(processed_wms) {
+                processed_wms += 1;
                 let idx = wm_h.index() as usize;
-                let mut has_unmarked_key = false;
                 if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get(idx) {
                     for (&key_h, &val) in &wm.entries {
+                        let Some(val_h) = val.as_handle() else {
+                            continue;
+                        };
+                        if self
+                            .marks
+                            .get(val_h.index() as usize)
+                            .copied()
+                            .unwrap_or(true)
+                        {
+                            continue;
+                        }
                         if self
                             .marks
                             .get(key_h.index() as usize)
                             .copied()
                             .unwrap_or(false)
                         {
-                            if let Some(val_h) = val.as_handle()
-                                && !self
-                                    .marks
-                                    .get(val_h.index() as usize)
-                                    .copied()
-                                    .unwrap_or(false)
-                            {
-                                worklist.push(val_h);
-                                newly_marked = true;
-                            }
+                            worklist.push(val_h);
                         } else {
-                            has_unmarked_key = true;
+                            pending_ephemerons
+                                .entry(key_h.index())
+                                .or_default()
+                                .push(val_h);
                         }
                     }
                 }
-                if let Some(active) = weak_map_active.get_mut(wm_i) {
-                    *active = has_unmarked_key;
-                }
             }
-            if !newly_marked {
-                break;
-            }
-            let prev_len = weak_maps.len();
-            self.drain_mark_worklist(
-                &mut worklist,
-                &mut weak_maps,
-                &mut weak_sets,
-                &mut weak_refs,
-                &mut finalizers,
-                array_props,
-                native_tables,
-            );
-            if weak_maps.len() > prev_len {
-                weak_map_active.resize(weak_maps.len(), true);
+            if !worklist.is_empty() {
+                self.drain_mark_worklist(
+                    &mut worklist,
+                    &mut weak_maps,
+                    &mut weak_sets,
+                    &mut weak_refs,
+                    &mut finalizers,
+                    &mut pending_ephemerons,
+                    array_props,
+                    native_tables,
+                );
             }
         }
 
@@ -3647,6 +3644,7 @@ impl Heap {
                 &mut weak_sets,
                 &mut weak_refs,
                 &mut finalizers,
+                &mut pending_ephemerons,
                 array_props,
                 native_tables,
             );
@@ -3857,9 +3855,8 @@ impl Heap {
                     }
                 }
                 if !array_props.is_empty()
-                    && matches!(obj, HeapObject::Array(_))
-                    && let Some(&entry) =
-                        array_props.get(&Handle::new(HeapKind::Array, old_idx_u32))
+                    && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
+                    && let Some(&entry) = array_props.get(&Handle::new(obj.kind(), old_idx_u32))
                 {
                     match entry {
                         crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
@@ -3922,8 +3919,8 @@ impl Heap {
                     }
                 }
                 if !array_props.is_empty()
-                    && matches!(obj, HeapObject::Array(_))
-                    && let Some(&entry) = array_props.get(&Handle::new(HeapKind::Array, idx as u32))
+                    && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
+                    && let Some(&entry) = array_props.get(&Handle::new(obj.kind(), idx as u32))
                 {
                     match entry {
                         crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
@@ -4013,6 +4010,7 @@ impl Heap {
         weak_sets: &mut Vec<Handle>,
         weak_refs: &mut Vec<Handle>,
         finalizers: &mut Vec<Handle>,
+        pending_ephemerons: &mut FxHashMap<u32, Vec<Handle>>,
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         native_tables: &NativeGcTables<'_>,
     ) {
@@ -4025,6 +4023,20 @@ impl Heap {
                 continue;
             }
             *mark = true;
+            if !pending_ephemerons.is_empty()
+                && let Some(vals) = pending_ephemerons.remove(&handle.index())
+            {
+                for val_h in vals {
+                    if !self
+                        .marks
+                        .get(val_h.index() as usize)
+                        .copied()
+                        .unwrap_or(true)
+                    {
+                        worklist.push(val_h);
+                    }
+                }
+            }
             if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
                 let inline_row = self.inline_slots.get(idx);
                 match obj {
@@ -4081,7 +4093,7 @@ impl Heap {
                             worklist.push(proto);
                         }
                     }
-                    HeapObject::Array(_) => {
+                    HeapObject::Array(_) | HeapObject::Promise(_) => {
                         if !array_props.is_empty()
                             && let Some(&entry) = array_props.get(&handle)
                         {
@@ -4819,6 +4831,46 @@ mod tests {
                     "expected JsString::Sliced, got {other:?}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deep_weakmap_chain_marks_in_linear_time() -> EcmaResult<()> {
+        const CHAIN_LEN: usize = 20_000;
+        let mut heap = Heap::default();
+        let mut keys = Vec::with_capacity(CHAIN_LEN);
+        for _ in 0..CHAIN_LEN {
+            keys.push(heap.alloc_object(None)?);
+        }
+        let mut entries = FxHashMap::default();
+        for pair in keys.windows(2) {
+            if let [k, v] = pair {
+                entries.insert(*k, JsValue::from_handle(*v));
+            }
+        }
+        let wm = heap.alloc(HeapObject::WeakMap(JsWeakMap { entries }))?;
+
+        // Rooting only the WeakMap and chain head must keep all 20,000 keys alive.
+        let _ = heap.collect_garbage(&[JsValue::from_handle(wm), JsValue::from_handle(keys[0])]);
+        for &k in &keys {
+            assert!(heap.get(k).is_some());
+        }
+        if let Some(HeapObject::WeakMap(wm_obj)) = heap.get(wm) {
+            assert_eq!(wm_obj.entries.len(), CHAIN_LEN - 1);
+        } else {
+            return Err(EcmaError::TypeError("expected WeakMap".to_string()));
+        }
+
+        // Unrooting the chain head must reclaim the entire chain and clear all entries.
+        let _ = heap.collect_garbage(&[JsValue::from_handle(wm)]);
+        for &k in &keys {
+            assert!(heap.get(k).is_none());
+        }
+        if let Some(HeapObject::WeakMap(wm_obj)) = heap.get(wm) {
+            assert!(wm_obj.entries.is_empty());
+        } else {
+            return Err(EcmaError::TypeError("expected WeakMap".to_string()));
         }
         Ok(())
     }

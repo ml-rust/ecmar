@@ -968,11 +968,17 @@ impl<'c, 't> CaptureSource<'c, 't> {
 }
 
 trait StrSink {
+    fn len(&self) -> usize;
     fn push_str(&mut self, s: &str);
     fn push_char(&mut self, c: char);
 }
 
 impl StrSink for String {
+    #[inline]
+    fn len(&self) -> usize {
+        String::len(self)
+    }
+
     #[inline]
     fn push_str(&mut self, s: &str) {
         String::push_str(self, s);
@@ -1052,6 +1058,14 @@ impl SmallStrBuf {
 
 impl StrSink for SmallStrBuf {
     #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(s) => s.len(),
+        }
+    }
+
+    #[inline]
     fn push_str(&mut self, s: &str) {
         SmallStrBuf::push_str(self, s);
     }
@@ -1062,6 +1076,25 @@ impl StrSink for SmallStrBuf {
     }
 }
 
+#[inline]
+fn checked_push_str<O: StrSink>(out: &mut O, s: &str, max_len: usize) -> EcmaResult<()> {
+    if out.len().saturating_add(s.len()) > max_len {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+#[inline]
+fn checked_push_char<O: StrSink>(out: &mut O, c: char, max_len: usize) -> EcmaResult<()> {
+    if out.len().saturating_add(c.len_utf8()) > max_len {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    }
+    out.push_char(c);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_replacement_into<'t, O: StrSink>(
     out: &mut O,
     template: &str,
@@ -1070,34 +1103,34 @@ fn expand_replacement_into<'t, O: StrSink>(
     match_start: usize,
     match_end: usize,
     caps: Option<CaptureSource<'_, 't>>,
-) {
+    max_len: usize,
+) -> EcmaResult<()> {
     let bytes = template.as_bytes();
     if !bytes.contains(&b'$') {
-        out.push_str(template);
-        return;
+        return checked_push_str(out, template, max_len);
     }
     let mut i = 0usize;
     let mut chunk_start = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             if i > chunk_start {
-                out.push_str(&template[chunk_start..i]);
+                checked_push_str(out, &template[chunk_start..i], max_len)?;
             }
             match bytes[i + 1] {
                 b'$' => {
-                    out.push_char('$');
+                    checked_push_char(out, '$', max_len)?;
                     i += 2;
                 }
                 b'&' => {
-                    out.push_str(full_match);
+                    checked_push_str(out, full_match, max_len)?;
                     i += 2;
                 }
                 b'`' => {
-                    out.push_str(&input[..match_start]);
+                    checked_push_str(out, &input[..match_start], max_len)?;
                     i += 2;
                 }
                 b'\'' => {
-                    out.push_str(&input[match_end..]);
+                    checked_push_str(out, &input[match_end..], max_len)?;
                     i += 2;
                 }
                 d @ b'0'..=b'9' => {
@@ -1114,23 +1147,23 @@ fn expand_replacement_into<'t, O: StrSink>(
                             (first, 2usize)
                         };
                         if idx == 0 || idx >= c.len() {
-                            out.push_char('$');
-                            out.push_char(d as char);
+                            checked_push_char(out, '$', max_len)?;
+                            checked_push_char(out, d as char, max_len)?;
                             i += 2;
                         } else {
                             if let Some(m) = c.get_str(idx, input) {
-                                out.push_str(m);
+                                checked_push_str(out, m, max_len)?;
                             }
                             i += step;
                         }
                     } else {
-                        out.push_char('$');
-                        out.push_char(d as char);
+                        checked_push_char(out, '$', max_len)?;
+                        checked_push_char(out, d as char, max_len)?;
                         i += 2;
                     }
                 }
                 _ => {
-                    out.push_char('$');
+                    checked_push_char(out, '$', max_len)?;
                     i += 1;
                 }
             }
@@ -1140,13 +1173,15 @@ fn expand_replacement_into<'t, O: StrSink>(
         }
     }
     if chunk_start < bytes.len() {
-        out.push_str(&template[chunk_start..]);
+        checked_push_str(out, &template[chunk_start..], max_len)?;
     }
+    Ok(())
 }
 
 type OptCaptureSpan = Option<(usize, usize)>;
 type PlainReplaceCacheUpdate = (bool, Option<Vec<OptCaptureSpan>>);
 
+#[allow(clippy::too_many_arguments)]
 fn replace_with_regex_plain(
     s: &str,
     regex: &regexr::Regex,
@@ -1155,6 +1190,7 @@ fn replace_with_regex_plain(
     rep_str: &str,
     cached_hit: Option<(bool, Option<&[OptCaptureSpan]>)>,
     record_cache: bool,
+    max_len: usize,
 ) -> EcmaResult<(Option<SmallStrBuf>, Option<PlainReplaceCacheUpdate>)> {
     if !global
         && !sticky
@@ -1177,7 +1213,8 @@ fn replace_with_regex_plain(
                 abs_start,
                 abs_end,
                 Some(CaptureSource::Spans(spans)),
-            );
+                max_len,
+            )?;
             buf.push_str(&s[abs_end..]);
             return Ok((Some(buf), None));
         }
@@ -1233,7 +1270,8 @@ fn replace_with_regex_plain(
             abs_start,
             abs_end,
             Some(CaptureSource::Regex(&caps)),
-        );
+            max_len,
+        )?;
         replaced_any = true;
         if abs_start == abs_end {
             if abs_end >= s.len() {
@@ -1459,6 +1497,7 @@ pub(crate) fn str_replace_plain(
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
         let rep_cow = value_as_cow(vm, rep_arg);
+        let max_len = vm.heap.max_heap_bytes();
         let (out, cache_update) = {
             let s = vm
                 .heap
@@ -1478,6 +1517,7 @@ pub(crate) fn str_replace_plain(
                 rep_cow.as_ref(),
                 cached_hit,
                 !global && !sticky,
+                max_len,
             )?
         };
         if let Some((matched, spans)) = cache_update {
@@ -1528,10 +1568,11 @@ pub(crate) fn str_replace_plain(
         return Ok(this);
     }
     let replacement = value_as_cow(vm, rep_arg);
-    let out = {
+    let max_len = vm.heap.max_heap_bytes();
+    let out: EcmaResult<Option<SmallStrBuf>> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;
         match s.find(needle.as_ref()) {
-            None => None,
+            None => Ok(None),
             Some(pos) => {
                 let new_len = s.len() - needle.len() + replacement.len();
                 if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$') {
@@ -1539,7 +1580,7 @@ pub(crate) fn str_replace_plain(
                     buf.push_str(&s[..pos]);
                     buf.push_str(replacement.as_ref());
                     buf.push_str(&s[pos + needle.len()..]);
-                    Some(buf)
+                    Ok(Some(buf))
                 } else {
                     let mut buf = String::with_capacity(new_len);
                     buf.push_str(&s[..pos]);
@@ -1551,13 +1592,15 @@ pub(crate) fn str_replace_plain(
                         pos,
                         pos + needle.len(),
                         None,
-                    );
+                        max_len,
+                    )?;
                     buf.push_str(&s[pos + needle.len()..]);
-                    Some(SmallStrBuf::Heap(buf))
+                    Ok(Some(SmallStrBuf::Heap(buf)))
                 }
             }
         }
-    };
+    })();
+    let out = out?;
     match out {
         Some(buf) => buf.alloc_in(&mut vm.heap),
         None => Ok(this),
@@ -1600,9 +1643,10 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, true, rep_arg);
         }
         let rep_str = vm.to_js_string(rep_arg)?;
+        let max_len = vm.heap.max_heap_bytes();
         let (out, _) = {
             let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(&s, &regex, true, false, &rep_str, None, false)?
+            replace_with_regex_plain(&s, &regex, true, false, &rep_str, None, false, max_len)?
         };
         return match out {
             Some(s) => s.alloc_in(&mut vm.heap),
@@ -1664,21 +1708,40 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return vm.heap.alloc_string(out);
     }
     let replacement = vm.to_js_string(rep_arg)?;
-    let out = {
+    let max_len = vm.heap.max_heap_bytes();
+    let out: EcmaResult<String> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;
         if !replacement.contains('$') {
-            s.replace(&needle, &replacement)
+            Ok(s.replace(&needle, &replacement))
         } else if needle.is_empty() {
             let mut buf = String::with_capacity(
                 s.len()
                     .saturating_add(replacement.len().saturating_mul(s.len().saturating_add(1))),
             );
             for (byte_idx, ch) in s.char_indices() {
-                expand_replacement_into(&mut buf, &replacement, "", &s, byte_idx, byte_idx, None);
+                expand_replacement_into(
+                    &mut buf,
+                    &replacement,
+                    "",
+                    &s,
+                    byte_idx,
+                    byte_idx,
+                    None,
+                    max_len,
+                )?;
                 buf.push(ch);
             }
-            expand_replacement_into(&mut buf, &replacement, "", &s, s.len(), s.len(), None);
-            buf
+            expand_replacement_into(
+                &mut buf,
+                &replacement,
+                "",
+                &s,
+                s.len(),
+                s.len(),
+                None,
+                max_len,
+            )?;
+            Ok(buf)
         } else {
             let mut buf = String::with_capacity(s.len());
             let mut pos = 0usize;
@@ -1686,14 +1749,23 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 let abs = pos + rel;
                 let end = abs + needle.len();
                 buf.push_str(&s[pos..abs]);
-                expand_replacement_into(&mut buf, &replacement, &needle, &s, abs, end, None);
+                expand_replacement_into(
+                    &mut buf,
+                    &replacement,
+                    &needle,
+                    &s,
+                    abs,
+                    end,
+                    None,
+                    max_len,
+                )?;
                 pos = end;
             }
             buf.push_str(&s[pos..]);
-            buf
+            Ok(buf)
         }
-    };
-    vm.heap.alloc_string(out)
+    })();
+    vm.heap.alloc_string(out?)
 }
 
 fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

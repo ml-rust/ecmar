@@ -1,6 +1,6 @@
 //! `Promise`, `Map`, and `Set` constructors and prototype methods.
 
-use crate::builtins::iterator::{collect_iterable, make_iterator_handle, next_iterator_value};
+use crate::builtins::iterator::{make_iterator_handle, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{CollectionKeyRef, HeapObject, IteratorSource, JsSet};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -1286,21 +1286,66 @@ fn map_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn populate_map_from_iterable(vm: &mut Vm, map_val: JsValue, iter: JsValue) -> EcmaResult<()> {
-    let items = collect_iterable(vm, iter)?;
-    for item in items {
-        vm.push_root(item);
-        if item.as_handle().is_none() {
-            return Err(EcmaError::TypeError(
-                "Iterator value is not an entry object".into(),
-            ));
+    let root_mark = vm.save_roots();
+    vm.push_root(map_val);
+    let res = (|| -> EcmaResult<()> {
+        let adder = vm.get_property(map_val, "set")?;
+        if !Vm::is_callable_value(adder) {
+            return Err(EcmaError::TypeError("Map set is not a function".into()));
         }
-        let k = vm.get_prop_ic(item, "0", u32::MAX, 0)?;
-        vm.push_root(k);
-        let v = vm.get_prop_ic(item, "1", u32::MAX, 0)?;
-        vm.push_root(v);
-        map_set(vm, map_val, &[k, v])?;
-    }
-    Ok(())
+        vm.push_root(adder);
+        let iter_h = make_iterator_handle(vm, iter)?;
+        vm.push_root(JsValue::from_handle(iter_h));
+        loop {
+            let iter_mark = vm.save_roots();
+            let next = match next_iterator_value(vm, iter_h) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            let Some(item) = next else {
+                vm.restore_roots(iter_mark);
+                break;
+            };
+            vm.push_root(item);
+            if !is_object_value(item) {
+                iterator_close_silent(vm, iter_h);
+                vm.restore_roots(iter_mark);
+                return Err(EcmaError::TypeError(
+                    "Iterator value is not an entry object".into(),
+                ));
+            }
+            let k = match vm.get_prop_ic(item, "0", u32::MAX, 0) {
+                Ok(val) => val,
+                Err(e) => {
+                    iterator_close_silent(vm, iter_h);
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(k);
+            let v = match vm.get_prop_ic(item, "1", u32::MAX, 0) {
+                Ok(val) => val,
+                Err(e) => {
+                    iterator_close_silent(vm, iter_h);
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(v);
+            if let Err(e) = vm.call_value(adder, map_val, &[k, v]) {
+                iterator_close_silent(vm, iter_h);
+                vm.restore_roots(iter_mark);
+                return Err(e);
+            }
+            vm.restore_roots(iter_mark);
+        }
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1618,18 +1663,46 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     )?;
     set_to_string_tag(vm, proto, "Set")?;
     let ctor = vm.alloc_builtin(|vm, _, args| {
-        let mut set = JsSet::default();
+        let h = vm.heap.alloc(HeapObject::Set(Box::default()))?;
+        let set_val = JsValue::from_handle(h);
         if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
-            let items = collect_iterable(vm, iter)?;
-            for item in items {
-                let lookup = CollectionKeyRef::from_value(&vm.heap, item);
-                if !set.has_key(&lookup) {
-                    set.insert_new_with_key(lookup.to_owned_key(), item);
+            let root_mark = vm.save_roots();
+            vm.push_root(set_val);
+            let res = (|| -> EcmaResult<()> {
+                let adder = vm.get_property(set_val, "add")?;
+                if !Vm::is_callable_value(adder) {
+                    return Err(EcmaError::TypeError("Set add is not a function".into()));
                 }
-            }
+                vm.push_root(adder);
+                let iter_h = make_iterator_handle(vm, iter)?;
+                vm.push_root(JsValue::from_handle(iter_h));
+                loop {
+                    let iter_mark = vm.save_roots();
+                    let next = match next_iterator_value(vm, iter_h) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            vm.restore_roots(iter_mark);
+                            return Err(e);
+                        }
+                    };
+                    let Some(item) = next else {
+                        vm.restore_roots(iter_mark);
+                        break;
+                    };
+                    vm.push_root(item);
+                    if let Err(e) = vm.call_value(adder, set_val, &[item]) {
+                        iterator_close_silent(vm, iter_h);
+                        vm.restore_roots(iter_mark);
+                        return Err(e);
+                    }
+                    vm.restore_roots(iter_mark);
+                }
+                Ok(())
+            })();
+            vm.restore_roots(root_mark);
+            res?;
         }
-        let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
-        Ok(JsValue::from_handle(h))
+        Ok(set_val)
     })?;
     set_fn_meta(vm, ctor, "Set", 0)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {

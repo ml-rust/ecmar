@@ -781,10 +781,12 @@ fn array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
             "maxByteLength must be >= byteLength".into(),
         ));
     }
-    vm.heap.check_budget(byte_len.saturating_add(32))?;
+    vm.heap
+        .check_budget(byte_len.saturating_add(32))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
-        .map_err(|_| EcmaError::OutOfMemory)?;
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     data.resize(byte_len, 0);
     let h = vm
         .heap
@@ -823,7 +825,9 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         ));
     }
     if new_len > old_len {
-        vm.heap.grow_accounting(new_len - old_len)?;
+        vm.heap
+            .grow_accounting(new_len - old_len)
+            .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     } else if new_len < old_len {
         vm.heap.shrink_accounting(old_len - new_len);
     }
@@ -864,7 +868,7 @@ fn ab_transfer_impl(
     let copy_len = new_len.min(old_len);
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
-        .map_err(|_| EcmaError::OutOfMemory)?;
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     if let Some(HeapObject::ArrayBuffer(b)) = vm.heap.get_mut(h) {
         if b.detached {
             return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
@@ -941,10 +945,12 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
         .unwrap_or(byte_len);
     let new_len = end.saturating_sub(start);
-    vm.heap.check_budget(new_len.saturating_add(32))?;
+    vm.heap
+        .check_budget(new_len.saturating_add(32))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
-        .map_err(|_| EcmaError::OutOfMemory)?;
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     if let Some(src) = vm.heap.buffer_bytes_synced(h)
         && let Some(slice) = src.get(start..start + new_len)
     {
@@ -973,10 +979,12 @@ fn shared_array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
             "maxByteLength must be >= byteLength".into(),
         ));
     }
-    vm.heap.check_budget(byte_len.saturating_add(32))?;
+    vm.heap
+        .check_budget(byte_len.saturating_add(32))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
-        .map_err(|_| EcmaError::OutOfMemory)?;
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     data.resize(byte_len, 0);
     let h = vm.heap.alloc(HeapObject::SharedArrayBuffer(data))?;
     Ok(JsValue::from_handle(h))
@@ -991,10 +999,12 @@ fn alloc_backed_typed_array(
     let byte_len = length
         .checked_mul(width)
         .ok_or_else(|| EcmaError::RangeError("Invalid typed array length".into()))?;
-    vm.heap.check_budget(byte_len.saturating_add(64))?;
+    vm.heap
+        .check_budget(byte_len.saturating_add(64))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
-        .map_err(|_| EcmaError::OutOfMemory)?;
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     data.resize(byte_len, 0);
     let buf_handle = vm
         .heap

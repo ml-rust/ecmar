@@ -670,7 +670,15 @@ impl Vm {
                 );
                 self.get_proto_property(self.string_proto, obj, name)
             }
-            HeapKind::Promise => self.get_proto_property(self.promise_proto, obj, name),
+            HeapKind::Promise => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
+                self.get_proto_property(self.promise_proto, obj, name)
+            }
             HeapKind::Map => {
                 if name == "size" {
                     let len = match self.heap.get(handle) {
@@ -1350,6 +1358,11 @@ impl Vm {
                 }
                 Ok(())
             }
+            HeapKind::Promise => {
+                let bag = self.ensure_promise_prop_bag(handle)?;
+                let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                Ok(())
+            }
             HeapKind::Generator => Ok(()),
             HeapKind::Function => {
                 if name == "prototype" {
@@ -1744,6 +1757,12 @@ impl Vm {
                 }
                 Ok(())
             }
+            HeapKind::Promise => {
+                let name = self.to_property_key(key).into_owned();
+                let bag = self.ensure_promise_prop_bag(handle)?;
+                let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1765,6 +1784,18 @@ impl Vm {
             return dense_len.max(n as usize);
         }
         dense_len
+    }
+
+    /// Returns or allocates the side-table property bag for a `Promise` handle.
+    pub(crate) fn ensure_promise_prop_bag(&mut self, handle: Handle) -> EcmaResult<Handle> {
+        if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&handle).copied() {
+            return Ok(bag);
+        }
+        let bag = self.heap.alloc_object(self.object_proto)?;
+        self.array_props.insert(handle, ArrayPropBag::Obj(bag));
+        self.heap.write_barrier(handle.index() as usize);
+        self.array_props_len = self.array_props.len() as u64;
+        Ok(bag)
     }
 
     pub(crate) fn set_array_sparse_length(
@@ -2056,6 +2087,18 @@ impl Vm {
                 }
                 self.array_proto
             }
+            Some(HeapObject::Promise(_)) => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && self
+                        .heap
+                        .get_own_property(bag, &key_str, &self.shapes)
+                        .is_some()
+                {
+                    return true;
+                }
+                self.promise_proto
+            }
             Some(HeapObject::Function(f)) => {
                 if key_str == "prototype" || key_str == "name" {
                     return true;
@@ -2186,6 +2229,16 @@ impl Vm {
                     {
                         self.bump_proto_epoch();
                     }
+                    return Ok(deleted);
+                }
+                Ok(true)
+            }
+            HeapKind::Promise => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                {
+                    let name = self.to_property_key(key).into_owned();
+                    let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
                     return Ok(deleted);
                 }
                 Ok(true)

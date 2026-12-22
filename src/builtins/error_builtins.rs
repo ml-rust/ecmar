@@ -239,6 +239,57 @@ fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaR
     alloc_error_object_opt_msg(vm, error_name, message.as_deref(), cause)
 }
 
+fn iterable_to_list(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsValue>> {
+    if val
+        .as_handle()
+        .is_some_and(|h| matches!(h.kind(), HeapKind::Object | HeapKind::Proxy))
+        && let Some(iter) = vm.lookup_symbol_iterator(val, false)?
+    {
+        if is_object_value(iter).is_none() {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
+        if iter
+            .as_handle()
+            .is_some_and(|h| matches!(h.kind(), HeapKind::Iterator | HeapKind::Generator))
+        {
+            return crate::builtins::iterator::collect_iterable(vm, iter);
+        }
+        let root_mark = vm.save_roots();
+        vm.push_root(iter);
+        let mut out = Vec::new();
+        let res = (|| -> EcmaResult<()> {
+            let next_method = vm.get_prop_ic(iter, "next", u32::MAX, 0)?;
+            vm.push_root(next_method);
+            loop {
+                let step = vm.call_value(next_method, iter, &[])?;
+                if is_object_value(step).is_none() {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                }
+                let iter_mark = vm.save_roots();
+                vm.push_root(step);
+                let done_val = vm.get_prop_ic(step, "done", u32::MAX, 0)?;
+                if vm.is_truthy(done_val) {
+                    vm.restore_roots(iter_mark);
+                    break;
+                }
+                let item = vm.get_prop_ic(step, "value", u32::MAX, 0)?;
+                vm.restore_roots(iter_mark);
+                vm.push_root(item);
+                out.push(item);
+            }
+            Ok(())
+        })();
+        vm.restore_roots(root_mark);
+        res?;
+        return Ok(out);
+    }
+    crate::builtins::iterator::collect_iterable(vm, val)
+}
+
 fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let message = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
@@ -250,7 +301,7 @@ fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(c) = cause {
         vm.push_root(c);
     }
-    let items_res = crate::builtins::iterator::collect_iterable(vm, errors_arg);
+    let items_res = iterable_to_list(vm, errors_arg);
     vm.restore_roots(root_mark);
     let items = items_res?;
     let errors_val = JsValue::from_handle(vm.heap.alloc_array(items)?);
