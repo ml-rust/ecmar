@@ -736,9 +736,7 @@ impl Vm {
             }
             HeapKind::Function => {
                 if name == "prototype" {
-                    if let Some(HeapObject::Function(f)) = self.heap.get(handle)
-                        && let Some(proto) = f.prototype
-                    {
+                    if let Some(proto) = self.ensure_fn_prototype(handle)? {
                         return Ok(JsValue::from_handle(proto));
                     }
                     return Ok(JsValue::undefined());
@@ -1165,11 +1163,13 @@ impl Vm {
                         let updated =
                             if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle) {
                                 f.prototype = Some(ph);
+                                f.has_lazy_proto = false;
                                 true
                             } else {
                                 false
                             };
                         if updated {
+                            self.heap.write_barrier(handle.index() as usize);
                             self.heap.mark_as_prototype(ph);
                         }
                     }

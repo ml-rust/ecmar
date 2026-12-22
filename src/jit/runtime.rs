@@ -795,47 +795,118 @@ pub(crate) extern "C" fn jit_call(
             }
             let res = if vm.frames.len() + vm.active_jit_frames_len() < vm.max_call_depth
                 && let Some(handle) = callee.as_handle()
-                && handle.kind() == HeapKind::Function
-                && let Some(HeapObject::Function(f)) = vm.heap.get(handle)
-                && !f.is_async
-                && !f.is_generator
-                && f.bound_new_target.is_none()
-                && vm
-                    .jit_table
-                    .get(f.proto_id as usize)
-                    .and_then(|e| e.as_ref())
-                    .is_some_and(|e| !e.disabled && e.compiled.is_some())
-                && vm
-                    .protos
-                    .get(f.proto_id as usize)
-                    .is_some_and(|p| p.arguments_reg.is_none())
             {
-                let callee_proto_id = f.proto_id;
-                let upvalues = f.upvalues.clone();
-                let bound_this = f.bound_this;
-                let (is_arrow, is_strict) = vm
-                    .protos
-                    .get(callee_proto_id as usize)
-                    .map_or((false, false), |p| (p.is_arrow, p.is_strict));
-                let mut effective_this = bound_this.unwrap_or(this_val);
-                if !is_arrow
-                    && !is_strict
-                    && effective_this.is_nullish()
-                    && !vm.global_this.is_undefined()
+                if handle.kind() == HeapKind::Function
+                    && let Some(HeapObject::Function(f)) = vm.heap.get(handle)
+                    && !f.is_async
+                    && !f.is_generator
+                    && f.bound_new_target.is_none()
+                    && vm
+                        .jit_table
+                        .get(f.proto_id as usize)
+                        .and_then(|e| e.as_ref())
+                        .is_some_and(|e| !e.disabled && e.compiled.is_some())
+                    && vm
+                        .protos
+                        .get(f.proto_id as usize)
+                        .is_some_and(|p| p.arguments_reg.is_none())
                 {
-                    effective_this = vm.global_this;
-                }
-                match vm.consume_fuel() {
-                    Ok(()) => match vm.try_exec_native_jit(
-                        callee_proto_id,
-                        args,
-                        effective_this,
-                        upvalues.as_ref(),
-                    ) {
-                        Some(r) => r,
-                        None => vm.call_value(callee, this_val, args),
-                    },
-                    Err(e) => Err(e),
+                    let callee_proto_id = f.proto_id;
+                    let upvalues = f.upvalues.clone();
+                    let bound_this = f.bound_this;
+                    let (is_arrow, is_strict) = vm
+                        .protos
+                        .get(callee_proto_id as usize)
+                        .map_or((false, false), |p| (p.is_arrow, p.is_strict));
+                    let mut effective_this = bound_this.unwrap_or(this_val);
+                    if !is_arrow
+                        && !is_strict
+                        && effective_this.is_nullish()
+                        && !vm.global_this.is_undefined()
+                    {
+                        effective_this = vm.global_this;
+                    }
+                    match vm.consume_fuel() {
+                        Ok(()) => match vm.try_exec_native_jit(
+                            callee_proto_id,
+                            args,
+                            effective_this,
+                            upvalues.as_ref(),
+                        ) {
+                            Some(r) => r,
+                            None => vm.call_value(callee, this_val, args),
+                        },
+                        Err(e) => Err(e),
+                    }
+                } else if handle.kind() == HeapKind::NativeFn
+                    && let Some(HeapObject::NativeFn(id)) = vm.heap.get(handle)
+                    && let Some(crate::vm::NativeCallable::Bound {
+                        target,
+                        this_arg,
+                        bound_args,
+                    }) = vm.natives.get(id.0 as usize)
+                    && bound_args.len() + args.len() <= 8
+                    && let Some(target_h) = target.as_handle()
+                    && target_h.kind() == HeapKind::Function
+                    && let Some(HeapObject::Function(f)) = vm.heap.get(target_h)
+                    && !f.is_async
+                    && !f.is_generator
+                    && f.bound_new_target.is_none()
+                    && vm
+                        .jit_table
+                        .get(f.proto_id as usize)
+                        .and_then(|e| e.as_ref())
+                        .is_some_and(|e| !e.disabled && e.compiled.is_some())
+                    && vm
+                        .protos
+                        .get(f.proto_id as usize)
+                        .is_some_and(|p| p.arguments_reg.is_none())
+                {
+                    let target_val = *target;
+                    let bound_this_val = *this_arg;
+                    let mut buf = [JsValue::undefined(); 8];
+                    let b_len = bound_args.len();
+                    for (i, &bv) in bound_args.iter().enumerate() {
+                        buf[i] = bv;
+                    }
+                    for (i, &av) in args.iter().enumerate() {
+                        buf[b_len + i] = av;
+                    }
+                    let total = b_len + args.len();
+                    let callee_proto_id = f.proto_id;
+                    let upvalues = f.upvalues.clone();
+                    let fn_bound_this = f.bound_this;
+                    vm.push_root(target_val);
+                    vm.push_root(bound_this_val);
+                    for &v in &buf[..total] {
+                        vm.push_root(v);
+                    }
+                    let (is_arrow, is_strict) = vm
+                        .protos
+                        .get(callee_proto_id as usize)
+                        .map_or((false, false), |p| (p.is_arrow, p.is_strict));
+                    let mut effective_this = fn_bound_this.unwrap_or(bound_this_val);
+                    if !is_arrow
+                        && !is_strict
+                        && effective_this.is_nullish()
+                        && !vm.global_this.is_undefined()
+                    {
+                        effective_this = vm.global_this;
+                    }
+                    match vm.consume_fuel() {
+                        Ok(()) => match vm.try_exec_native_jit(
+                            callee_proto_id,
+                            &buf[..total],
+                            effective_this,
+                            upvalues.as_ref(),
+                        ) {
+                            Some(r) => r,
+                            None => vm.call_value(callee, this_val, args),
+                        },
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    vm.call_value(callee, this_val, args)
                 }
             } else {
                 vm.call_value(callee, this_val, args)

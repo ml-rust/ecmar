@@ -413,6 +413,8 @@ pub struct JsClosure {
     pub is_async: bool,
     /// Whether this function is declared as a generator (`function*`).
     pub is_generator: bool,
+    /// Whether `prototype` should be lazily materialized on first access.
+    pub has_lazy_proto: bool,
     /// Prototype object attached to constructors (`class` / `function`).
     pub prototype: Option<Handle>,
     /// Own property bag for constructor/function static properties and methods.

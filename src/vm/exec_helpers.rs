@@ -157,10 +157,7 @@ impl Vm {
                 }
             }
         } else {
-            match self.heap.get(ch) {
-                Some(HeapObject::Function(f)) => Ok(f.prototype),
-                _ => Ok(None),
-            }
+            self.ensure_fn_prototype(ch)
         }
     }
 
@@ -407,12 +404,9 @@ impl Vm {
         let sub_v = self.read_reg(frame_idx, sub_ctor);
         let sup_v = self.read_reg(frame_idx, super_ctor);
         if let (Some(sub_h), Some(sup_h)) = (sub_v.as_handle(), sup_v.as_handle()) {
-            let sub_proto = match self.heap.get(sub_h) {
-                Some(HeapObject::Function(f)) => f.prototype,
-                _ => None,
-            };
+            let sub_proto = self.ensure_fn_prototype(sub_h).ok().flatten();
             let sup_proto = match self.heap.get(sup_h) {
-                Some(HeapObject::Function(f)) => f.prototype,
+                Some(HeapObject::Function(_)) => self.ensure_fn_prototype(sup_h).ok().flatten(),
                 Some(HeapObject::NativeFn(_)) => self
                     .get_property(sup_v, "prototype")
                     .ok()
@@ -755,6 +749,43 @@ impl Vm {
         false
     }
 
+    /// Lazily materializes and caches a non-arrow function's `.prototype` object.
+    pub(crate) fn ensure_fn_prototype(&mut self, fn_handle: Handle) -> EcmaResult<Option<Handle>> {
+        match self.heap.get(fn_handle) {
+            Some(HeapObject::Function(f)) => {
+                if f.prototype.is_some() {
+                    return Ok(f.prototype);
+                }
+                if !f.has_lazy_proto {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        let po = self.heap.alloc_object(self.object_proto)?;
+        let desc = crate::property::PropertyDescriptor {
+            kind: crate::property::PropertyKind::Data,
+            attrs: crate::property::PropertyAttributes {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        };
+        let _ = self.heap.define_property(
+            po,
+            "constructor",
+            JsValue::from_handle(fn_handle),
+            desc,
+            &mut self.shapes,
+        );
+        if let Some(HeapObject::Function(f)) = self.heap.get_mut(fn_handle) {
+            f.prototype = Some(po);
+            f.has_lazy_proto = false;
+        }
+        self.heap.write_barrier(fn_handle.index() as usize);
+        Ok(Some(po))
+    }
+
     /// Executes `OpCode::MakeClosure`.
     pub(super) fn exec_make_closure(
         &mut self,
@@ -762,12 +793,22 @@ impl Vm {
         dst: u16,
         child_id: u32,
     ) -> EcmaResult<()> {
-        let (descs, is_async, is_generator, is_arrow) = match self.protos.get(child_id as usize) {
-            Some(p) => (p.upvalues.clone(), p.is_async, p.is_generator, p.is_arrow),
-            None => return Err(EcmaError::TypeError("Missing child prototype".into())),
-        };
-        let mut captured = Vec::with_capacity(descs.len());
-        for desc in descs {
+        let (upvalue_len, is_async, is_generator, is_arrow) =
+            match self.protos.get(child_id as usize) {
+                Some(p) => (p.upvalues.len(), p.is_async, p.is_generator, p.is_arrow),
+                None => return Err(EcmaError::TypeError("Missing child prototype".into())),
+            };
+        let mut captured = Vec::with_capacity(upvalue_len);
+        for uv_i in 0..upvalue_len {
+            let desc = match self
+                .protos
+                .get(child_id as usize)
+                .and_then(|p| p.upvalues.get(uv_i))
+                .copied()
+            {
+                Some(d) => d,
+                None => break,
+            };
             match desc {
                 UpvalueDesc::Local(reg) => {
                     let existing = self
@@ -814,11 +855,6 @@ impl Vm {
         } else {
             None
         };
-        let proto_obj = if is_arrow {
-            None
-        } else {
-            Some(self.heap.alloc_object(self.object_proto)?)
-        };
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             upvalues: if captured.is_empty() {
@@ -828,30 +864,14 @@ impl Vm {
             },
             is_async,
             is_generator,
-            prototype: proto_obj,
+            has_lazy_proto: !is_arrow,
+            prototype: None,
             props: None,
             super_ctor: None,
             proto: None,
             bound_this,
             bound_new_target,
         }))?;
-        if let Some(po) = proto_obj {
-            let desc = crate::property::PropertyDescriptor {
-                kind: crate::property::PropertyKind::Data,
-                attrs: crate::property::PropertyAttributes {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                },
-            };
-            let _ = self.heap.define_property(
-                po,
-                "constructor",
-                JsValue::from_handle(handle),
-                desc,
-                &mut self.shapes,
-            );
-        }
         self.write_reg(frame_idx, dst, JsValue::from_handle(handle));
         Ok(())
     }
@@ -910,15 +930,13 @@ impl Vm {
             }
             return self.call_value(ctor, JsValue::undefined(), args);
         }
-        let ctor_proto = match self.heap.get(ch) {
-            Some(HeapObject::Function(f)) => f.prototype,
-            _ => {
-                return Err(EcmaError::TypeError(format!(
-                    "Constructor is not callable: {}",
-                    self.format_not_a_function(ctor)
-                )));
-            }
-        };
+        if !matches!(self.heap.get(ch), Some(HeapObject::Function(_))) {
+            return Err(EcmaError::TypeError(format!(
+                "Constructor is not callable: {}",
+                self.format_not_a_function(ctor)
+            )));
+        }
+        let ctor_proto = self.ensure_fn_prototype(ch)?;
         let proto = if let Some(nt) = new_target {
             self.get_property(nt, "prototype")?
                 .as_handle()
@@ -4927,6 +4945,28 @@ mod jit_deopt_tests {
         }
         let v3 = realm.eval("runData(pClosure)")?;
         assert_eq!(v3.as_number(), Some(107.0 * 500.0));
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_function_prototype_semantics_and_minor_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            "function Foo(x) { this.x = x; }
+             var arrow = () => 1;
+             var before = ('prototype' in Foo) && (typeof arrow.prototype === 'undefined');
+             var p = Foo.prototype;
+             var ctorOk = p.constructor === Foo;
+             var inst = new Foo(42);
+             var instOk = inst.x === 42 && (inst instanceof Foo) && !(inst instanceof arrow);
+             var names = Object.getOwnPropertyNames(Foo);
+             var namesOk = names.indexOf('prototype') >= 0;
+             var custom = { tag: 99 };
+             Foo.prototype = custom;
+             var customOk = Foo.prototype === custom && (new Foo(1)).tag === 99;
+             before && ctorOk && instOk && namesOk && customOk",
+        )?;
+        assert_eq!(res.as_bool(), Some(true));
         Ok(())
     }
 }

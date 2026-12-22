@@ -1171,8 +1171,8 @@ fn get_own_descriptor_for(
             Ok(None)
         }
         HeapKind::Function => {
-            let (props, prototype, proto_id) = match vm.heap.get(target_h) {
-                Some(HeapObject::Function(f)) => (f.props, f.prototype, f.proto_id),
+            let (props, proto_id) = match vm.heap.get(target_h) {
+                Some(HeapObject::Function(f)) => (f.props, f.proto_id),
                 _ => return Ok(None),
             };
             if let Some(bag) = props
@@ -1203,12 +1203,15 @@ fn get_own_descriptor_for(
                         PropertyDescriptor::data(PropertyAttributes::new(false, false, true)),
                     )))
                 }
-                "prototype" => Ok(prototype.map(|p| {
-                    (
-                        JsValue::from_handle(p),
-                        PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
-                    )
-                })),
+                "prototype" => {
+                    let prototype = vm.ensure_fn_prototype(target_h)?;
+                    Ok(prototype.map(|p| {
+                        (
+                            JsValue::from_handle(p),
+                            PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                        )
+                    }))
+                }
                 _ => Ok(None),
             }
         }
