@@ -826,7 +826,7 @@ impl Compiler {
         Ok(updated)
     }
 
-    fn compile_update(
+    pub(super) fn compile_update(
         &mut self,
         target: &Expr,
         increment: bool,
