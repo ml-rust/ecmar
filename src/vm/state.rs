@@ -3122,7 +3122,7 @@ mod tests {
         let mut realm = crate::Realm::new()?;
         let bound_val = realm.eval(
             r#"
-            globalThis.__liveBound = (function() {
+            var __liveBound = (function() {
                 const payload = { big: "x".repeat(4096) };
                 const extra = { y: "y".repeat(4096) };
                 function target(a, b) { return this.big.length + a.y.length + b; }
@@ -3131,7 +3131,7 @@ mod tests {
                 Object.setPrototypeOf(b, { customProtoVal: 99 });
                 return b;
             })();
-            globalThis.__liveBound
+            __liveBound
             "#,
         )?;
         let bound_h = bound_val
@@ -3157,7 +3157,7 @@ mod tests {
         // Drop the bound function and create 30 more unreachable bound functions.
         realm.eval(
             r#"
-            globalThis.__liveBound = null;
+            __liveBound = null;
             for (let i = 0; i < 30; i++) {
                 const ctx = { data: "z".repeat(1024) };
                 const f = (function() { return this.data.length; }).bind(ctx, { n: i });
@@ -3200,7 +3200,7 @@ mod tests {
         // Keep one live young bound fn and drop a dead young bound fn with a large thisArg.
         realm.eval(
             r#"
-            globalThis.__keep = (function(x) { return this.n + x; }).bind({ n: 40 }, 2);
+            var __keep = (function(x) { return this.n + x; }).bind({ n: 40 }, 2);
             (function() {
                 const deadThis = { blob: "m".repeat(16384) };
                 return (function() { return this.blob.length; }).bind(deadThis);
