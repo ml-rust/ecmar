@@ -11,7 +11,7 @@ use super::{
     set_fn_meta,
 };
 
-fn is_valid_unicode_type(val: &str) -> bool {
+pub(super) fn is_valid_unicode_type(val: &str) -> bool {
     if val.is_empty() {
         return false;
     }
@@ -27,8 +27,25 @@ fn canonicalize_calendar(cal: &str) -> &str {
     }
 }
 
+fn canonicalize_region(region: &str) -> String {
+    let upper = region.to_ascii_uppercase();
+    match upper.as_str() {
+        "554" => "NZ".to_owned(),
+        "840" => "US".to_owned(),
+        "826" => "GB".to_owned(),
+        "276" => "DE".to_owned(),
+        "250" => "FR".to_owned(),
+        "392" => "JP".to_owned(),
+        "156" => "CN".to_owned(),
+        "280" => "DE".to_owned(),
+        "756" => "CH".to_owned(),
+        _ => upper,
+    }
+}
+
 fn weekday_to_u_value(fw: &str) -> String {
-    match fw {
+    let lower = fw.to_ascii_lowercase();
+    match lower.as_str() {
         "0" | "7" => "sun".to_owned(),
         "1" => "mon".to_owned(),
         "2" => "tue".to_owned(),
@@ -37,8 +54,14 @@ fn weekday_to_u_value(fw: &str) -> String {
         "5" => "fri".to_owned(),
         "6" => "sat".to_owned(),
         "true" => String::new(),
-        _ => fw.to_ascii_lowercase(),
+        _ => lower,
     }
+}
+
+fn is_valid_variant_subtag(p: &str) -> bool {
+    ((p.len() >= 5 && p.len() <= 8)
+        || (p.len() == 4 && p.as_bytes().first().is_some_and(u8::is_ascii_digit)))
+        && p.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Parsed representation of a BCP 47 locale tag with Unicode extension fields.
@@ -47,6 +70,7 @@ pub(crate) struct ParsedLocale {
     pub(crate) language: String,
     pub(crate) script: Option<String>,
     pub(crate) region: Option<String>,
+    pub(crate) variants: Vec<String>,
     pub(crate) calendar: Option<String>,
     pub(crate) collation: Option<String>,
     pub(crate) first_day_of_week: Option<String>,
@@ -59,7 +83,7 @@ pub(crate) struct ParsedLocale {
 }
 
 impl ParsedLocale {
-    /// Returns the base language-script-region tag without `-u-` extensions.
+    /// Returns the base language-script-region-variants tag without `-u-` extensions.
     pub(crate) fn base_name(&self) -> String {
         let mut out = self.language.clone();
         if let Some(script) = &self.script {
@@ -70,6 +94,10 @@ impl ParsedLocale {
             out.push('-');
             out.push_str(region);
         }
+        for v in &self.variants {
+            out.push('-');
+            out.push_str(v);
+        }
         out
     }
 
@@ -78,10 +106,18 @@ impl ParsedLocale {
         let mut out = self.base_name();
         let mut ext = Vec::new();
         if let Some(cal) = &self.calendar {
-            ext.push(format!("ca-{cal}"));
+            if cal.is_empty() {
+                ext.push("ca".to_owned());
+            } else {
+                ext.push(format!("ca-{cal}"));
+            }
         }
         if let Some(col) = &self.collation {
-            ext.push(format!("co-{col}"));
+            if col.is_empty() {
+                ext.push("co".to_owned());
+            } else {
+                ext.push(format!("co-{col}"));
+            }
         }
         if let Some(fw) = &self.first_day_of_week {
             if fw.is_empty() {
@@ -104,7 +140,11 @@ impl ParsedLocale {
             });
         }
         if let Some(nu) = &self.numbering_system {
-            ext.push(format!("nu-{nu}"));
+            if nu.is_empty() {
+                ext.push("nu".to_owned());
+            } else {
+                ext.push(format!("nu-{nu}"));
+            }
         }
         if !ext.is_empty() {
             out.push_str("-u-");
@@ -266,19 +306,17 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     if let Some(&p) = parts.get(idx)
         && is_valid_region_subtag(p)
     {
-        region = Some(p.to_ascii_uppercase());
+        region = Some(canonicalize_region(p));
         idx += 1;
     }
 
-    // Parse and validate optional variant subtags (must be unique).
+    // Parse and validate optional variant subtags (must be unique, stored sorted).
     let mut seen_variants: Vec<String> = Vec::new();
     while let Some(&p) = parts.get(idx) {
         if p.len() == 1 {
             break;
         }
-        let is_variant = (p.len() >= 5 && p.len() <= 8)
-            || (p.len() == 4 && p.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        if !is_variant {
+        if !is_valid_variant_subtag(p) {
             return Err(EcmaError::RangeError(format!(
                 "Invalid variant subtag '{p}' in '{raw}'"
             )));
@@ -292,11 +330,13 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         seen_variants.push(lower);
         idx += 1;
     }
+    seen_variants.sort();
 
     let mut locale = ParsedLocale {
         language: lang,
         script,
         region,
+        variants: seen_variants,
         calendar: None,
         collation: None,
         first_day_of_week: None,
@@ -346,6 +386,7 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
 
         if sb == b'u' {
             let start = idx;
+            let mut seen_u_keys: Vec<String> = Vec::new();
             while idx < parts.len() && parts[idx].len() != 1 {
                 let sub = parts[idx];
                 if sub.len() < 2 {
@@ -363,12 +404,15 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                         val_parts.push(next.to_ascii_lowercase());
                         idx += 1;
                     }
-                    let val = if val_parts.is_empty() {
-                        None
-                    } else {
-                        Some(val_parts.join("-"))
-                    };
-                    apply_u_ext(&mut locale, &key, val.as_deref());
+                    if !seen_u_keys.contains(&key) {
+                        seen_u_keys.push(key.clone());
+                        let val = if val_parts.is_empty() {
+                            None
+                        } else {
+                            Some(val_parts.join("-"))
+                        };
+                        apply_u_ext(&mut locale, &key, val.as_deref());
+                    }
                 } else {
                     idx += 1;
                 }
@@ -380,12 +424,44 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
             }
         } else {
             let start = idx;
+            let mut t_lang_variants: Vec<String> = Vec::new();
+            let mut in_t_lang_variants = false;
+            if sb == b't'
+                && let Some(&first) = parts.get(idx)
+                && is_valid_language_subtag(first)
+            {
+                idx += 1;
+                if let Some(&s) = parts.get(idx)
+                    && is_valid_script_subtag(s)
+                {
+                    idx += 1;
+                }
+                if let Some(&r) = parts.get(idx)
+                    && is_valid_region_subtag(r)
+                {
+                    idx += 1;
+                }
+                in_t_lang_variants = true;
+            }
             while idx < parts.len() && parts[idx].len() != 1 {
-                if parts[idx].len() < 2 {
+                let sub = parts[idx];
+                if sub.len() < 2 {
                     return Err(EcmaError::RangeError(format!(
-                        "Invalid extension subtag '{}' in '{raw}'",
-                        parts[idx]
+                        "Invalid extension subtag '{sub}' in '{raw}'"
                     )));
+                }
+                if in_t_lang_variants {
+                    if sub.len() == 2 {
+                        in_t_lang_variants = false;
+                    } else if is_valid_variant_subtag(sub) {
+                        let lower = sub.to_ascii_lowercase();
+                        if t_lang_variants.contains(&lower) {
+                            return Err(EcmaError::RangeError(format!(
+                                "Duplicate variant subtag '{sub}' in tlang of '{raw}'"
+                            )));
+                        }
+                        t_lang_variants.push(lower);
+                    }
                 }
                 idx += 1;
             }
@@ -402,11 +478,31 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
 
 fn apply_u_ext(locale: &mut ParsedLocale, key: &str, val: Option<&str>) {
     match key {
-        "ca" => locale.calendar = val.map(|v| canonicalize_calendar(v).to_owned()),
-        "co" => locale.collation = val.map(str::to_owned),
-        "fw" => locale.first_day_of_week = Some(val.unwrap_or("").to_owned()),
+        "ca" => {
+            locale.calendar = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => canonicalize_calendar(v).to_owned(),
+            });
+        }
+        "co" => {
+            locale.collation = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => v.to_owned(),
+            });
+        }
+        "fw" => {
+            locale.first_day_of_week = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => v.to_owned(),
+            });
+        }
         "hc" => locale.hour_cycle = val.map(str::to_owned),
-        "nu" => locale.numbering_system = val.map(str::to_owned),
+        "nu" => {
+            locale.numbering_system = Some(match val {
+                None | Some("true") => String::new(),
+                Some(v) => v.to_owned(),
+            });
+        }
         "kf" => locale.case_first = val.map(str::to_owned),
         "kn" => {
             locale.numeric = match val {
@@ -511,9 +607,32 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
                     "Invalid region subtag '{region}'"
                 )));
             }
-            parsed.region = Some(region.to_ascii_uppercase());
+            parsed.region = Some(canonicalize_region(&region));
         }
-        let _ = get_opt_str(vm, opts, "variants")?;
+        if let Some(variants_str) = get_opt_str(vm, opts, "variants")? {
+            if variants_str.is_empty() {
+                return Err(EcmaError::RangeError(
+                    "Invalid empty variants option".into(),
+                ));
+            }
+            let mut new_variants: Vec<String> = Vec::new();
+            for v in variants_str.split('-') {
+                if !is_valid_variant_subtag(v) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid variant subtag '{v}'"
+                    )));
+                }
+                let lower = v.to_ascii_lowercase();
+                if new_variants.contains(&lower) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Duplicate variant subtag '{v}'"
+                    )));
+                }
+                new_variants.push(lower);
+            }
+            new_variants.sort();
+            parsed.variants = new_variants;
+        }
         if let Some(cal) = get_opt_str(vm, opts, "calendar")? {
             if !is_valid_unicode_type(&cal) {
                 return Err(EcmaError::RangeError(format!(
@@ -559,6 +678,11 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.numbering_system = Some(nu.to_ascii_lowercase());
         }
         if let Some(fw) = get_opt_str(vm, opts, "firstDayOfWeek")? {
+            if fw.is_empty() {
+                return Err(EcmaError::RangeError(
+                    "Invalid empty firstDayOfWeek option".into(),
+                ));
+            }
             let mapped = weekday_to_u_value(&fw);
             if !mapped.is_empty() && !is_valid_unicode_type(&mapped) {
                 return Err(EcmaError::RangeError(format!(
@@ -748,9 +872,14 @@ fn locale_get_hour_cycles(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     if let Some(hc) = loc.hour_cycle.as_deref() {
         return string_array(vm, &[hc]);
     }
-    let hc = match (loc.language.as_str(), loc.region.as_deref()) {
+    let eff_region = loc
+        .region_override
+        .as_deref()
+        .or(loc.region.as_deref())
+        .or(loc.subdivision.as_deref())
+        .or_else(|| likely_subtags(&loc.language, None).1);
+    let hc = match (loc.language.as_str(), eff_region) {
         (_, Some("US" | "CA" | "AU" | "NZ" | "PH" | "IN" | "EG")) => "h12",
-        ("en", None) => "h12",
         _ => "h23",
     };
     string_array(vm, &[hc])

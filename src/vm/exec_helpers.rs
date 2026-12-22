@@ -573,6 +573,9 @@ impl Vm {
                 {
                     return true;
                 }
+                if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                    return true;
+                }
                 match self.heap.get(handle) {
                     Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),
                     _ => None,
@@ -588,6 +591,26 @@ impl Vm {
                     && !arr[idx].is_empty()
                 {
                     return true;
+                }
+                if self.array_props_len > 0
+                    && let Some(entry) = self.array_props.get(&handle)
+                {
+                    match entry {
+                        super::state::ArrayPropBag::Obj(bag) => {
+                            if self
+                                .heap
+                                .get_own_property(*bag, key, &self.shapes)
+                                .is_some()
+                            {
+                                return true;
+                            }
+                        }
+                        super::state::ArrayPropBag::RegExpMatch { .. } => {
+                            if matches!(key, "index" | "input" | "groups") {
+                                return true;
+                            }
+                        }
+                    }
                 }
                 self.array_proto
             }

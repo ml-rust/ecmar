@@ -754,6 +754,78 @@ impl Compiler {
         Ok(())
     }
 
+    /// Applies ES2024 `ToNumeric` and adds or subtracts `1` (or `1n` for `BigInt`).
+    ///
+    /// For postfix updates, writes the coerced old value into `dst` and the updated
+    /// value into `old`. For prefix updates, writes the updated value into `dst`.
+    /// Returns the register holding the updated value.
+    fn emit_update_numeric(
+        &mut self,
+        old: u16,
+        one: u16,
+        increment: bool,
+        prefix: bool,
+        dst: u16,
+    ) -> EcmaResult<u16> {
+        let updated = if prefix { dst } else { old };
+        if increment {
+            if prefix {
+                self.cur_mut()?.emit(OpCode::IncLocal { dst: old });
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: updated,
+                    src: old,
+                });
+            } else {
+                // Double negation performs ToNumeric(old) while calling ToPrimitive("number")
+                // at most once and preserving -0, NaN, Infinity, BigInt, and Symbol errors.
+                self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
+                self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
+                self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+                self.cur_mut()?.emit(OpCode::IncLocal { dst: old });
+            }
+            return Ok(updated);
+        }
+
+        let ty = self.alloc_temp()?;
+        let bi_str_idx = self.cur_mut()?.add_string_const("bigint")?;
+        let bi_one_idx = self.cur_mut()?.add_const(Constant::BigInt(1))?;
+        self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
+        self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
+        if !prefix {
+            self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+        }
+        self.cur_mut()?.emit(OpCode::Typeof { dst: one, src: old });
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: ty,
+            idx: bi_str_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: one,
+            a: one,
+            b: ty,
+        });
+        let j_bi = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: one,
+            target: 0,
+        });
+        self.cur_mut()?.emit(OpCode::LoadSmi { dst: one, val: 1 });
+        let j_sub = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let bi_target = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_bi, bi_target);
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: one,
+            idx: bi_one_idx,
+        });
+        let sub_target = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_sub, sub_target);
+        self.cur_mut()?.emit(OpCode::Sub {
+            dst: updated,
+            a: old,
+            b: one,
+        });
+        Ok(updated)
+    }
+
     fn compile_update(
         &mut self,
         target: &Expr,
@@ -762,7 +834,6 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let delta = if increment { 1 } else { -1 };
         let one = self.alloc_temp()?;
         let old = self.alloc_temp()?;
         let res = match target {
@@ -779,19 +850,7 @@ impl Compiler {
                         obj: obj_reg,
                         name_idx,
                     });
-                    if !prefix {
-                        self.cur_mut()?.emit(OpCode::Move { dst, src: old });
-                    }
-                    self.cur_mut()?.emit(OpCode::LoadSmi {
-                        dst: one,
-                        val: delta,
-                    });
-                    let updated = if prefix { dst } else { self.alloc_temp()? };
-                    self.cur_mut()?.emit(OpCode::Add {
-                        dst: updated,
-                        a: old,
-                        b: one,
-                    });
+                    let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
                     self.cur_mut()?.emit(OpCode::SetPrivate {
                         obj: obj_reg,
                         name_idx,
@@ -805,19 +864,7 @@ impl Compiler {
                         name_idx,
                         ic_idx: get_ic,
                     });
-                    if !prefix {
-                        self.cur_mut()?.emit(OpCode::Move { dst, src: old });
-                    }
-                    self.cur_mut()?.emit(OpCode::LoadSmi {
-                        dst: one,
-                        val: delta,
-                    });
-                    let updated = if prefix { dst } else { self.alloc_temp()? };
-                    self.cur_mut()?.emit(OpCode::Add {
-                        dst: updated,
-                        a: old,
-                        b: one,
-                    });
+                    let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
                     let set_ic = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
@@ -849,19 +896,7 @@ impl Compiler {
                     obj: obj_reg,
                     key: key_reg,
                 });
-                if !prefix {
-                    self.cur_mut()?.emit(OpCode::Move { dst, src: old });
-                }
-                self.cur_mut()?.emit(OpCode::LoadSmi {
-                    dst: one,
-                    val: delta,
-                });
-                let updated = if prefix { dst } else { self.alloc_temp()? };
-                self.cur_mut()?.emit(OpCode::Add {
-                    dst: updated,
-                    a: old,
-                    b: one,
-                });
+                let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
                 self.cur_mut()?.emit(OpCode::SetIndex {
                     obj: obj_reg,
                     key: key_reg,
@@ -871,19 +906,7 @@ impl Compiler {
             }
             _ => {
                 self.compile_expr(target, old)?;
-                if !prefix {
-                    self.cur_mut()?.emit(OpCode::Move { dst, src: old });
-                }
-                self.cur_mut()?.emit(OpCode::LoadSmi {
-                    dst: one,
-                    val: delta,
-                });
-                let updated = if prefix { dst } else { self.alloc_temp()? };
-                self.cur_mut()?.emit(OpCode::Add {
-                    dst: updated,
-                    a: old,
-                    b: one,
-                });
+                let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
                 self.emit_write_target(target, updated)
             }
         };

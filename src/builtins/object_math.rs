@@ -1798,68 +1798,78 @@ fn apply_define_property_with_array(
     let req_enumerable = own_enumerable.map(|v| vm.is_truthy(v));
     let req_configurable = own_configurable.map(|v| vm.is_truthy(v));
     let req_writable = own_writable.map(|v| vm.is_truthy(v));
-    if target.kind() == HeapKind::TypedArray
-        && let Some(num_idx) = canonical_numeric_index_string(vm, key)
-    {
-        if !num_idx.is_finite()
-            || num_idx.fract() != 0.0
-            || num_idx < 0.0
-            || (num_idx == 0.0 && num_idx.is_sign_negative())
-        {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
-            )));
-        }
-        let cur_len = match vm.heap.get(target) {
-            Some(HeapObject::TypedArray(ta)) => {
-                let ta = *ta;
-                let detached = matches!(
-                    vm.heap.get(ta.buffer),
-                    Some(HeapObject::ArrayBuffer(b)) if b.detached
-                );
-                if detached {
-                    None
-                } else if let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) {
-                    let width = ta.kind.byte_width();
-                    if ta.auto_length {
-                        (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
-                    } else {
-                        ta.length
-                            .checked_mul(width)
-                            .and_then(|n| ta.byte_offset.checked_add(n))
-                            .filter(|&end| end <= buf_len)
-                            .map(|_| ta.length)
-                    }
-                } else {
-                    None
-                }
+    let (target, existing) = if target.kind() == HeapKind::TypedArray {
+        if let Some(num_idx) = canonical_numeric_index_string(vm, key) {
+            if !num_idx.is_finite()
+                || num_idx.fract() != 0.0
+                || num_idx < 0.0
+                || (num_idx == 0.0 && num_idx.is_sign_negative())
+            {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot define property: {key}"
+                )));
             }
-            _ => None,
-        };
-        let Some(cur_len) = cur_len else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
-            )));
-        };
-        if num_idx >= cur_len as f64 {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
-            )));
+            let cur_len = match vm.heap.get(target) {
+                Some(HeapObject::TypedArray(ta)) => {
+                    let ta = *ta;
+                    let detached = matches!(
+                        vm.heap.get(ta.buffer),
+                        Some(HeapObject::ArrayBuffer(b)) if b.detached
+                    );
+                    if detached {
+                        None
+                    } else if let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) {
+                        let width = ta.kind.byte_width();
+                        if ta.auto_length {
+                            (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
+                        } else {
+                            ta.length
+                                .checked_mul(width)
+                                .and_then(|n| ta.byte_offset.checked_add(n))
+                                .filter(|&end| end <= buf_len)
+                                .map(|_| ta.length)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(cur_len) = cur_len else {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot define property: {key}"
+                )));
+            };
+            if num_idx >= cur_len as f64 {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot define property: {key}"
+                )));
+            }
+            if is_accessor
+                || req_configurable == Some(false)
+                || req_enumerable == Some(false)
+                || req_writable == Some(false)
+            {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot define property: {key}"
+                )));
+            }
+            if let Some(val) = own_value {
+                crate::builtins::typed_array::write_element_value(
+                    vm,
+                    target,
+                    num_idx as usize,
+                    val,
+                )?;
+            }
+            return Ok(());
         }
-        if is_accessor
-            || req_configurable == Some(false)
-            || req_enumerable == Some(false)
-            || req_writable == Some(false)
-        {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
-            )));
-        }
-        if let Some(val) = own_value {
-            crate::builtins::typed_array::write_element_value(vm, target, num_idx as usize, val)?;
-        }
-        return Ok(());
-    }
+        let bag = vm.resolve_prop_target(target)?;
+        let bag_existing = vm.heap.get_property_descriptor(bag, key, &vm.shapes);
+        (bag, bag_existing)
+    } else {
+        (target, existing)
+    };
 
     let existing_accessor = matches!(
         existing,
@@ -2609,7 +2619,7 @@ fn get_own_descriptor_for(
             }
             Ok(None)
         }
-        HeapKind::Promise => {
+        HeapKind::Promise | HeapKind::TypedArray => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
             {
@@ -3741,7 +3751,13 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
         }
         HeapKind::String => key == "length",
         HeapKind::TypedArray => {
-            if key == "length" || key == "byteLength" || key == "buffer" {
+            let in_bag = vm.array_props_len > 0
+                && matches!(
+                    vm.array_props.get(&h),
+                    Some(&crate::vm::ArrayPropBag::Obj(bag))
+                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                );
+            if in_bag || key == "length" || key == "byteLength" || key == "buffer" {
                 true
             } else if let Ok(idx) = key.parse::<usize>()
                 && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)

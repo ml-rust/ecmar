@@ -110,12 +110,23 @@ fn split_segments(input: &str, granularity: &str) -> Vec<SegmentEntry> {
                 let is_word = ch.is_alphanumeric() || ch == '_';
                 let mut end = idx + 1;
                 if is_word {
-                    while end < chars.len()
-                        && (chars[end].1.is_alphanumeric()
-                            || chars[end].1 == '_'
-                            || continues_grapheme(chars[end - 1].1, chars[end].1))
-                    {
-                        end += 1;
+                    while end < chars.len() {
+                        let c = chars[end].1;
+                        let prev = chars[end - 1].1;
+                        let is_mid_num = matches!(c, '.' | ',')
+                            && prev.is_ascii_digit()
+                            && chars
+                                .get(end + 1)
+                                .is_some_and(|(_, next)| next.is_ascii_digit());
+                        if c.is_alphanumeric()
+                            || c == '_'
+                            || continues_grapheme(prev, c)
+                            || is_mid_num
+                        {
+                            end += 1;
+                        } else {
+                            break;
+                        }
                     }
                 } else {
                     while end < chars.len() && continues_grapheme(chars[end - 1].1, chars[end].1) {
@@ -846,9 +857,19 @@ fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 // Intl.DurationFormat
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct DurationUnitConfig {
+    style: String,
+    display: String,
+}
+
+#[derive(Clone)]
 struct DurationFormatData {
     locale: String,
+    numbering_system: String,
     style: String,
+    units: [DurationUnitConfig; 10],
+    fractional_digits: Option<usize>,
 }
 
 impl HostData for DurationFormatData {
@@ -879,11 +900,40 @@ const DURATION_FIELDS: [(&str, &str, &str, &str, &str); 10] = [
     ("nanoseconds", "nanosecond", "nanoseconds", "ns", "ns"),
 ];
 
-fn format_duration_parts(
-    vm: &mut Vm,
-    style: &str,
-    duration: JsValue,
-) -> EcmaResult<Vec<(&'static str, String)>> {
+const SUPPORTED_NUMBERING_SYSTEMS: &[&str] = &[
+    "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva",
+    "fullwide", "gong", "gonm", "gujr", "guru", "hanidec", "hmng", "hmnp", "java", "kali", "khmr",
+    "knda", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono",
+    "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mymr", "mymrshan", "mymrtlng", "newa",
+    "nkoo", "olck", "orya", "osma", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora",
+    "sund", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "vaii", "wara", "wcho",
+];
+
+fn is_supported_numbering_system(nu: &str) -> bool {
+    SUPPORTED_NUMBERING_SYSTEMS.contains(&nu)
+}
+
+fn get_opt_fractional_digits(vm: &mut Vm, options: JsValue) -> EcmaResult<Option<usize>> {
+    if options.is_undefined() {
+        return Ok(None);
+    }
+    if options.is_null() {
+        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    }
+    let val = vm.get_prop_ic(options, "fractionalDigits", u32::MAX, 0)?;
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let n = vm.to_number(val);
+    if !n.is_finite() || n.trunc() < 0.0 || n.trunc() > 9.0 {
+        return Err(EcmaError::RangeError(
+            "fractionalDigits must be an integer between 0 and 9".into(),
+        ));
+    }
+    Ok(Some(n.trunc() as usize))
+}
+
+fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10], bool)> {
     let is_obj = duration.as_handle().is_some_and(|h| {
         matches!(
             h.kind(),
@@ -895,64 +945,232 @@ fn format_duration_parts(
             "Duration argument must be an object".into(),
         ));
     }
-    let mut parts = Vec::new();
-    if style == "digital" {
-        let mut h = 0i64;
-        let mut m = 0i64;
-        let mut s = 0i64;
-        for (key, target) in [("hours", &mut h), ("minutes", &mut m), ("seconds", &mut s)] {
-            let v = vm.get_prop_ic(duration, key, u32::MAX, 0)?;
-            if !v.is_undefined() {
-                *target = vm.to_number(v).trunc() as i64;
-            }
-        }
-        parts.push(("integer", format!("{h}")));
-        parts.push(("literal", ":".to_owned()));
-        parts.push(("integer", format!("{m:02}")));
-        parts.push(("literal", ":".to_owned()));
-        parts.push(("integer", format!("{s:02}")));
-        return Ok(parts);
-    }
-
-    let mut emitted = 0usize;
-    for &(key, singular, plural, short, narrow) in &DURATION_FIELDS {
+    let mut vals = [0i128; 10];
+    let mut sign: i8 = 0;
+    for (idx, &(key, _, _, _, _)) in DURATION_FIELDS.iter().enumerate() {
         let v = vm.get_prop_ic(duration, key, u32::MAX, 0)?;
         if v.is_undefined() {
             continue;
         }
         let n = vm.to_number(v);
-        if n == 0.0 || !n.is_finite() {
-            continue;
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid duration value for '{key}'"
+            )));
         }
-        if emitted > 0 {
+        let val = if n == 0.0 { 0i128 } else { n as i128 };
+        if val > 0 {
+            if sign < 0 {
+                return Err(EcmaError::RangeError(
+                    "Mixed positive and negative duration fields".into(),
+                ));
+            }
+            sign = 1;
+        } else if val < 0 {
+            if sign > 0 {
+                return Err(EcmaError::RangeError(
+                    "Mixed positive and negative duration fields".into(),
+                ));
+            }
+            sign = -1;
+        }
+        vals[idx] = val;
+    }
+
+    // IsValidDurationRecord (ECMA-262 / Temporal) bounds check.
+    const MAX_YMW: i128 = 1i128 << 32; // 2^32
+    const MAX_SECS: i128 = 9_007_199_254_740_992; // 2^53
+    if vals[0].abs() >= MAX_YMW || vals[1].abs() >= MAX_YMW || vals[2].abs() >= MAX_YMW {
+        return Err(EcmaError::RangeError(
+            "Duration years/months/weeks out of range".into(),
+        ));
+    }
+    let total_ns: Option<i128> = (|| {
+        let mut s = vals[3].abs().checked_mul(86_400)?;
+        s = s.checked_add(vals[4].abs().checked_mul(3_600)?)?;
+        s = s.checked_add(vals[5].abs().checked_mul(60)?)?;
+        s = s.checked_add(vals[6].abs())?;
+        let extra_s = vals[7]
+            .abs()
+            .checked_div(1_000)?
+            .checked_add(vals[8].abs().checked_div(1_000_000)?)?
+            .checked_add(vals[9].abs().checked_div(1_000_000_000)?)?;
+        let rem_ns = (vals[7].abs() % 1_000)
+            .checked_mul(1_000_000)?
+            .checked_add((vals[8].abs() % 1_000_000).checked_mul(1_000)?)?
+            .checked_add(vals[9].abs() % 1_000_000_000)?;
+        let carry_s = rem_ns / 1_000_000_000;
+        let total_s = s.checked_add(extra_s)?.checked_add(carry_s)?;
+        if total_s >= MAX_SECS {
+            None
+        } else {
+            Some(total_s)
+        }
+    })();
+    if total_ns.is_none() {
+        return Err(EcmaError::RangeError(
+            "Duration time fields out of range".into(),
+        ));
+    }
+
+    Ok((vals, sign < 0))
+}
+
+fn format_duration_parts(
+    vm: &mut Vm,
+    data: &DurationFormatData,
+    duration: JsValue,
+) -> EcmaResult<Vec<(&'static str, String)>> {
+    let (vals, is_negative) = read_duration_record(vm, duration)?;
+    let mut parts = Vec::new();
+    let mut emitted_any = false;
+    let mut need_sign = is_negative;
+
+    let push_sep = |parts: &mut Vec<(&'static str, String)>, emitted: bool, style: &str| {
+        if emitted {
             parts.push((
                 "literal",
                 if style == "narrow" { " " } else { ", " }.to_owned(),
             ));
         }
-        let num_s = if n.fract() == 0.0 {
-            format!("{}", n as i64)
-        } else {
-            format!("{n}")
-        };
-        let label = match style {
+    };
+
+    let push_unit = |parts: &mut Vec<(&'static str, String)>,
+                     idx: usize,
+                     mag: i128,
+                     unit_style: &str,
+                     with_sign: bool| {
+        let &(_, singular, plural, short, narrow) = &DURATION_FIELDS[idx];
+        if with_sign {
+            parts.push(("minusSign", "-".to_owned()));
+        }
+        parts.push(("integer", format!("{mag}")));
+        if unit_style != "narrow" {
+            parts.push(("literal", " ".to_owned()));
+        }
+        let label = match unit_style {
             "short" => short,
             "narrow" => narrow,
             _ => {
-                if n.abs() == 1.0 {
+                if mag == 1 {
                     singular
                 } else {
                     plural
                 }
             }
         };
-        parts.push(("integer", num_s));
-        if style != "narrow" {
-            parts.push(("literal", " ".to_owned()));
-        }
         parts.push(("unit", label.to_owned()));
-        emitted += 1;
+    };
+
+    let mut idx = 0usize;
+    while idx < 10 {
+        let cfg = &data.units[idx];
+        let is_numeric_like = matches!(cfg.style.as_str(), "numeric" | "2-digit");
+
+        if !is_numeric_like {
+            let mag = vals[idx].abs();
+            if mag == 0 && cfg.display == "auto" {
+                idx += 1;
+                continue;
+            }
+            push_sep(&mut parts, emitted_any, &data.style);
+            push_unit(&mut parts, idx, mag, &cfg.style, need_sign);
+            need_sign = false;
+            emitted_any = true;
+            idx += 1;
+            continue;
+        }
+
+        // Numeric / 2-digit group (hours/minutes/seconds and optional sub-seconds).
+        let show_hours = idx == 4 && (vals[4] != 0 || data.units[4].display == "always");
+        let show_minutes =
+            idx <= 5 && (show_hours || vals[5] != 0 || data.units[5].display == "always");
+        let show_seconds =
+            idx <= 6 && (show_minutes || vals[6] != 0 || data.units[6].display == "always");
+
+        if idx == 4 && (show_hours || show_minutes || show_seconds) {
+            push_sep(&mut parts, emitted_any, &data.style);
+            if need_sign {
+                parts.push(("minusSign", "-".to_owned()));
+            }
+            if show_hours {
+                let h = vals[4].abs();
+                let h_s = if data.units[4].style == "2-digit" {
+                    format!("{h:02}")
+                } else {
+                    format!("{h}")
+                };
+                parts.push(("integer", h_s));
+                parts.push(("literal", ":".to_owned()));
+            }
+            if show_minutes {
+                let m = vals[5].abs();
+                let m_s = if data.units[5].style == "2-digit" {
+                    format!("{m:02}")
+                } else {
+                    format!("{m}")
+                };
+                parts.push(("integer", m_s));
+                parts.push(("literal", ":".to_owned()));
+            }
+            if show_seconds {
+                let s = vals[6].abs();
+                let s_s = if data.units[6].style == "2-digit" {
+                    format!("{s:02}")
+                } else {
+                    format!("{s}")
+                };
+                parts.push(("integer", s_s));
+                let sub_ns = vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs();
+                let frac_str = match data.fractional_digits {
+                    Some(0) => String::new(),
+                    Some(fd) => {
+                        let full = format!("{sub_ns:09}");
+                        full[..fd.min(9)].to_owned()
+                    }
+                    None => {
+                        if sub_ns == 0 {
+                            String::new()
+                        } else {
+                            let full = format!("{sub_ns:09}");
+                            full.trim_end_matches('0').to_owned()
+                        }
+                    }
+                };
+                if !frac_str.is_empty() {
+                    parts.push(("decimal", ".".to_owned()));
+                    parts.push(("fraction", frac_str));
+                }
+            }
+            break;
+        }
+
+        // Standalone numeric start at minutes/seconds/subseconds.
+        if idx == 5 && (vals[5] != 0 || cfg.display == "always") {
+            push_sep(&mut parts, emitted_any, &data.style);
+            if need_sign {
+                parts.push(("minusSign", "-".to_owned()));
+            }
+            let m = vals[5].abs();
+            let s = vals[6].abs();
+            parts.push(("integer", format!("{m}")));
+            parts.push(("literal", ":".to_owned()));
+            parts.push(("integer", format!("{s:02}")));
+            break;
+        }
+
+        let mag = vals[idx].abs();
+        if mag == 0 && cfg.display == "auto" {
+            idx += 1;
+            continue;
+        }
+        push_sep(&mut parts, emitted_any, &data.style);
+        push_unit(&mut parts, idx, mag, "short", need_sign);
+        need_sign = false;
+        emitted_any = true;
+        idx += 1;
     }
+
     Ok(parts)
 }
 
@@ -960,7 +1178,7 @@ fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> E
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "DurationFormat", proto, move |vm, this, args| {
         let obj = require_ctor_instance::<DurationFormatData>(vm, this, proto, "DurationFormat")?;
-        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let mut loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
@@ -969,17 +1187,123 @@ fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> E
                 "Invalid localeMatcher value '{lm}'"
             )));
         }
+
+        let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
+        if let Some(nu) = &opt_nu
+            && !super::locale::is_valid_unicode_type(nu)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid numberingSystem value '{nu}'"
+            )));
+        }
+        let loc_nu_valid = loc
+            .numbering_system
+            .as_deref()
+            .filter(|nu| is_supported_numbering_system(nu))
+            .map(str::to_owned);
+        let opt_nu_valid = opt_nu
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .filter(|nu| is_supported_numbering_system(nu));
+        let numbering_system = match (opt_nu_valid, loc_nu_valid) {
+            (Some(on), Some(ln)) if on == ln => on,
+            (Some(on), _) => {
+                loc.numbering_system = None;
+                on
+            }
+            (None, Some(ln)) => ln,
+            (None, None) => {
+                loc.numbering_system = None;
+                "latn".to_owned()
+            }
+        };
+
         let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "short".to_owned());
         if !matches!(style.as_str(), "long" | "short" | "narrow" | "digital") {
             return Err(EcmaError::RangeError(format!(
                 "Invalid style value '{style}' for DurationFormat"
             )));
         }
+
+        let mut prev_style = String::new();
+        let mut units_vec: Vec<DurationUnitConfig> = Vec::with_capacity(10);
+        for (idx, &(key, _, _, _, _)) in DURATION_FIELDS.iter().enumerate() {
+            let opt_u_style = get_opt_str(vm, opts, key)?;
+            let allowed: &[&str] = match idx {
+                0..=3 => &["long", "short", "narrow"],
+                4..=6 => &["long", "short", "narrow", "numeric", "2-digit"],
+                _ => &["long", "short", "narrow", "numeric"],
+            };
+            if let Some(us) = &opt_u_style
+                && !allowed.contains(&us.as_str())
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid style value '{us}' for '{key}'"
+                )));
+            }
+            let prev_is_numeric = matches!(prev_style.as_str(), "numeric" | "2-digit");
+            let u_style = if let Some(us) = opt_u_style {
+                if prev_is_numeric && !matches!(us.as_str(), "numeric" | "2-digit") {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid style '{us}' for '{key}' following numeric unit"
+                    )));
+                }
+                us
+            } else if prev_is_numeric {
+                if matches!(idx, 5 | 6) {
+                    "2-digit".to_owned()
+                } else {
+                    "numeric".to_owned()
+                }
+            } else if style == "digital" {
+                match idx {
+                    0..=3 => "short".to_owned(),
+                    4 => "numeric".to_owned(),
+                    5 | 6 => "2-digit".to_owned(),
+                    _ => "numeric".to_owned(),
+                }
+            } else {
+                style.clone()
+            };
+
+            let display_key = format!("{key}Display");
+            let opt_disp = get_opt_str(vm, opts, &display_key)?;
+            if let Some(d) = &opt_disp
+                && !matches!(d.as_str(), "auto" | "always")
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid display value '{d}' for '{display_key}'"
+                )));
+            }
+            let default_disp = if matches!(u_style.as_str(), "numeric" | "2-digit")
+                && (style == "digital" && matches!(idx, 4..=6))
+            {
+                "always"
+            } else {
+                "auto"
+            };
+            let u_display = opt_disp.unwrap_or_else(|| default_disp.to_owned());
+
+            prev_style = u_style.clone();
+            units_vec.push(DurationUnitConfig {
+                style: u_style,
+                display: u_display,
+            });
+        }
+
+        let fractional_digits = get_opt_fractional_digits(vm, opts)?;
+        let Ok(units): Result<[DurationUnitConfig; 10], _> = units_vec.try_into() else {
+            return Err(EcmaError::TypeError("Internal DurationFormat error".into()));
+        };
+
         vm.heap.set_host_data(
             obj,
             Box::new(DurationFormatData {
                 locale: loc.to_tag(),
+                numbering_system,
                 style,
+                units,
+                fractional_digits,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -1003,8 +1327,8 @@ fn df_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Expected Intl.DurationFormat receiver".into(),
         ));
     };
-    let style = match vm.heap.host_data::<DurationFormatData>(h) {
-        Some(d) => d.style.clone(),
+    let data = match vm.heap.host_data::<DurationFormatData>(h) {
+        Some(d) => d.clone(),
         None => {
             return Err(EcmaError::TypeError(
                 "Expected Intl.DurationFormat receiver".into(),
@@ -1012,7 +1336,7 @@ fn df_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         }
     };
     let dur = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let parts = format_duration_parts(vm, &style, dur)?;
+    let parts = format_duration_parts(vm, &data, dur)?;
     let mut out = String::new();
     for (_, v) in parts {
         out.push_str(&v);
@@ -1026,8 +1350,8 @@ fn df_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             "Expected Intl.DurationFormat receiver".into(),
         ));
     };
-    let style = match vm.heap.host_data::<DurationFormatData>(h) {
-        Some(d) => d.style.clone(),
+    let data = match vm.heap.host_data::<DurationFormatData>(h) {
+        Some(d) => d.clone(),
         None => {
             return Err(EcmaError::TypeError(
                 "Expected Intl.DurationFormat receiver".into(),
@@ -1035,7 +1359,7 @@ fn df_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         }
     };
     let dur = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let parts = format_duration_parts(vm, &style, dur)?;
+    let parts = format_duration_parts(vm, &data, dur)?;
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
         arr.push(make_part(vm, k, &v)?);
@@ -1050,16 +1374,34 @@ fn df_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.DurationFormat receiver".into(),
         ));
     };
-    let Some(d) = vm.heap.host_data::<DurationFormatData>(h) else {
+    let Some(d) = vm.heap.host_data::<DurationFormatData>(h).cloned() else {
         return Err(EcmaError::TypeError(
             "Expected Intl.DurationFormat receiver".into(),
         ));
     };
-    let (locale, style) = (d.locale.clone(), d.style.clone());
     let obj = vm.heap.alloc_object(vm.object_proto)?;
-    let ls = vm.heap.alloc_string(locale)?;
-    let ss = vm.heap.alloc_string(style)?;
+    let ls = vm.heap.alloc_string(d.locale)?;
+    let ns = vm.heap.alloc_string(d.numbering_system)?;
+    let ss = vm.heap.alloc_string(d.style)?;
     let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "numberingSystem", ns, &mut vm.shapes)?;
     let _ = vm.heap.set_property(obj, "style", ss, &mut vm.shapes)?;
+    for (idx, &(key, _, _, _, _)) in DURATION_FIELDS.iter().enumerate() {
+        let u_s = vm.heap.alloc_string(d.units[idx].style.clone())?;
+        let d_s = vm.heap.alloc_string(d.units[idx].display.clone())?;
+        let _ = vm.heap.set_property(obj, key, u_s, &mut vm.shapes)?;
+        let disp_key = format!("{key}Display");
+        let _ = vm.heap.set_property(obj, &disp_key, d_s, &mut vm.shapes)?;
+    }
+    if let Some(fd) = d.fractional_digits {
+        let _ = vm.heap.set_property(
+            obj,
+            "fractionalDigits",
+            JsValue::from_int(fd as i32),
+            &mut vm.shapes,
+        )?;
+    }
     Ok(JsValue::from_handle(obj))
 }

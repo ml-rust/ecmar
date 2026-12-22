@@ -535,6 +535,76 @@ fn parse_tz_id_offset_ns(tz: &str) -> EcmaResult<i128> {
     parse_tz_offset_ns_inner(tz, false)
 }
 
+/// Validates and canonicalizes a bare time zone identifier (no ISO date-time wrapper).
+fn canonicalize_bare_tz_id(t: &str) -> EcmaResult<(String, i128)> {
+    if t.eq_ignore_ascii_case("UTC") {
+        return Ok(("UTC".to_string(), 0));
+    }
+    if t.eq_ignore_ascii_case("Etc/UTC") {
+        return Ok(("Etc/UTC".to_string(), 0));
+    }
+    if t.eq_ignore_ascii_case("GMT") {
+        return Ok(("GMT".to_string(), 0));
+    }
+    if t.eq_ignore_ascii_case("Z") {
+        return Ok(("UTC".to_string(), 0));
+    }
+    if t.starts_with(['+', '-']) {
+        let off = parse_tz_offset_ns_inner(t, false)?;
+        return Ok((format_offset_ns(off), off));
+    }
+    let off = parse_tz_offset_ns_simple(t)?;
+    Ok((t.to_string(), off))
+}
+
+/// Validates and canonicalizes a time zone identifier or ISO date-time string into `(id, offset_ns)`.
+fn canonicalize_tz_id(tz: &str) -> EcmaResult<(String, i128)> {
+    let t = tz.trim();
+    let looks_like_iso = (t.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-')
+        && (t.contains(['T', 't', ' ']) || t.contains('[')))
+        || t.contains('[');
+    if looks_like_iso {
+        let (core, tz_ann, _cal_ann) = strip_annotations(t)?;
+        let (date_str, time_and_off) = match core.find(['T', 't', ' ']) {
+            Some(idx) => (&core[..idx], Some(&core[idx + 1..])),
+            None => (core, None),
+        };
+        let _ = parse_iso_date_core_inner(date_str, false)?;
+        let Some(to) = time_and_off else {
+            if let Some(ann) = tz_ann {
+                return canonicalize_bare_tz_id(&ann);
+            }
+            return Err(EcmaError::RangeError(format!("Invalid time zone: {tz}")));
+        };
+        let (time_str, raw_off) =
+            if let Some(stripped) = to.strip_suffix('Z').or_else(|| to.strip_suffix('z')) {
+                (stripped, Some("Z"))
+            } else if let Some(idx) = to.rfind(['+', '-']) {
+                (&to[..idx], Some(&to[idx..]))
+            } else {
+                (to, None)
+            };
+        let _ = parse_iso_time_core(time_str)?;
+        if let Some(ann) = tz_ann {
+            if let Some(off_s) = raw_off
+                && off_s != "Z"
+            {
+                let _ = parse_tz_offset_ns_inner(off_s, true)?;
+            }
+            return canonicalize_bare_tz_id(&ann);
+        }
+        if let Some(off_s) = raw_off {
+            if off_s == "Z" {
+                return Ok(("UTC".to_string(), 0));
+            }
+            let off = parse_tz_offset_ns_inner(off_s, false)?;
+            return Ok((format_offset_ns(off), off));
+        }
+        return Err(EcmaError::RangeError(format!("Invalid time zone: {tz}")));
+    }
+    canonicalize_bare_tz_id(t)
+}
+
 /// Parses a time zone identifier or offset into nanoseconds.
 /// Supports `"UTC"`, `"Z"`, `"z"`, `"Etc/UTC"`, `"GMT"`, and `"±HH:MM[:SS]"` / `"±HHMM"`.
 fn parse_tz_offset_ns_inner(tz: &str, allow_sub_minute: bool) -> EcmaResult<i128> {
@@ -3105,6 +3175,191 @@ fn round_progress_up(neg: bool, rem: u128, den: u128, is_even_quot: bool, mode: 
     }
 }
 
+/// Computes and rounds a calendar date difference for `PlainDate.prototype.until`/`since`.
+fn difference_plain_date_rounded(
+    a: &TemporalPlainDateData,
+    b: &TemporalPlainDateData,
+    opts: &DiffOptions,
+    is_since: bool,
+) -> EcmaResult<TemporalDurationData> {
+    let neg_val = |v: f64| if v == 0.0 { 0.0 } else { -v };
+    let a_days = epoch_days_from_ymd(a.year, a.month, a.day);
+    let b_days = epoch_days_from_ymd(b.year, b.month, b.day);
+    if !matches!(opts.largest_unit, "year" | "month") {
+        let diff = if is_since {
+            a_days - b_days
+        } else {
+            b_days - a_days
+        };
+        let rounded_days = if opts.smallest_unit == "week" {
+            let inc = 7 * opts.rounding_increment;
+            round_i128_mode(i128::from(diff), inc, opts.rounding_mode) as i64
+        } else if opts.smallest_unit == "day" && opts.rounding_increment > 1 {
+            round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            ) as i64
+        } else {
+            diff
+        };
+        let (weeks, days) = if opts.largest_unit == "week" {
+            (rounded_days / 7, rounded_days % 7)
+        } else {
+            (0, rounded_days)
+        };
+        return Ok(TemporalDurationData {
+            weeks: signed_f64(weeks),
+            days: signed_f64(days),
+            ..Default::default()
+        });
+    }
+    let mut d = difference_calendar_date(a, b, opts.largest_unit)?;
+    let diff_days = b_days - a_days;
+    if diff_days != 0 {
+        let dir: i64 = if diff_days > 0 { 1 } else { -1 };
+        let result_neg = if is_since {
+            diff_days > 0
+        } else {
+            diff_days < 0
+        };
+        let inc = opts.rounding_increment as i64;
+        match opts.smallest_unit {
+            "year" => {
+                let total = d.years as i64;
+                let r1 = (total / inc) * inc;
+                let r2 = r1 + dir * inc;
+                let start = add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: r1 as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?;
+                let end = add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: r2 as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?;
+                let start_d = epoch_days_from_ymd(start.year, start.month, start.day);
+                let end_d = epoch_days_from_ymd(end.year, end.month, end.day);
+                let den = (end_d - start_d).unsigned_abs() as u128;
+                let rem = (b_days - start_d).unsigned_abs() as u128;
+                let rounded = if rem > 0 && den > 0 {
+                    let quot = (r1.unsigned_abs() / inc.unsigned_abs()) as u128;
+                    if round_progress_up(
+                        result_neg,
+                        rem.min(den),
+                        den,
+                        quot.is_multiple_of(2),
+                        opts.rounding_mode,
+                    ) {
+                        r2
+                    } else {
+                        r1
+                    }
+                } else {
+                    r1
+                };
+                d = TemporalDurationData {
+                    years: signed_f64(rounded),
+                    ..Default::default()
+                };
+            }
+            "month" => {
+                let base_years = if opts.largest_unit == "year" {
+                    d.years as i64
+                } else {
+                    0
+                };
+                let total = d.months as i64;
+                let r1 = (total / inc) * inc;
+                let r2 = r1 + dir * inc;
+                let start = add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: base_years as f64,
+                        months: r1 as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?;
+                let end = add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: base_years as f64,
+                        months: r2 as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?;
+                let start_d = epoch_days_from_ymd(start.year, start.month, start.day);
+                let end_d = epoch_days_from_ymd(end.year, end.month, end.day);
+                let den = (end_d - start_d).unsigned_abs() as u128;
+                let rem = (b_days - start_d).unsigned_abs() as u128;
+                let mut rounded = if rem > 0 && den > 0 {
+                    let quot = (r1.unsigned_abs() / inc.unsigned_abs()) as u128;
+                    if round_progress_up(
+                        result_neg,
+                        rem.min(den),
+                        den,
+                        quot.is_multiple_of(2),
+                        opts.rounding_mode,
+                    ) {
+                        r2
+                    } else {
+                        r1
+                    }
+                } else {
+                    r1
+                };
+                let mut out_years = base_years;
+                if opts.largest_unit == "year"
+                    && rounded.unsigned_abs() == 12
+                    && matches!(
+                        a.calendar.as_str(),
+                        ISO_CALENDAR | "gregory" | "buddhist" | "roc" | "japanese"
+                    )
+                {
+                    out_years += dir;
+                    rounded = 0;
+                }
+                d = TemporalDurationData {
+                    years: signed_f64(out_years),
+                    months: signed_f64(rounded),
+                    ..Default::default()
+                };
+            }
+            "week" => {
+                let rem_days = d.days as i64;
+                let inc_days = 7 * opts.rounding_increment;
+                let signed_rem = if is_since { -rem_days } else { rem_days };
+                let rounded_days =
+                    round_i128_mode(i128::from(signed_rem), inc_days, opts.rounding_mode) as i64;
+                d.weeks = signed_f64(rounded_days / 7);
+                d.days = 0.0;
+                if is_since {
+                    d.years = neg_val(d.years);
+                    d.months = neg_val(d.months);
+                }
+                return Ok(d);
+            }
+            _ => {}
+        }
+    }
+    if is_since {
+        d.years = neg_val(d.years);
+        d.months = neg_val(d.months);
+        d.weeks = neg_val(d.weeks);
+        d.days = neg_val(d.days);
+    }
+    Ok(d)
+}
+
 /// Rounds `ns` to the nearest multiple of `increment` using the given TC39 rounding mode.
 fn round_i128_mode(ns: i128, increment: i128, mode: &str) -> i128 {
     if increment <= 1 {
@@ -4888,12 +5143,12 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
     })?;
     define_method(vm, proto, "toZonedDateTimeISO", 1, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
-        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+        let raw_tz = if args.is_empty() || arg(args, 0).is_undefined() {
             return Err(EcmaError::TypeError("timeZone is required".into()));
         } else {
             to_tz_id_arg(vm, arg(args, 0))?
         };
-        let _ = parse_tz_id_offset_ns(&tz)?;
+        let (tz, _) = canonicalize_tz_id(&raw_tz)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
@@ -5534,14 +5789,22 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     define_static(vm, cid, "from", 1, |vm, _, args| {
         let opts = arg(args, 1);
         let item = arg(args, 0);
-        let is_slot = item
-            .as_handle()
-            .is_some_and(|h| vm.host_data::<TemporalPlainDateData>(h).is_some());
-        let overflow = parse_overflow(vm, opts)?;
-        let d = if is_slot {
-            to_plain_date_data(vm, item)?
+        let d = if vm.heap.as_str(item).is_some() {
+            let parsed = to_plain_date_data_with_overflow(vm, item, "constrain")?;
+            let _ = parse_overflow(vm, opts)?;
+            parsed
+        } else if !is_js_object(item) {
+            return Err(EcmaError::TypeError("Invalid PlainDate value".into()));
         } else {
-            to_plain_date_data_with_overflow(vm, item, overflow)?
+            let is_slot = item
+                .as_handle()
+                .is_some_and(|h| vm.host_data::<TemporalPlainDateData>(h).is_some());
+            let overflow = parse_overflow(vm, opts)?;
+            if is_slot {
+                to_plain_date_data(vm, item)?
+            } else {
+                to_plain_date_data_with_overflow(vm, item, overflow)?
+            }
         };
         alloc_with_data(vm, "PlainDate", d)
     })?;
@@ -5794,68 +6057,14 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let a = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let b = to_plain_date_data(vm, arg(args, 0))?;
         let opts = parse_diff_options(vm, arg(args, 1), "day", "day", 6, 9)?;
-        let out = if matches!(opts.largest_unit, "year" | "month") {
-            difference_calendar_date(&a, &b, opts.largest_unit)?
-        } else {
-            let diff = epoch_days_from_ymd(b.year, b.month, b.day)
-                - epoch_days_from_ymd(a.year, a.month, a.day);
-            let rounded_days = if opts.smallest_unit == "day" && opts.rounding_increment > 1 {
-                round_i128_mode(
-                    i128::from(diff),
-                    opts.rounding_increment,
-                    opts.rounding_mode,
-                ) as i64
-            } else {
-                diff
-            };
-            let (weeks, days) = if opts.largest_unit == "week" {
-                (rounded_days / 7, rounded_days % 7)
-            } else {
-                (0, rounded_days)
-            };
-            TemporalDurationData {
-                weeks: signed_f64(weeks),
-                days: signed_f64(days),
-                ..Default::default()
-            }
-        };
+        let out = difference_plain_date_rounded(&a, &b, &opts, false)?;
         alloc_with_data(vm, "Duration", out)
     })?;
     define_method(vm, proto, "since", 1, |vm, this, args| {
         let a = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let b = to_plain_date_data(vm, arg(args, 0))?;
         let opts = parse_diff_options(vm, arg(args, 1), "day", "day", 6, 9)?;
-        let out = if matches!(opts.largest_unit, "year" | "month") {
-            let mut d = difference_calendar_date(&a, &b, opts.largest_unit)?;
-            let neg = |v: f64| if v == 0.0 { 0.0 } else { -v };
-            d.years = neg(d.years);
-            d.months = neg(d.months);
-            d.weeks = neg(d.weeks);
-            d.days = neg(d.days);
-            d
-        } else {
-            let diff = epoch_days_from_ymd(a.year, a.month, a.day)
-                - epoch_days_from_ymd(b.year, b.month, b.day);
-            let rounded_days = if opts.smallest_unit == "day" && opts.rounding_increment > 1 {
-                round_i128_mode(
-                    i128::from(diff),
-                    opts.rounding_increment,
-                    opts.rounding_mode,
-                ) as i64
-            } else {
-                diff
-            };
-            let (weeks, days) = if opts.largest_unit == "week" {
-                (rounded_days / 7, rounded_days % 7)
-            } else {
-                (0, rounded_days)
-            };
-            TemporalDurationData {
-                weeks: signed_f64(weeks),
-                days: signed_f64(days),
-                ..Default::default()
-            }
-        };
+        let out = difference_plain_date_rounded(&a, &b, &opts, true)?;
         alloc_with_data(vm, "Duration", out)
     })?;
     define_method(vm, proto, "equals", 1, |vm, this, args| {
@@ -7101,7 +7310,13 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toPlainDate", 1, |vm, this, args| {
         let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
-        let yv = vm.get_property(arg(args, 0), "year")?;
+        let item = arg(args, 0);
+        if !is_js_object(item) {
+            return Err(EcmaError::TypeError(
+                "toPlainDate argument must be an object".into(),
+            ));
+        }
+        let yv = vm.get_property(item, "year")?;
         let year = req_i32(vm, yv)?;
         validate_iso_date(year, md.month, md.day)?;
         alloc_with_data(

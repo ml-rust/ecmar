@@ -57,15 +57,17 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_builtin_meta(vm, ctor, "Number", 1)?;
+    let parse_int_fn = vm.alloc_builtin(num_parse_int)?;
+    set_builtin_meta(vm, parse_int_fn, "parseInt", 2)?;
+    let parse_float_fn = vm.alloc_builtin(num_parse_float)?;
+    set_builtin_meta(vm, parse_float_fn, "parseFloat", 1)?;
     if let Some(ctor_h) = ctor.as_handle() {
         let bag = vm.resolve_prop_target(ctor_h)?;
-        let statics: [(&str, crate::vm::BuiltinFn, i32); 6] = [
+        let statics: [(&str, crate::vm::BuiltinFn, i32); 4] = [
             ("isFinite", num_is_finite, 1),
             ("isNaN", num_is_nan, 1),
             ("isInteger", num_is_integer, 1),
             ("isSafeInteger", num_is_safe_integer, 1),
-            ("parseInt", num_parse_int, 2),
-            ("parseFloat", num_parse_float, 1),
         ];
         for (name, f, len) in statics {
             let val = vm.alloc_builtin(f)?;
@@ -74,6 +76,12 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 .heap
                 .define_property(bag, name, val, non_enum, &mut vm.shapes)?;
         }
+        let _ = vm
+            .heap
+            .define_property(bag, "parseInt", parse_int_fn, non_enum, &mut vm.shapes)?;
+        let _ =
+            vm.heap
+                .define_property(bag, "parseFloat", parse_float_fn, non_enum, &mut vm.shapes)?;
         let constants: [(&str, f64); 8] = [
             ("MAX_SAFE_INTEGER", MAX_SAFE_INTEGER),
             ("MIN_SAFE_INTEGER", MIN_SAFE_INTEGER),
@@ -105,9 +113,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Number".into(), ctor);
-    let global_fns: [(&str, crate::vm::BuiltinFn, i32); 4] = [
-        ("parseInt", num_parse_int, 2),
-        ("parseFloat", num_parse_float, 1),
+    vm.globals.insert("parseInt".into(), parse_int_fn);
+    vm.globals.insert("parseFloat".into(), parse_float_fn);
+    let global_fns: [(&str, crate::vm::BuiltinFn, i32); 2] = [
         ("isNaN", global_is_nan, 1),
         ("isFinite", global_is_finite, 1),
     ];
@@ -363,11 +371,115 @@ fn num_to_fixed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.heap.alloc_string(format!("{norm:.digits$}"))
 }
 
+fn is_exact_even_half_tie(abs: f64, mant: &str, exp: i32, frac_digits: usize) -> bool {
+    let Some(last) = mant.bytes().last() else {
+        return false;
+    };
+    if !matches!(last, b'0' | b'2' | b'4' | b'6' | b'8') {
+        return false;
+    }
+    let bits = abs.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mut sig, bin_exp) = if exp_bits == 0 {
+        if frac_bits == 0 {
+            return false;
+        }
+        (frac_bits, -1074i32)
+    } else {
+        ((1u64 << 52) | frac_bits, exp_bits - 1075)
+    };
+    let tz = sig.trailing_zeros() as i32;
+    sig >>= tz;
+    let e2 = bin_exp + tz;
+    let k10 = exp - (frac_digits as i32) - 1;
+    // Exact tie iff sig * 2^e2 == M * 10^k10 where M = digits(mant) * 10 + 5.
+    // Split 10^k10 = 2^k10 * 5^k10 and cancel powers of 2:
+    //   lhs_2 = e2 - k10, rhs_5 = k10.
+    // Only finite-terminating ties with sig * 2^(e2 - k10) == M * 5^k10 can match.
+    let mut m_digits: Vec<u8> = mant.bytes().filter(|b| b.is_ascii_digit()).collect();
+    m_digits.push(b'5');
+    // Big-endian decimal representation is awkward for mul/div; use base-1e9 little-endian.
+    const BASE: u64 = 1_000_000_000;
+    fn mul_small(a: &mut Vec<u32>, k: u32) {
+        let mut carry = 0u64;
+        for limb in a.iter_mut() {
+            let v = u64::from(*limb) * u64::from(k) + carry;
+            *limb = (v % BASE) as u32;
+            carry = v / BASE;
+        }
+        if carry > 0 {
+            a.push(carry as u32);
+        }
+    }
+    fn pow_mul(a: &mut Vec<u32>, factor: u32, count: i32) {
+        for _ in 0..count {
+            mul_small(a, factor);
+        }
+    }
+    let mut lhs = vec![(sig % BASE) as u32];
+    if sig >= BASE {
+        let hi = sig / BASE;
+        lhs.push((hi % BASE) as u32);
+        if hi >= BASE {
+            lhs.push((hi / BASE) as u32);
+        }
+    }
+    let mut rhs: Vec<u32> = Vec::new();
+    let mut acc = 0u64;
+    let mut mul = 1u64;
+    for &b in m_digits.iter().rev() {
+        acc += u64::from(b - b'0') * mul;
+        mul *= 10;
+        if mul == BASE {
+            rhs.push(acc as u32);
+            acc = 0;
+            mul = 1;
+        }
+    }
+    if acc > 0 || rhs.is_empty() {
+        rhs.push(acc as u32);
+    }
+    let pow2 = e2 - k10;
+    if pow2 > 0 {
+        pow_mul(&mut lhs, 2, pow2);
+    } else if pow2 < 0 {
+        pow_mul(&mut rhs, 2, -pow2);
+    }
+    if k10 > 0 {
+        pow_mul(&mut rhs, 5, k10);
+    } else if k10 < 0 {
+        pow_mul(&mut lhs, 5, -k10);
+    }
+    while lhs.len() > 1 && lhs.last() == Some(&0) {
+        lhs.pop();
+    }
+    while rhs.len() > 1 && rhs.last() == Some(&0) {
+        rhs.pop();
+    }
+    lhs == rhs
+}
+
 fn format_exponential(norm: f64, frac_digits: Option<usize>) -> String {
-    let raw = match frac_digits {
+    let mut raw = match frac_digits {
         Some(d) => format!("{norm:.d$e}"),
         None => format!("{norm:e}"),
     };
+    if let Some(d) = frac_digits
+        && let Some((mant, exp_str)) = raw.split_once('e')
+        && let Ok(exp) = exp_str.parse::<i32>()
+    {
+        let unsigned_mant = mant.strip_prefix('-').unwrap_or(mant);
+        if is_exact_even_half_tie(norm.abs(), unsigned_mant, exp, d) {
+            let mut bytes = mant.as_bytes().to_vec();
+            if let Some(last) = bytes.last_mut() {
+                *last += 1;
+            }
+            if let Ok(new_mant) = String::from_utf8(bytes) {
+                raw = format!("{new_mant}e{exp_str}");
+            }
+        }
+    }
     if let Some((mant, exp)) = raw.split_once('e') {
         if exp.starts_with('-') {
             format!("{mant}e{exp}")

@@ -40,18 +40,17 @@ pub(crate) fn f16_to_f64(bits: u16) -> f64 {
 /// Encodes an `f64` into an IEEE-754 binary16 bit pattern using round-to-nearest-even.
 #[inline]
 pub(crate) fn f64_to_f16(val: f64) -> u16 {
-    let f = val as f32;
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x7f_ffff;
-    if exp == 0xff {
+    let bits = val.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
         if frac != 0 {
             return sign | 0x7e00;
         }
         return sign | 0x7c00;
     }
-    let new_exp = exp - 127 + 15;
+    let new_exp = exp - 1023 + 15;
     if new_exp >= 31 {
         return sign | 0x7c00;
     }
@@ -59,9 +58,9 @@ pub(crate) fn f64_to_f16(val: f64) -> u16 {
         if new_exp < -10 {
             return sign;
         }
-        let mant = frac | 0x80_0000;
-        let shift = (14 - new_exp) as u32;
-        let round_bit = 1u32 << (shift - 1);
+        let mant = frac | (1u64 << 52);
+        let shift = (43 - new_exp) as u32;
+        let round_bit = 1u64 << (shift - 1);
         let sticky = mant & (round_bit - 1);
         let mut h = (mant >> shift) as u16;
         if (mant & round_bit) != 0 && (sticky != 0 || (h & 1) != 0) {
@@ -69,9 +68,9 @@ pub(crate) fn f64_to_f16(val: f64) -> u16 {
         }
         return sign | h;
     }
-    let round_bit = 0x1000u32;
-    let sticky = frac & 0x0fff;
-    let mut h = ((new_exp as u16) << 10) | ((frac >> 13) as u16);
+    let round_bit = 1u64 << 41;
+    let sticky = frac & (round_bit - 1);
+    let mut h = ((new_exp as u16) << 10) | ((frac >> 42) as u16);
     if (frac & round_bit) != 0 && (sticky != 0 || (h & 1) != 0) {
         h += 1;
     }
@@ -450,6 +449,14 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
+    if let Some(arr_proto) = vm.array_proto
+        && let Ok(to_str) = vm.get_property(JsValue::from_handle(arr_proto), "toString")
+        && Vm::is_callable_value(to_str)
+    {
+        let _ = vm
+            .heap
+            .define_property(proto, "toString", to_str, non_enum, &mut vm.shapes)?;
+    }
     let values_fn = vm.alloc_builtin(typed_array_values)?;
     set_fn_meta(vm, values_fn, "values", 0)?;
     let _ = vm
@@ -607,16 +614,9 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
             Some(HeapObject::NativeFn(id)) => Some(id.0),
             _ => None,
-        }) {
-            if let Some(ta_h) = ta_ctor_h {
-                vm.native_protos.insert(nid, ta_h);
-            }
-            let from_fn = vm.alloc_builtin(typed_array_from_fn(kind))?;
-            set_fn_meta(vm, from_fn, "from", 1)?;
-            vm.set_native_prop(nid, "from", from_fn)?;
-            let of_fn = vm.alloc_builtin(typed_array_of_fn(kind))?;
-            set_fn_meta(vm, of_fn, "of", 0)?;
-            vm.set_native_prop(nid, "of", of_fn)?;
+        }) && let Some(ta_h) = ta_ctor_h
+        {
+            vm.native_protos.insert(nid, ta_h);
         }
         if let Some(ctor_h) = ctor.as_handle() {
             install_species_getter(vm, ctor_h)?;
@@ -1248,25 +1248,6 @@ fn construct_typed_array(
     Ok(JsValue::from_handle(ta_handle))
 }
 
-fn typed_array_from_fn(kind: TypedArrayKind) -> crate::vm::BuiltinFn {
-    match kind {
-        TypedArrayKind::Int8 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int8, a),
-        TypedArrayKind::Uint8 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint8, a),
-        TypedArrayKind::Uint8Clamped => {
-            |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint8Clamped, a)
-        }
-        TypedArrayKind::Int16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int16, a),
-        TypedArrayKind::Uint16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint16, a),
-        TypedArrayKind::Int32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Int32, a),
-        TypedArrayKind::Uint32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Uint32, a),
-        TypedArrayKind::Float16 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float16, a),
-        TypedArrayKind::Float32 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float32, a),
-        TypedArrayKind::Float64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::Float64, a),
-        TypedArrayKind::BigInt64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::BigInt64, a),
-        TypedArrayKind::BigUint64 => |vm, _, a| typed_array_from(vm, TypedArrayKind::BigUint64, a),
-    }
-}
-
 fn typed_array_buffer_detached(heap: &Heap, buf: Handle) -> bool {
     matches!(heap.get(buf), Some(HeapObject::ArrayBuffer(b)) if b.detached)
 }
@@ -1475,25 +1456,6 @@ fn typed_array_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     Ok(JsValue::from_f64(len as f64))
 }
 
-fn typed_array_of_fn(kind: TypedArrayKind) -> crate::vm::BuiltinFn {
-    match kind {
-        TypedArrayKind::Int8 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int8, a),
-        TypedArrayKind::Uint8 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint8, a),
-        TypedArrayKind::Uint8Clamped => {
-            |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint8Clamped, a)
-        }
-        TypedArrayKind::Int16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int16, a),
-        TypedArrayKind::Uint16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint16, a),
-        TypedArrayKind::Int32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Int32, a),
-        TypedArrayKind::Uint32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Uint32, a),
-        TypedArrayKind::Float16 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float16, a),
-        TypedArrayKind::Float32 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float32, a),
-        TypedArrayKind::Float64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::Float64, a),
-        TypedArrayKind::BigInt64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::BigInt64, a),
-        TypedArrayKind::BigUint64 => |vm, _, a| typed_array_of(vm, TypedArrayKind::BigUint64, a),
-    }
-}
-
 fn to_length(num: f64) -> usize {
     if num.is_nan() || num <= 0.0 {
         return 0;
@@ -1562,102 +1524,6 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
         }
         _ => Ok(None),
     }
-}
-
-fn typed_array_from(vm: &mut Vm, kind: TypedArrayKind, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let src = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
-    if let Some(mf) = map_fn
-        && !Vm::is_callable_value(mf)
-    {
-        return Err(EcmaError::TypeError(
-            "TypedArray.from mapfn is not a function".into(),
-        ));
-    }
-    if src.is_nullish() {
-        return Err(EcmaError::TypeError(
-            "Cannot convert undefined or null to object".into(),
-        ));
-    }
-    let this_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-
-    let items = if let Some(iter_items) = try_collect_iterable(vm, src)? {
-        iter_items
-    } else {
-        let len_val = vm.get_prop_ic(src, "length", u32::MAX, 0)?;
-        let len = to_length(vm.to_number(len_val));
-        let ta_handle = alloc_backed_typed_array(vm, kind, len)?;
-        let root_mark = vm.save_roots();
-        vm.push_root(JsValue::from_handle(ta_handle));
-        for i in 0..len {
-            let elem = match vm.get_prop_ic(src, &i.to_string(), u32::MAX, 0) {
-                Ok(v) => v,
-                Err(e) => {
-                    vm.restore_roots(root_mark);
-                    return Err(e);
-                }
-            };
-            let mapped = if let Some(mf) = map_fn {
-                match vm.call_value(mf, this_arg, &[elem, JsValue::from_int(i as i32)]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        vm.restore_roots(root_mark);
-                        return Err(e);
-                    }
-                }
-            } else {
-                elem
-            };
-            if let Err(e) = write_element_value(vm, ta_handle, i, mapped) {
-                vm.restore_roots(root_mark);
-                return Err(e);
-            }
-        }
-        vm.restore_roots(root_mark);
-        return Ok(JsValue::from_handle(ta_handle));
-    };
-
-    let ta_handle = alloc_backed_typed_array(vm, kind, items.len())?;
-    let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(ta_handle));
-    if map_fn.is_some() {
-        for &item in &items {
-            vm.push_root(item);
-        }
-    }
-    for (i, val) in items.into_iter().enumerate() {
-        let mapped = if let Some(mf) = map_fn {
-            match vm.call_value(mf, this_arg, &[val, JsValue::from_int(i as i32)]) {
-                Ok(v) => v,
-                Err(e) => {
-                    vm.restore_roots(root_mark);
-                    return Err(e);
-                }
-            }
-        } else {
-            val
-        };
-        if let Err(e) = write_element_value(vm, ta_handle, i, mapped) {
-            vm.restore_roots(root_mark);
-            return Err(e);
-        }
-    }
-    vm.restore_roots(root_mark);
-    Ok(JsValue::from_handle(ta_handle))
-}
-
-fn typed_array_of(vm: &mut Vm, kind: TypedArrayKind, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ta_handle = alloc_backed_typed_array(vm, kind, args.len())?;
-    let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(ta_handle));
-    for (i, &val) in args.iter().enumerate() {
-        if let Err(e) = write_element_value(vm, ta_handle, i, val) {
-            vm.restore_roots(root_mark);
-            return Err(e);
-        }
-    }
-    vm.restore_roots(root_mark);
-    Ok(JsValue::from_handle(ta_handle))
 }
 
 fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1871,6 +1737,19 @@ fn to_primitive_number(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     Err(EcmaError::TypeError(
         "Cannot convert object to primitive value".into(),
     ))
+}
+
+fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    let prim = vm.to_primitive_hint(val, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(vm.format_value(prim))
 }
 
 fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
@@ -2135,22 +2014,30 @@ fn typed_array_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 
 fn typed_array_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let target = resolve_rel_idx(
         to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?,
-        ta.length,
+        len,
     );
     let start = resolve_rel_idx(
         to_integer_or_infinity(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?,
-        ta.length,
+        len,
     );
     let end = if let Some(v) = args.get(2).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
-        ta.length
+        len
     };
-    let count = end
-        .saturating_sub(start)
-        .min(ta.length.saturating_sub(target));
+    let count = end.saturating_sub(start).min(len.saturating_sub(target));
+    if count == 0 {
+        return Ok(this);
+    }
+    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
+    let count = count
+        .min(cur_len.saturating_sub(start))
+        .min(cur_len.saturating_sub(target));
     let mut vals = Vec::with_capacity(count);
     for i in 0..count {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, start + i) {
@@ -2631,15 +2518,24 @@ fn typed_array_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 fn typed_array_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let sep = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(*v))
-        .unwrap_or_else(|| ",".into());
-    let mut parts = Vec::with_capacity(ta.length);
-    for i in 0..ta.length {
-        if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
-            parts.push(vm.format_value(v));
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    let sep = match args.first().copied() {
+        Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
+        _ => ",".into(),
+    };
+    if len == 0 {
+        return vm.heap.alloc_string(String::new());
+    }
+    let mut parts = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i)
+        } else {
+            None
+        };
+        match elem {
+            Some(v) if !v.is_nullish() => parts.push(to_string_checked(vm, v)?),
+            _ => parts.push(String::new()),
         }
     }
     vm.heap.alloc_string(parts.join(&sep))
@@ -2707,16 +2603,29 @@ fn typed_array_to_locale_string(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let mut parts = Vec::with_capacity(ta.length);
-    for i in 0..ta.length {
-        if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
-            let s = vm.get_property(v, "toLocaleString")?;
-            if Vm::is_callable_value(s) {
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    if len == 0 {
+        return vm.heap.alloc_string(String::new());
+    }
+    let mut parts = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
+            typed_array_get_mut(&mut vm.heap, h, i)
+        } else {
+            None
+        };
+        match elem {
+            Some(v) if !v.is_nullish() => {
+                let s = vm.get_property(v, "toLocaleString")?;
+                if !Vm::is_callable_value(s) {
+                    return Err(EcmaError::TypeError(
+                        "toLocaleString is not a function".into(),
+                    ));
+                }
                 let res = vm.call_value(s, v, &[])?;
-                parts.push(vm.format_value(res));
-            } else {
-                parts.push(vm.format_value(v));
+                parts.push(to_string_checked(vm, res)?);
             }
+            _ => parts.push(String::new()),
         }
     }
     vm.heap.alloc_string(parts.join(","))
@@ -2787,7 +2696,7 @@ fn typed_array_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 
 fn typed_array_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let val_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let converted = if ta.kind.is_bigint() {
@@ -2816,7 +2725,8 @@ fn typed_array_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     for i in 0..len {
         if i == target_idx {
             write_element_value(vm, out, i, converted)?;
-        } else if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
+        } else {
+            let v = typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined);
             write_element_value(vm, out, i, v)?;
         }
     }

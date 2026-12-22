@@ -2342,6 +2342,241 @@ fn format_unicode_property_escape(
                 "Bidi_Control" | "Bidi_C" => {
                     Some(r"\u{61C}\u{200E}-\u{200F}\u{202A}-\u{202E}\u{2066}-\u{2069}")
                 }
+                "Bidi_Mirrored" | "Bidi_M" => Some(concat!(
+                    r"\u{28}-\u{29}\u{3C}\u{3E}\u{5B}\u{5D}\u{7B}\u{7D}\u{AB}\u{BB}\u{F3A}-\u{F3D}",
+                    r"\u{169B}-\u{169C}\u{2039}-\u{203A}\u{2045}-\u{2046}\u{207D}-\u{207E}",
+                    r"\u{208D}-\u{208E}\u{2140}\u{2201}-\u{2204}\u{2208}-\u{220D}\u{2211}",
+                    r"\u{2215}-\u{2216}\u{221A}-\u{221D}\u{221F}-\u{2222}\u{2224}\u{2226}",
+                    r"\u{222B}-\u{2233}\u{2239}\u{223B}-\u{224C}\u{2252}-\u{2255}\u{225F}-\u{2260}",
+                    r"\u{2262}\u{2264}-\u{226B}\u{226D}-\u{228C}\u{228F}-\u{2292}\u{2298}",
+                    r"\u{22A2}-\u{22A3}\u{22A6}-\u{22B8}\u{22BE}-\u{22BF}\u{22C9}-\u{22CD}",
+                    r"\u{22D0}-\u{22D1}\u{22D6}-\u{22ED}\u{22F0}-\u{22FF}\u{2308}-\u{230B}",
+                    r"\u{2320}-\u{2321}\u{2329}-\u{232A}\u{2768}-\u{2775}\u{27C0}\u{27C3}-\u{27C6}",
+                    r"\u{27C8}-\u{27C9}\u{27CB}-\u{27CD}\u{27D3}-\u{27D6}\u{27DC}-\u{27DE}",
+                    r"\u{27E2}-\u{27EF}\u{2983}-\u{2998}\u{299B}-\u{29A0}\u{29A2}-\u{29AF}\u{29B8}",
+                    r"\u{29C0}-\u{29C5}\u{29C9}\u{29CE}-\u{29D2}\u{29D4}-\u{29D5}\u{29D8}-\u{29DC}",
+                    r"\u{29E1}\u{29E3}-\u{29E5}\u{29E8}-\u{29E9}\u{29F4}-\u{29F9}\u{29FC}-\u{29FD}",
+                    r"\u{2A0A}-\u{2A1C}\u{2A1E}-\u{2A21}\u{2A24}\u{2A26}\u{2A29}\u{2A2B}-\u{2A2E}",
+                    r"\u{2A34}-\u{2A35}\u{2A3C}-\u{2A3E}\u{2A57}-\u{2A58}\u{2A64}-\u{2A65}",
+                    r"\u{2A6A}-\u{2A6D}\u{2A6F}-\u{2A70}\u{2A73}-\u{2A74}\u{2A79}-\u{2AA3}",
+                    r"\u{2AA6}-\u{2AAD}\u{2AAF}-\u{2AD6}\u{2ADC}\u{2ADE}\u{2AE2}-\u{2AE6}",
+                    r"\u{2AEC}-\u{2AEE}\u{2AF3}\u{2AF7}-\u{2AFB}\u{2AFD}\u{2BFE}\u{2E02}-\u{2E05}",
+                    r"\u{2E09}-\u{2E0A}\u{2E0C}-\u{2E0D}\u{2E1C}-\u{2E1D}\u{2E20}-\u{2E29}",
+                    r"\u{2E55}-\u{2E5C}\u{3008}-\u{3011}\u{3014}-\u{301B}\u{FE59}-\u{FE5E}",
+                    r"\u{FE64}-\u{FE65}\u{FF08}-\u{FF09}\u{FF1C}\u{FF1E}\u{FF3B}\u{FF3D}\u{FF5B}",
+                    r"\u{FF5D}\u{FF5F}-\u{FF60}\u{FF62}-\u{FF63}\u{1D6DB}\u{1D715}\u{1D74F}",
+                    r"\u{1D789}\u{1D7C3}",
+                )),
+                "Cased" => Some(concat!(
+                    r"\u{41}-\u{5A}\u{61}-\u{7A}\u{AA}\u{B5}\u{BA}\u{C0}-\u{D6}\u{D8}-\u{F6}",
+                    r"\u{F8}-\u{1BA}\u{1BC}-\u{1BF}\u{1C4}-\u{293}\u{296}-\u{2B8}\u{2C0}-\u{2C1}",
+                    r"\u{2E0}-\u{2E4}\u{345}\u{370}-\u{373}\u{376}-\u{377}\u{37A}-\u{37D}\u{37F}",
+                    r"\u{386}\u{388}-\u{38A}\u{38C}\u{38E}-\u{3A1}\u{3A3}-\u{3F5}\u{3F7}-\u{481}",
+                    r"\u{48A}-\u{52F}\u{531}-\u{556}\u{560}-\u{588}\u{10A0}-\u{10C5}\u{10C7}",
+                    r"\u{10CD}\u{10D0}-\u{10FA}\u{10FC}-\u{10FF}\u{13A0}-\u{13F5}\u{13F8}-\u{13FD}",
+                    r"\u{1C80}-\u{1C8A}\u{1C90}-\u{1CBA}\u{1CBD}-\u{1CBF}\u{1D00}-\u{1DBF}",
+                    r"\u{1E00}-\u{1F15}\u{1F18}-\u{1F1D}\u{1F20}-\u{1F45}\u{1F48}-\u{1F4D}",
+                    r"\u{1F50}-\u{1F57}\u{1F59}\u{1F5B}\u{1F5D}\u{1F5F}-\u{1F7D}\u{1F80}-\u{1FB4}",
+                    r"\u{1FB6}-\u{1FBC}\u{1FBE}\u{1FC2}-\u{1FC4}\u{1FC6}-\u{1FCC}\u{1FD0}-\u{1FD3}",
+                    r"\u{1FD6}-\u{1FDB}\u{1FE0}-\u{1FEC}\u{1FF2}-\u{1FF4}\u{1FF6}-\u{1FFC}\u{2071}",
+                    r"\u{207F}\u{2090}-\u{209C}\u{2102}\u{2107}\u{210A}-\u{2113}\u{2115}",
+                    r"\u{2119}-\u{211D}\u{2124}\u{2126}\u{2128}\u{212A}-\u{212D}\u{212F}-\u{2134}",
+                    r"\u{2139}\u{213C}-\u{213F}\u{2145}-\u{2149}\u{214E}\u{2160}-\u{217F}",
+                    r"\u{2183}-\u{2184}\u{24B6}-\u{24E9}\u{2C00}-\u{2CE4}\u{2CEB}-\u{2CEE}",
+                    r"\u{2CF2}-\u{2CF3}\u{2D00}-\u{2D25}\u{2D27}\u{2D2D}\u{A640}-\u{A66D}",
+                    r"\u{A680}-\u{A69D}\u{A722}-\u{A787}\u{A78B}-\u{A78E}\u{A790}-\u{A7DC}",
+                    r"\u{A7F1}-\u{A7F6}\u{A7F8}-\u{A7FA}\u{AB30}-\u{AB5A}\u{AB5C}-\u{AB69}",
+                    r"\u{AB70}-\u{ABBF}\u{FB00}-\u{FB06}\u{FB13}-\u{FB17}\u{FF21}-\u{FF3A}",
+                    r"\u{FF41}-\u{FF5A}\u{10400}-\u{1044F}\u{104B0}-\u{104D3}\u{104D8}-\u{104FB}",
+                    r"\u{10570}-\u{1057A}\u{1057C}-\u{1058A}\u{1058C}-\u{10592}\u{10594}-\u{10595}",
+                    r"\u{10597}-\u{105A1}\u{105A3}-\u{105B1}\u{105B3}-\u{105B9}\u{105BB}-\u{105BC}",
+                    r"\u{10780}\u{10783}-\u{10785}\u{10787}-\u{107B0}\u{107B2}-\u{107BA}",
+                    r"\u{10C80}-\u{10CB2}\u{10CC0}-\u{10CF2}\u{10D50}-\u{10D65}\u{10D70}-\u{10D85}",
+                    r"\u{118A0}-\u{118DF}\u{16E40}-\u{16E7F}\u{16EA0}-\u{16EB8}\u{16EBB}-\u{16ED3}",
+                    r"\u{1D400}-\u{1D454}\u{1D456}-\u{1D49C}\u{1D49E}-\u{1D49F}\u{1D4A2}",
+                    r"\u{1D4A5}-\u{1D4A6}\u{1D4A9}-\u{1D4AC}\u{1D4AE}-\u{1D4B9}\u{1D4BB}",
+                    r"\u{1D4BD}-\u{1D4C3}\u{1D4C5}-\u{1D505}\u{1D507}-\u{1D50A}\u{1D50D}-\u{1D514}",
+                    r"\u{1D516}-\u{1D51C}\u{1D51E}-\u{1D539}\u{1D53B}-\u{1D53E}\u{1D540}-\u{1D544}",
+                    r"\u{1D546}\u{1D54A}-\u{1D550}\u{1D552}-\u{1D6A5}\u{1D6A8}-\u{1D6C0}",
+                    r"\u{1D6C2}-\u{1D6DA}\u{1D6DC}-\u{1D6FA}\u{1D6FC}-\u{1D714}\u{1D716}-\u{1D734}",
+                    r"\u{1D736}-\u{1D74E}\u{1D750}-\u{1D76E}\u{1D770}-\u{1D788}\u{1D78A}-\u{1D7A8}",
+                    r"\u{1D7AA}-\u{1D7C2}\u{1D7C4}-\u{1D7CB}\u{1DF00}-\u{1DF09}\u{1DF0B}-\u{1DF1E}",
+                    r"\u{1DF25}-\u{1DF2A}\u{1E030}-\u{1E06D}\u{1E900}-\u{1E943}\u{1F130}-\u{1F149}",
+                    r"\u{1F150}-\u{1F169}\u{1F170}-\u{1F189}",
+                )),
+                "Changes_When_Casemapped" | "CWCM" => Some(concat!(
+                    r"\u{41}-\u{5A}\u{61}-\u{7A}\u{B5}\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{137}",
+                    r"\u{139}-\u{18C}\u{18E}-\u{1A9}\u{1AC}-\u{1B9}\u{1BC}-\u{1BD}\u{1BF}",
+                    r"\u{1C4}-\u{220}\u{222}-\u{233}\u{23A}-\u{254}\u{256}-\u{257}\u{259}",
+                    r"\u{25B}-\u{25C}\u{260}-\u{261}\u{263}-\u{266}\u{268}-\u{26C}\u{26F}",
+                    r"\u{271}-\u{272}\u{275}\u{27D}\u{280}\u{282}-\u{283}\u{287}-\u{28C}\u{292}",
+                    r"\u{29D}-\u{29E}\u{345}\u{370}-\u{373}\u{376}-\u{377}\u{37B}-\u{37D}\u{37F}",
+                    r"\u{386}\u{388}-\u{38A}\u{38C}\u{38E}-\u{3A1}\u{3A3}-\u{3D1}\u{3D5}-\u{3F5}",
+                    r"\u{3F7}-\u{3FB}\u{3FD}-\u{481}\u{48A}-\u{52F}\u{531}-\u{556}\u{561}-\u{587}",
+                    r"\u{10A0}-\u{10C5}\u{10C7}\u{10CD}\u{10D0}-\u{10FA}\u{10FD}-\u{10FF}",
+                    r"\u{13A0}-\u{13F5}\u{13F8}-\u{13FD}\u{1C80}-\u{1C8A}\u{1C90}-\u{1CBA}",
+                    r"\u{1CBD}-\u{1CBF}\u{1D79}\u{1D7D}\u{1D8E}\u{1E00}-\u{1E9B}\u{1E9E}",
+                    r"\u{1EA0}-\u{1F15}\u{1F18}-\u{1F1D}\u{1F20}-\u{1F45}\u{1F48}-\u{1F4D}",
+                    r"\u{1F50}-\u{1F57}\u{1F59}\u{1F5B}\u{1F5D}\u{1F5F}-\u{1F7D}\u{1F80}-\u{1FB4}",
+                    r"\u{1FB6}-\u{1FBC}\u{1FBE}\u{1FC2}-\u{1FC4}\u{1FC6}-\u{1FCC}\u{1FD0}-\u{1FD3}",
+                    r"\u{1FD6}-\u{1FDB}\u{1FE0}-\u{1FEC}\u{1FF2}-\u{1FF4}\u{1FF6}-\u{1FFC}\u{2126}",
+                    r"\u{212A}-\u{212B}\u{2132}\u{214E}\u{2160}-\u{217F}\u{2183}-\u{2184}",
+                    r"\u{24B6}-\u{24E9}\u{2C00}-\u{2C70}\u{2C72}-\u{2C73}\u{2C75}-\u{2C76}",
+                    r"\u{2C7E}-\u{2CE3}\u{2CEB}-\u{2CEE}\u{2CF2}-\u{2CF3}\u{2D00}-\u{2D25}\u{2D27}",
+                    r"\u{2D2D}\u{A640}-\u{A66D}\u{A680}-\u{A69B}\u{A722}-\u{A72F}\u{A732}-\u{A76F}",
+                    r"\u{A779}-\u{A787}\u{A78B}-\u{A78D}\u{A790}-\u{A794}\u{A796}-\u{A7AE}",
+                    r"\u{A7B0}-\u{A7DC}\u{A7F5}-\u{A7F6}\u{AB53}\u{AB70}-\u{ABBF}\u{FB00}-\u{FB06}",
+                    r"\u{FB13}-\u{FB17}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}\u{10400}-\u{1044F}",
+                    r"\u{104B0}-\u{104D3}\u{104D8}-\u{104FB}\u{10570}-\u{1057A}\u{1057C}-\u{1058A}",
+                    r"\u{1058C}-\u{10592}\u{10594}-\u{10595}\u{10597}-\u{105A1}\u{105A3}-\u{105B1}",
+                    r"\u{105B3}-\u{105B9}\u{105BB}-\u{105BC}\u{10C80}-\u{10CB2}\u{10CC0}-\u{10CF2}",
+                    r"\u{10D50}-\u{10D65}\u{10D70}-\u{10D85}\u{118A0}-\u{118DF}\u{16E40}-\u{16E7F}",
+                    r"\u{16EA0}-\u{16EB8}\u{16EBB}-\u{16ED3}\u{1E900}-\u{1E943}",
+                )),
+                "Diacritic" | "Dia" => Some(concat!(
+                    r"\u{5E}\u{60}\u{A8}\u{AF}\u{B4}\u{B7}-\u{B8}\u{2B0}-\u{34E}\u{350}-\u{357}",
+                    r"\u{35D}-\u{362}\u{374}-\u{375}\u{37A}\u{384}-\u{385}\u{483}-\u{487}\u{559}",
+                    r"\u{591}-\u{5BD}\u{5BF}\u{5C1}-\u{5C2}\u{5C4}-\u{5C5}\u{5C7}\u{64B}-\u{652}",
+                    r"\u{657}-\u{658}\u{6DF}-\u{6E0}\u{6E5}-\u{6E6}\u{6EA}-\u{6EC}\u{730}-\u{74A}",
+                    r"\u{7A6}-\u{7B0}\u{7EB}-\u{7F5}\u{818}-\u{819}\u{898}-\u{89F}\u{8C9}-\u{8D2}",
+                    r"\u{8E3}-\u{8FE}\u{93C}\u{94D}\u{951}-\u{954}\u{971}\u{9BC}\u{9CD}\u{A3C}",
+                    r"\u{A4D}\u{ABC}\u{ACD}\u{AFD}-\u{AFF}\u{B3C}\u{B4D}\u{B55}\u{BCD}\u{C3C}",
+                    r"\u{C4D}\u{CBC}\u{CCD}\u{D3B}-\u{D3C}\u{D4D}\u{DCA}\u{E3A}\u{E47}-\u{E4C}",
+                    r"\u{E4E}\u{EBA}\u{EC8}-\u{ECC}\u{F18}-\u{F19}\u{F35}\u{F37}\u{F39}",
+                    r"\u{F3E}-\u{F3F}\u{F82}-\u{F84}\u{F86}-\u{F87}\u{FC6}\u{1037}",
+                    r"\u{1039}-\u{103A}\u{1063}-\u{1064}\u{1069}-\u{106D}\u{1087}-\u{108D}\u{108F}",
+                    r"\u{109A}-\u{109B}\u{135D}-\u{135F}\u{1714}-\u{1715}\u{1734}\u{17C9}-\u{17D3}",
+                    r"\u{17DD}\u{1939}-\u{193B}\u{1A60}\u{1A75}-\u{1A7C}\u{1A7F}\u{1AB0}-\u{1ABE}",
+                    r"\u{1AC1}-\u{1ACB}\u{1ACF}-\u{1ADD}\u{1AE0}-\u{1AEB}\u{1B34}\u{1B44}",
+                    r"\u{1B6B}-\u{1B73}\u{1BAA}-\u{1BAB}\u{1BE6}\u{1BF2}-\u{1BF3}\u{1C36}-\u{1C37}",
+                    r"\u{1C78}-\u{1C7D}\u{1CD0}-\u{1CE8}\u{1CED}\u{1CF4}\u{1CF7}-\u{1CF9}",
+                    r"\u{1D2C}-\u{1D6A}\u{1D9B}-\u{1DBE}\u{1DC4}-\u{1DCF}\u{1DF5}-\u{1DFF}\u{1FBD}",
+                    r"\u{1FBF}-\u{1FC1}\u{1FCD}-\u{1FCF}\u{1FDD}-\u{1FDF}\u{1FED}-\u{1FEF}",
+                    r"\u{1FFD}-\u{1FFE}\u{2CEF}-\u{2CF1}\u{2E2F}\u{302A}-\u{302F}\u{3099}-\u{309C}",
+                    r"\u{30FC}\u{A66F}\u{A67C}-\u{A67D}\u{A67F}\u{A69C}-\u{A69D}\u{A6F0}-\u{A6F1}",
+                    r"\u{A700}-\u{A721}\u{A788}-\u{A78A}\u{A7F1}\u{A7F8}-\u{A7F9}\u{A806}\u{A82C}",
+                    r"\u{A8C4}\u{A8E0}-\u{A8F1}\u{A92B}-\u{A92E}\u{A953}\u{A9B3}\u{A9C0}\u{A9E5}",
+                    r"\u{AA7B}-\u{AA7D}\u{AABF}-\u{AAC2}\u{AAF6}\u{AB5B}-\u{AB5F}\u{AB69}-\u{AB6B}",
+                    r"\u{ABEC}-\u{ABED}\u{FB1E}\u{FE20}-\u{FE2F}\u{FF3E}\u{FF40}\u{FF70}",
+                    r"\u{FF9E}-\u{FF9F}\u{FFE3}\u{102E0}\u{10780}-\u{10785}\u{10787}-\u{107B0}",
+                    r"\u{107B2}-\u{107BA}\u{10A38}-\u{10A3A}\u{10A3F}\u{10AE5}-\u{10AE6}",
+                    r"\u{10D22}-\u{10D27}\u{10D4E}\u{10D69}-\u{10D6D}\u{10EFA}\u{10EFD}-\u{10EFF}",
+                    r"\u{10F46}-\u{10F50}\u{10F82}-\u{10F85}\u{11046}\u{11070}\u{110B9}-\u{110BA}",
+                    r"\u{11133}-\u{11134}\u{11173}\u{111C0}\u{111CA}-\u{111CC}\u{11235}-\u{11236}",
+                    r"\u{112E9}-\u{112EA}\u{1133B}-\u{1133C}\u{1134D}\u{11366}-\u{1136C}",
+                    r"\u{11370}-\u{11374}\u{113CE}-\u{113D0}\u{113D2}-\u{113D3}\u{113E1}-\u{113E2}",
+                    r"\u{11442}\u{11446}\u{114C2}-\u{114C3}\u{115BF}-\u{115C0}\u{1163F}",
+                    r"\u{116B6}-\u{116B7}\u{1172B}\u{11839}-\u{1183A}\u{1193D}-\u{1193E}\u{11943}",
+                    r"\u{119E0}\u{11A34}\u{11A47}\u{11A99}\u{11C3F}\u{11D42}\u{11D44}-\u{11D45}",
+                    r"\u{11D97}\u{11DD9}\u{11F41}-\u{11F42}\u{11F5A}\u{13447}-\u{13455}\u{1612F}",
+                    r"\u{16AF0}-\u{16AF4}\u{16B30}-\u{16B36}\u{16D6B}-\u{16D6C}\u{16F8F}-\u{16F9F}",
+                    r"\u{16FF0}-\u{16FF1}\u{1AFF0}-\u{1AFF3}\u{1AFF5}-\u{1AFFB}\u{1AFFD}-\u{1AFFE}",
+                    r"\u{1CF00}-\u{1CF2D}\u{1CF30}-\u{1CF46}\u{1D167}-\u{1D169}\u{1D16D}-\u{1D172}",
+                    r"\u{1D17B}-\u{1D182}\u{1D185}-\u{1D18B}\u{1D1AA}-\u{1D1AD}\u{1E030}-\u{1E06D}",
+                    r"\u{1E130}-\u{1E136}\u{1E2AE}\u{1E2EC}-\u{1E2EF}\u{1E5EE}-\u{1E5EF}",
+                    r"\u{1E8D0}-\u{1E8D6}\u{1E944}-\u{1E946}\u{1E948}-\u{1E94A}",
+                )),
+                "Emoji_Modifier_Base" | "EBase" => Some(concat!(
+                    r"\u{261D}\u{26F9}\u{270A}-\u{270D}\u{1F385}\u{1F3C2}-\u{1F3C4}\u{1F3C7}",
+                    r"\u{1F3CA}-\u{1F3CC}\u{1F442}-\u{1F443}\u{1F446}-\u{1F450}\u{1F466}-\u{1F478}",
+                    r"\u{1F47C}\u{1F481}-\u{1F483}\u{1F485}-\u{1F487}\u{1F48F}\u{1F491}\u{1F4AA}",
+                    r"\u{1F574}-\u{1F575}\u{1F57A}\u{1F590}\u{1F595}-\u{1F596}\u{1F645}-\u{1F647}",
+                    r"\u{1F64B}-\u{1F64F}\u{1F6A3}\u{1F6B4}-\u{1F6B6}\u{1F6C0}\u{1F6CC}\u{1F90C}",
+                    r"\u{1F90F}\u{1F918}-\u{1F91F}\u{1F926}\u{1F930}-\u{1F939}\u{1F93C}-\u{1F93E}",
+                    r"\u{1F977}\u{1F9B5}-\u{1F9B6}\u{1F9B8}-\u{1F9B9}\u{1F9BB}\u{1F9CD}-\u{1F9CF}",
+                    r"\u{1F9D1}-\u{1F9DD}\u{1FAC3}-\u{1FAC5}\u{1FAF0}-\u{1FAF8}",
+                )),
+                "Extender" | "Ext" => Some(concat!(
+                    r"\u{B7}\u{2D0}-\u{2D1}\u{640}\u{7FA}\u{A71}\u{AFB}\u{B55}\u{E46}\u{EC6}",
+                    r"\u{180A}\u{1843}\u{1AA7}\u{1C36}\u{1C7B}\u{3005}\u{3031}-\u{3035}",
+                    r"\u{309D}-\u{309E}\u{30FC}-\u{30FE}\u{A015}\u{A60C}\u{A9CF}\u{A9E6}\u{AA70}",
+                    r"\u{AADD}\u{AAF3}-\u{AAF4}\u{FF70}\u{10781}-\u{10782}\u{10D4E}\u{10D6A}",
+                    r"\u{10D6F}\u{11237}\u{1135D}\u{113D2}-\u{113D3}\u{115C6}-\u{115C8}\u{11A98}",
+                    r"\u{11DD9}\u{16B42}-\u{16B43}\u{16FE0}-\u{16FE1}\u{16FE3}\u{16FF2}-\u{16FF3}",
+                    r"\u{1E13C}-\u{1E13D}\u{1E5EF}\u{1E944}-\u{1E946}",
+                )),
+                "Math" => Some(concat!(
+                    r"\u{2B}\u{3C}-\u{3E}\u{5E}\u{7C}\u{7E}\u{AC}\u{B1}\u{D7}\u{F7}\u{3D0}-\u{3D2}",
+                    r"\u{3D5}\u{3F0}-\u{3F1}\u{3F4}-\u{3F6}\u{606}-\u{608}\u{2016}",
+                    r"\u{2032}-\u{2034}\u{2040}\u{2044}\u{2052}\u{2061}-\u{2064}\u{207A}-\u{207E}",
+                    r"\u{208A}-\u{208E}\u{20D0}-\u{20DC}\u{20E1}\u{20E5}-\u{20E6}\u{20EB}-\u{20EF}",
+                    r"\u{2102}\u{2107}\u{210A}-\u{2113}\u{2115}\u{2118}-\u{211D}\u{2124}",
+                    r"\u{2128}-\u{2129}\u{212C}-\u{212D}\u{212F}-\u{2131}\u{2133}-\u{2138}",
+                    r"\u{213C}-\u{2149}\u{214B}\u{2190}-\u{21A7}\u{21A9}-\u{21AE}\u{21B0}-\u{21B1}",
+                    r"\u{21B6}-\u{21B7}\u{21BC}-\u{21DB}\u{21DD}\u{21E4}-\u{21E5}\u{21F4}-\u{22FF}",
+                    r"\u{2308}-\u{230B}\u{2320}-\u{2321}\u{237C}\u{239B}-\u{23B5}\u{23B7}\u{23D0}",
+                    r"\u{23DC}-\u{23E2}\u{25A0}-\u{25A1}\u{25AE}-\u{25B7}\u{25BC}-\u{25C1}",
+                    r"\u{25C6}-\u{25C7}\u{25CA}-\u{25CB}\u{25CF}-\u{25D3}\u{25E2}\u{25E4}",
+                    r"\u{25E7}-\u{25EC}\u{25F8}-\u{25FF}\u{2605}-\u{2606}\u{2640}\u{2642}",
+                    r"\u{2660}-\u{2663}\u{266D}-\u{266F}\u{27C0}-\u{27FF}\u{2900}-\u{2AFF}",
+                    r"\u{2B30}-\u{2B44}\u{2B47}-\u{2B4C}\u{FB29}\u{FE61}-\u{FE66}\u{FE68}\u{FF0B}",
+                    r"\u{FF1C}-\u{FF1E}\u{FF3C}\u{FF3E}\u{FF5C}\u{FF5E}\u{FFE2}\u{FFE9}-\u{FFEC}",
+                    r"\u{10D8E}-\u{10D8F}\u{1CEF0}\u{1D400}-\u{1D454}\u{1D456}-\u{1D49C}",
+                    r"\u{1D49E}-\u{1D49F}\u{1D4A2}\u{1D4A5}-\u{1D4A6}\u{1D4A9}-\u{1D4AC}",
+                    r"\u{1D4AE}-\u{1D4B9}\u{1D4BB}\u{1D4BD}-\u{1D4C3}\u{1D4C5}-\u{1D505}",
+                    r"\u{1D507}-\u{1D50A}\u{1D50D}-\u{1D514}\u{1D516}-\u{1D51C}\u{1D51E}-\u{1D539}",
+                    r"\u{1D53B}-\u{1D53E}\u{1D540}-\u{1D544}\u{1D546}\u{1D54A}-\u{1D550}",
+                    r"\u{1D552}-\u{1D6A5}\u{1D6A8}-\u{1D7CB}\u{1D7CE}-\u{1D7FF}\u{1EE00}-\u{1EE03}",
+                    r"\u{1EE05}-\u{1EE1F}\u{1EE21}-\u{1EE22}\u{1EE24}\u{1EE27}\u{1EE29}-\u{1EE32}",
+                    r"\u{1EE34}-\u{1EE37}\u{1EE39}\u{1EE3B}\u{1EE42}\u{1EE47}\u{1EE49}\u{1EE4B}",
+                    r"\u{1EE4D}-\u{1EE4F}\u{1EE51}-\u{1EE52}\u{1EE54}\u{1EE57}\u{1EE59}\u{1EE5B}",
+                    r"\u{1EE5D}\u{1EE5F}\u{1EE61}-\u{1EE62}\u{1EE64}\u{1EE67}-\u{1EE6A}",
+                    r"\u{1EE6C}-\u{1EE72}\u{1EE74}-\u{1EE77}\u{1EE79}-\u{1EE7C}\u{1EE7E}",
+                    r"\u{1EE80}-\u{1EE89}\u{1EE8B}-\u{1EE9B}\u{1EEA1}-\u{1EEA3}\u{1EEA5}-\u{1EEA9}",
+                    r"\u{1EEAB}-\u{1EEBB}\u{1EEF0}-\u{1EEF1}\u{1F8D0}-\u{1F8D8}",
+                )),
+                "Sentence_Terminal" | "STerm" => Some(concat!(
+                    r"\u{21}\u{2E}\u{3F}\u{589}\u{61D}-\u{61F}\u{6D4}\u{700}-\u{702}\u{7F9}\u{837}",
+                    r"\u{839}\u{83D}-\u{83E}\u{964}-\u{965}\u{104A}-\u{104B}\u{1362}",
+                    r"\u{1367}-\u{1368}\u{166E}\u{1735}-\u{1736}\u{17D4}-\u{17D5}\u{1803}\u{1809}",
+                    r"\u{1944}-\u{1945}\u{1AA8}-\u{1AAB}\u{1B4E}-\u{1B4F}\u{1B5A}-\u{1B5B}",
+                    r"\u{1B5E}-\u{1B5F}\u{1B7D}-\u{1B7F}\u{1C3B}-\u{1C3C}\u{1C7E}-\u{1C7F}\u{2024}",
+                    r"\u{203C}-\u{203D}\u{2047}-\u{2049}\u{2CF9}-\u{2CFB}\u{2E2E}\u{2E3C}",
+                    r"\u{2E53}-\u{2E54}\u{3002}\u{A4FF}\u{A60E}-\u{A60F}\u{A6F3}\u{A6F7}",
+                    r"\u{A876}-\u{A877}\u{A8CE}-\u{A8CF}\u{A92F}\u{A9C8}-\u{A9C9}\u{AA5D}-\u{AA5F}",
+                    r"\u{AAF0}-\u{AAF1}\u{ABEB}\u{FE12}\u{FE15}-\u{FE16}\u{FE52}\u{FE56}-\u{FE57}",
+                    r"\u{FF01}\u{FF0E}\u{FF1F}\u{FF61}\u{10A56}-\u{10A57}\u{10F55}-\u{10F59}",
+                    r"\u{10F86}-\u{10F89}\u{11047}-\u{11048}\u{110BE}-\u{110C1}\u{11141}-\u{11143}",
+                    r"\u{111C5}-\u{111C6}\u{111CD}\u{111DE}-\u{111DF}\u{11238}-\u{11239}",
+                    r"\u{1123B}-\u{1123C}\u{112A9}\u{113D4}-\u{113D5}\u{1144B}-\u{1144C}",
+                    r"\u{115C2}-\u{115C3}\u{115C9}-\u{115D7}\u{11641}-\u{11642}\u{1173C}-\u{1173E}",
+                    r"\u{11944}\u{11946}\u{11A42}-\u{11A43}\u{11A9B}-\u{11A9C}\u{11C41}-\u{11C42}",
+                    r"\u{11EF7}-\u{11EF8}\u{11F43}-\u{11F44}\u{16A6E}-\u{16A6F}\u{16AF5}",
+                    r"\u{16B37}-\u{16B38}\u{16B44}\u{16D6E}-\u{16D6F}\u{16E98}\u{1BC9F}\u{1DA88}",
+                )),
+                "Soft_Dotted" | "SD" => Some(concat!(
+                    r"\u{69}-\u{6A}\u{12F}\u{249}\u{268}\u{29D}\u{2B2}\u{3F3}\u{456}\u{458}",
+                    r"\u{1D62}\u{1D96}\u{1DA4}\u{1DA8}\u{1E2D}\u{1ECB}\u{2071}\u{2148}-\u{2149}",
+                    r"\u{2C7C}\u{1D422}-\u{1D423}\u{1D456}-\u{1D457}\u{1D48A}-\u{1D48B}",
+                    r"\u{1D4BE}-\u{1D4BF}\u{1D4F2}-\u{1D4F3}\u{1D526}-\u{1D527}\u{1D55A}-\u{1D55B}",
+                    r"\u{1D58E}-\u{1D58F}\u{1D5C2}-\u{1D5C3}\u{1D5F6}-\u{1D5F7}\u{1D62A}-\u{1D62B}",
+                    r"\u{1D65E}-\u{1D65F}\u{1D692}-\u{1D693}\u{1DF1A}\u{1E04C}-\u{1E04D}\u{1E068}",
+                )),
+                "Terminal_Punctuation" | "Term" => Some(concat!(
+                    r"\u{21}\u{2C}\u{2E}\u{3A}-\u{3B}\u{3F}\u{37E}\u{387}\u{589}\u{5C3}\u{60C}",
+                    r"\u{61B}\u{61D}-\u{61F}\u{6D4}\u{700}-\u{70A}\u{70C}\u{7F8}-\u{7F9}",
+                    r"\u{830}-\u{835}\u{837}-\u{83E}\u{85E}\u{964}-\u{965}\u{E5A}-\u{E5B}\u{F08}",
+                    r"\u{F0D}-\u{F12}\u{104A}-\u{104B}\u{1361}-\u{1368}\u{166E}\u{16EB}-\u{16ED}",
+                    r"\u{1735}-\u{1736}\u{17D4}-\u{17D6}\u{17DA}\u{1802}-\u{1805}\u{1808}-\u{1809}",
+                    r"\u{1944}-\u{1945}\u{1AA8}-\u{1AAB}\u{1B4E}-\u{1B4F}\u{1B5A}-\u{1B5B}",
+                    r"\u{1B5D}-\u{1B5F}\u{1B7D}-\u{1B7F}\u{1C3B}-\u{1C3F}\u{1C7E}-\u{1C7F}\u{2024}",
+                    r"\u{203C}-\u{203D}\u{2047}-\u{2049}\u{2CF9}-\u{2CFB}\u{2E2E}\u{2E3C}\u{2E41}",
+                    r"\u{2E4C}\u{2E4E}-\u{2E4F}\u{2E53}-\u{2E54}\u{3001}-\u{3002}\u{A4FE}-\u{A4FF}",
+                    r"\u{A60D}-\u{A60F}\u{A6F3}-\u{A6F7}\u{A876}-\u{A877}\u{A8CE}-\u{A8CF}\u{A92F}",
+                    r"\u{A9C7}-\u{A9C9}\u{AA5D}-\u{AA5F}\u{AADF}\u{AAF0}-\u{AAF1}\u{ABEB}\u{FE12}",
+                    r"\u{FE15}-\u{FE16}\u{FE50}-\u{FE52}\u{FE54}-\u{FE57}\u{FF01}\u{FF0C}\u{FF0E}",
+                    r"\u{FF1A}-\u{FF1B}\u{FF1F}\u{FF61}\u{FF64}\u{1039F}\u{103D0}\u{10857}",
+                    r"\u{1091F}\u{10A56}-\u{10A57}\u{10AF0}-\u{10AF5}\u{10B3A}-\u{10B3F}",
+                    r"\u{10B99}-\u{10B9C}\u{10F55}-\u{10F59}\u{10F86}-\u{10F89}\u{11047}-\u{1104D}",
+                    r"\u{110BE}-\u{110C1}\u{11141}-\u{11143}\u{111C5}-\u{111C6}\u{111CD}",
+                    r"\u{111DE}-\u{111DF}\u{11238}-\u{1123C}\u{112A9}\u{113D4}-\u{113D5}",
+                    r"\u{1144B}-\u{1144D}\u{1145A}-\u{1145B}\u{115C2}-\u{115C5}\u{115C9}-\u{115D7}",
+                    r"\u{11641}-\u{11642}\u{1173C}-\u{1173E}\u{11944}\u{11946}\u{11A42}-\u{11A43}",
+                    r"\u{11A9B}-\u{11A9C}\u{11AA1}-\u{11AA2}\u{11C41}-\u{11C43}\u{11C71}",
+                    r"\u{11EF7}-\u{11EF8}\u{11F43}-\u{11F44}\u{12470}-\u{12474}\u{16A6E}-\u{16A6F}",
+                    r"\u{16AF5}\u{16B37}-\u{16B39}\u{16B44}\u{16D6E}-\u{16D6F}\u{16E97}-\u{16E98}",
+                    r"\u{1BC9F}\u{1DA87}-\u{1DA8A}",
+                )),
                 "Dash" => Some(
                     r"\u{2D}\u{58A}\u{5BE}\u{1400}\u{1806}\u{2010}-\u{2015}\u{2053}\u{207B}\u{208B}\u{2212}\u{2E17}\u{2E1A}\u{2E3A}-\u{2E3B}\u{2E40}\u{2E5D}\u{301C}\u{3030}\u{30A0}\u{FE31}-\u{FE32}\u{FE58}\u{FE63}\u{FF0D}\u{10D6E}\u{10EAD}",
                 ),
@@ -2968,6 +3203,18 @@ fn build_effective_pattern(
     prefix
 }
 
+fn utf16_offset_to_byte_floor(s: &str, target_u16: usize) -> usize {
+    let mut u16_pos = 0_usize;
+    for (byte_idx, ch) in s.char_indices() {
+        let width = ch.len_utf16();
+        if u16_pos + width > target_u16 {
+            return byte_idx;
+        }
+        u16_pos += width;
+    }
+    s.len()
+}
+
 pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i < s.len() && !s.is_char_boundary(i) {
@@ -3122,11 +3369,12 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, sticky, last_index, flags) = match vm.heap.get(h) {
+    let (regex, global, sticky, full_unicode, last_index, flags) = match vm.heap.get(h) {
         Some(HeapObject::RegExp(re)) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
+            re.flags.contains('u') || re.flags.contains('v'),
             re.last_index,
             if re.sticky {
                 re.flags.clone()
@@ -3237,6 +3485,8 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         } else {
             let start = if is_ascii {
                 ceil_char_boundary(input, last_index)
+            } else if full_unicode {
+                utf16_offset_to_byte_floor(input, last_index)
             } else {
                 crate::builtins::string::utf16_offset_to_byte_ceil(input, last_index)
             };
@@ -3389,12 +3639,14 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, sticky, has_indices, last_index, flags) = match vm.heap.get(h) {
+    let (regex, global, sticky, has_indices, full_unicode, last_index, flags) = match vm.heap.get(h)
+    {
         Some(HeapObject::RegExp(re)) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
             re.flags.contains('d'),
+            re.flags.contains('u') || re.flags.contains('v'),
             re.last_index,
             if re.sticky {
                 re.flags.clone()
@@ -3535,6 +3787,8 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             let start = if stateful {
                 if is_ascii {
                     ceil_char_boundary(input, last_index)
+                } else if full_unicode {
+                    utf16_offset_to_byte_floor(input, last_index)
                 } else {
                     crate::builtins::string::utf16_offset_to_byte_ceil(input, last_index)
                 }

@@ -708,6 +708,11 @@ impl Vm {
                     }
                 }
 
+                if Some(handle) == self.global_this.as_handle()
+                    && let Some(&gval) = self.globals.get(name)
+                {
+                    return Ok(gval);
+                }
                 // Prototype chain walk.
                 let proto = match self.heap.get(handle) {
                     Some(HeapObject::Object(o)) => o.proto,
@@ -1545,6 +1550,17 @@ impl Vm {
                 if let Some(idx) = parse_array_index(name) {
                     return self.set_array_index(handle, idx as usize, val);
                 }
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
                 let bag = self.resolve_prop_target(handle)?;
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 Ok(())
@@ -1892,6 +1908,11 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
+                if Some(handle) == self.global_this.as_handle()
+                    && let Some(&gval) = self.globals.get(name.as_ref())
+                {
+                    return Ok(gval);
+                }
                 let owned = name.into_owned();
                 self.get_proto_property(proto.or(self.object_proto), obj, &owned)
             }
@@ -1998,6 +2019,17 @@ impl Vm {
                 }
                 if let Some(idx) = parse_array_index(&name) {
                     return self.set_array_index(handle, idx as usize, val);
+                }
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 let bag = self.resolve_prop_target(handle)?;
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
@@ -2181,7 +2213,7 @@ impl Vm {
     }
 
     fn set_array_length(&mut self, handle: Handle, val: JsValue) -> EcmaResult<()> {
-        let num = self.to_number(val);
+        let num = self.to_number_checked(val)?;
         if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > u32::MAX as f64 {
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
@@ -2426,13 +2458,19 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
-        if handle.kind() == HeapKind::Object
-            && self
+        if handle.kind() == HeapKind::Object {
+            if self
                 .heap
                 .get_own_property(handle, &key_str, &self.shapes)
                 .is_some()
-        {
-            return true;
+            {
+                return true;
+            }
+            if Some(handle) == self.global_this.as_handle()
+                && self.globals.contains_key(key_str.as_ref())
+            {
+                return true;
+            }
         }
         let mut cur = match self.heap.get(handle) {
             Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),

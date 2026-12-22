@@ -1731,7 +1731,9 @@ impl Vm {
                 }
                 Ok(bag)
             }
-            crate::value::HeapKind::Array => {
+            crate::value::HeapKind::Array
+            | crate::value::HeapKind::RegExp
+            | crate::value::HeapKind::TypedArray => {
                 match self.array_props.get(&obj).copied() {
                     Some(ArrayPropBag::Obj(bag)) => return Ok(bag),
                     Some(ArrayPropBag::RegExpMatch {

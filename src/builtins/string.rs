@@ -2029,6 +2029,9 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         };
         alloc_regexp(vm, &pat, "")?
     };
+    if let Some(matcher) = lookup_symbol_method(vm, rx_val, "match")? {
+        return vm.call_value(matcher, rx_val, &[this]);
+    }
     if let Some((regex, global, _, handle)) = extract_regexp(vm, rx_val) {
         if global {
             set_regexp_last_index(vm, handle, 0);
@@ -2155,6 +2158,9 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         };
         alloc_regexp(vm, &pat, "g")?
     };
+    if let Some(matcher) = lookup_symbol_method(vm, rx_val, "matchAll")? {
+        return vm.call_value(matcher, rx_val, &[this]);
+    }
     let Some((regex, global, _, _)) = extract_regexp(vm, rx_val) else {
         return Err(EcmaError::TypeError(
             "String.prototype.matchAll requires a RegExp argument".into(),
@@ -2246,8 +2252,25 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return vm.call_value(searcher, arg, &[this]);
     }
     let this = require_string_this(vm, this)?;
+    let rx_val = if let Some((_, _, _, handle)) = extract_regexp(vm, arg) {
+        let (source, flags) = match vm.heap.get(handle) {
+            Some(crate::heap::HeapObject::RegExp(re)) => (re.source.clone(), re.flags.clone()),
+            _ => (String::new(), String::new()),
+        };
+        alloc_regexp(vm, &source, &flags)?
+    } else {
+        let pat = if arg.is_undefined() {
+            String::new()
+        } else {
+            to_string_checked(vm, arg)?
+        };
+        alloc_regexp(vm, &pat, "")?
+    };
+    if let Some(searcher) = lookup_symbol_method(vm, rx_val, "search")? {
+        return vm.call_value(searcher, rx_val, &[this]);
+    }
     let (s, is_ascii) = receiver_str_info(vm, this)?;
-    if let Some((regex, _, _, _)) = extract_regexp(vm, arg) {
+    if let Some((regex, _, _, _)) = extract_regexp(vm, rx_val) {
         return match regex.try_find(&s) {
             Ok(Some(m)) => {
                 let char_idx = if is_ascii {
@@ -2263,18 +2286,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             )),
         };
     }
-    let needle = value_as_cow(vm, arg);
-    let idx = s
-        .find(needle.as_ref())
-        .map(|i| {
-            if is_ascii {
-                i as i32
-            } else {
-                s[..i].chars().count() as i32
-            }
-        })
-        .unwrap_or(-1);
-    Ok(JsValue::from_int(idx))
+    Ok(JsValue::from_int(-1))
 }
 
 fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2366,12 +2378,13 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         Some(v) => vm.to_number_checked(v)?,
         None => 0.0,
     };
-    let idx = if n.is_nan() {
+    let t = n.trunc();
+    let idx = if t.is_nan() {
         0usize
-    } else if n.is_infinite() || n < 0.0 {
+    } else if t.is_infinite() || t < 0.0 {
         return vm.heap.alloc_string(String::new());
     } else {
-        n.trunc() as usize
+        t as usize
     };
     let ch = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
@@ -2627,12 +2640,13 @@ fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         Some(v) => vm.to_number_checked(v)?,
         None => 0.0,
     };
-    let idx = if n.is_nan() {
+    let t = n.trunc();
+    let idx = if t.is_nan() {
         0usize
-    } else if n.is_infinite() || n < 0.0 {
+    } else if t.is_infinite() || t < 0.0 {
         return Ok(JsValue::from_f64(f64::NAN));
     } else {
-        n.trunc() as usize
+        t as usize
     };
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     if is_ascii {
@@ -2653,12 +2667,13 @@ fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         Some(v) => vm.to_number_checked(v)?,
         None => 0.0,
     };
-    let idx = if n.is_nan() {
+    let t = n.trunc();
+    let idx = if t.is_nan() {
         0usize
-    } else if n.is_infinite() || n < 0.0 {
+    } else if t.is_infinite() || t < 0.0 {
         return Ok(JsValue::undefined());
     } else {
-        n.trunc() as usize
+        t as usize
     };
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     if is_ascii {

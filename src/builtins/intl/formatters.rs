@@ -436,11 +436,28 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid roundingPriority value '{rp}'"
             )));
         }
+        if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")?
+            && !super::locale::is_valid_unicode_type(&nu)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid numberingSystem value '{nu}'"
+            )));
+        }
         if let Some(tzd) = get_opt_str(vm, opts, "trailingZeroDisplay")?
             && !matches!(tzd.as_str(), "auto" | "stripIfInteger")
         {
             return Err(EcmaError::RangeError(format!(
                 "Invalid trailingZeroDisplay value '{tzd}'"
+            )));
+        }
+        if let Some(ri) = get_opt_usize(vm, opts, "roundingIncrement")?
+            && !matches!(
+                ri,
+                1 | 2 | 5 | 10 | 20 | 25 | 50 | 100 | 200 | 250 | 500 | 1000 | 2000 | 2500 | 5000
+            )
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingIncrement value '{ri}'"
             )));
         }
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
@@ -1510,12 +1527,30 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         let hour = get_opt_str(vm, opts, "hour")?;
         let minute = get_opt_str(vm, opts, "minute")?;
         let second = get_opt_str(vm, opts, "second")?;
-        let calendar = get_opt_str(vm, opts, "calendar")?
-            .or_else(|| loc.calendar.clone())
+        let opt_cal = get_opt_str(vm, opts, "calendar")?;
+        if let Some(c) = &opt_cal
+            && !super::locale::is_valid_unicode_type(c)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid calendar value '{c}'"
+            )));
+        }
+        let calendar = opt_cal
+            .map(|c| canonicalize_calendar(&c.to_ascii_lowercase()).to_owned())
+            .or_else(|| loc.calendar.clone().filter(|c| !c.is_empty()))
             .map(|c| canonicalize_calendar(&c).to_owned())
             .unwrap_or_else(|| "gregory".to_owned());
-        let numbering_system = get_opt_str(vm, opts, "numberingSystem")?
-            .or_else(|| loc.numbering_system.clone())
+        let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
+        if let Some(nu) = &opt_nu
+            && !super::locale::is_valid_unicode_type(nu)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid numberingSystem value '{nu}'"
+            )));
+        }
+        let numbering_system = opt_nu
+            .map(|nu| nu.to_ascii_lowercase())
+            .or_else(|| loc.numbering_system.clone().filter(|nu| !nu.is_empty()))
             .unwrap_or_else(|| "latn".to_owned());
         let has_hour_component = time_style.is_some() || hour.is_some();
         let (hour_cycle, hour12) = if has_hour_component {
@@ -2524,6 +2559,13 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
             {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid localeMatcher value '{lm}'"
+                )));
+            }
+            if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")?
+                && !super::locale::is_valid_unicode_type(&nu)
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid numberingSystem value '{nu}'"
                 )));
             }
             let numeric = get_opt_str(vm, opts, "numeric")?.unwrap_or_else(|| "always".to_owned());
