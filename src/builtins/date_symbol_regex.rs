@@ -831,6 +831,167 @@ fn to_length_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<usize> {
     }
 }
 
+fn to_uint32_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<u32> {
+    let n = to_number_checked(vm, val)?;
+    if !n.is_finite() || n == 0.0 {
+        return Ok(0);
+    }
+    let modulo = n.trunc().rem_euclid(4_294_967_296.0);
+    Ok(modulo as u32)
+}
+
+fn to_string_primitive(vm: &Vm, val: JsValue) -> EcmaResult<String> {
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(vm.format_value(val))
+}
+
+fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if !is_object_value(val) {
+        return to_string_primitive(vm, val);
+    }
+    if let Some(key) = well_known_symbol_key(vm, "toPrimitive") {
+        let method = vm.get_property(val, &key)?;
+        if !method.is_undefined() && !method.is_null() {
+            if !Vm::is_callable_value(method) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.toPrimitive is not a function".into(),
+                ));
+            }
+            let hint = vm.heap.alloc_string("string")?;
+            let res = vm.call_value(method, val, &[hint])?;
+            if is_object_value(res) {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return to_string_primitive(vm, res);
+        }
+    }
+    for method_name in ["toString", "valueOf"] {
+        let method = vm.get_property(val, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if !is_object_value(res) {
+                return to_string_primitive(vm, res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
+fn get_regexp_flags(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = rx.as_handle()
+        && h.kind() == crate::value::HeapKind::RegExp
+        && vm.array_props_len > 0
+        && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
+        && vm
+            .heap
+            .get_property_descriptor(bag, "flags", &vm.shapes)
+            .is_none()
+    {
+        return regexp_get_flags(vm, rx, &[]);
+    }
+    vm.get_property(rx, "flags")
+}
+
+fn check_last_index_descriptor(
+    vm: &mut Vm,
+    rx: JsValue,
+    target: Handle,
+    val: JsValue,
+) -> EcmaResult<bool> {
+    let Some((_, desc)) = vm
+        .heap
+        .get_property_descriptor(target, "lastIndex", &vm.shapes)
+    else {
+        return Ok(false);
+    };
+    match desc.kind {
+        crate::property::PropertyKind::Accessor { setter, .. } => {
+            if let Some(setter_fn) = setter {
+                let _ = vm.call_value(setter_fn, rx, &[val])?;
+                Ok(true)
+            } else {
+                Err(EcmaError::TypeError(
+                    "Cannot set property lastIndex of #<Object> which has only a getter".into(),
+                ))
+            }
+        }
+        crate::property::PropertyKind::Data if !desc.attrs.writable => Err(EcmaError::TypeError(
+            "Cannot assign to read only property 'lastIndex'".into(),
+        )),
+        crate::property::PropertyKind::Data => Ok(false),
+    }
+}
+
+fn set_last_index_strict(vm: &mut Vm, rx: JsValue, val: JsValue) -> EcmaResult<()> {
+    if let Some(h) = rx.as_handle() {
+        let desc_target = match h.kind() {
+            crate::value::HeapKind::Object => Some(h),
+            crate::value::HeapKind::RegExp if vm.array_props_len > 0 => {
+                vm.array_props.get(&h).copied().and_then(|bag| {
+                    if let crate::vm::ArrayPropBag::Obj(b) = bag {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+        if let Some(target) = desc_target
+            && check_last_index_descriptor(vm, rx, target, val)?
+        {
+            return Ok(());
+        }
+    }
+    vm.set_property(rx, "lastIndex", val)
+}
+
+fn set_regexp_last_index_strict(vm: &mut Vm, handle: Handle, next: usize) -> EcmaResult<()> {
+    if vm.array_props_len > 0
+        && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&handle).copied()
+        && check_last_index_descriptor(
+            vm,
+            JsValue::from_handle(handle),
+            bag,
+            JsValue::from_f64(next as f64),
+        )?
+    {
+        return Ok(());
+    }
+    set_last_index(vm, handle, next);
+    Ok(())
+}
+
+fn get_regexp_last_index(
+    vm: &mut Vm,
+    this: JsValue,
+    handle: Handle,
+    raw: usize,
+) -> EcmaResult<usize> {
+    if vm.array_props_len > 0
+        && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&handle).copied()
+        && vm
+            .heap
+            .get_property_descriptor(bag, "lastIndex", &vm.shapes)
+            .is_some()
+    {
+        let li_val = vm.get_property(this, "lastIndex")?;
+        return to_length_checked(vm, li_val);
+    }
+    Ok(raw)
+}
+
 fn same_value_js(vm: &Vm, a: JsValue, b: JsValue) -> bool {
     if a.is_number() && b.is_number() {
         return match (a.as_number(), b.as_number()) {
@@ -908,17 +1069,17 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = vm.to_js_string(s_raw)?;
+    let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let flags_val = vm.get_property(this, "flags")?;
-    let flags = vm.to_js_string(flags_val)?;
+    let flags_val = get_regexp_flags(vm, this)?;
+    let flags = to_string_checked(vm, flags_val)?;
     if !flags.contains('g') {
         return regexp_exec_abstract(vm, this, s_val);
     }
 
     let full_unicode = flags.contains('u') || flags.contains('v');
-    vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
+    set_last_index_strict(vm, this, JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
         vm.consume_fuel()?;
@@ -932,14 +1093,14 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             return Ok(JsValue::from_handle(arr));
         }
         let match_val = vm.get_property(result, "0")?;
-        let match_str = vm.to_js_string(match_val)?;
+        let match_str = to_string_checked(vm, match_val)?;
         let match_str_val = vm.heap.alloc_string(&match_str)?;
         matches.push(match_str_val);
         if match_str.is_empty() {
             let li_val = vm.get_property(this, "lastIndex")?;
             let this_index = to_length_checked(vm, li_val)?;
             let next_index = advance_string_index(&s, this_index, full_unicode);
-            vm.set_property(this, "lastIndex", JsValue::from_f64(next_index as f64))?;
+            set_last_index_strict(vm, this, JsValue::from_f64(next_index as f64))?;
         }
     }
 }
@@ -951,19 +1112,19 @@ fn regexp_symbol_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = vm.to_js_string(s_raw)?;
+    let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
     let prev_last_index = vm.get_property(this, "lastIndex")?;
     let zero = JsValue::from_int(0);
     if !same_value_js(vm, prev_last_index, zero) {
-        vm.set_property(this, "lastIndex", zero)?;
+        set_last_index_strict(vm, this, zero)?;
     }
 
     let result = regexp_exec_abstract(vm, this, s_val)?;
     let current_last_index = vm.get_property(this, "lastIndex")?;
     if !same_value_js(vm, current_last_index, prev_last_index) {
-        vm.set_property(this, "lastIndex", prev_last_index)?;
+        set_last_index_strict(vm, this, prev_last_index)?;
     }
     if result.is_null() {
         return Ok(JsValue::from_int(-1));
@@ -1089,7 +1250,7 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = vm.to_js_string(s_raw)?;
+    let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
     let length_s = s.encode_utf16().count();
 
@@ -1098,15 +1259,15 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let replace_template = if functional_replace {
         None
     } else {
-        Some(vm.to_js_string(replace_arg)?)
+        Some(to_string_checked(vm, replace_arg)?)
     };
 
-    let flags_val = vm.get_property(this, "flags")?;
-    let flags = vm.to_js_string(flags_val)?;
+    let flags_val = get_regexp_flags(vm, this)?;
+    let flags = to_string_checked(vm, flags_val)?;
     let global = flags.contains('g');
     let full_unicode = flags.contains('u') || flags.contains('v');
     if global {
-        vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
+        set_last_index_strict(vm, this, JsValue::from_int(0))?;
     }
 
     let mut results = Vec::new();
@@ -1122,12 +1283,12 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             break;
         }
         let match_val = vm.get_property(result, "0")?;
-        let match_str = vm.to_js_string(match_val)?;
+        let match_str = to_string_checked(vm, match_val)?;
         if match_str.is_empty() {
             let li_val = vm.get_property(this, "lastIndex")?;
             let this_index = to_length_checked(vm, li_val)?;
             let next_index = advance_string_index(&s, this_index, full_unicode);
-            vm.set_property(this, "lastIndex", JsValue::from_f64(next_index as f64))?;
+            set_last_index_strict(vm, this, JsValue::from_f64(next_index as f64))?;
         }
     }
 
@@ -1262,13 +1423,13 @@ fn regexp_string_iterator_next(
         return crate::builtins::make_iter_result(vm, match_val, false);
     }
     let match_str_val = vm.get_property(match_val, "0")?;
-    let match_str = vm.to_js_string(match_str_val)?;
+    let match_str = to_string_checked(vm, match_str_val)?;
     if match_str.is_empty() {
         let li_val = vm.get_property(matcher, "lastIndex")?;
         let this_index = to_length_checked(vm, li_val)?;
-        let s_str = vm.to_js_string(s_val)?;
+        let s_str = to_string_checked(vm, s_val)?;
         let next_index = advance_string_index(&s_str, this_index, full_unicode);
-        vm.set_property(matcher, "lastIndex", JsValue::from_f64(next_index as f64))?;
+        set_last_index_strict(vm, matcher, JsValue::from_f64(next_index as f64))?;
     }
     crate::builtins::make_iter_result(vm, match_val, false)
 }
@@ -1280,7 +1441,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = vm.to_js_string(s_raw)?;
+    let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
     let default_ctor = vm
@@ -1290,14 +1451,14 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         .unwrap_or_else(JsValue::undefined);
     let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.matchAll]")?;
 
-    let flags_val = vm.get_property(this, "flags")?;
-    let flags = vm.to_js_string(flags_val)?;
+    let flags_val = get_regexp_flags(vm, this)?;
+    let flags = to_string_checked(vm, flags_val)?;
     let flags_arg = vm.heap.alloc_string(&flags)?;
     let matcher = vm.exec_new_with_target(ctor, &[this, flags_arg], None)?;
 
     let li_val = vm.get_property(this, "lastIndex")?;
     let last_index = to_length_checked(vm, li_val)?;
-    vm.set_property(matcher, "lastIndex", JsValue::from_f64(last_index as f64))?;
+    set_last_index_strict(vm, matcher, JsValue::from_f64(last_index as f64))?;
 
     let global = flags.contains('g');
     let full_unicode = flags.contains('u') || flags.contains('v');
@@ -1355,7 +1516,7 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = vm.to_js_string(s_raw)?;
+    let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
     let default_ctor = vm
@@ -1365,8 +1526,8 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .unwrap_or_else(JsValue::undefined);
     let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.split]")?;
 
-    let flags_val = vm.get_property(this, "flags")?;
-    let flags = vm.to_js_string(flags_val)?;
+    let flags_val = get_regexp_flags(vm, this)?;
+    let flags = to_string_checked(vm, flags_val)?;
     let unicode_matching = flags.contains('u') || flags.contains('v');
     let new_flags = if flags.contains('y') {
         flags
@@ -1380,12 +1541,7 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let lim: u32 = if limit_arg.is_undefined() {
         u32::MAX
     } else {
-        let n = vm.to_number(limit_arg);
-        if !n.is_finite() || n == 0.0 {
-            0
-        } else {
-            (n.trunc() as i64) as u32
-        }
+        to_uint32_checked(vm, limit_arg)?
     };
     if lim == 0 {
         let arr = vm.heap.alloc_array(Vec::new())?;
@@ -1406,21 +1562,14 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     while q < size {
         vm.consume_fuel()?;
         vm.check_watchdog()?;
-        vm.set_property(splitter, "lastIndex", JsValue::from_f64(q as f64))?;
+        set_last_index_strict(vm, splitter, JsValue::from_f64(q as f64))?;
         let z = regexp_exec_abstract(vm, splitter, s_val)?;
         if z.is_null() {
             q = advance_string_index(&s, q, unicode_matching);
             continue;
         }
         let e_val = vm.get_property(splitter, "lastIndex")?;
-        let e_num = vm.to_number(e_val);
-        let e = if e_num.is_nan() || e_num <= 0.0 {
-            0
-        } else if e_num.is_infinite() {
-            size
-        } else {
-            (e_num.trunc() as usize).min(size)
-        };
+        let e = to_length_checked(vm, e_val)?.min(size);
         if e == p {
             q = advance_string_index(&s, q, unicode_matching);
             continue;
@@ -1433,12 +1582,7 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         }
         p = e;
         let z_len_val = vm.get_property(z, "length")?;
-        let z_len_num = vm.to_number(z_len_val);
-        let z_len = if z_len_num.is_finite() && z_len_num > 0.0 {
-            z_len_num.trunc() as usize
-        } else {
-            0
-        };
+        let z_len = to_length_checked(vm, z_len_val)?;
         let number_of_captures = z_len.saturating_sub(1);
         for i in 1..=number_of_captures {
             let next_capture = vm.get_property(z, &i.to_string())?;
@@ -3180,6 +3324,11 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     }
 
     let stateful = global || sticky;
+    let last_index = if stateful {
+        get_regexp_last_index(vm, this, h, last_index)?
+    } else {
+        last_index
+    };
     let outcome = {
         let input_str = if owned_input.is_some() {
             None
@@ -3237,22 +3386,11 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                         spans.map(|s| Some(ExecSpans::from_slice(s)))
                     }
                 });
-            let advance = |abs_start: usize, abs_end: usize| {
-                let next_byte = if abs_start == abs_end && global {
-                    if abs_end == input_byte_len {
-                        input_byte_len.saturating_add(1)
-                    } else {
-                        ceil_char_boundary(input, abs_end.saturating_add(1))
-                    }
-                } else {
-                    abs_end
-                };
+            let advance = |_abs_start: usize, abs_end: usize| {
                 if is_ascii {
-                    next_byte
-                } else if next_byte > input_byte_len {
-                    input_u16_len.saturating_add(1)
+                    abs_end
                 } else {
-                    crate::builtins::string::byte_to_utf16_offset(input, false, next_byte)
+                    crate::builtins::string::byte_to_utf16_offset(input, false, abs_end)
                 }
             };
             match cache_hit {
@@ -3403,13 +3541,13 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 vm.store_regex_exec_cache(regex, ih, start_byte, matched, cached_spans);
             }
             if stateful {
-                set_last_index(vm, h, 0);
+                set_regexp_last_index_strict(vm, h, 0)?;
             }
             return Ok(JsValue::null());
         }
         ExecOutcome::BacktrackLimit => {
             if stateful {
-                set_last_index(vm, h, 0);
+                set_regexp_last_index_strict(vm, h, 0)?;
             }
             return Err(EcmaError::RangeError(
                 "RegExp backtracking limit exceeded".into(),
@@ -3459,7 +3597,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     };
 
     if let Some(next) = next_last_index {
-        set_last_index(vm, h, next);
+        set_regexp_last_index_strict(vm, h, next)?;
     }
 
     let input_val = if is_str_handle {

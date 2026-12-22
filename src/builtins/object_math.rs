@@ -1044,6 +1044,16 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+    {
+        let key = vm.to_property_key(tag_sym).into_owned();
+        let tag_val = vm.heap.alloc_string("Math")?;
+        let tag_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let _ = vm
+            .heap
+            .define_property(math, &key, tag_val, tag_desc, &mut vm.shapes)?;
+    }
     vm.globals.insert("Math".into(), JsValue::from_handle(math));
     Ok(())
 }
@@ -1201,39 +1211,139 @@ fn has_inherited_accessor(vm: &Vm, start: Handle, key: &str) -> bool {
     false
 }
 
+fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = val.as_handle()
+        && is_object_like_handle(h)
+    {
+        return Ok(val);
+    }
+    let proto = if val.as_bool().is_some() {
+        vm.bool_proto.or(vm.object_proto)
+    } else if val.is_number() {
+        vm.globals
+            .get("Number")
+            .copied()
+            .and_then(|c| vm.get_property(c, "prototype").ok())
+            .and_then(|p| p.as_handle())
+            .or(vm.object_proto)
+    } else if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String)
+    {
+        vm.string_proto.or(vm.object_proto)
+    } else if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        vm.symbol_proto.or(vm.object_proto)
+    } else {
+        vm.object_proto
+    };
+    let obj = vm.heap.alloc_object(proto)?;
+    if let Some(b) = val.as_bool() {
+        vm.heap.set_host_data(obj, Box::new(BooleanData(b)))?;
+    } else if let Some(s) = vm.heap.as_str(val).map(std::borrow::Cow::into_owned) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let len = units.len();
+        let ro_enum = PropertyDescriptor::data(PropertyAttributes::new(false, true, false));
+        for (i, unit) in units.into_iter().enumerate() {
+            let ch = String::from_utf16_lossy(&[unit]);
+            let ch_val = vm.heap.alloc_string(ch)?;
+            let _ =
+                vm.heap
+                    .define_property(obj, &i.to_string(), ch_val, ro_enum, &mut vm.shapes)?;
+        }
+        let ro_hidden = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+        let _ = vm.heap.define_property(
+            obj,
+            "length",
+            Vm::number_to_value(len as f64),
+            ro_hidden,
+            &mut vm.shapes,
+        )?;
+    }
+    Ok(JsValue::from_handle(obj))
+}
+
+fn own_enumerable_keys_with_symbols(vm: &Vm, src_val: JsValue, src_h: Handle) -> Vec<String> {
+    let mut keys = vm.own_keys(src_val);
+    if let Some(bag) = existing_prop_bag(vm, src_h)
+        && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+    {
+        if let Some(dict) = o.dict.as_ref() {
+            for (k, _, desc) in &dict.entries {
+                if Vm::is_symbol_key(k) && desc.is_none_or(|d| d.attrs.enumerable) {
+                    keys.push(k.clone());
+                }
+            }
+        } else {
+            for (idx, k) in vm.shapes.keys(o.shape).iter().enumerate() {
+                if Vm::is_symbol_key(k)
+                    && o.descriptors
+                        .as_ref()
+                        .and_then(|d| d.get(&(idx as u32)))
+                        .is_none_or(|desc| desc.attrs.enumerable)
+                {
+                    keys.push(k.to_string());
+                }
+            }
+        }
+    }
+    keys
+}
+
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if target.is_nullish() {
+    let raw_target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if raw_target.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let Some(target_h) = target.as_handle().filter(|h| is_object_like_handle(*h)) else {
-        if let Some(s) = vm.heap.as_str(target) {
-            let str_len = s.encode_utf16().count();
-            for src in args.iter().skip(1) {
-                let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
-                    continue;
-                };
-                let keys = if src_h.kind() == HeapKind::Proxy {
-                    crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
-                } else {
-                    vm.own_keys(*src)
-                };
-                for k in keys {
-                    let _ = vm.get_property(*src, &k)?;
-                    if k == "length" || k.parse::<usize>().is_ok_and(|idx| idx < str_len) {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{k}' of object '[object String]'"
-                        )));
-                    }
-                }
-            }
-        }
+    let target = to_object_for_assign(vm, raw_target)?;
+    let Some(target_h) = target.as_handle() else {
         return Ok(target);
     };
     for src in args.iter().skip(1) {
+        if src.is_nullish() {
+            continue;
+        }
         let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
+            if let Some(s) = vm.heap.as_str(*src).map(std::borrow::Cow::into_owned) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                for (i, unit) in units.into_iter().enumerate() {
+                    let k = i.to_string();
+                    let ch = String::from_utf16_lossy(&[unit]);
+                    let v = vm.heap.alloc_string(ch)?;
+                    if target_h.kind() == HeapKind::Object {
+                        if let Some((_, desc)) =
+                            vm.heap.get_property_descriptor(target_h, &k, &vm.shapes)
+                        {
+                            if let PropertyKind::Accessor { setter, .. } = desc.kind {
+                                if let Some(setter_fn) = setter {
+                                    vm.call_value(setter_fn, target, &[v])?;
+                                    continue;
+                                }
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot set property {k} of #<Object> which has only a getter"
+                                )));
+                            }
+                            if !desc.attrs.writable {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{k}' of object"
+                                )));
+                            }
+                        } else if let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
+                            && (!tobj.extensible || tobj.frozen)
+                            && !has_inherited_accessor(vm, target_h, &k)
+                        {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot add property {k}, object is not extensible"
+                            )));
+                        }
+                    }
+                    vm.set_property(target, &k, v)?;
+                }
+            }
             continue;
         };
         let target_is_plain = {
@@ -1301,7 +1411,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let keys = if src_h.kind() == HeapKind::Proxy {
             crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
         } else {
-            vm.own_keys(*src)
+            own_enumerable_keys_with_symbols(vm, *src, src_h)
         };
         for k in keys {
             let v = vm.get_property(*src, &k)?;
@@ -3354,8 +3464,21 @@ fn math_ceil(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn math_round(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
-    Ok(Vm::number_to_value(n.round()))
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
+    let r = if n.is_nan() || n.is_infinite() || n == 0.0 {
+        n
+    } else if n > 0.0 && n < 0.5 {
+        0.0
+    } else if (-0.5..0.0).contains(&n) {
+        -0.0
+    } else {
+        let c = n.floor();
+        if n - c >= 0.5 { c + 1.0 } else { c }
+    };
+    Ok(Vm::number_to_value(r))
 }
 
 fn math_abs(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -3369,37 +3492,56 @@ fn math_sqrt(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn math_pow(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let a = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
-    let b = args.get(1).map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
-    Ok(Vm::number_to_value(a.powf(b)))
+    let a = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
+    let b = match args.get(1) {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
+    let r = if a.abs() == 1.0 && b.is_infinite() {
+        f64::NAN
+    } else {
+        a.powf(b)
+    };
+    Ok(Vm::number_to_value(r))
 }
 
 fn math_min(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut best = f64::INFINITY;
+    let mut has_nan = false;
     for a in args {
-        let n = vm.to_number(*a);
+        let n = vm.to_number_checked(*a)?;
         if n.is_nan() {
-            return Ok(JsValue::from_f64(f64::NAN));
-        }
-        if n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative()) {
+            has_nan = true;
+        } else if !has_nan && (n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative())) {
             best = n;
         }
     }
-    Ok(Vm::number_to_value(best))
+    Ok(if has_nan {
+        JsValue::from_f64(f64::NAN)
+    } else {
+        Vm::number_to_value(best)
+    })
 }
 
 fn math_max(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut best = f64::NEG_INFINITY;
+    let mut has_nan = false;
     for a in args {
-        let n = vm.to_number(*a);
+        let n = vm.to_number_checked(*a)?;
         if n.is_nan() {
-            return Ok(JsValue::from_f64(f64::NAN));
-        }
-        if n > best || (n == 0.0 && best == 0.0 && best.is_sign_negative()) {
+            has_nan = true;
+        } else if !has_nan && (n > best || (n == 0.0 && best == 0.0 && best.is_sign_negative())) {
             best = n;
         }
     }
-    Ok(Vm::number_to_value(best))
+    Ok(if has_nan {
+        JsValue::from_f64(f64::NAN)
+    } else {
+        Vm::number_to_value(best)
+    })
 }
 
 fn math_trunc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -3549,7 +3691,7 @@ fn math_hypot(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let mut has_inf = false;
     let mut has_nan = false;
     for a in args {
-        let n = vm.to_number(*a);
+        let n = vm.to_number_checked(*a)?;
         if n.is_infinite() {
             has_inf = true;
         } else if n.is_nan() {

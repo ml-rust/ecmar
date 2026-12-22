@@ -1857,6 +1857,10 @@ fn strip_annotations(input: &str) -> EcmaResult<(&str, Option<String>, Option<St
                 }
                 // Scanning right-to-left: overwrite so the leftmost calendar annotation wins.
                 cal = Some(val.to_string());
+            } else if is_critical {
+                return Err(EcmaError::RangeError(format!(
+                    "Unknown critical annotation key: {key}"
+                )));
             }
         } else if tz.is_some() {
             return Err(EcmaError::RangeError(
@@ -2922,6 +2926,8 @@ fn difference_calendar_date(
                 },
                 "constrain",
             )?;
+            let (_, _, ad) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.day);
+            let (_, _, bd) = iso_to_cal_ymd(&a.calendar, b.year, b.month, b.day);
             let (my, mm, _) = iso_to_cal_ymd(&a.calendar, mid_y.year, mid_y.month, mid_y.day);
             let mut months: i64 = if matches!(
                 a.calendar.as_str(),
@@ -2937,6 +2943,11 @@ fn difference_calendar_date(
             if months * sign < 0 {
                 months = 0;
             }
+            // Per TC39 CalendarDateUntil, a clamped month-end probe whose day matches `b`
+            // still overshoots if `b.day` did not reach `a.day` in direction `sign`
+            // (e.g. Jan 29 -> Feb 28 is 30 days, not 1 month).
+            let day_diff = (i64::from(bd) - i64::from(ad)) * sign;
+            let overshoots = |pd: i64| (b_days - pd) * sign < 0 || (pd == b_days && day_diff < 0);
             // Pull back if overshooting `b`.
             while months != 0 {
                 let probe = add_date_duration(
@@ -2949,7 +2960,7 @@ fn difference_calendar_date(
                     "constrain",
                 )?;
                 let pd = epoch_days_from_ymd(probe.year, probe.month, probe.day);
-                if (b_days - pd) * sign < 0 {
+                if overshoots(pd) {
                     months -= sign;
                 } else {
                     break;
@@ -2968,7 +2979,7 @@ fn difference_calendar_date(
                     "constrain",
                 )?;
                 let pd = epoch_days_from_ymd(probe.year, probe.month, probe.day);
-                if (b_days - pd) * sign >= 0 {
+                if !overshoots(pd) {
                     months = next_m;
                 } else {
                     break;
@@ -3758,7 +3769,11 @@ fn to_calendar_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
     if val.is_undefined() {
         return Ok(ISO_CALENDAR.to_string());
     }
-    let s = vm.format_value(val);
+    let Some(s) = vm.heap.as_str(val) else {
+        return Err(EcmaError::TypeError(
+            "Calendar identifier must be a string".into(),
+        ));
+    };
     normalize_calendar_or_iso(Some(&s))
 }
 
@@ -3999,6 +4014,40 @@ fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPla
     to_plain_date_data(vm, val)
 }
 
+/// Returns `true` if `s` (without leading `T`/`t` or date separator) is ambiguous
+/// between a `PlainTime` and a `PlainYearMonth` (`YYYY-MM`/`YYYYMM`) or
+/// `PlainMonthDay` (`MM-DD`/`MMDD`).
+fn is_ambiguous_plain_time_string(s: &str) -> bool {
+    let b = s.as_bytes();
+    match b.len() {
+        4 if b.iter().all(u8::is_ascii_digit) => {
+            let m = (b[0] - b'0') * 10 + (b[1] - b'0');
+            let d = (b[2] - b'0') * 10 + (b[3] - b'0');
+            (1..=12).contains(&m) && (1..=days_in_month(1972, m)).contains(&d)
+        }
+        5 if b[2] == b'-'
+            && b[0..2].iter().all(u8::is_ascii_digit)
+            && b[3..5].iter().all(u8::is_ascii_digit) =>
+        {
+            let m = (b[0] - b'0') * 10 + (b[1] - b'0');
+            let d = (b[3] - b'0') * 10 + (b[4] - b'0');
+            (1..=12).contains(&m) && (1..=days_in_month(1972, m)).contains(&d)
+        }
+        6 if b.iter().all(u8::is_ascii_digit) => {
+            let m = (b[4] - b'0') * 10 + (b[5] - b'0');
+            (1..=12).contains(&m)
+        }
+        7 if b[4] == b'-'
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit) =>
+        {
+            let m = (b[5] - b'0') * 10 + (b[6] - b'0');
+            (1..=12).contains(&m)
+        }
+        _ => false,
+    }
+}
+
 /// Converts a JS value to `TemporalPlainTimeData`.
 fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTimeData> {
     if let Some(h) = val.as_handle() {
@@ -4023,14 +4072,19 @@ fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTime
             let _ = parse_iso_date_core_inner(&core[..idx], true)?;
             &core[idx + 1..]
         } else {
+            if is_ambiguous_plain_time_string(core) {
+                return Err(EcmaError::RangeError(format!(
+                    "Ambiguous time string requires 'T' prefix: {s}"
+                )));
+            }
             core
         };
-        let time_str = if let Some(stripped) = time_part
-            .strip_suffix('Z')
-            .or_else(|| time_part.strip_suffix('z'))
-        {
-            stripped
-        } else if let Some(idx) = time_part.rfind(['+', '-']) {
+        if time_part.ends_with(['Z', 'z']) {
+            return Err(EcmaError::RangeError(
+                "UTC designator is not valid in a PlainTime string".into(),
+            ));
+        }
+        let time_str = if let Some(idx) = time_part.rfind(['+', '-']) {
             let _ = parse_tz_offset_ns(&time_part[idx..])?;
             &time_part[..idx]
         } else {
@@ -4041,18 +4095,35 @@ fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTime
     if !is_js_object(val) {
         return Err(EcmaError::TypeError("Invalid PlainTime value".into()));
     }
-    let mut second = opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8;
+    let hour_opt = opt_prop_f64(vm, val, "hour")?;
+    let minute_opt = opt_prop_f64(vm, val, "minute")?;
+    let second_opt = opt_prop_f64(vm, val, "second")?;
+    let ms_opt = opt_prop_f64(vm, val, "millisecond")?;
+    let us_opt = opt_prop_f64(vm, val, "microsecond")?;
+    let ns_opt = opt_prop_f64(vm, val, "nanosecond")?;
+    if hour_opt.is_none()
+        && minute_opt.is_none()
+        && second_opt.is_none()
+        && ms_opt.is_none()
+        && us_opt.is_none()
+        && ns_opt.is_none()
+    {
+        return Err(EcmaError::TypeError(
+            "Time property bag must define at least one time field".into(),
+        ));
+    }
+    let mut second = second_opt.unwrap_or(0.0).trunc() as u8;
     // Per TC39 Temporal spec (default overflow: "constrain"), second 60 clamps to 59.
     if second == 60 {
         second = 59;
     }
     let t = TemporalPlainTimeData {
-        hour: opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8,
-        minute: opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8,
+        hour: hour_opt.unwrap_or(0.0).trunc() as u8,
+        minute: minute_opt.unwrap_or(0.0).trunc() as u8,
         second,
-        millisecond: opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16,
-        microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
-        nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
+        millisecond: ms_opt.unwrap_or(0.0).trunc() as u16,
+        microsecond: us_opt.unwrap_or(0.0).trunc() as u16,
+        nanosecond: ns_opt.unwrap_or(0.0).trunc() as u16,
     };
     validate_iso_time(&t)?;
     Ok(t)
@@ -4300,6 +4371,15 @@ fn register_temporal_ctor(
     let ctor_val = JsValue::from_handle(ctor_h);
     set_meta(vm, ctor_val, name, ctor_len)?;
     vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    if let Some(bag) = vm.native_props.get(&id.0).copied() {
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+            &mut vm.shapes,
+        )?;
+    }
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let _ = vm
         .heap
@@ -5457,7 +5537,13 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let b = to_plain_date_data(vm, arg(args, 0))?;
         let opts = parse_diff_options(vm, arg(args, 1), "day", "day", 6, 9)?;
         let out = if matches!(opts.largest_unit, "year" | "month") {
-            difference_calendar_date(&b, &a, opts.largest_unit)?
+            let mut d = difference_calendar_date(&a, &b, opts.largest_unit)?;
+            let neg = |v: f64| if v == 0.0 { 0.0 } else { -v };
+            d.years = neg(d.years);
+            d.months = neg(d.months);
+            d.weeks = neg(d.weeks);
+            d.days = neg(d.days);
+            d
         } else {
             let diff = epoch_days_from_ymd(a.year, a.month, a.day)
                 - epoch_days_from_ymd(b.year, b.month, b.day);

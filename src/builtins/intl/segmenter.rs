@@ -9,7 +9,7 @@ use crate::vm::Vm;
 
 use super::{
     attach_methods_meta, create_intl_ctor, get_opt_str, make_part, require_ctor_instance,
-    resolve_locale,
+    resolve_locale, set_fn_meta,
 };
 
 /// Installs `Segmenter`, `ListFormat`, `DisplayNames`, and `DurationFormat`.
@@ -61,6 +61,43 @@ impl HostData for SegmentsData {
     }
 }
 
+fn is_grapheme_extend(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{200D}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+    )
+}
+
+fn is_hangul_l(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{115F}')
+}
+
+fn is_hangul_v(c: char) -> bool {
+    matches!(c, '\u{1160}'..='\u{11A7}')
+}
+
+fn is_hangul_t(c: char) -> bool {
+    matches!(c, '\u{11A8}'..='\u{11FF}')
+}
+
+fn continues_grapheme(prev: char, next: char) -> bool {
+    prev == '\u{200D}'
+        || is_grapheme_extend(next)
+        || (is_hangul_l(prev) && (is_hangul_l(next) || is_hangul_v(next)))
+        || (is_hangul_v(prev) && (is_hangul_v(next) || is_hangul_t(next)))
+        || (is_hangul_t(prev) && is_hangul_t(next))
+}
+
 fn split_segments(input: &str, granularity: &str) -> Vec<SegmentEntry> {
     let mut entries = Vec::new();
     match granularity {
@@ -74,8 +111,14 @@ fn split_segments(input: &str, granularity: &str) -> Vec<SegmentEntry> {
                 let mut end = idx + 1;
                 if is_word {
                     while end < chars.len()
-                        && (chars[end].1.is_alphanumeric() || chars[end].1 == '_')
+                        && (chars[end].1.is_alphanumeric()
+                            || chars[end].1 == '_'
+                            || continues_grapheme(chars[end - 1].1, chars[end].1))
                     {
+                        end += 1;
+                    }
+                } else {
+                    while end < chars.len() && continues_grapheme(chars[end - 1].1, chars[end].1) {
                         end += 1;
                     }
                 }
@@ -126,14 +169,24 @@ fn split_segments(input: &str, granularity: &str) -> Vec<SegmentEntry> {
             }
         }
         _ => {
+            let chars: Vec<(usize, char)> = input.char_indices().collect();
+            let mut idx = 0usize;
             let mut utf16_pos = 0usize;
-            for ch in input.chars() {
+            while idx < chars.len() {
+                let start_byte = chars[idx].0;
+                let mut end = idx + 1;
+                while end < chars.len() && continues_grapheme(chars[end - 1].1, chars[end].1) {
+                    end += 1;
+                }
+                let end_byte = chars.get(end).map_or(input.len(), |(b, _)| *b);
+                let seg_utf16: usize = chars[idx..end].iter().map(|(_, c)| c.len_utf16()).sum();
                 entries.push(SegmentEntry {
-                    segment: ch.to_string(),
+                    segment: input[start_byte..end_byte].to_owned(),
                     index: utf16_pos,
                     is_word_like: None,
                 });
-                utf16_pos += ch.len_utf16();
+                utf16_pos += seg_utf16;
+                idx = end;
             }
         }
     }
@@ -216,8 +269,11 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let entries = split_segments(&input, &d.granularity);
     let segs_obj = vm.heap.alloc_object(vm.object_proto)?;
     let containing_fn = vm.alloc_builtin(segments_containing)?;
+    set_fn_meta(vm, containing_fn, "containing", 1)?;
     let next_fn = vm.alloc_builtin(segments_next)?;
+    set_fn_meta(vm, next_fn, "next", 0)?;
     let values_fn = vm.alloc_builtin(segments_values)?;
+    set_fn_meta(vm, values_fn, "[Symbol.iterator]", 0)?;
     let _ = vm
         .heap
         .set_property(segs_obj, "containing", containing_fn, &mut vm.shapes)?;
@@ -230,7 +286,7 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
         let sym_iter = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
         if !sym_iter.is_undefined() {
-            let key = vm.format_value(sym_iter);
+            let key = vm.to_property_key(sym_iter).into_owned();
             let _ = vm
                 .heap
                 .set_property(segs_obj, &key, values_fn, &mut vm.shapes)?;
@@ -273,13 +329,20 @@ fn segments_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 
 fn segments_containing(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
-        return Ok(JsValue::undefined());
+        return Err(EcmaError::TypeError("Expected Segments receiver".into()));
     };
-    let idx_f = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    if !idx_f.is_finite() || idx_f < 0.0 {
-        return Ok(JsValue::undefined());
+    if vm.heap.host_data::<SegmentsData>(h).is_none() {
+        return Err(EcmaError::TypeError("Expected Segments receiver".into()));
     }
-    let idx = idx_f.trunc() as usize;
+    let idx_f = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let idx_trunc = idx_f.trunc();
+    let idx = if idx_trunc.is_nan() || idx_trunc == 0.0 {
+        0usize
+    } else if !idx_trunc.is_finite() || idx_trunc < 0.0 {
+        return Ok(JsValue::undefined());
+    } else {
+        idx_trunc as usize
+    };
     let found = match vm.heap.host_data::<SegmentsData>(h) {
         Some(sd) => {
             if idx >= sd.input.encode_utf16().count() {

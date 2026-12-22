@@ -727,10 +727,40 @@ struct DateTimeFormatData {
     month: Option<String>,
     day: Option<String>,
     weekday: Option<String>,
+    day_period: Option<String>,
     hour: Option<String>,
     minute: Option<String>,
     second: Option<String>,
+    hour_cycle: Option<String>,
     hour12: bool,
+}
+
+fn canonicalize_calendar(cal: &str) -> &str {
+    match cal {
+        "islamicc" => "islamic-civil",
+        "ethiopic-amete-alem" => "ethioaa",
+        _ => cal,
+    }
+}
+
+fn canonicalize_tz_offset(tz: &str, offset_min: i64) -> String {
+    if tz.starts_with('+') || tz.starts_with('-') {
+        let sign = if offset_min < 0 { '-' } else { '+' };
+        let abs = offset_min.unsigned_abs();
+        format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+    } else {
+        tz.to_owned()
+    }
+}
+
+fn english_day_period(h: u8) -> &'static str {
+    match h {
+        6..=11 => "in the morning",
+        12 => "noon",
+        13..=17 => "in the afternoon",
+        18..=20 => "in the evening",
+        _ => "at night",
+    }
 }
 
 impl HostData for DateTimeFormatData {
@@ -926,6 +956,7 @@ fn format_datetime_parts(
         || cfg.day.is_some()
         || cfg.weekday.is_some();
     let has_time_opt = cfg.time_style.is_some()
+        || cfg.day_period.is_some()
         || cfg.hour.is_some()
         || cfg.minute.is_some()
         || cfg.second.is_some();
@@ -1019,9 +1050,15 @@ fn format_datetime_parts(
         }
     };
 
+    let eff_day_period = if allow_time {
+        cfg.day_period.as_deref()
+    } else {
+        None
+    };
     let has_date =
         wd_style.is_some() || m_style.is_some() || d_style.is_some() || y_style.is_some();
-    let has_time = eff_hour.is_some() || eff_min.is_some() || eff_sec.is_some();
+    let has_time =
+        eff_hour.is_some() || eff_min.is_some() || eff_sec.is_some() || eff_day_period.is_some();
 
     if has_explicit_any && !has_date && !has_time {
         return Err(EcmaError::TypeError(
@@ -1127,12 +1164,27 @@ fn format_datetime_parts(
             parts.push(("literal", ", ".to_owned()));
         }
         let is_pm = h >= 12;
-        let display_h = if cfg.hour12 {
-            let rem = h % 12;
-            if rem == 0 { 12 } else { rem }
-        } else {
-            h
+        let display_h = match cfg.hour_cycle.as_deref() {
+            Some("h11") => h % 12,
+            Some("h12") => {
+                let rem = h % 12;
+                if rem == 0 { 12 } else { rem }
+            }
+            Some("h23") => h,
+            Some("h24") => {
+                if h == 0 {
+                    24
+                } else {
+                    h
+                }
+            }
+            _ if cfg.hour12 => {
+                let rem = h % 12;
+                if rem == 0 { 12 } else { rem }
+            }
+            _ => h,
         };
+        let mut emitted_time_num = false;
         if let Some(hs) = eff_hour {
             let hv = if hs == "2-digit" {
                 format!("{display_h:02}")
@@ -1140,27 +1192,44 @@ fn format_datetime_parts(
                 display_h.to_string()
             };
             parts.push(("hour", hv));
+            emitted_time_num = true;
         }
         if let Some(mins) = eff_min {
-            parts.push(("literal", ":".to_owned()));
+            if emitted_time_num {
+                parts.push(("literal", ":".to_owned()));
+            }
             let mv = if mins == "2-digit" {
                 format!("{min:02}")
             } else {
                 min.to_string()
             };
             parts.push(("minute", mv));
+            emitted_time_num = true;
         }
         if let Some(ss) = eff_sec {
-            parts.push(("literal", ":".to_owned()));
+            if emitted_time_num {
+                parts.push(("literal", ":".to_owned()));
+            }
             let sv = if ss == "2-digit" {
                 format!("{s:02}")
             } else {
                 s.to_string()
             };
             parts.push(("second", sv));
+            emitted_time_num = true;
         }
-        if cfg.hour12 {
-            parts.push(("literal", " ".to_owned()));
+        if eff_day_period.is_some() {
+            if emitted_time_num {
+                parts.push(("literal", " ".to_owned()));
+            }
+            parts.push((
+                "dayPeriod",
+                english_day_period(h.rem_euclid(24) as u8).to_owned(),
+            ));
+        } else if cfg.hour12 {
+            if emitted_time_num {
+                parts.push(("literal", " ".to_owned()));
+            }
             parts.push(("dayPeriod", if is_pm { "PM" } else { "AM" }.to_owned()));
         }
     }
@@ -1257,7 +1326,8 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid formatMatcher value '{fm}'"
             )));
         }
-        if let Some(hc) = get_opt_str(vm, opts, "hourCycle")?
+        let opt_hc = get_opt_str(vm, opts, "hourCycle")?;
+        if let Some(hc) = &opt_hc
             && !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24")
         {
             return Err(EcmaError::RangeError(format!(
@@ -1287,21 +1357,56 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "fractionalSecondDigits must be between 1 and 3".into(),
             ));
         }
-        let time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
-        let tz_offset_min = parse_tz_offset_minutes(&time_zone)?;
-        let hour12 = get_opt_bool(vm, opts, "hour12")?.unwrap_or(true);
+        let raw_time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
+        let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
+        let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
+        let opt_hour12 = get_opt_bool(vm, opts, "hour12")?;
         let era = get_opt_str(vm, opts, "era")?;
         if let Some(e) = &era
             && !matches!(e.as_str(), "narrow" | "short" | "long")
         {
             return Err(EcmaError::RangeError(format!("Invalid era value '{e}'")));
         }
+        let day_period = get_opt_str(vm, opts, "dayPeriod")?;
+        if let Some(dp) = &day_period
+            && !matches!(dp.as_str(), "narrow" | "short" | "long")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid dayPeriod value '{dp}'"
+            )));
+        }
+        let year = get_opt_str(vm, opts, "year")?;
+        let month = get_opt_str(vm, opts, "month")?;
+        let day = get_opt_str(vm, opts, "day")?;
+        let weekday = get_opt_str(vm, opts, "weekday")?;
+        let hour = get_opt_str(vm, opts, "hour")?;
+        let minute = get_opt_str(vm, opts, "minute")?;
+        let second = get_opt_str(vm, opts, "second")?;
         let calendar = get_opt_str(vm, opts, "calendar")?
             .or_else(|| loc.calendar.clone())
+            .map(|c| canonicalize_calendar(&c).to_owned())
             .unwrap_or_else(|| "gregory".to_owned());
         let numbering_system = get_opt_str(vm, opts, "numberingSystem")?
             .or_else(|| loc.numbering_system.clone())
             .unwrap_or_else(|| "latn".to_owned());
+        let has_hour_component = time_style.is_some() || hour.is_some();
+        let (hour_cycle, hour12) = if has_hour_component {
+            let hc = match opt_hour12 {
+                Some(true) => "h12".to_owned(),
+                Some(false) => "h23".to_owned(),
+                None => opt_hc
+                    .or_else(|| {
+                        loc.hour_cycle
+                            .clone()
+                            .filter(|v| matches!(v.as_str(), "h11" | "h12" | "h23" | "h24"))
+                    })
+                    .unwrap_or_else(|| "h12".to_owned()),
+            };
+            let h12 = matches!(hc.as_str(), "h11" | "h12");
+            (Some(hc), h12)
+        } else {
+            (None, opt_hour12.unwrap_or(true))
+        };
         let data = DateTimeFormatData {
             locale: loc.to_tag(),
             calendar,
@@ -1311,13 +1416,15 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             date_style,
             time_style,
             era,
-            year: get_opt_str(vm, opts, "year")?,
-            month: get_opt_str(vm, opts, "month")?,
-            day: get_opt_str(vm, opts, "day")?,
-            weekday: get_opt_str(vm, opts, "weekday")?,
-            hour: get_opt_str(vm, opts, "hour")?,
-            minute: get_opt_str(vm, opts, "minute")?,
-            second: get_opt_str(vm, opts, "second")?,
+            year,
+            month,
+            day,
+            weekday,
+            day_period,
+            hour,
+            minute,
+            second,
+            hour_cycle,
             hour12,
         };
         let obj = ctor_instance(vm, this, proto)?;
@@ -1465,15 +1572,34 @@ fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let d = dtf_data(vm, this)?;
-    let (locale, calendar, numbering_system, time_zone, date_style, time_style, era, hour12) = (
+    let (
+        locale,
+        calendar,
+        numbering_system,
+        time_zone,
+        hour_cycle,
+        hour12,
+        date_style,
+        time_style,
+        era,
+        day_period,
+        hour,
+        minute,
+        second,
+    ) = (
         d.locale.clone(),
         d.calendar.clone(),
         d.numbering_system.clone(),
         d.time_zone.clone(),
+        d.hour_cycle.clone(),
+        d.hour12,
         d.date_style.clone(),
         d.time_style.clone(),
         d.era.clone(),
-        d.hour12,
+        d.day_period.clone(),
+        d.hour.clone(),
+        d.minute.clone(),
+        d.second.clone(),
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let loc_s = vm.heap.alloc_string(locale)?;
@@ -1490,9 +1616,13 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     let _ = vm
         .heap
         .set_property(obj, "timeZone", tz_s, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(obj, "hour12", JsValue::from_bool(hour12), &mut vm.shapes)?;
+    if let Some(hc) = hour_cycle {
+        let s = vm.heap.alloc_string(hc)?;
+        let _ = vm.heap.set_property(obj, "hourCycle", s, &mut vm.shapes)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "hour12", JsValue::from_bool(hour12), &mut vm.shapes)?;
+    }
     if let Some(ds) = date_style {
         let s = vm.heap.alloc_string(ds)?;
         let _ = vm.heap.set_property(obj, "dateStyle", s, &mut vm.shapes)?;
@@ -1504,6 +1634,22 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     if let Some(e) = era {
         let s = vm.heap.alloc_string(e)?;
         let _ = vm.heap.set_property(obj, "era", s, &mut vm.shapes)?;
+    }
+    if let Some(dp) = day_period {
+        let s = vm.heap.alloc_string(dp)?;
+        let _ = vm.heap.set_property(obj, "dayPeriod", s, &mut vm.shapes)?;
+    }
+    if let Some(h) = hour {
+        let s = vm.heap.alloc_string(h)?;
+        let _ = vm.heap.set_property(obj, "hour", s, &mut vm.shapes)?;
+    }
+    if let Some(m) = minute {
+        let s = vm.heap.alloc_string(m)?;
+        let _ = vm.heap.set_property(obj, "minute", s, &mut vm.shapes)?;
+    }
+    if let Some(sec) = second {
+        let s = vm.heap.alloc_string(sec)?;
+        let _ = vm.heap.set_property(obj, "second", s, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(obj))
 }

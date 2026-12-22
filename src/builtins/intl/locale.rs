@@ -19,6 +19,28 @@ fn is_valid_unicode_type(val: &str) -> bool {
         .all(|seg| (3..=8).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+fn canonicalize_calendar(cal: &str) -> &str {
+    match cal {
+        "islamicc" => "islamic-civil",
+        "ethiopic-amete-alem" => "ethioaa",
+        _ => cal,
+    }
+}
+
+fn weekday_to_u_value(fw: &str) -> String {
+    match fw {
+        "0" | "7" => "sun".to_owned(),
+        "1" => "mon".to_owned(),
+        "2" => "tue".to_owned(),
+        "3" => "wed".to_owned(),
+        "4" => "thu".to_owned(),
+        "5" => "fri".to_owned(),
+        "6" => "sat".to_owned(),
+        "true" => String::new(),
+        _ => fw.to_ascii_lowercase(),
+    }
+}
+
 /// Parsed representation of a BCP 47 locale tag with Unicode extension fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedLocale {
@@ -27,6 +49,7 @@ pub(crate) struct ParsedLocale {
     pub(crate) region: Option<String>,
     pub(crate) calendar: Option<String>,
     pub(crate) collation: Option<String>,
+    pub(crate) first_day_of_week: Option<String>,
     pub(crate) hour_cycle: Option<String>,
     pub(crate) numbering_system: Option<String>,
     pub(crate) numeric: Option<bool>,
@@ -57,6 +80,13 @@ impl ParsedLocale {
         }
         if let Some(col) = &self.collation {
             ext.push(format!("co-{col}"));
+        }
+        if let Some(fw) = &self.first_day_of_week {
+            if fw.is_empty() {
+                ext.push("fw".to_owned());
+            } else {
+                ext.push(format!("fw-{fw}"));
+            }
         }
         if let Some(hc) = &self.hour_cycle {
             ext.push(format!("hc-{hc}"));
@@ -204,12 +234,19 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     if parts.iter().any(|p| !is_valid_subtag(p)) {
         return Err(EcmaError::RangeError(format!("Invalid locale tag '{raw}'")));
     }
-    let lang = parts[0].to_ascii_lowercase();
-    if !is_valid_language_subtag(&lang) {
+    let raw_lang = parts[0].to_ascii_lowercase();
+    if !is_valid_language_subtag(&raw_lang) {
         return Err(EcmaError::RangeError(format!(
             "Invalid language subtag in '{raw}'"
         )));
     }
+    let lang = match raw_lang.as_str() {
+        "mo" => "ro".to_owned(),
+        "in" => "id".to_owned(),
+        "iw" => "he".to_owned(),
+        "ji" => "yi".to_owned(),
+        _ => raw_lang,
+    };
 
     let mut script = None;
     let mut region = None;
@@ -258,6 +295,7 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         region,
         calendar: None,
         collation: None,
+        first_day_of_week: None,
         hour_cycle: None,
         numbering_system: None,
         numeric: None,
@@ -358,8 +396,9 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
 
 fn apply_u_ext(locale: &mut ParsedLocale, key: &str, val: Option<&str>) {
     match key {
-        "ca" => locale.calendar = val.map(str::to_owned),
+        "ca" => locale.calendar = val.map(|v| canonicalize_calendar(v).to_owned()),
         "co" => locale.collation = val.map(str::to_owned),
+        "fw" => locale.first_day_of_week = Some(val.unwrap_or("").to_owned()),
         "hc" => locale.hour_cycle = val.map(str::to_owned),
         "nu" => locale.numbering_system = val.map(str::to_owned),
         "kf" => locale.case_first = val.map(str::to_owned),
@@ -410,7 +449,20 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
                     "Invalid language tag: expected string or object".into(),
                 ));
             }
-            let tag = vm.format_value(tag_arg);
+            let tag = if let Some(s) = vm.heap.as_str(tag_arg) {
+                s.into_owned()
+            } else {
+                let prim = vm.to_primitive_hint(tag_arg, "string")?;
+                if prim
+                    .as_handle()
+                    .is_some_and(|ph| ph.kind() == crate::value::HeapKind::Symbol)
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
+                vm.format_value(prim)
+            };
             parse_bcp47(&tag)?
         };
 
@@ -421,7 +473,13 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
                     "Invalid language subtag '{lang}'"
                 )));
             }
-            parsed.language = lang.to_ascii_lowercase();
+            parsed.language = match lang.to_ascii_lowercase().as_str() {
+                "mo" => "ro".to_owned(),
+                "in" => "id".to_owned(),
+                "iw" => "he".to_owned(),
+                "ji" => "yi".to_owned(),
+                other => other.to_owned(),
+            };
         }
         if let Some(script) = get_opt_str(vm, opts, "script")? {
             if !is_valid_script_subtag(&script) {
@@ -439,13 +497,15 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             }
             parsed.region = Some(region.to_ascii_uppercase());
         }
+        let _ = get_opt_str(vm, opts, "variants")?;
         if let Some(cal) = get_opt_str(vm, opts, "calendar")? {
             if !is_valid_unicode_type(&cal) {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid calendar option '{cal}'"
                 )));
             }
-            parsed.calendar = Some(cal.to_ascii_lowercase());
+            let lower = cal.to_ascii_lowercase();
+            parsed.calendar = Some(canonicalize_calendar(&lower).to_owned());
         }
         if let Some(col) = get_opt_str(vm, opts, "collation")? {
             if !is_valid_unicode_type(&col) {
@@ -456,13 +516,23 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.collation = Some(col.to_ascii_lowercase());
         }
         if let Some(hc) = get_opt_str(vm, opts, "hourCycle")? {
-            let lower = hc.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "h11" | "h12" | "h23" | "h24") {
+            if !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24") {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid hourCycle option '{hc}'"
                 )));
             }
-            parsed.hour_cycle = Some(lower);
+            parsed.hour_cycle = Some(hc);
+        }
+        if let Some(kf) = get_opt_str(vm, opts, "caseFirst")? {
+            if !matches!(kf.as_str(), "upper" | "lower" | "false") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid caseFirst option '{kf}'"
+                )));
+            }
+            parsed.case_first = Some(kf);
+        }
+        if let Some(kn) = get_opt_bool(vm, opts, "numeric")? {
+            parsed.numeric = Some(kn);
         }
         if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")? {
             if !is_valid_unicode_type(&nu) {
@@ -472,17 +542,14 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             }
             parsed.numbering_system = Some(nu.to_ascii_lowercase());
         }
-        if let Some(kf) = get_opt_str(vm, opts, "caseFirst")? {
-            let lower = kf.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "upper" | "lower" | "false") {
+        if let Some(fw) = get_opt_str(vm, opts, "firstDayOfWeek")? {
+            let mapped = weekday_to_u_value(&fw);
+            if !mapped.is_empty() && !is_valid_unicode_type(&mapped) {
                 return Err(EcmaError::RangeError(format!(
-                    "Invalid caseFirst option '{kf}'"
+                    "Invalid firstDayOfWeek option '{fw}'"
                 )));
             }
-            parsed.case_first = Some(lower);
-        }
-        if let Some(kn) = get_opt_bool(vm, opts, "numeric")? {
-            parsed.numeric = Some(kn);
+            parsed.first_day_of_week = Some(mapped);
         }
 
         populate_locale_props(vm, obj, &parsed)?;
@@ -743,8 +810,8 @@ fn locale_get_first_day_of_week(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let _ = extract_locale(vm, this)?;
-    Ok(JsValue::undefined())
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.first_day_of_week)
 }
 
 fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

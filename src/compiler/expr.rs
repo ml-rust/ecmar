@@ -761,24 +761,136 @@ impl Compiler {
         prefix: bool,
         dst: u16,
     ) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
         let delta = if increment { 1 } else { -1 };
         let one = self.alloc_temp()?;
         let old = self.alloc_temp()?;
-        self.compile_expr(target, old)?;
-        if !prefix {
-            self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+        let res = match target {
+            Expr::Member {
+                object, property, ..
+            } => {
+                let obj_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.emit_require_object_coercible(obj_reg)?;
+                let name_idx = self.cur_mut()?.add_string_const(property)?;
+                if property.starts_with('#') {
+                    self.cur_mut()?.emit(OpCode::GetPrivate {
+                        dst: old,
+                        obj: obj_reg,
+                        name_idx,
+                    });
+                    if !prefix {
+                        self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+                    }
+                    self.cur_mut()?.emit(OpCode::LoadSmi {
+                        dst: one,
+                        val: delta,
+                    });
+                    let updated = if prefix { dst } else { self.alloc_temp()? };
+                    self.cur_mut()?.emit(OpCode::Add {
+                        dst: updated,
+                        a: old,
+                        b: one,
+                    });
+                    self.cur_mut()?.emit(OpCode::SetPrivate {
+                        obj: obj_reg,
+                        name_idx,
+                        val: updated,
+                    });
+                } else {
+                    let get_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: old,
+                        obj: obj_reg,
+                        name_idx,
+                        ic_idx: get_ic,
+                    });
+                    if !prefix {
+                        self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+                    }
+                    self.cur_mut()?.emit(OpCode::LoadSmi {
+                        dst: one,
+                        val: delta,
+                    });
+                    let updated = if prefix { dst } else { self.alloc_temp()? };
+                    self.cur_mut()?.emit(OpCode::Add {
+                        dst: updated,
+                        a: old,
+                        b: one,
+                    });
+                    let set_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: obj_reg,
+                        name_idx,
+                        val: updated,
+                        ic_idx: set_ic,
+                    });
+                }
+                Ok(())
+            }
+            Expr::Index { object, index, .. } => {
+                let obj_reg = self.alloc_temp()?;
+                let key_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.compile_expr(index, key_reg)?;
+                self.emit_require_object_coercible(obj_reg)?;
+                if !matches!(
+                    &**index,
+                    Expr::Number(_)
+                        | Expr::BigInt(_)
+                        | Expr::String(_)
+                        | Expr::Bool(_)
+                        | Expr::Null
+                ) {
+                    self.emit_to_property_key(key_reg)?;
+                }
+                self.cur_mut()?.emit(OpCode::GetIndex {
+                    dst: old,
+                    obj: obj_reg,
+                    key: key_reg,
+                });
+                if !prefix {
+                    self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+                }
+                self.cur_mut()?.emit(OpCode::LoadSmi {
+                    dst: one,
+                    val: delta,
+                });
+                let updated = if prefix { dst } else { self.alloc_temp()? };
+                self.cur_mut()?.emit(OpCode::Add {
+                    dst: updated,
+                    a: old,
+                    b: one,
+                });
+                self.cur_mut()?.emit(OpCode::SetIndex {
+                    obj: obj_reg,
+                    key: key_reg,
+                    val: updated,
+                });
+                Ok(())
+            }
+            _ => {
+                self.compile_expr(target, old)?;
+                if !prefix {
+                    self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+                }
+                self.cur_mut()?.emit(OpCode::LoadSmi {
+                    dst: one,
+                    val: delta,
+                });
+                let updated = if prefix { dst } else { self.alloc_temp()? };
+                self.cur_mut()?.emit(OpCode::Add {
+                    dst: updated,
+                    a: old,
+                    b: one,
+                });
+                self.emit_write_target(target, updated)
+            }
+        };
+        if let Ok(cur) = self.cur_mut() {
+            cur.restore_regs(saved_regs);
         }
-        self.cur_mut()?.emit(OpCode::LoadSmi {
-            dst: one,
-            val: delta,
-        });
-        let updated = if prefix { dst } else { self.alloc_temp()? };
-        self.cur_mut()?.emit(OpCode::Add {
-            dst: updated,
-            a: old,
-            b: one,
-        });
-        self.emit_write_target(target, updated)
+        res
     }
 
     fn compile_binary(&mut self, op: BinOp, left: &Expr, right: &Expr, dst: u16) -> EcmaResult<()> {
@@ -1472,42 +1584,105 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_assign(
+    /// Throws a `TypeError` if `obj_reg` is `null` or `undefined`
+    /// (`RequireObjectCoercible`).
+    fn emit_require_object_coercible(&mut self, obj_reg: u16) -> EcmaResult<()> {
+        let j_null = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: obj_reg,
+            target: 0,
+        });
+        let j_ok = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let throw_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_null, throw_pc);
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Cannot read properties of null or undefined")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let ok_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_ok, ok_pc);
+        Ok(())
+    }
+
+    /// Coerces an object or function value in `key_reg` via `OpCode::ToString`
+    /// so `ToPropertyKey(prop)` runs once while leaving primitives and symbols
+    /// untouched for the VM's fast key path.
+    fn emit_to_property_key(&mut self, key_reg: u16) -> EcmaResult<()> {
+        let saved = self.cur()?.next_reg;
+        let j_null = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: key_reg,
+            target: 0,
+        });
+        let typeof_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::Typeof {
+            dst: typeof_reg,
+            src: key_reg,
+        });
+        let type_str_reg = self.alloc_temp()?;
+        let is_type_reg = self.alloc_temp()?;
+        let obj_str_idx = self.cur_mut()?.add_string_const("object")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: type_str_reg,
+            idx: obj_str_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_type_reg,
+            a: typeof_reg,
+            b: type_str_reg,
+        });
+        let j_is_obj = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: is_type_reg,
+            target: 0,
+        });
+        let fn_str_idx = self.cur_mut()?.add_string_const("function")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: type_str_reg,
+            idx: fn_str_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_type_reg,
+            a: typeof_reg,
+            b: type_str_reg,
+        });
+        let j_not_obj = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: is_type_reg,
+            target: 0,
+        });
+        let coerce_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_is_obj, coerce_pc);
+        self.cur_mut()?.emit(OpCode::ToString {
+            dst: key_reg,
+            src: key_reg,
+        });
+        let done_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_null, done_pc);
+        self.cur_mut()?.patch_jump(j_not_obj, done_pc);
+        self.cur_mut()?.restore_regs(saved);
+        Ok(())
+    }
+
+    fn emit_logical_assign_skip(
         &mut self,
         op: AssignOp,
-        target: &Expr,
-        value: &Expr,
-        dst: u16,
-    ) -> EcmaResult<()> {
-        if op == AssignOp::Assign {
-            return self.compile_simple_assign(target, value, dst);
-        }
-
-        let j_skip = match op {
-            AssignOp::And => {
-                self.compile_expr(target, dst)?;
-                Some(self.cur_mut()?.emit(OpCode::JumpIfFalse {
-                    cond: dst,
-                    target: 0,
-                }))
-            }
-            AssignOp::Or => {
-                self.compile_expr(target, dst)?;
-                Some(self.cur_mut()?.emit(OpCode::JumpIfTrue {
-                    cond: dst,
-                    target: 0,
-                }))
-            }
+        cond_reg: u16,
+    ) -> EcmaResult<Option<usize>> {
+        match op {
+            AssignOp::And => Ok(Some(self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: cond_reg,
+                target: 0,
+            }))),
+            AssignOp::Or => Ok(Some(self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: cond_reg,
+                target: 0,
+            }))),
             AssignOp::Nullish => {
-                self.compile_expr(target, dst)?;
                 let j_null = self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                    val: dst,
+                    val: cond_reg,
                     target: 0,
                 });
                 let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let rhs_start = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_null, rhs_start);
-                Some(j_end)
+                Ok(Some(j_end))
             }
             AssignOp::Assign
             | AssignOp::Add
@@ -1521,42 +1696,12 @@ impl Compiler {
             | AssignOp::BitXor
             | AssignOp::Shl
             | AssignOp::Shr
-            | AssignOp::UShr => None,
-        };
-        if let Some(j_skip) = j_skip {
-            self.compile_expr(value, dst)?;
-            self.emit_write_target(target, dst)?;
-            let end = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_skip, end);
-            return Ok(());
+            | AssignOp::UShr => Ok(None),
         }
+    }
 
-        // Special-case `x += 1` on local variable to emit peephole-friendly `LoadSmi 1; Add`.
-        if op == AssignOp::Add
-            && self.cur()?.with_depth == 0
-            && let (Expr::Ident(name), Expr::Number(n)) = (target, value)
-            && *n == 1.0
-            && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
-            && !is_const
-        {
-            let tmp = self.alloc_temp()?;
-            self.cur_mut()?.emit(OpCode::LoadSmi { dst: tmp, val: 1 });
-            self.cur_mut()?.emit(OpCode::Add {
-                dst: reg,
-                a: reg,
-                b: tmp,
-            });
-            if reg != dst {
-                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
-            }
-            return Ok(());
-        }
-
-        let old = self.alloc_temp()?;
-        self.compile_expr(target, old)?;
-        let rhs = self.alloc_temp()?;
-        self.compile_expr(value, rhs)?;
-        let inst = match op {
+    fn compound_assign_op(op: AssignOp, dst: u16, old: u16, rhs: u16) -> OpCode {
+        match op {
             AssignOp::Add => OpCode::Add {
                 dst,
                 a: old,
@@ -1617,9 +1762,206 @@ impl Compiler {
                 a: old,
                 b: rhs,
             },
-            AssignOp::And | AssignOp::Or | AssignOp::Nullish => OpCode::Move { dst, src: rhs },
-            AssignOp::Assign => OpCode::Move { dst, src: rhs },
-        };
+            AssignOp::And | AssignOp::Or | AssignOp::Nullish | AssignOp::Assign => {
+                OpCode::Move { dst, src: rhs }
+            }
+        }
+    }
+
+    fn compile_assign(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+        dst: u16,
+    ) -> EcmaResult<()> {
+        if op == AssignOp::Assign {
+            return self.compile_simple_assign(target, value, dst);
+        }
+
+        let is_logical = matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish);
+
+        // ECMA-262 13.15.2: evaluate reference base (and key + ToPropertyKey)
+        // exactly once before reading, evaluating RHS, and writing back.
+        match target {
+            Expr::Member {
+                object, property, ..
+            } => {
+                let saved_regs = self.cur()?.next_reg;
+                let obj_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.emit_require_object_coercible(obj_reg)?;
+                let name_idx = self.cur_mut()?.add_string_const(property)?;
+                let is_private = property.starts_with('#');
+                if is_logical {
+                    if is_private {
+                        self.cur_mut()?.emit(OpCode::GetPrivate {
+                            dst,
+                            obj: obj_reg,
+                            name_idx,
+                        });
+                    } else {
+                        let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::GetPropIc {
+                            dst,
+                            obj: obj_reg,
+                            name_idx,
+                            ic_idx,
+                        });
+                    }
+                    if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
+                        self.compile_expr(value, dst)?;
+                        if is_private {
+                            self.cur_mut()?.emit(OpCode::SetPrivate {
+                                obj: obj_reg,
+                                name_idx,
+                                val: dst,
+                            });
+                        } else {
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::SetPropIc {
+                                obj: obj_reg,
+                                name_idx,
+                                val: dst,
+                                ic_idx,
+                            });
+                        }
+                        let end = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_skip, end);
+                    }
+                } else {
+                    let old = self.alloc_temp()?;
+                    if is_private {
+                        self.cur_mut()?.emit(OpCode::GetPrivate {
+                            dst: old,
+                            obj: obj_reg,
+                            name_idx,
+                        });
+                    } else {
+                        let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::GetPropIc {
+                            dst: old,
+                            obj: obj_reg,
+                            name_idx,
+                            ic_idx,
+                        });
+                    }
+                    let rhs = self.alloc_temp()?;
+                    self.compile_expr(value, rhs)?;
+                    let inst = Self::compound_assign_op(op, dst, old, rhs);
+                    self.cur_mut()?.emit(inst);
+                    if is_private {
+                        self.cur_mut()?.emit(OpCode::SetPrivate {
+                            obj: obj_reg,
+                            name_idx,
+                            val: dst,
+                        });
+                    } else {
+                        let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::SetPropIc {
+                            obj: obj_reg,
+                            name_idx,
+                            val: dst,
+                            ic_idx,
+                        });
+                    }
+                }
+                self.cur_mut()?.restore_regs(saved_regs);
+                return Ok(());
+            }
+            Expr::Index { object, index, .. } => {
+                let saved_regs = self.cur()?.next_reg;
+                let obj_reg = self.alloc_temp()?;
+                let key_reg = self.alloc_temp()?;
+                self.compile_expr(object, obj_reg)?;
+                self.compile_expr(index, key_reg)?;
+                self.emit_require_object_coercible(obj_reg)?;
+                if !matches!(
+                    &**index,
+                    Expr::Number(_)
+                        | Expr::BigInt(_)
+                        | Expr::String(_)
+                        | Expr::Bool(_)
+                        | Expr::Null
+                ) {
+                    self.emit_to_property_key(key_reg)?;
+                }
+                if is_logical {
+                    self.cur_mut()?.emit(OpCode::GetIndex {
+                        dst,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
+                        self.compile_expr(value, dst)?;
+                        self.cur_mut()?.emit(OpCode::SetIndex {
+                            obj: obj_reg,
+                            key: key_reg,
+                            val: dst,
+                        });
+                        let end = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_skip, end);
+                    }
+                } else {
+                    let old = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::GetIndex {
+                        dst: old,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    let rhs = self.alloc_temp()?;
+                    self.compile_expr(value, rhs)?;
+                    let inst = Self::compound_assign_op(op, dst, old, rhs);
+                    self.cur_mut()?.emit(inst);
+                    self.cur_mut()?.emit(OpCode::SetIndex {
+                        obj: obj_reg,
+                        key: key_reg,
+                        val: dst,
+                    });
+                }
+                self.cur_mut()?.restore_regs(saved_regs);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        if is_logical {
+            self.compile_expr(target, dst)?;
+            if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
+                self.compile_expr(value, dst)?;
+                self.emit_write_target(target, dst)?;
+                let end = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_skip, end);
+            }
+            return Ok(());
+        }
+
+        // Special-case `x += 1` on local variable to emit peephole-friendly `LoadSmi 1; Add`.
+        if op == AssignOp::Add
+            && self.cur()?.with_depth == 0
+            && let (Expr::Ident(name), Expr::Number(n)) = (target, value)
+            && *n == 1.0
+            && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
+            && !is_const
+        {
+            let tmp = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::LoadSmi { dst: tmp, val: 1 });
+            self.cur_mut()?.emit(OpCode::Add {
+                dst: reg,
+                a: reg,
+                b: tmp,
+            });
+            if reg != dst {
+                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+            }
+            return Ok(());
+        }
+
+        let old = self.alloc_temp()?;
+        self.compile_expr(target, old)?;
+        let rhs = self.alloc_temp()?;
+        self.compile_expr(value, rhs)?;
+        let inst = Self::compound_assign_op(op, dst, old, rhs);
         self.cur_mut()?.emit(inst);
         self.emit_write_target(target, dst)
     }

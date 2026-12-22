@@ -30,7 +30,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
 }
 
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 33] = [
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 34] = [
         ("slice", str_slice, 2),
         ("split", str_split, 2),
         ("trim", str_trim, 0),
@@ -40,6 +40,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("toUpperCase", str_to_upper, 0),
         ("toLocaleLowerCase", str_to_lower, 0),
         ("toLocaleUpperCase", str_to_upper, 0),
+        ("localeCompare", str_locale_compare, 1),
         ("includes", str_includes, 1),
         ("replace", str_replace, 2),
         ("replaceAll", str_replace_all, 2),
@@ -189,19 +190,21 @@ fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) ->
 }
 
 fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let is_ctor_call = is_fresh_instance_of(vm, this, vm.string_proto).is_some();
     let s_val = if let Some(&val) = args.first() {
-        if let Some(h) = val.as_handle()
-            && h.kind() == HeapKind::Object
-            && let Ok(to_str) = vm.get_property(val, "toString")
-            && to_str
-                .as_handle()
-                .is_some_and(|fh| matches!(fh.kind(), HeapKind::Function | HeapKind::NativeFn))
+        if val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
         {
-            let res = vm.call_value(to_str, val, &[])?;
-            let s = vm.format_value(res);
+            if is_ctor_call {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
+            }
+            let s = vm.format_value(val);
             vm.heap.alloc_string(s)?
         } else {
-            let s = vm.format_value(val);
+            let s = to_string_checked(vm, val)?;
             vm.heap.alloc_string(s)?
         }
     } else {
@@ -1015,6 +1018,28 @@ fn str_to_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     let this = require_string_this(vm, this)?;
     let out = receiver_str_info(vm, this)?.0.to_uppercase();
     vm.heap.alloc_string(out)
+}
+
+fn str_locale_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this_str = require_string_this(vm, this)?;
+    let that = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let that_str = to_string_checked(vm, that)?;
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        let s = receiver_str_info(vm, this_str)?.0;
+        let ord = match s.as_ref().cmp(that_str.as_str()) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        return Ok(JsValue::from_int(ord));
+    };
+    let that_val = vm.heap.alloc_string(that_str)?;
+    let locales = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let options = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    let collator_ctor = vm.get_property(intl, "Collator")?;
+    let collator = vm.exec_new_with_target(collator_ctor, &[locales, options], None)?;
+    let compare_fn = vm.get_property(collator, "compare")?;
+    vm.call_value(compare_fn, collator, &[this_str, that_val])
 }
 
 #[inline]

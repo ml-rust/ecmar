@@ -30,45 +30,17 @@ impl Vm {
             return;
         }
         if let Some(inner) = value.as_handle() {
-            if inner.kind() == HeapKind::Promise {
-                if inner == handle {
-                    if let Ok(err_val) =
-                        self.error_to_js_value(&crate::error::EcmaError::TypeError(
-                            "Chaining cycle detected for promise".into(),
-                        ))
-                    {
-                        self.reject_promise(handle, err_val);
-                    }
-                    return;
+            if inner.kind() == HeapKind::Promise && inner == handle {
+                if let Ok(err_val) = self.error_to_js_value(&crate::error::EcmaError::TypeError(
+                    "Chaining cycle detected for promise".into(),
+                )) {
+                    self.reject_promise(handle, err_val);
                 }
-                let inner_state = match self.heap.get(inner) {
-                    Some(HeapObject::Promise(p)) => p.state.clone(),
-                    _ => PromiseState::Fulfilled(JsValue::undefined()),
-                };
-                match inner_state {
-                    PromiseState::Fulfilled(v) => {
-                        self.fulfill_promise(handle, v);
-                        return;
-                    }
-                    PromiseState::Rejected(r) => {
-                        self.reject_promise(handle, r);
-                        return;
-                    }
-                    PromiseState::Pending => {
-                        if let Some(HeapObject::Promise(p)) = self.heap.get_mut(inner) {
-                            p.reactions.push(PromiseReaction::Then {
-                                result_promise: handle,
-                                on_fulfilled: None,
-                                on_rejected: None,
-                            });
-                        }
-                        return;
-                    }
-                }
+                return;
             }
             if matches!(
                 inner.kind(),
-                HeapKind::Object | HeapKind::Function | HeapKind::Proxy
+                HeapKind::Object | HeapKind::Function | HeapKind::Proxy | HeapKind::Promise
             ) {
                 let root_mark = self.save_roots();
                 self.push_root(JsValue::from_handle(handle));
@@ -381,42 +353,18 @@ impl Vm {
                 let call_res = self.call_value(cb, JsValue::undefined(), &[value]);
                 let result = match call_res {
                     Ok(out) => {
-                        if let Some(h) = out.as_handle()
-                            && h.kind() == HeapKind::Promise
-                        {
-                            let inner_state = match self.heap.get(h) {
-                                Some(HeapObject::Promise(p)) => p.state.clone(),
-                                _ => PromiseState::Fulfilled(JsValue::undefined()),
-                            };
-                            match inner_state {
-                                PromiseState::Fulfilled(v) => {
-                                    self.fulfill_promise(result_promise, v);
-                                }
-                                PromiseState::Rejected(r) => {
-                                    self.reject_promise(result_promise, r);
-                                }
-                                PromiseState::Pending => {
-                                    if let Some(HeapObject::Promise(p)) = self.heap.get_mut(h) {
-                                        p.reactions.push(PromiseReaction::Then {
-                                            result_promise,
-                                            on_fulfilled: None,
-                                            on_rejected: None,
-                                        });
-                                    }
-                                }
-                            }
-                        } else {
-                            self.fulfill_promise(result_promise, out);
-                        }
+                        self.fulfill_promise(result_promise, out);
                         Ok(())
                     }
-                    Err(err) => match self.heap.alloc_string(err.to_string()) {
-                        Ok(reason) => {
-                            self.reject_promise(result_promise, reason);
-                            Ok(())
-                        }
-                        Err(alloc_err) => Err(alloc_err),
-                    },
+                    Err(err) => {
+                        let reason = self
+                            .pending_exception
+                            .take()
+                            .or_else(|| self.error_to_js_value(&err).ok())
+                            .unwrap_or_else(JsValue::undefined);
+                        self.reject_promise(result_promise, reason);
+                        Ok(())
+                    }
                 };
                 self.restore_roots(saved);
                 result

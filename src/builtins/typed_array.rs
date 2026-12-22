@@ -1307,12 +1307,11 @@ fn typed_array_ctor_name(kind: TypedArrayKind) -> &'static str {
     }
 }
 
-fn typed_array_species_create(
+fn resolve_typed_array_species_ctor(
     vm: &mut Vm,
     exemplar_val: JsValue,
     exemplar: JsTypedArray,
-    length: usize,
-) -> EcmaResult<Handle> {
+) -> EcmaResult<(JsValue, JsValue)> {
     let default_ctor = vm
         .globals
         .get(typed_array_ctor_name(exemplar.kind))
@@ -1367,6 +1366,16 @@ fn typed_array_species_create(
     } else {
         default_ctor
     };
+    Ok((default_ctor, ctor))
+}
+
+fn typed_array_species_create(
+    vm: &mut Vm,
+    exemplar_val: JsValue,
+    exemplar: JsTypedArray,
+    length: usize,
+) -> EcmaResult<Handle> {
+    let (default_ctor, ctor) = resolve_typed_array_species_ctor(vm, exemplar_val, exemplar)?;
 
     if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
         return alloc_backed_typed_array(vm, exemplar.kind, length);
@@ -1969,14 +1978,42 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let new_off = ta
         .byte_offset
         .saturating_add(begin.saturating_mul(ta.kind.byte_width()));
-    let h = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
-        kind: ta.kind,
-        buffer: ta.buffer,
-        byte_offset: new_off,
-        length: new_len,
-        auto_length: false,
-    }))?;
-    Ok(JsValue::from_handle(h))
+    let (default_ctor, ctor) = resolve_typed_array_species_ctor(vm, this, ta)?;
+    if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
+        let h = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
+            kind: ta.kind,
+            buffer: ta.buffer,
+            byte_offset: new_off,
+            length: new_len,
+            auto_length: false,
+        }))?;
+        return Ok(JsValue::from_handle(h));
+    }
+    let ctor_args = [
+        JsValue::from_handle(ta.buffer),
+        JsValue::from_f64(new_off as f64),
+        JsValue::from_f64(new_len as f64),
+    ];
+    let result = vm.exec_new_with_target(ctor, &ctor_args, None)?;
+    let Some(res_h) = result.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Species constructor did not return a TypedArray".into(),
+        ));
+    };
+    let res_ta = match vm.heap.get(res_h) {
+        Some(HeapObject::TypedArray(ta)) => *ta,
+        _ => {
+            return Err(EcmaError::TypeError(
+                "Species constructor did not return a TypedArray".into(),
+            ));
+        }
+    };
+    if typed_array_current_length(&vm.heap, res_ta).is_none() {
+        return Err(EcmaError::TypeError(
+            "Species constructor returned a detached or out-of-bounds TypedArray".into(),
+        ));
+    }
+    Ok(JsValue::from_handle(res_h))
 }
 
 fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2082,10 +2119,10 @@ fn typed_array_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     };
     let new_len = end.saturating_sub(start);
     let out = typed_array_species_create(vm, this, ta, new_len)?;
+    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
     if new_len > 0 {
-        let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
-            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-        };
         let copy_end = end.min(cur_len);
         for i in 0..copy_end.saturating_sub(start) {
             if let Some(v) = typed_array_get_mut(&mut vm.heap, h, start + i) {
