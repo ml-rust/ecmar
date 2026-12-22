@@ -2550,6 +2550,9 @@ impl Vm {
         };
         if crate::jit::bg::enqueue(job) {
             self.set_bg_pending(&key.0, true);
+            if let crate::jit::bg::BgJobKind::WholeFn { proto_id } = key.0 {
+                self.update_direct_call_target(proto_id);
+            }
             self.pending_bg_jobs.insert(key);
         }
     }

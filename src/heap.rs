@@ -2152,6 +2152,21 @@ impl Heap {
         self.alloc(HeapObject::String(JsString::from_str_inline_or_flat(s)))
     }
 
+    /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn alloc_inline_ascii(&mut self, bytes: &[u8]) -> EcmaResult<Handle> {
+        debug_assert!(bytes.len() <= INLINE_STR_MAX_BYTES && bytes.is_ascii());
+        let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.alloc(HeapObject::String(JsString::Inline {
+            buf,
+            len: bytes.len() as u8,
+            utf16_len: bytes.len() as u8,
+            is_ascii: true,
+        }))
+    }
+
     /// Allocates a flat string object.
     pub fn alloc_string(&mut self, s: impl Into<String>) -> EcmaResult<JsValue> {
         let handle = self.alloc(HeapObject::String(JsString::from_flat(s.into())))?;

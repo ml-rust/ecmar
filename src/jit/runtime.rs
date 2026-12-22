@@ -1327,7 +1327,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
                             out[..sa.len()].copy_from_slice(sa.as_bytes());
                             out[sa.len()..total].copy_from_slice(sb.as_bytes());
-                            Some((out, total))
+                            Some((out, total, sa.is_ascii() && sb.is_ascii()))
                         } else {
                             None
                         }
@@ -1345,7 +1345,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
                             out[..sa.len()].copy_from_slice(sa.as_bytes());
                             out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
-                            Some((out, total))
+                            Some((out, total, sa.is_ascii()))
                         } else {
                             None
                         }
@@ -1353,12 +1353,17 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                 } else {
                     None
                 };
-                if let Some((out, total)) = inline_buf
-                    && let Ok(s) = std::str::from_utf8(&out[..total])
-                {
+                if let Some((out, total, is_ascii)) = inline_buf {
                     let (old_fm_ptr, old_fm_len) =
                         unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                    if let Ok(h) = vm.heap.alloc_str(s) {
+                    let alloc_res = if is_ascii {
+                        vm.heap.alloc_inline_ascii(&out[..total])
+                    } else if let Ok(s) = std::str::from_utf8(&out[..total]) {
+                        vm.heap.alloc_str(s)
+                    } else {
+                        Err(EcmaError::OutOfMemory)
+                    };
+                    if let Ok(h) = alloc_res {
                         let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                         if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                             let inline_slots_ptr = vm.heap.inline_slots_raw();
@@ -1424,19 +1429,29 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                                 let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
                                 out[..sa.len()].copy_from_slice(sa.as_bytes());
                                 out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
-                                Some((out, total))
+                                Some((out, total, sa.is_ascii()))
                             } else {
                                 None
                             }
                         });
-                        if let Some((out, total)) = inline_buf {
-                            let s = std::str::from_utf8(&out[..total]).unwrap_or("");
-                            let h = match vm.heap.alloc_str(s) {
-                                Err(EcmaError::OutOfMemory) => {
-                                    vm.collect_garbage();
-                                    vm.heap.alloc_str(s)?
+                        if let Some((out, total, is_ascii)) = inline_buf {
+                            let h = if is_ascii {
+                                match vm.heap.alloc_inline_ascii(&out[..total]) {
+                                    Err(EcmaError::OutOfMemory) => {
+                                        vm.collect_garbage();
+                                        vm.heap.alloc_inline_ascii(&out[..total])?
+                                    }
+                                    other => other?,
                                 }
-                                other => other?,
+                            } else {
+                                let s = std::str::from_utf8(&out[..total]).unwrap_or("");
+                                match vm.heap.alloc_str(s) {
+                                    Err(EcmaError::OutOfMemory) => {
+                                        vm.collect_garbage();
+                                        vm.heap.alloc_str(s)?
+                                    }
+                                    other => other?,
+                                }
                             };
                             JsValue::from_handle(h)
                         } else {
@@ -2177,10 +2192,8 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                                         break;
                                     }
                                 }
-                            } else if len <= crate::heap::INLINE_STR_MAX_BYTES
-                                && let Ok(slice_str) = std::str::from_utf8(&bufs[i][..len])
-                            {
-                                match vm.heap.alloc_str(slice_str) {
+                            } else if len <= crate::heap::INLINE_STR_MAX_BYTES {
+                                match vm.heap.alloc_inline_ascii(&bufs[i][..len]) {
                                     Ok(h) => JsValue::from_handle(h),
                                     Err(_) => {
                                         ok = false;
@@ -2332,7 +2345,7 @@ pub extern "C" fn jit_string_replace(
                                     buf[pos..pos + r_len].copy_from_slice(rep.as_bytes());
                                     buf[pos + r_len..new_len]
                                         .copy_from_slice(&s.as_bytes()[end_pos..]);
-                                    Some((buf, new_len))
+                                    Some((buf, new_len, s.is_ascii() && rep.is_ascii()))
                                 } else {
                                     None
                                 }
@@ -2347,12 +2360,17 @@ pub extern "C" fn jit_string_replace(
             } else {
                 None
             };
-            if let Some((buf, new_len)) = inline_out
-                && let Ok(out_str) = std::str::from_utf8(&buf[..new_len])
-            {
+            if let Some((buf, new_len, is_ascii)) = inline_out {
                 let (old_fm_ptr, old_fm_len) =
                     unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                if let Ok(out_h) = vm.heap.alloc_str(out_str) {
+                let alloc_res = if is_ascii {
+                    vm.heap.alloc_inline_ascii(&buf[..new_len])
+                } else if let Ok(out_str) = std::str::from_utf8(&buf[..new_len]) {
+                    vm.heap.alloc_str(out_str)
+                } else {
+                    Err(EcmaError::OutOfMemory)
+                };
+                if let Ok(out_h) = alloc_res {
                     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                     if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                         let inline_slots_ptr = vm.heap.inline_slots_raw();
@@ -2452,10 +2470,10 @@ pub extern "C" fn jit_string_replace(
                                 buf[out_len..out_len + tail_len]
                                     .copy_from_slice(&s_bytes[m0_end..]);
                                 out_len += tail_len;
-                                if let Ok(out_str) = std::str::from_utf8(&buf[..out_len]) {
+                                {
                                     let (old_fm_ptr, old_fm_len) =
                                         unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                                    if let Ok(out_h) = vm.heap.alloc_str(out_str) {
+                                    if let Ok(out_h) = vm.heap.alloc_inline_ascii(&buf[..out_len]) {
                                         let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                                         if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                                             let inline_slots_ptr = vm.heap.inline_slots_raw();

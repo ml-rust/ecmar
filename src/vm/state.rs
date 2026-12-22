@@ -2327,7 +2327,12 @@ impl Vm {
                 .get(idx)
                 .and_then(Option::as_ref)
                 .filter(|e| {
-                    !e.disabled && e.tier != JitCodeTier::Baseline && (e.optimized || !is_large_fn)
+                    !e.disabled
+                        && if e.tier == JitCodeTier::Baseline {
+                            e.bg_pending || e.optimized
+                        } else {
+                            e.optimized || !is_large_fn
+                        }
                 })
                 .and_then(|e| e.compiled.as_ref())
                 .map_or(std::ptr::null(), |c| c.entry_ptr())
