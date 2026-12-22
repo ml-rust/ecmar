@@ -519,7 +519,7 @@ pub struct JsClosure {
     /// Bound `new.target` value (used by arrow functions).
     pub bound_new_target: Option<JsValue>,
     /// Captured `with` scope objects active when this closure was created.
-    pub captured_with_stack: Vec<JsValue>,
+    pub captured_with_stack: Option<Box<Vec<JsValue>>>,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
@@ -1641,7 +1641,7 @@ impl Heap {
             HeapObject::Function(f)
                 if f.bound_this.is_none()
                     && f.bound_new_target.is_none()
-                    && f.captured_with_stack.is_empty() =>
+                    && f.captured_with_stack.is_none() =>
             {
                 let (uv_ptr, uv_len) = match f.upvalues.as_deref() {
                     Some(uvs) => {
@@ -4501,9 +4501,11 @@ impl Heap {
                 {
                     worklist.push(h);
                 }
-                for wv in &f.captured_with_stack {
-                    if let Some(h) = wv.as_handle() {
-                        worklist.push(h);
+                if let Some(ws) = f.captured_with_stack.as_deref() {
+                    for wv in ws {
+                        if let Some(h) = wv.as_handle() {
+                            worklist.push(h);
+                        }
                     }
                 }
                 for uv in f.upvalues.as_deref().unwrap_or(&[]) {

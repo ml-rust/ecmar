@@ -438,7 +438,10 @@ impl Vm {
                 f.bound_this,
                 f.bound_new_target,
                 f.super_ctor.is_some(),
-                f.captured_with_stack.clone(),
+                f.captured_with_stack
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default(),
             ),
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };

@@ -1272,8 +1272,8 @@ impl Vm {
         let captured_with_stack = self
             .frames
             .get(frame_idx)
-            .map(|f| f.with_stack.clone())
-            .unwrap_or_default();
+            .filter(|f| !f.with_stack.is_empty())
+            .map(|f| Box::new(f.with_stack.clone()));
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             upvalues: if captured.is_empty() {
@@ -3792,20 +3792,7 @@ impl Vm {
         fast_execs: u32,
     ) -> bool {
         if has_loop {
-            if self.proto_backedge_work(proto_id) >= 256 {
-                return true;
-            }
-            if u64::from(fast_execs).saturating_mul((code_len as u64).max(1)) >= 2_048 {
-                return true;
-            }
-            if fast_execs >= 1 {
-                let has_osr_entry = self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
-                    || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id);
-                if has_osr_entry {
-                    return true;
-                }
-            }
-            false
+            fast_execs >= 1 || self.proto_backedge_work(proto_id) >= 256
         } else if self.sync_jit {
             fast_execs >= self.jit_loop_free_threshold.max(64)
         } else {
