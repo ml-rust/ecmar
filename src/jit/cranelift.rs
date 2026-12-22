@@ -3443,7 +3443,7 @@ fn emit_op(
             {
                 return Some(false);
             }
-            let obj_val = state.read_reg(builder, obj);
+            let obj_val = state.read_reg(builder, obj, pc)?;
             let is_null = builder.ins().icmp_imm_s(IntCC::Equal, obj_val, TAG_NULL);
             let is_undef = builder
                 .ins()
@@ -3459,8 +3459,8 @@ fn emit_op(
 
             builder.switch_to_block(check_key_bb);
             builder.seal_block(check_key_bb);
-            let key_val = state.read_reg(builder, key);
-            let key_tag = builder.ins().band_imm(key_val, TAG_PREFIX_MASK);
+            let key_val = state.read_reg(builder, key, pc)?;
+            let key_tag = builder.ins().band_imm_s(key_val, TAG_PREFIX_MASK);
             let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, key_tag, TAG_HANDLE);
             builder
                 .ins()
@@ -3468,7 +3468,7 @@ fn emit_op(
 
             builder.switch_to_block(check_kind_bb);
             builder.seal_block(check_kind_bb);
-            let key_prefix = builder.ins().ushr_imm(key_val, 32);
+            let key_prefix = builder.ins().ushr_imm_u(key_val, 32);
             let is_str = builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, key_prefix, STRING_HANDLE_PREFIX);
