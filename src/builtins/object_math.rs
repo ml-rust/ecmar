@@ -289,9 +289,19 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         return vm.heap.alloc_string("[object Null]");
     }
     if this.as_bool().is_some() {
+        if let Some(proto) = vm.bool_proto
+            && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(proto))?
+        {
+            return vm.heap.alloc_string(format!("[object {custom}]"));
+        }
         return vm.heap.alloc_string("[object Boolean]");
     }
     if this.is_number() {
+        if let Some(proto) = vm.number_proto
+            && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(proto))?
+        {
+            return vm.heap.alloc_string(format!("[object {custom}]"));
+        }
         return vm.heap.alloc_string("[object Number]");
     }
     let Some(h) = this.as_handle() else {
@@ -313,9 +323,17 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
                     depth += 1;
                 }
                 Some(th) if th.kind() == HeapKind::Array => break "Array",
-                Some(th) if matches!(th.kind(), HeapKind::Function | HeapKind::NativeFn) => {
-                    break "Function";
+                Some(th) if th.kind() == HeapKind::Function => {
+                    break match vm.heap.get(th) {
+                        Some(HeapObject::Function(f)) if f.is_async && f.is_generator => {
+                            "AsyncGeneratorFunction"
+                        }
+                        Some(HeapObject::Function(f)) if f.is_generator => "GeneratorFunction",
+                        Some(HeapObject::Function(f)) if f.is_async => "AsyncFunction",
+                        _ => "Function",
+                    };
                 }
+                Some(th) if th.kind() == HeapKind::NativeFn => break "Function",
                 _ => break "Object",
             }
         }
@@ -324,27 +342,7 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             HeapKind::Array => "Array",
             HeapKind::Function | HeapKind::NativeFn => "Function",
             HeapKind::String => "String",
-            HeapKind::Symbol => "Symbol",
-            HeapKind::BigInt => "BigInt",
             HeapKind::RegExp => "RegExp",
-            HeapKind::Map => "Map",
-            HeapKind::Set => "Set",
-            HeapKind::Promise => "Promise",
-            HeapKind::ArrayBuffer => "ArrayBuffer",
-            HeapKind::SharedArrayBuffer => "SharedArrayBuffer",
-            HeapKind::DataView => "DataView",
-            HeapKind::TypedArray => match vm.heap.get(h) {
-                Some(HeapObject::TypedArray(ta)) => ta.kind.ctor_name(),
-                _ => "TypedArray",
-            },
-            HeapKind::WeakMap => "WeakMap",
-            HeapKind::WeakSet => "WeakSet",
-            HeapKind::WeakRef => "WeakRef",
-            HeapKind::FinalizationRegistry => "FinalizationRegistry",
-            HeapKind::Generator => match vm.heap.get(h) {
-                Some(HeapObject::Generator(g)) if g.is_async => "AsyncGenerator",
-                _ => "Generator",
-            },
             HeapKind::Object => {
                 if crate::builtins::error_builtins::is_error_object(vm, this) {
                     "Error"
@@ -356,17 +354,26 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
                     "Date"
                 } else if vm.heap.host_data::<BooleanData>(h).is_some() {
                     "Boolean"
-                } else if vm
-                    .heap
-                    .host_data::<crate::builtins::bigint::BigIntData>(h)
-                    .is_some()
-                {
-                    "BigInt"
                 } else {
                     "Object"
                 }
             }
-            HeapKind::Proxy | HeapKind::Iterator => "Object",
+            HeapKind::Symbol
+            | HeapKind::BigInt
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::Promise
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::TypedArray
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Proxy
+            | HeapKind::Iterator => "Object",
         }
     };
     if h.kind() == HeapKind::Iterator
@@ -377,6 +384,20 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     }
     if let Some(custom) = lookup_to_string_tag(vm, this)? {
         return vm.heap.alloc_string(format!("[object {custom}]"));
+    }
+    if h.kind() == HeapKind::Function {
+        let fn_proto = match vm.heap.get(h) {
+            Some(HeapObject::Function(f)) if f.is_async && f.is_generator => {
+                vm.async_generator_fn_proto
+            }
+            Some(HeapObject::Function(f)) if f.is_generator => vm.generator_fn_proto,
+            _ => None,
+        };
+        if let Some(fp) = fn_proto
+            && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(fp))?
+        {
+            return vm.heap.alloc_string(format!("[object {custom}]"));
+        }
     }
     vm.heap.alloc_string(format!("[object {builtin_tag}]"))
 }
@@ -4408,110 +4429,88 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
-    let has = match h.kind() {
-        HeapKind::Object => {
-            vm.heap.get_own_property(h, &key, &vm.shapes).is_some()
-                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(&key))
-        }
-        HeapKind::Array => {
-            if key == "length" {
-                true
-            } else if let Ok(idx) = key.parse::<usize>()
-                && let Some(HeapObject::Array(a)) = vm.heap.get(h)
-                && idx < a.len()
-                && !a[idx].is_empty()
-            {
-                true
-            } else {
-                vm.array_props
-                    .get(&h)
-                    .copied()
-                    .is_some_and(|crate::vm::ArrayPropBag::Obj(bag)| {
-                        vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    })
-                    || (vm.get_regexp_match(h).is_some()
+    let has =
+        match h.kind() {
+            HeapKind::Object => {
+                vm.heap.get_own_property(h, &key, &vm.shapes).is_some()
+                    || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(&key))
+            }
+            HeapKind::Array => {
+                if key == "length" {
+                    true
+                } else if let Ok(idx) = key.parse::<usize>()
+                    && let Some(HeapObject::Array(a)) = vm.heap.get(h)
+                    && idx < a.len()
+                    && !a[idx].is_empty()
+                {
+                    true
+                } else {
+                    vm.array_props.get(&h).copied().is_some_and(
+                        |crate::vm::ArrayPropBag::Obj(bag)| {
+                            vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                        },
+                    ) || (vm.get_regexp_match(h).is_some()
                         && matches!(key.as_ref(), "index" | "input" | "groups"))
-            }
-        }
-        HeapKind::String => key == "length",
-        HeapKind::TypedArray => {
-            let in_bag = vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&h),
-                    Some(&crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                );
-            if in_bag || key == "length" || key == "byteLength" || key == "buffer" {
-                true
-            } else if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
-                is_valid_integer_index(vm, h, num_idx).is_some()
-            } else {
-                false
-            }
-        }
-        HeapKind::RegExp => matches!(
-            key.as_ref(),
-            "source" | "flags" | "ignoreCase" | "multiline" | "dotAll" | "global" | "lastIndex"
-        ),
-        HeapKind::Symbol => key == "description",
-        HeapKind::ArrayBuffer => {
-            key == "byteLength"
-                || (vm.array_props_len > 0
-                    && matches!(
-                        vm.array_props.get(&h),
-                        Some(&crate::vm::ArrayPropBag::Obj(bag))
-                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    ))
-        }
-        HeapKind::Map | HeapKind::Set => {
-            key == "size"
-                || (vm.array_props_len > 0
-                    && matches!(
-                        vm.array_props.get(&h),
-                        Some(&crate::vm::ArrayPropBag::Obj(bag))
-                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    ))
-        }
-        HeapKind::WeakMap
-        | HeapKind::WeakSet
-        | HeapKind::SharedArrayBuffer
-        | HeapKind::DataView
-        | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => {
-            vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&h),
-                    Some(&crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                )
-        }
-        HeapKind::Generator => false,
-        HeapKind::Function => {
-            let props = match vm.heap.get(h) {
-                Some(HeapObject::Function(f)) => f.props,
-                _ => None,
-            };
-            let in_bag =
-                props.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
-            in_bag
-                || match key.as_ref() {
-                    "name" => !props.is_some_and(|p| {
-                        vm.heap
-                            .get_own_property(p, "__ecmar_del_name", &vm.shapes)
-                            .is_some()
-                    }),
-                    "length" => !props.is_some_and(|p| {
-                        vm.heap
-                            .get_own_property(p, "__ecmar_del_length", &vm.shapes)
-                            .is_some()
-                    }),
-                    "prototype" => true,
-                    _ => false,
                 }
-        }
-        HeapKind::NativeFn => match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => {
-                let bag = vm.native_props.get(&id.0).copied();
+            }
+            HeapKind::String => key == "length",
+            HeapKind::TypedArray => {
+                let in_bag = vm.array_props_len > 0
+                    && matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                    );
+                if in_bag || key == "length" || key == "byteLength" || key == "buffer" {
+                    true
+                } else if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
+                    is_valid_integer_index(vm, h, num_idx).is_some()
+                } else {
+                    false
+                }
+            }
+            HeapKind::RegExp => matches!(
+                key.as_ref(),
+                "source" | "flags" | "ignoreCase" | "multiline" | "dotAll" | "global" | "lastIndex"
+            ),
+            HeapKind::Symbol => key == "description",
+            HeapKind::ArrayBuffer => {
+                key == "byteLength"
+                    || (vm.array_props_len > 0
+                        && matches!(
+                            vm.array_props.get(&h),
+                            Some(&crate::vm::ArrayPropBag::Obj(bag))
+                                if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                        ))
+            }
+            HeapKind::Map | HeapKind::Set => {
+                key == "size"
+                    || (vm.array_props_len > 0
+                        && matches!(
+                            vm.array_props.get(&h),
+                            Some(&crate::vm::ArrayPropBag::Obj(bag))
+                                if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                        ))
+            }
+            HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry => {
+                vm.array_props_len > 0
+                    && matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                    )
+            }
+            HeapKind::Generator => false,
+            HeapKind::Function => {
+                let props = match vm.heap.get(h) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => None,
+                };
                 let in_bag =
                     props.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
                 in_bag
@@ -4530,25 +4529,52 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                         _ => false,
                     }
             }
-            _ => false,
-        },
-        HeapKind::Proxy => {
-            let key_owned = key;
-            let key_val = vm.heap.alloc_string(key_owned)?;
-            let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
-            !desc.is_undefined()
-        }
-        HeapKind::Promise => {
-            if vm.array_props_len > 0
-                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-            {
-                vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-            } else {
-                false
+            HeapKind::NativeFn => match vm.heap.get(h) {
+                Some(HeapObject::NativeFn(id)) => {
+                    let bag = vm.native_props.get(&id.0).copied();
+                    let in_bag = bag
+                        .is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
+                    in_bag
+                        || match key.as_ref() {
+                            "name" => !bag.is_some_and(|p| {
+                                vm.heap
+                                    .get_own_property(p, "__ecmar_del_name", &vm.shapes)
+                                    .is_some()
+                            }),
+                            "length" => !bag.is_some_and(|p| {
+                                vm.heap
+                                    .get_own_property(p, "__ecmar_del_length", &vm.shapes)
+                                    .is_some()
+                            }),
+                            "prototype" => matches!(
+                                vm.natives.get(id.0 as usize),
+                                Some(
+                                    crate::vm::NativeCallable::HostCtor { .. }
+                                        | crate::vm::NativeCallable::BuiltinCtor { .. }
+                                )
+                            ),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            },
+            HeapKind::Proxy => {
+                let key_owned = key;
+                let key_val = vm.heap.alloc_string(key_owned)?;
+                let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
+                !desc.is_undefined()
             }
-        }
-        HeapKind::BigInt | HeapKind::Iterator => false,
-    };
+            HeapKind::Promise => {
+                if vm.array_props_len > 0
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                {
+                    vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                } else {
+                    false
+                }
+            }
+            HeapKind::BigInt | HeapKind::Iterator => false,
+        };
     Ok(JsValue::from_bool(has))
 }
 

@@ -26,7 +26,7 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const REGEX_SIZE_LIMIT: u32 = 65_536;
 
 /// Maximum group/class nesting depth passed to `regexr::RegexBuilder::nest_limit`.
-const REGEX_NEST_LIMIT: u32 = 128;
+const REGEX_NEST_LIMIT: u32 = 256;
 
 /// Maximum backtracking steps allowed for backreference patterns.
 const REGEX_BACKTRACK_LIMIT: u64 = 50_000;
@@ -575,7 +575,7 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
         validate_unicode_sets_char_classes(source)?;
     }
     if has_u_or_v {
-        validate_unicode_restrictions(source)?;
+        validate_unicode_restrictions(source, parsed.unicode_sets)?;
         validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
     }
     let annex_b = preprocess_annex_b_backrefs(source, has_u_or_v);
@@ -1032,12 +1032,15 @@ fn get_regexp_prop(vm: &mut Vm, rx: JsValue, name: &str) -> EcmaResult<JsValue> 
     {
         if vm.array_props_len > 0
             && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
-            && vm
-                .heap
-                .get_property_descriptor(bag, name, &vm.shapes)
-                .is_some()
+            && let Some((val, desc)) = vm.heap.get_property_descriptor(bag, name, &vm.shapes)
         {
-            return vm.get_property(rx, name);
+            return match desc.kind {
+                crate::property::PropertyKind::Data => Ok(val),
+                crate::property::PropertyKind::Accessor { getter, .. } => match getter {
+                    Some(getter_fn) => vm.call_value(getter_fn, rx, &[]),
+                    None => Ok(JsValue::undefined()),
+                },
+            };
         }
         let proto = vm.effective_builtin_proto(h, vm.regexp_proto);
         return vm.get_proto_property(proto, rx, name);
@@ -4727,31 +4730,120 @@ fn is_quantifier_start(chars: &[char], pos: usize) -> bool {
 
 /// Validates Unicode (`u`/`v`) early errors:
 /// - No octal/decimal escapes (`\1`..`\9`, `\00`..`\09`) inside character classes
+/// - No `\00`..`\09` octal escapes outside character classes
+/// - No invalid ASCII identity escapes (Annex B B.1.4 disabled in `u`/`v` mode)
 /// - No quantified assertions (`(?=...)`, `(?!...)`, `\A`, `\z`, `\Z`)
-fn validate_unicode_restrictions(pattern: &str) -> EcmaResult<()> {
+fn validate_unicode_restrictions(pattern: &str, unicode_sets: bool) -> EcmaResult<()> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut group_is_assertion: Vec<bool> = Vec::new();
     while i < chars.len() {
         match chars[i] {
             '\\' => {
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
-                    if matches!(next, 'a' | 'e') {
-                        return Err(EcmaError::SyntaxError(format!(
-                            "Invalid RegExp: invalid escape sequence '\\{next}'"
-                        )));
-                    }
-                    if in_class {
-                        if matches!(next, '1'..='9')
-                            || (next == '0' && chars.get(i + 2).is_some_and(char::is_ascii_digit))
-                        {
-                            return Err(EcmaError::SyntaxError(
-                                "Invalid RegExp: invalid escape in Unicode character class".into(),
-                            ));
+                    let in_class = class_depth > 0;
+                    if next.is_ascii() {
+                        let is_syntax_char = matches!(
+                            next,
+                            '^' | '$'
+                                | '\\'
+                                | '.'
+                                | '*'
+                                | '+'
+                                | '?'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '|'
+                                | '/'
+                        );
+                        let valid_escape = if in_class {
+                            is_syntax_char
+                                || next == '-'
+                                || (unicode_sets
+                                    && matches!(
+                                        next,
+                                        'q' | '&'
+                                            | '!'
+                                            | '#'
+                                            | '%'
+                                            | ','
+                                            | ':'
+                                            | ';'
+                                            | '<'
+                                            | '='
+                                            | '>'
+                                            | '@'
+                                            | '`'
+                                            | '~'
+                                    ))
+                                || matches!(
+                                    next,
+                                    'b' | 'f'
+                                        | 'n'
+                                        | 'r'
+                                        | 't'
+                                        | 'v'
+                                        | 'd'
+                                        | 'D'
+                                        | 's'
+                                        | 'S'
+                                        | 'w'
+                                        | 'W'
+                                        | 'c'
+                                        | 'x'
+                                        | 'u'
+                                        | 'p'
+                                        | 'P'
+                                        | '0'
+                                )
+                        } else {
+                            is_syntax_char
+                                || matches!(
+                                    next,
+                                    'b' | 'B'
+                                        | 'A'
+                                        | 'z'
+                                        | 'Z'
+                                        | 'f'
+                                        | 'n'
+                                        | 'r'
+                                        | 't'
+                                        | 'v'
+                                        | 'd'
+                                        | 'D'
+                                        | 's'
+                                        | 'S'
+                                        | 'w'
+                                        | 'W'
+                                        | 'c'
+                                        | 'x'
+                                        | 'u'
+                                        | 'p'
+                                        | 'P'
+                                        | 'k'
+                                        | '0'..='9'
+                                )
+                        };
+                        if !valid_escape {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Invalid RegExp: invalid escape sequence '\\{next}'"
+                            )));
                         }
-                    } else if matches!(next, 'A' | 'z' | 'Z') && is_quantifier_start(&chars, i + 2)
+                    }
+                    if next == '0' && chars.get(i + 2).is_some_and(char::is_ascii_digit) {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid octal escape in Unicode mode".into(),
+                        ));
+                    }
+                    if !in_class
+                        && matches!(next, 'A' | 'z' | 'Z')
+                        && is_quantifier_start(&chars, i + 2)
                     {
                         return Err(EcmaError::SyntaxError(
                             "Invalid RegExp: nothing to repeat".into(),
@@ -4762,21 +4854,21 @@ fn validate_unicode_restrictions(pattern: &str) -> EcmaResult<()> {
                     i += 1;
                 }
             }
-            '[' if !in_class => {
-                in_class = true;
+            '[' if class_depth == 0 || unicode_sets => {
+                class_depth += 1;
                 i += 1;
             }
-            ']' if in_class => {
-                in_class = false;
+            ']' if class_depth > 0 => {
+                class_depth -= 1;
                 i += 1;
             }
-            '(' if !in_class => {
+            '(' if class_depth == 0 => {
                 let is_assertion =
                     i + 2 < chars.len() && chars[i + 1] == '?' && matches!(chars[i + 2], '=' | '!');
                 group_is_assertion.push(is_assertion);
                 i += 1;
             }
-            ')' if !in_class => {
+            ')' if class_depth == 0 => {
                 if let Some(is_assertion) = group_is_assertion.pop()
                     && is_assertion
                     && is_quantifier_start(&chars, i + 1)
