@@ -1486,13 +1486,21 @@ fn finish_species_array(
 }
 
 fn resolve_idx(n: f64, len: usize) -> usize {
-    if !n.is_finite() || n == 0.0 {
+    if n.is_nan() || n == 0.0 {
         return 0;
     }
-    let ilen = len as isize;
-    let i = n.trunc() as isize;
-    let r = if i < 0 { ilen + i } else { i };
-    r.clamp(0, ilen) as usize
+    if n.is_infinite() {
+        return if n.is_sign_positive() { len } else { 0 };
+    }
+    let t = n.trunc();
+    if t < 0.0 {
+        let rem = (len as f64) + t;
+        if rem <= 0.0 { 0 } else { rem as usize }
+    } else if t >= len as f64 {
+        len
+    } else {
+        t as usize
+    }
 }
 
 fn is_array_frozen(vm: &Vm, h: Handle) -> bool {
@@ -2907,27 +2915,94 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like(vm, this)?;
-    let len = elems.len();
-    let start = match args.first() {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let actual_start = match args.first() {
         Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
         _ => 0,
     };
-    let del_count = match args.get(1) {
-        None => len.saturating_sub(start),
-        Some(v) => {
-            let n = to_integer_or_infinity(vm, *v)?;
-            if n <= 0.0 || n.is_nan() {
-                0
-            } else {
-                (n.trunc() as usize).min(len.saturating_sub(start))
-            }
-        }
+    let (insert_count, actual_delete_count) = if args.is_empty() {
+        (0, 0)
+    } else if args.len() == 1 {
+        (0, len.saturating_sub(actual_start))
+    } else {
+        let n = to_integer_or_infinity(vm, args[1])?;
+        let dc = if n <= 0.0 || n.is_nan() {
+            0
+        } else {
+            (n.trunc() as usize).min(len.saturating_sub(actual_start))
+        };
+        (args.len() - 2, dc)
     };
+    let new_len_u128 = (len as u128) + (insert_count as u128) - (actual_delete_count as u128);
+    if new_len_u128 > MAX_SAFE_LENGTH as u128 {
+        return Err(EcmaError::TypeError("Invalid array length".into()));
+    }
+    if new_len_u128 > u32::MAX as u128 {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let new_len = new_len_u128 as usize;
     let items = if args.len() > 2 { &args[2..] } else { &[] };
-    elems.splice(start..start + del_count, items.iter().copied());
-    let out = vm.heap.alloc_array(elems)?;
-    Ok(JsValue::from_handle(out))
+    let r_start = actual_start.saturating_add(actual_delete_count);
+
+    // Fast path: dense array with no own prop overrides and no holes.
+    let fast_elems = dense_array_handle(vm, this).and_then(|h| {
+        let Some(HeapObject::Array(a)) = vm.heap.get(h) else {
+            return None;
+        };
+        if a.len() != len || a.iter().any(|v| v.is_empty()) {
+            return None;
+        }
+        let mut out_elems = Vec::with_capacity(new_len.min(1024));
+        out_elems.extend_from_slice(&a[..actual_start]);
+        out_elems.extend_from_slice(items);
+        if r_start < len {
+            out_elems.extend_from_slice(&a[r_start..len]);
+        }
+        Some(out_elems)
+    });
+    if let Some(out_elems) = fast_elems {
+        let out = vm.heap.alloc_array(out_elems)?;
+        return Ok(JsValue::from_handle(out));
+    }
+
+    vm.heap.check_budget(new_len.saturating_mul(8))?;
+    let out_h = vm.heap.alloc_array(Vec::with_capacity(new_len.min(1024)))?;
+    let out_val = JsValue::from_handle(out_h);
+    vm.with_temp_roots(&[this, out_val], |vm| {
+        let mut i = 0usize;
+        let mut r = r_start;
+        while i < actual_start {
+            if i & 0x3FF == 0 {
+                vm.consume_fuel()?;
+                vm.check_watchdog()?;
+            }
+            let val = vm.get_index(this, Vm::number_to_value(i as f64))?;
+            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+                a.push(val);
+            }
+            i += 1;
+        }
+        for &e in items {
+            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+                a.push(e);
+            }
+            i += 1;
+        }
+        while i < new_len {
+            if i & 0x3FF == 0 {
+                vm.consume_fuel()?;
+                vm.check_watchdog()?;
+            }
+            let val = vm.get_index(this, Vm::number_to_value(r as f64))?;
+            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+                a.push(val);
+            }
+            i += 1;
+            r += 1;
+        }
+        Ok(out_val)
+    })
 }
 
 #[inline]

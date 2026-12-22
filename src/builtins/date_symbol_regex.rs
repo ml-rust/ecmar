@@ -263,7 +263,12 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ];
         for (name, getter_fn) in getters {
             let getter = vm.alloc_builtin(getter_fn)?;
-            vm.define_accessor(ctor_h, name, Some(getter), None, attrs)?;
+            let setter = if name == "input" || name == "$_" {
+                Some(vm.alloc_builtin(regexp_static_set_input)?)
+            } else {
+                None
+            };
+            vm.define_accessor(ctor_h, name, Some(getter), setter, attrs)?;
         }
         if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
@@ -503,6 +508,7 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
         parsed.ignore_case,
         parsed.multiline,
         parsed.dot_all,
+        has_u_or_v,
     );
     compile_regex_with_limits(&effective)
 }
@@ -654,17 +660,17 @@ fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             Some(HeapObject::RegExp(re)) => re.source.clone(),
             _ => {
                 let s = vm.get_property(pattern, "source")?;
-                vm.to_js_string(s)?
+                to_string_checked(vm, s)?
             }
         };
         let fl = if !flags_arg.is_undefined() {
-            vm.to_js_string(flags_arg)?
+            to_string_checked(vm, flags_arg)?
         } else {
             match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
                 Some(HeapObject::RegExp(re)) => re.flags.clone(),
                 _ => {
                     let f = vm.get_property(pattern, "flags")?;
-                    vm.to_js_string(f)?
+                    to_string_checked(vm, f)?
                 }
             }
         };
@@ -673,12 +679,12 @@ fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         let src = if pattern.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(pattern)?
+            to_string_checked(vm, pattern)?
         };
         let fl = if flags_arg.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(flags_arg)?
+            to_string_checked(vm, flags_arg)?
         };
         (src, fl)
     };
@@ -709,12 +715,12 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         let src = if pattern.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(pattern)?
+            to_string_checked(vm, pattern)?
         };
         let fl = if flags_arg.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(flags_arg)?
+            to_string_checked(vm, flags_arg)?
         };
         (src, fl)
     };
@@ -1799,7 +1805,7 @@ const JS_WHITESPACE_CLASS_BODY: &str = "\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\
 const JS_WHITESPACE_CLASS: &str = "[\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
 const JS_NON_WHITESPACE_CLASS: &str = "[^\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
 
-fn translate_js_pattern(source: &str) -> String {
+fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
     let mut i = 0;
@@ -1927,7 +1933,7 @@ fn translate_js_pattern(source: &str) -> String {
                         i += 2;
                     }
                 }
-                '{' if !is_valid_quantifier_brace(&chars, i) => {
+                '{' if !has_u_or_v && !is_valid_quantifier_brace(&chars, i) => {
                     out.push_str("\\{");
                     i += 1;
                 }
@@ -3994,8 +4000,9 @@ fn build_effective_pattern(
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
+    has_u_or_v: bool,
 ) -> String {
-    let translated = translate_js_pattern(source);
+    let translated = translate_js_pattern(source, has_u_or_v);
     if !ignore_case && !multiline && !dot_all {
         return translated;
     }
@@ -5188,6 +5195,38 @@ fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         return Ok(JsValue::from_handle(m.input));
     }
     vm.heap.alloc_string("")
+}
+
+fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ctor = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    if !same_value_js(vm, this, ctor) {
+        return Err(EcmaError::TypeError(
+            "set RegExp.input called on incompatible receiver".into(),
+        ));
+    }
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = to_string_checked(vm, val)?;
+    let input_val = vm.heap.alloc_string(&s)?;
+    let Some(input_h) = input_val.as_handle() else {
+        return Ok(JsValue::undefined());
+    };
+    if let Some(m) = vm.last_regexp_match.as_mut() {
+        m.input = input_h;
+    } else {
+        vm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
+            input: input_h,
+            start: 0,
+            end: 0,
+            groups: [None; 10],
+            last_paren: None,
+            pending_regex: None,
+        });
+    }
+    Ok(JsValue::undefined())
 }
 
 fn regexp_static_last_paren(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

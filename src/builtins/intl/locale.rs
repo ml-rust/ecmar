@@ -39,6 +39,14 @@ fn canonicalize_region(region: &str) -> String {
         "156" => "CN".to_owned(),
         "280" => "DE".to_owned(),
         "756" => "CH".to_owned(),
+        "BU" => "MM".to_owned(),
+        "CS" => "RS".to_owned(),
+        "DD" => "DE".to_owned(),
+        "FX" => "FR".to_owned(),
+        "SU" => "RU".to_owned(),
+        "TP" => "TL".to_owned(),
+        "YU" => "RS".to_owned(),
+        "ZR" => "CD".to_owned(),
         _ => upper,
     }
 }
@@ -278,17 +286,54 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     if parts.iter().any(|p| !is_valid_subtag(p)) {
         return Err(EcmaError::RangeError(format!("Invalid locale tag '{raw}'")));
     }
+    let raw_lower = raw.to_ascii_lowercase();
+    if let Some(mapped) = match raw_lower.as_str() {
+        "art-lojban" => Some("jbo"),
+        "zh-guoyu" | "zh-cmn" => Some("zh"),
+        "zh-hakka" | "i-hak" => Some("hak"),
+        "zh-xiang" => Some("hsn"),
+        "zh-min-nan" => Some("nan"),
+        "zh-gan" => Some("gan"),
+        "zh-wuu" => Some("wuu"),
+        "zh-yue" => Some("yue"),
+        "zh-cmn-hans" => Some("zh-Hans"),
+        "zh-cmn-hant" => Some("zh-Hant"),
+        "i-lux" => Some("lb"),
+        "i-navajo" => Some("nv"),
+        "no-bok" => Some("nb"),
+        "no-nyn" => Some("nn"),
+        "sgn-be-fr" => Some("sfb"),
+        "sgn-be-nl" => Some("vgt"),
+        "sgn-ch-de" => Some("sgg"),
+        "sgn-gr" => Some("gss"),
+        _ => None,
+    } {
+        return parse_bcp47(mapped);
+    }
+
     let raw_lang = parts[0].to_ascii_lowercase();
     if !is_valid_language_subtag(&raw_lang) {
         return Err(EcmaError::RangeError(format!(
             "Invalid language subtag in '{raw}'"
         )));
     }
+    let mut default_script: Option<&'static str> = None;
+    let mut default_region: Option<&'static str> = None;
     let lang = match raw_lang.as_str() {
+        "aar" => "aa".to_owned(),
+        "cmn" => "zh".to_owned(),
+        "cnr" => {
+            default_region = Some("ME");
+            "sr".to_owned()
+        }
         "mo" => "ro".to_owned(),
         "in" => "id".to_owned(),
         "iw" => "he".to_owned(),
         "ji" => "yi".to_owned(),
+        "sh" => {
+            default_script = Some("Latn");
+            "sr".to_owned()
+        }
         _ => raw_lang,
     };
 
@@ -310,6 +355,17 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         idx += 1;
     }
 
+    if script.is_none()
+        && let Some(ds) = default_script
+    {
+        script = Some(ds.to_owned());
+    }
+    if region.is_none()
+        && let Some(dr) = default_region
+    {
+        region = Some(dr.to_owned());
+    }
+
     // Parse and validate optional variant subtags (must be unique, stored sorted).
     let mut seen_variants: Vec<String> = Vec::new();
     while let Some(&p) = parts.get(idx) {
@@ -329,6 +385,12 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         }
         seen_variants.push(lower);
         idx += 1;
+    }
+    if seen_variants.iter().any(|v| v == "hepburn") && seen_variants.iter().any(|v| v == "heploc") {
+        seen_variants.retain(|v| v != "hepburn" && v != "heploc");
+        if !seen_variants.iter().any(|v| v == "alalc97") {
+            seen_variants.push("alalc97".to_owned());
+        }
     }
     seen_variants.sort();
 

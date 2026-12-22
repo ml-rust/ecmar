@@ -1203,12 +1203,19 @@ fn construct_typed_array(
                 }
                 return Ok(JsValue::from_handle(ta_handle));
             }
-            HeapKind::Object | HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => {
+            HeapKind::Object
+            | HeapKind::Proxy
+            | HeapKind::Function
+            | HeapKind::NativeFn
+            | HeapKind::Generator
+            | HeapKind::Iterator
+            | HeapKind::Map
+            | HeapKind::Set => {
                 let items = if let Some(iter_items) = try_collect_iterable(vm, first)? {
                     iter_items
                 } else {
                     let len_val = vm.get_prop_ic(first, "length", u32::MAX, 0)?;
-                    let len = to_length(vm.to_number(len_val));
+                    let len = to_length(to_number_checked(vm, len_val)?);
                     let ta_handle = alloc_backed_typed_array(vm, kind, len)?;
                     let root_mark = vm.save_roots();
                     vm.push_root(JsValue::from_handle(ta_handle));
@@ -1553,7 +1560,7 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         iter_items
     } else {
         let len_val = vm.get_prop_ic(src, "length", u32::MAX, 0)?;
-        let len = to_length(vm.to_number(len_val));
+        let len = to_length(to_number_checked(vm, len_val)?);
         let target = vm.exec_new_with_target(this, &[JsValue::from_f64(len as f64)], None)?;
         let (target_h, target_ta) = require_ta(vm, target)?;
         if target_ta.length < len {
@@ -2317,16 +2324,21 @@ fn typed_array_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn typed_array_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    if len == 0 {
+        return Ok(JsValue::from_int(-1));
+    }
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     let from = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
         0
     };
     let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
         return Ok(JsValue::from_int(-1));
     };
-    for i in from..cur_len {
+    let end = len.min(cur_len);
+    for i in from..end {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i)
             && vm.strict_eq(v, needle)
         {
@@ -2338,7 +2350,7 @@ fn typed_array_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 fn typed_array_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     if len == 0 {
         return Ok(JsValue::from_int(-1));
     }

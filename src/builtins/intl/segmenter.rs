@@ -947,16 +947,28 @@ fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10
     }
     let mut vals = [0i128; 10];
     let mut sign: i8 = 0;
+    let mut any_defined = false;
     for (idx, &(key, _, _, _, _)) in DURATION_FIELDS.iter().enumerate() {
         let v = vm.get_prop_ic(duration, key, u32::MAX, 0)?;
         if v.is_undefined() {
             continue;
         }
-        let n = vm.to_number(v);
+        any_defined = true;
+        let n = vm.to_number_checked(v)?;
         if !n.is_finite() || n.fract() != 0.0 {
             return Err(EcmaError::RangeError(format!(
                 "Invalid duration value for '{key}'"
             )));
+        }
+        if idx <= 2 && n.abs() >= 4_294_967_296.0 {
+            return Err(EcmaError::RangeError(
+                "Duration years/months/weeks out of range".into(),
+            ));
+        }
+        if idx > 2 && n.abs() >= 1e30 {
+            return Err(EcmaError::RangeError(
+                "Duration time fields out of range".into(),
+            ));
         }
         let val = if n == 0.0 { 0i128 } else { n as i128 };
         if val > 0 {
@@ -976,15 +988,14 @@ fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10
         }
         vals[idx] = val;
     }
-
-    // IsValidDurationRecord (ECMA-262 / Temporal) bounds check.
-    const MAX_YMW: i128 = 1i128 << 32; // 2^32
-    const MAX_SECS: i128 = 9_007_199_254_740_992; // 2^53
-    if vals[0].abs() >= MAX_YMW || vals[1].abs() >= MAX_YMW || vals[2].abs() >= MAX_YMW {
-        return Err(EcmaError::RangeError(
-            "Duration years/months/weeks out of range".into(),
+    if !any_defined {
+        return Err(EcmaError::TypeError(
+            "Invalid duration-like object: no valid duration fields".into(),
         ));
     }
+
+    // IsValidDurationRecord (ECMA-262 / Temporal) bounds check.
+    const MAX_SECS: i128 = 9_007_199_254_740_992; // 2^53
     let total_ns: Option<i128> = (|| {
         let mut s = vals[3].abs().checked_mul(86_400)?;
         s = s.checked_add(vals[4].abs().checked_mul(3_600)?)?;

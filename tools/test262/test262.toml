@@ -10,7 +10,6 @@ unsupported_features = [
     "ShadowRealm",
     "decorators",
     "Atomics.waitAsync",
-    "explicit-resource-management",
     "source-phase-imports",
     "import-defer",
     "IsHTMLDDA",

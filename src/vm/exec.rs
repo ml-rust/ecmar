@@ -468,6 +468,16 @@ impl Vm {
             && !self.global_this.is_undefined()
         {
             effective_this = self.global_this;
+        } else if !is_arrow
+            && !is_strict
+            && !effective_this.is_empty()
+            && !effective_this.is_nullish()
+            && !self.global_this.is_undefined()
+            && is_primitive_value(effective_this)
+            && let Ok(obj_ctor) = self.get_property(self.global_this, "Object")
+            && let Ok(boxed) = self.call_value(obj_ctor, JsValue::undefined(), &[effective_this])
+        {
+            effective_this = boxed;
         }
         if !is_generator {
             #[cfg(feature = "jit")]
@@ -3473,6 +3483,9 @@ impl Vm {
                 ));
             }
         }
+        if let Some(s) = self.heap.as_str(prim) {
+            return Ok(parse_js_number_str(&s));
+        }
         Ok(self.to_number(prim))
     }
 
@@ -3719,6 +3732,57 @@ fn cmp_bigint_f64(bi: i128, n: f64) -> Option<std::cmp::Ordering> {
         }
         ord => Some(ord),
     }
+}
+
+/// Parses a base-`radix` (2, 8, or 16) unsigned digit sequence into an `f64`.
+fn parse_radix_f64(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    let base = f64::from(radix);
+    for b in digits.bytes() {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return f64::NAN,
+        };
+        if d >= radix {
+            return f64::NAN;
+        }
+        acc = acc * base + f64::from(d);
+    }
+    acc
+}
+
+/// Parses an ECMAScript `StringToNumber` string, supporting `0x`/`0b`/`0o` and JS whitespace.
+fn parse_js_number_str(s: &str) -> f64 {
+    let trimmed = s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{00A0}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
+    });
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return parse_radix_f64(hex, 16);
+    }
+    if let Some(bin) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        return parse_radix_f64(bin, 2);
+    }
+    if let Some(oct) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        return parse_radix_f64(oct, 8);
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Parses an ECMAScript `StringToBigInt` string into an `i128`, returning `None` if invalid.

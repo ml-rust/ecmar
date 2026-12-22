@@ -1,8 +1,8 @@
 //! Installs all built-in prototypes, constructors, and globals onto a [`Vm`].
 
 use crate::builtins::{
-    array, bigint, collections, date, date_symbol_regex, error_builtins, eval_fn, generator, intl,
-    iterator, json, number, object_math, proxy, string, typed_array, uri, weak,
+    array, bigint, collections, date, date_symbol_regex, disposable, error_builtins, eval_fn,
+    generator, intl, iterator, json, number, object_math, proxy, string, typed_array, uri, weak,
 };
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
@@ -77,6 +77,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 
     date::install(vm, obj_proto)?;
     error_builtins::install_errors(vm, obj_proto)?;
+    disposable::install(vm, obj_proto)?;
     weak::install(vm, obj_proto)?;
     proxy::install(vm, obj_proto)?;
 

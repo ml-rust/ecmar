@@ -2148,94 +2148,18 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         }
     }
     let this = require_string_this(vm, this)?;
-    let rx_val = if extract_regexp(vm, arg).is_some() {
-        arg
+    let pat = if arg.is_undefined() {
+        String::new()
     } else {
-        let pat = if arg.is_undefined() {
-            String::new()
-        } else {
-            to_string_checked(vm, arg)?
-        };
-        alloc_regexp(vm, &pat, "g")?
+        to_string_checked(vm, arg)?
     };
-    if let Some(matcher) = lookup_symbol_method(vm, rx_val, "matchAll")? {
-        return vm.call_value(matcher, rx_val, &[this]);
-    }
-    let Some((regex, global, _, _)) = extract_regexp(vm, rx_val) else {
+    let rx_val = alloc_regexp(vm, &pat, "g")?;
+    let Some(matcher) = lookup_symbol_method(vm, rx_val, "matchAll")? else {
         return Err(EcmaError::TypeError(
-            "String.prototype.matchAll requires a RegExp argument".into(),
+            "RegExp.prototype[Symbol.matchAll] is not a function".into(),
         ));
     };
-    if !global {
-        return Err(EcmaError::TypeError(
-            "String.prototype.matchAll called with a non-global RegExp".into(),
-        ));
-    }
-    let raw_matches = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let mut all = Vec::new();
-        let mut pos = 0usize;
-        loop {
-            let slice = &s[pos..];
-            let caps = match regex.try_captures(slice) {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
-                Err(_) => {
-                    return Err(EcmaError::RangeError(
-                        "RegExp backtracking limit exceeded".into(),
-                    ));
-                }
-            };
-            let Some(m0) = caps.get(0) else {
-                break;
-            };
-            let abs_start = pos + m0.start();
-            let abs_end = pos + m0.end();
-            let char_idx = if is_ascii {
-                abs_start
-            } else {
-                byte_to_utf16_offset(&s, false, abs_start)
-            } as i32;
-            let mut items = Vec::with_capacity(caps.len());
-            for i in 0..caps.len() {
-                items.push(caps.get(i).map(|m| m.as_str().to_owned()));
-            }
-            all.push((char_idx, items));
-            if abs_start == abs_end {
-                if abs_end >= s.len() {
-                    break;
-                }
-                pos = ceil_char_boundary(&s, abs_end.saturating_add(1));
-            } else {
-                pos = abs_end;
-            }
-        }
-        all
-    };
-    let mut all_matches = Vec::with_capacity(raw_matches.len());
-    for (char_idx, raw_items) in raw_matches {
-        let mut items = Vec::with_capacity(raw_items.len());
-        for m in raw_items {
-            let v = match m {
-                Some(text) => vm.heap.alloc_string(text)?,
-                None => JsValue::undefined(),
-            };
-            items.push(v);
-        }
-        let arr_h = vm.heap.alloc_array(items)?;
-        attach_match_meta(vm, arr_h, char_idx, this)?;
-        all_matches.push(JsValue::from_handle(arr_h));
-    }
-    let out_h = vm.heap.alloc_array(all_matches)?;
-    let iter_h = vm
-        .heap
-        .alloc(crate::heap::HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: out_h,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(iter_h))
+    vm.call_value(matcher, rx_val, &[this])
 }
 
 fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

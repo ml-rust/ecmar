@@ -512,9 +512,7 @@ fn intl_supported_values_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         "calendar" => &[
             "buddhist", "chinese", "gregory", "hebrew", "islamic", "japanese",
         ],
-        "collation" => &[
-            "default", "dict", "emoji", "eor", "phonebk", "pinyin", "search",
-        ],
+        "collation" => &["dict", "emoji", "eor", "phonebk", "pinyin"],
         "currency" => &[
             "AUD", "BRL", "CAD", "CHF", "CNY", "EUR", "GBP", "HKD", "IDR", "INR", "JPY", "KRW",
             "MXN", "MYR", "NZD", "RUB", "SEK", "SGD", "THB", "USD", "ZAR",

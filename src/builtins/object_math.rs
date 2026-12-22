@@ -654,9 +654,87 @@ fn throw_type_error(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
     ))
 }
 
+fn is_valid_native_fn_name(name: &str) -> bool {
+    let ident = name
+        .strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name);
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn format_native_fn(name: &str) -> String {
+    if is_valid_native_fn_name(name) {
+        format!("function {name}() {{ [native code] }}")
+    } else {
+        "function () { [native code] }".into()
+    }
+}
+
 fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    check_fn_receiver(this)?;
-    vm.heap.alloc_string(vm.format_value(this))
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Value is not a function".into()));
+    };
+    let text = match h.kind() {
+        HeapKind::Function => {
+            let name = match vm.heap.get(h) {
+                Some(HeapObject::Function(f)) => {
+                    let (props, proto_id) = (f.props, f.proto_id);
+                    let own_name = props
+                        .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
+                        .and_then(|v| vm.heap.as_str(v))
+                        .map(std::borrow::Cow::into_owned);
+                    own_name.unwrap_or_else(|| {
+                        vm.protos
+                            .get(proto_id as usize)
+                            .and_then(|p| p.name.clone())
+                            .unwrap_or_default()
+                    })
+                }
+                _ => String::new(),
+            };
+            format_native_fn(&name)
+        }
+        HeapKind::NativeFn => {
+            let name = match vm.heap.get(h) {
+                Some(HeapObject::NativeFn(id)) => vm
+                    .native_props
+                    .get(&id.0)
+                    .and_then(|p| vm.heap.get_own_property(*p, "name", &vm.shapes))
+                    .and_then(|v| vm.heap.as_str(v))
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            format_native_fn(&name)
+        }
+        HeapKind::Proxy => {
+            let mut cur = this;
+            let mut hops = 0usize;
+            while let Some(ch) = cur.as_handle()
+                && let Some(HeapObject::Proxy(p)) = vm.heap.get(ch)
+                && hops < 64
+            {
+                cur = p.target;
+                hops += 1;
+            }
+            let target_callable = cur
+                .as_handle()
+                .is_some_and(|th| matches!(th.kind(), HeapKind::Function | HeapKind::NativeFn));
+            if !target_callable {
+                return Err(EcmaError::TypeError("Value is not a function".into()));
+            }
+            "function () { [native code] }".into()
+        }
+        _ => return Err(EcmaError::TypeError("Value is not a function".into())),
+    };
+    vm.heap.alloc_string(text)
 }
 
 fn check_fn_receiver(this: JsValue) -> EcmaResult<()> {
@@ -686,30 +764,30 @@ fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         None => Vec::new(),
         Some(v) if v.is_nullish() => Vec::new(),
         Some(v) => {
-            if let Some(h) = v.as_handle() {
-                match vm.heap.get(h) {
-                    Some(HeapObject::Array(a)) => a.clone(),
-                    Some(HeapObject::TypedArray(ta)) => {
-                        let len = ta.length;
-                        let mut items = Vec::with_capacity(len);
-                        for i in 0..len {
-                            if let Some(e) = crate::builtins::typed_array_get(&vm.heap, h, i) {
-                                items.push(e);
-                            }
-                        }
-                        items
-                    }
-                    _ => {
-                        return Err(EcmaError::TypeError(
-                            "CreateListFromArrayLike called on non-object".into(),
-                        ));
-                    }
-                }
-            } else {
+            if !v.as_handle().is_some_and(is_object_like_handle) {
                 return Err(EcmaError::TypeError(
                     "CreateListFromArrayLike called on non-object".into(),
                 ));
             }
+            let len_val = vm.get_property(v, "length")?;
+            let raw = vm.to_number_checked(len_val)?;
+            let len = if raw.is_nan() || raw <= 0.0 {
+                0usize
+            } else if raw >= 9_007_199_254_740_991.0 {
+                9_007_199_254_740_991.0 as usize
+            } else {
+                raw.trunc() as usize
+            };
+            let mut items = Vec::with_capacity(len.min(64));
+            for i in 0..len {
+                let key = if i <= i32::MAX as usize {
+                    JsValue::from_int(i as i32)
+                } else {
+                    JsValue::from_f64(i as f64)
+                };
+                items.push(vm.get_index(v, key)?);
+            }
+            items
         }
     };
     vm.call_value(this, this_arg, &arg_list)
@@ -2035,7 +2113,7 @@ fn resolve_define_target(
     };
     match h.kind() {
         HeapKind::Object => Ok(Some(h)),
-        HeapKind::Function | HeapKind::NativeFn | HeapKind::Array => {
+        HeapKind::Function | HeapKind::NativeFn | HeapKind::Array | HeapKind::RegExp => {
             vm.resolve_prop_target(h).map(Some)
         }
         HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),

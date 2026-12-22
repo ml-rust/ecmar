@@ -5,6 +5,7 @@ mod bigint;
 mod collections;
 mod date;
 mod date_symbol_regex;
+mod disposable;
 mod error_builtins;
 mod eval_fn;
 mod generator;

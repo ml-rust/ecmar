@@ -3678,7 +3678,7 @@ fn resolve_month_from_bag_for_calendar(
             Some(m as u8)
         }
     };
-    let mc_opt = opt_prop_str(vm, val, "monthCode")?;
+    let mc_opt = opt_prop_month_code(vm, val)?;
     match (month_opt, mc_opt) {
         (None, None) => Err(EcmaError::TypeError(
             "Missing month or monthCode property".into(),
@@ -3703,7 +3703,9 @@ fn parse_round_options(
     opt: JsValue,
 ) -> EcmaResult<(Option<String>, Option<String>, i128, &'static str)> {
     if opt.is_undefined() {
-        return Ok((None, None, 1, "halfExpand"));
+        return Err(EcmaError::TypeError(
+            "Options argument is required for round".into(),
+        ));
     }
     if let Some(s) = vm.heap.as_str(opt) {
         return Ok((Some(s.into_owned()), None, 1, "halfExpand"));
@@ -4088,6 +4090,11 @@ fn opt_num(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<f64>> {
 }
 
 fn req_i32(vm: &mut Vm, val: JsValue) -> EcmaResult<i32> {
+    if val.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Missing required numeric field".into(),
+        ));
+    }
     let n = vm.to_number_checked(val)?;
     if !n.is_finite() {
         return Err(EcmaError::RangeError("Expected finite integer".into()));
@@ -4121,6 +4128,20 @@ fn opt_prop_str(vm: &mut Vm, obj: JsValue, key: &str) -> EcmaResult<Option<Strin
         ));
     }
     Ok(Some(vm.to_js_string(v)?))
+}
+
+fn opt_prop_month_code(vm: &mut Vm, obj: JsValue) -> EcmaResult<Option<String>> {
+    if obj.is_undefined() || obj.is_null() {
+        return Ok(None);
+    }
+    let v = vm.get_property(obj, "monthCode")?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(s) = vm.heap.as_str(v) {
+        return Ok(Some(s.into_owned()));
+    }
+    Err(EcmaError::TypeError("monthCode must be a string".into()))
 }
 
 fn to_tz_id_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
@@ -4343,12 +4364,16 @@ fn to_plain_date_data_with_overflow(
     }
     let calendar = resolve_calendar_property(vm, val)?;
     let cal_year = resolve_year_from_bag(vm, val, &calendar)?;
-    let cal_month =
-        resolve_month_from_bag_for_calendar(vm, val, &calendar, Some(cal_year), overflow)?;
+    let cal_month_res =
+        resolve_month_from_bag_for_calendar(vm, val, &calendar, Some(cal_year), overflow);
+    if let Err(e @ EcmaError::TypeError(_)) = cal_month_res {
+        return Err(e);
+    }
     let dv = vm.get_property(val, "day")?;
     if dv.is_undefined() {
         return Err(EcmaError::TypeError("Missing day property".into()));
     }
+    let cal_month = cal_month_res?;
     let raw_day = req_i32(vm, dv)?;
     if raw_day < 1 {
         return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
@@ -4735,8 +4760,15 @@ fn to_plain_month_day_data_with_overflow(
         return Err(EcmaError::TypeError("Invalid PlainMonthDay value".into()));
     }
     let calendar = resolve_calendar_property(vm, val)?;
-    let month = resolve_month_from_bag_for_calendar(vm, val, &calendar, None, overflow)?;
+    let month_res = resolve_month_from_bag_for_calendar(vm, val, &calendar, None, overflow);
+    if let Err(e @ EcmaError::TypeError(_)) = month_res {
+        return Err(e);
+    }
     let dv = vm.get_property(val, "day")?;
+    if dv.is_undefined() {
+        return Err(EcmaError::TypeError("Missing day property".into()));
+    }
+    let month = month_res?;
     let day = req_i32(vm, dv)? as u8;
     validate_iso_date(1972, month, day)?;
     Ok(TemporalPlainMonthDayData {
@@ -5965,7 +5997,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                 cy = y.trunc() as i32;
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
-            let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
             match (month_opt, mc_opt) {
                 (Some(m), Some(mc)) => {
                     let mi = m.trunc() as i32;
@@ -6019,7 +6051,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             d.year = iso_year_from_calendar_year(&d.calendar, y.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
-        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
         match (month_opt, mc_opt) {
             (Some(m), Some(mc)) => {
                 let mi = m.trunc() as i32;
@@ -6604,7 +6636,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             dt.date.year = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
-        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
         match (month_opt, mc_opt) {
             (Some(v), Some(mc)) => {
                 let mi = v.trunc() as i32;
@@ -7054,12 +7086,17 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             ));
         }
         reject_temporal_like_calendar_tz(vm, like)?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
         if let Some(y) = opt_prop_f64(vm, like, "year")? {
             ym.year = y.trunc() as i32;
         }
         if let Some(m) = opt_prop_f64(vm, like, "month")? {
-            ym.month = m.trunc() as u8;
+            let mi = m.trunc() as i32;
+            let max_m = i32::from(cal_months_in_year(&ym.calendar, ym.year));
+            if mi < 1 || (mi > max_m && overflow == "reject") {
+                return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+            }
+            ym.month = mi.min(max_m) as u8;
         }
         validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
         alloc_with_data(vm, "PlainYearMonth", ym)
@@ -7653,14 +7690,17 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             ));
         }
         reject_temporal_like_calendar_tz(vm, like)?;
-        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let opts = arg(args, 1);
+        let _ = parse_disambiguation(vm, opts)?;
+        let _ = parse_offset_option(vm, opts)?;
+        let overflow = parse_overflow(vm, opts)?;
         let mut any_defined = false;
         if let Some(v) = opt_prop_f64(vm, like, "year")? {
             any_defined = true;
             d.year = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
-        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
         if month_opt.is_some() || mc_opt.is_some() {
             any_defined = true;
         }
@@ -7984,7 +8024,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let _z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
         let param = arg(args, 0);
         if param.is_undefined() {
-            return Err(EcmaError::RangeError(
+            return Err(EcmaError::TypeError(
                 "direction is required for getTimeZoneTransition".into(),
             ));
         }
@@ -7993,13 +8033,13 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else if is_js_object(param) {
             let dir_v = vm.get_property(param, "direction")?;
             if dir_v.is_undefined() {
-                return Err(EcmaError::RangeError(
+                return Err(EcmaError::TypeError(
                     "direction option is required for getTimeZoneTransition".into(),
                 ));
             }
             vm.to_js_string(dir_v)?
         } else {
-            return Err(EcmaError::RangeError(
+            return Err(EcmaError::TypeError(
                 "Invalid direction for getTimeZoneTransition".into(),
             ));
         };

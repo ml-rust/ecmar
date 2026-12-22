@@ -2381,35 +2381,35 @@ fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "selectRange requires start and end arguments".into(),
         ));
     }
-    let to_mv = |vm: &mut Vm, v: JsValue| -> f64 {
+    let to_mv = |vm: &mut Vm, v: JsValue| -> EcmaResult<f64> {
         if let Some(h) = v.as_handle() {
             if let Some(crate::heap::HeapObject::BigInt(bi)) = vm.heap.get(h) {
-                return *bi as f64;
+                return Ok(*bi as f64);
             }
             if h.kind() == crate::value::HeapKind::String {
                 let s = vm.format_value(v);
                 let t = s.trim();
                 if let Some(rest) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-                    return u128::from_str_radix(rest, 2)
+                    return Ok(u128::from_str_radix(rest, 2)
                         .map(|n| n as f64)
-                        .unwrap_or(f64::NAN);
+                        .unwrap_or(f64::NAN));
                 }
                 if let Some(rest) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
-                    return u128::from_str_radix(rest, 8)
+                    return Ok(u128::from_str_radix(rest, 8)
                         .map(|n| n as f64)
-                        .unwrap_or(f64::NAN);
+                        .unwrap_or(f64::NAN));
                 }
                 if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                    return u128::from_str_radix(rest, 16)
+                    return Ok(u128::from_str_radix(rest, 16)
                         .map(|n| n as f64)
-                        .unwrap_or(f64::NAN);
+                        .unwrap_or(f64::NAN));
                 }
             }
         }
-        vm.to_number(v)
+        vm.to_number_checked(v)
     };
-    let start = to_mv(vm, start_arg);
-    let end = to_mv(vm, end_arg);
+    let start = to_mv(vm, start_arg)?;
+    let end = to_mv(vm, end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in selectRange".into(),
@@ -2430,7 +2430,7 @@ fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let n = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.PluralRules receiver".into(),
@@ -2521,7 +2521,8 @@ fn rtf_unit_label(unit: &str, style: &str, singular: bool) -> &'static str {
     match (style, unit, singular) {
         ("short", "year", _) => "yr.",
         ("narrow", "year", _) => "y",
-        ("short", "quarter", _) => "qtr.",
+        ("short", "quarter", true) => "qtr.",
+        ("short", "quarter", false) => "qtrs.",
         ("narrow", "quarter", _) => "q",
         ("short", "month", _) => "mo.",
         ("narrow", "month", _) => "m",
@@ -2711,7 +2712,7 @@ fn rtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     }
-    let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let val = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let unit = rtf_to_string(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
     if !val.is_finite() {
         return Err(EcmaError::RangeError(
@@ -2742,7 +2743,7 @@ fn rtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     }
-    let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let val = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let unit = rtf_to_string(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
     if !val.is_finite() {
         return Err(EcmaError::RangeError(
@@ -2789,7 +2790,7 @@ fn rtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     };
     let (locale, numeric, style) = (d.locale.clone(), d.numeric.clone(), d.style.clone());
     let obj = vm.heap.alloc_object(vm.object_proto)?;
-    for (k, v) in [("locale", locale), ("numeric", numeric), ("style", style)] {
+    for (k, v) in [("locale", locale), ("style", style), ("numeric", numeric)] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
     }

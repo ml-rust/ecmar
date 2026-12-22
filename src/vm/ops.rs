@@ -1609,16 +1609,15 @@ impl Vm {
                     }
                 }
                 if name == "lastIndex" {
-                    let n = self.to_number_checked(val)?;
-                    let next = if n.is_finite() && n >= 0.0 {
-                        n as usize
+                    if let Some(n) = val.as_int().filter(|&n| n >= 0) {
+                        if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
+                            re.last_index = n as usize;
+                        }
+                        if let Some(bag) = own_data_bag {
+                            let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                        }
                     } else {
-                        0
-                    };
-                    if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
-                        re.last_index = next;
-                    }
-                    if let Some(bag) = own_data_bag {
+                        let bag = self.ensure_promise_prop_bag(handle)?;
                         let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                     }
                 } else {
