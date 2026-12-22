@@ -1927,7 +1927,7 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    fn is_virtual_alloc_proto_clean(&self) -> bool {
+    pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
         let obj_clean = match self.object_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
                 if o.dict.is_some() {
@@ -3527,6 +3527,96 @@ mod jit_deopt_tests {
 
         let all_ok = realm.eval("exerciseAll(200)")?;
         assert_eq!(all_ok.as_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_object_assign_fast_path_and_regexp_no_proto_epoch_thrash() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        realm.eval(
+            r#"
+            const re = /ab(c)/;
+            const input = "zzabc";
+            function execLoop(n) {
+                let count = 0;
+                for (let i = 0; i < n; i++) {
+                    const m = re.exec(input);
+                    if (m && m[1] === "c") {
+                        count++;
+                    }
+                }
+                return count;
+            }
+            function assignLoop(src, n) {
+                let out = null;
+                for (let i = 0; i < n; i++) {
+                    out = Object.assign({}, src);
+                }
+                return out;
+            }
+            "#,
+        )?;
+
+        let warm = realm.eval("execLoop(10)")?;
+        assert_eq!(warm.as_number(), Some(10.0));
+        let epoch_before = realm.vm().proto_epoch;
+
+        let res = realm.eval("execLoop(500)")?;
+        assert_eq!(res.as_number(), Some(500.0));
+        assert_eq!(realm.vm().proto_epoch, epoch_before);
+
+        let assign_ok = realm.eval(
+            r#"
+            const src = { a: 1, b: 2, c: 3 };
+            const out = assignLoop(src, 500);
+            out.a === 1 && out.b === 2 && out.c === 3 && Object.keys(out).length === 3
+            "#,
+        )?;
+        assert_eq!(assign_ok.as_bool(), Some(true));
+
+        let fallback_ok = realm.eval(
+            r#"
+            let observed = -1;
+            Object.defineProperty(Object.prototype, "a", {
+                set(v) { observed = v; },
+                configurable: true,
+            });
+            const out = assignLoop({ a: 7, b: 2, c: 3 }, 10);
+            delete Object.prototype.a;
+            observed === 7 && out.b === 2 && out.c === 3
+            "#,
+        )?;
+        assert_eq!(fallback_ok.as_bool(), Some(true));
+
+        realm.eval(
+            r#"
+            const p = {};
+            const c = Object.create(p);
+            function readX(obj, n) {
+                let last;
+                for (let i = 0; i < n; i++) {
+                    last = obj.x;
+                }
+                return last;
+            }
+            function assignProtoLoop(target, src, n) {
+                for (let i = 0; i < n; i++) {
+                    Object.assign(target, src);
+                }
+            }
+            "#,
+        )?;
+        let before_x = realm.eval("readX(c, 500)")?;
+        assert!(before_x.is_undefined());
+        let proto_epoch_before = realm.vm().proto_epoch;
+
+        realm.eval("assignProtoLoop(p, { x: 99 }, 500)")?;
+        let after_x = realm.eval("readX(c, 500)")?;
+        assert_eq!(after_x.as_number(), Some(99.0));
+        assert!(realm.vm().proto_epoch > proto_epoch_before);
         Ok(())
     }
 }

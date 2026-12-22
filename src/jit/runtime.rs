@@ -196,6 +196,8 @@ pub struct JitHelpers {
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Pops one value from a plain dense array without allocating a `CallFrame`.
     pub array_pop: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Copies plain inline own properties from `src` into empty ordinary `target`.
+    pub object_assign_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Returns a cached single-ASCII-char string handle for `s.charAt(idx)`.
     pub string_char_at: extern "C" fn(*mut JitContext, u64, i32) -> u64,
     /// Returns the UTF-16 code unit for `s.charCodeAt(idx)` as a Smi or `NaN`.
@@ -237,6 +239,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     resume_child: jit_resume_child,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
+    object_assign_one: jit_object_assign_one,
     string_char_at: jit_string_char_at,
     string_char_code_at: jit_string_char_code_at,
     string_slice: jit_string_slice,
@@ -1155,6 +1158,82 @@ pub extern "C" fn jit_array_pop(ctx: *mut JitContext, arr_bits: u64) -> u64 {
         return fallback;
     };
     popped.to_bits()
+}
+
+/// Fast path for 2-argument `Object.assign(target, src)` when `target` is an empty
+/// ordinary object and `src` has only inline plain data properties.
+///
+/// Never allocates, triggers GC, or throws; returns `TAG_EMPTY` on any guard miss
+/// so the caller falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_object_assign_one(
+    ctx: *mut JitContext,
+    target_bits: u64,
+    src_bits: u64,
+) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    // SAFETY: `vm_ptr` is uniquely borrowed for the duration of this trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    let Some(target_h) = JsValue::from_bits(target_bits).as_handle() else {
+        return fallback;
+    };
+    let Some(src_h) = JsValue::from_bits(src_bits).as_handle() else {
+        return fallback;
+    };
+    if target_h == src_h || target_h.kind() != HeapKind::Object || src_h.kind() != HeapKind::Object
+    {
+        return fallback;
+    }
+    let Some(obj_proto) = vm.object_proto else {
+        return fallback;
+    };
+    if !vm.is_virtual_alloc_proto_clean()
+        || !matches!(
+            vm.heap.get(obj_proto),
+            Some(HeapObject::Object(p)) if p.proto.is_none()
+        )
+    {
+        return fallback;
+    }
+    let target_ok = matches!(
+        vm.heap.get(target_h),
+        Some(HeapObject::Object(o))
+            if o.shape == crate::shape::ShapeId::ROOT
+                && o.slot_len == 0
+                && o.dict.is_none()
+                && o.descriptors.is_none()
+                && !o.frozen
+                && o.extensible
+                && !o.is_prototype
+                && o.proto == Some(obj_proto)
+    );
+    if !target_ok {
+        return fallback;
+    }
+    let src_shape = match vm.heap.get(src_h) {
+        Some(HeapObject::Object(s))
+            if s.dict.is_none()
+                && s.descriptors.is_none()
+                && s.overflow.is_none()
+                && s.slot_len <= crate::heap::INLINE_PROP_SLOTS as u32 =>
+        {
+            s.shape
+        }
+        _ => return fallback,
+    };
+    if vm.shapes.slot_of(src_shape, "__proto__").is_some() {
+        return fallback;
+    }
+    vm.heap.clone_object_slots_into(src_h, target_h, src_shape);
+    target_bits
 }
 
 /// Fast path for `String.prototype.charAt(idx)` on an ASCII string.

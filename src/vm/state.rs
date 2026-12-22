@@ -919,7 +919,6 @@ impl Vm {
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, bag);
                 self.array_props_len = self.array_props.len() as u64;
-                self.bump_proto_epoch();
                 Ok(bag)
             }
             _ => Ok(obj),

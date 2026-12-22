@@ -642,6 +642,7 @@ struct HelperSigs {
     direct_fn: SigRef,
     array_push_one: SigRef,
     array_pop: SigRef,
+    object_assign_one: SigRef,
     string_char_at: SigRef,
     string_char_code_at: SigRef,
     string_slice: SigRef,
@@ -720,6 +721,8 @@ impl HelperSigs {
             array_push_one: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             array_pop: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            object_assign_one: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             string_char_at: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
             string_char_code_at: builder
@@ -5475,6 +5478,7 @@ fn emit_call(
             (builtin_id, argc),
             (crate::ic::BuiltinId::ArrayPush, 1)
                 | (crate::ic::BuiltinId::ArrayPop, 0)
+                | (crate::ic::BuiltinId::ObjectAssign, 2)
                 | (crate::ic::BuiltinId::StringCharAt, 1)
                 | (crate::ic::BuiltinId::StringCharCodeAt, 1)
                 | (crate::ic::BuiltinId::StringSlice, 2)
@@ -5569,6 +5573,33 @@ fn emit_call(
                         state.sigs.array_pop,
                         fn_ptr,
                         &[state.ctx_ptr, this_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::ObjectAssign, 2) => {
+                    let target_v = arg_vals[0];
+                    let src_v = arg_vals[1];
+                    let t_prefix = builder.ins().ushr_imm_u(target_v, 32);
+                    let t_is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, t_prefix, OBJECT_HANDLE_PREFIX);
+                    let s_prefix = builder.ins().ushr_imm_u(src_v, 32);
+                    let s_is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, s_prefix, OBJECT_HANDLE_PREFIX);
+                    let both_obj = builder.ins().band(t_is_obj, s_is_obj);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(both_obj, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, object_assign_one));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.object_assign_one,
+                        fn_ptr,
+                        &[state.ctx_ptr, target_v, src_v],
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     emit_ret_or_slow(builder, ret);
