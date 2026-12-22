@@ -1,4 +1,4 @@
-//! Deterministic performance and JIT benchmark harness (`B01`–`B20`).
+//! Deterministic performance and JIT benchmark harness (`B01`–`B24`).
 //!
 //! Run with:
 //! - `cargo run --release --example perf_bench`
@@ -629,6 +629,284 @@ function run() {
       ((nodes[511].z * 16) | 0)) |
     0
   );
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B21",
+            name: "threejs_project_scene",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: None,
+            source: r#"
+function projectScene(verts, faces, mat, outFaces) {
+  var m00 = mat[0], m01 = mat[4], m02 = mat[8], m03 = mat[12];
+  var m10 = mat[1], m11 = mat[5], m12 = mat[9], m13 = mat[13];
+  var m20 = mat[2], m21 = mat[6], m22 = mat[10], m23 = mat[14];
+  var m30 = mat[3], m31 = mat[7], m32 = mat[11], m33 = mat[15];
+  var fL = -1.0, fR = 1.0, fT = 1.0, fB = -1.0, fN = -1.0, fF = 1.0;
+  var hw = 320.0, hh = 240.0;
+  var count = 0;
+  var n = faces.length;
+  for (var i = 0; i < n; i++) {
+    var f = faces[i];
+    var i0 = f.a * 3, i1 = f.b * 3, i2 = f.c * 3;
+    var ax = verts[i0], ay = verts[i0 + 1], az = verts[i0 + 2];
+    var bx = verts[i1], by = verts[i1 + 1], bz = verts[i1 + 2];
+    var cx = verts[i2], cy = verts[i2 + 1], cz = verts[i2 + 2];
+    var w1 = 1.0 / (m30 * ax + m31 * ay + m32 * az + m33);
+    var x1 = (m00 * ax + m01 * ay + m02 * az + m03) * w1;
+    var y1 = (m10 * ax + m11 * ay + m12 * az + m13) * w1;
+    var z1 = (m20 * ax + m21 * ay + m22 * az + m23) * w1;
+    var w2 = 1.0 / (m30 * bx + m31 * by + m32 * bz + m33);
+    var x2 = (m00 * bx + m01 * by + m02 * bz + m03) * w2;
+    var y2 = (m10 * bx + m11 * by + m12 * bz + m13) * w2;
+    var z2 = (m20 * bx + m21 * by + m22 * bz + m23) * w2;
+    var w3 = 1.0 / (m30 * cx + m31 * cy + m32 * cz + m33);
+    var x3 = (m00 * cx + m01 * cy + m02 * cz + m03) * w3;
+    var y3 = (m10 * cx + m11 * cy + m12 * cz + m13) * w3;
+    var z3 = (m20 * cx + m21 * cy + m22 * cz + m23) * w3;
+    var dx1 = x2 - x1, dy1 = y2 - y1, dz1 = z2 - z1;
+    var dx2 = x3 - x1, dy2 = y3 - y1, dz2 = z3 - z1;
+    var nx = dy1 * dz2 - dz1 * dy2;
+    var ny = dz1 * dx2 - dx1 * dz2;
+    var nz = dx1 * dy2 - dy1 * dx2;
+    var inside =
+      (x1 >= fL || x2 >= fL || x3 >= fL) &&
+      (x1 <= fR || x2 <= fR || x3 <= fR) &&
+      (y1 >= fB || y2 >= fB || y3 >= fB) &&
+      (y1 <= fT || y2 <= fT || y3 <= fT) &&
+      (z1 >= fN || z2 >= fN || z3 >= fN) &&
+      (z1 <= fF || z2 <= fF || z3 <= fF);
+    if (!inside) continue;
+    var cull = nz < 0 ? 1 : 0;
+    var sx1 = x1 * hw + hw, sy1 = -y1 * hh + hh;
+    var sx2 = x2 * hw + hw, sy2 = -y2 * hh + hh;
+    var sx3 = x3 * hw + hw, sy3 = -y3 * hh + hh;
+    var depth = (z1 + z2 + z3) * 0.3333333333;
+    var light = (nx * 0.5 + ny * 0.5 + nz * 0.7071) + cull * 0.1;
+    var rec = outFaces[count];
+    rec.id = f.id;
+    rec.z = depth;
+    rec.sx = sx1 + sx2 + sx3;
+    rec.sy = sy1 + sy2 + sy3;
+    rec.l = light;
+    count++;
+  }
+  outFaces.sort(function(a, b) {
+    return b.z - a.z || a.id - b.id;
+  });
+  return count;
+}
+function run() {
+  var numFaces = 400;
+  var verts = new Float32Array(numFaces * 9);
+  var faces = new Array(numFaces);
+  var outFaces = new Array(numFaces);
+  for (var i = 0; i < numFaces; i++) {
+    var b = i * 9;
+    var t = (i & 31) * 0.05 - 0.8;
+    var u = ((i >> 5) & 15) * 0.08 - 0.6;
+    verts[b] = t;
+    verts[b + 1] = u;
+    verts[b + 2] = (i % 7) * 0.1 - 0.3;
+    verts[b + 3] = t + 0.12;
+    verts[b + 4] = u + 0.02;
+    verts[b + 5] = (i % 5) * 0.1 - 0.2;
+    verts[b + 6] = t + 0.03;
+    verts[b + 7] = u + 0.14;
+    verts[b + 8] = (i % 3) * 0.1 - 0.1;
+    faces[i] = { id: i, a: i * 3, b: i * 3 + 1, c: i * 3 + 2 };
+    outFaces[i] = { id: 0, z: 0, sx: 0, sy: 0, l: 0 };
+  }
+  var mat = new Float32Array(16);
+  mat[0] = 0.9; mat[1] = 0.1; mat[2] = 0.0; mat[3] = 0.0;
+  mat[4] = -0.1; mat[5] = 0.9; mat[6] = 0.05; mat[7] = 0.0;
+  mat[8] = 0.0; mat[9] = -0.05; mat[10] = 0.95; mat[11] = 0.02;
+  mat[12] = 0.01; mat[13] = -0.02; mat[14] = 0.1; mat[15] = 1.5;
+  var acc = 0;
+  for (var f = 0; f < 5; f++) {
+    mat[12] = 0.01 + f * 0.02;
+    mat[14] = 0.1 + f * 0.01;
+    var c = projectScene(verts, faces, mat, outFaces);
+    acc = (acc + c + ((outFaces[0].sx * 10) | 0) + ((outFaces[c > 0 ? c - 1 : 0].z * 1000) | 0)) | 0;
+  }
+  return acc | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B22",
+            name: "array_sort_objects",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: None,
+            source: r#"
+function run() {
+  var n = 3000;
+  var arr = new Array(n);
+  for (var i = 0; i < n; i++) {
+    arr[i] = { id: i, z: ((i * 1103515245 + 12345) & 0x7fff) * 0.01 };
+  }
+  var acc = 0;
+  for (var iter = 0; iter < 3; iter++) {
+    if (iter > 0) {
+      for (var j = 0; j < n; j++) {
+        var id = arr[j].id;
+        arr[j].z = (((id * 1103515245 + 12345 + iter * 7919) & 0x7fff) * 0.01);
+      }
+    }
+    arr.sort(function(a, b) {
+      return b.z - a.z || a.id - b.id;
+    });
+    for (var k = 0; k < n; k++) {
+      acc = (acc + ((arr[k].id * (k + 1)) | 0)) | 0;
+    }
+  }
+  return acc | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B23",
+            name: "mat4_vec3_unrolled",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: None,
+            source: r#"
+function Matrix4() {
+  this.elements = new Float32Array(16);
+  var e = this.elements;
+  e[0] = 1; e[5] = 1; e[10] = 1; e[15] = 1;
+}
+Matrix4.prototype.multiplyMatrices = function(a, b) {
+  var ae = a.elements;
+  var be = b.elements;
+  var te = this.elements;
+  var a11 = ae[0], a12 = ae[4], a13 = ae[8], a14 = ae[12];
+  var a21 = ae[1], a22 = ae[5], a23 = ae[9], a24 = ae[13];
+  var a31 = ae[2], a32 = ae[6], a33 = ae[10], a34 = ae[14];
+  var a41 = ae[3], a42 = ae[7], a43 = ae[11], a44 = ae[15];
+  var b11 = be[0], b12 = be[4], b13 = be[8], b14 = be[12];
+  var b21 = be[1], b22 = be[5], b23 = be[9], b24 = be[13];
+  var b31 = be[2], b32 = be[6], b33 = be[10], b34 = be[14];
+  var b41 = be[3], b42 = be[7], b43 = be[11], b44 = be[15];
+  te[0] = a11 * b11 + a12 * b21 + a13 * b31 + a14 * b41;
+  te[4] = a11 * b12 + a12 * b22 + a13 * b32 + a14 * b42;
+  te[8] = a11 * b13 + a12 * b23 + a13 * b33 + a14 * b43;
+  te[12] = a11 * b14 + a12 * b24 + a13 * b34 + a14 * b44;
+  te[1] = a21 * b11 + a22 * b21 + a23 * b31 + a24 * b41;
+  te[5] = a21 * b12 + a22 * b22 + a23 * b32 + a24 * b42;
+  te[9] = a21 * b13 + a22 * b23 + a23 * b33 + a24 * b43;
+  te[13] = a21 * b14 + a22 * b24 + a23 * b34 + a24 * b44;
+  te[2] = a31 * b11 + a32 * b21 + a33 * b31 + a34 * b41;
+  te[6] = a31 * b12 + a32 * b22 + a33 * b32 + a34 * b42;
+  te[10] = a31 * b13 + a32 * b23 + a33 * b33 + a34 * b43;
+  te[14] = a31 * b14 + a32 * b24 + a33 * b34 + a34 * b44;
+  te[3] = a41 * b11 + a42 * b21 + a43 * b31 + a44 * b41;
+  te[7] = a41 * b12 + a42 * b22 + a43 * b32 + a44 * b42;
+  te[11] = a41 * b13 + a42 * b23 + a43 * b33 + a44 * b43;
+  te[15] = a41 * b14 + a42 * b24 + a43 * b34 + a44 * b44;
+  return this;
+};
+function Vector3(x, y, z) {
+  this.x = x;
+  this.y = y;
+  this.z = z;
+}
+Vector3.prototype.applyMatrix4 = function(m) {
+  var x = this.x, y = this.y, z = this.z;
+  var e = m.elements;
+  var w = 1.0 / (e[3] * x + e[7] * y + e[11] * z + e[15]);
+  this.x = (e[0] * x + e[4] * y + e[8] * z + e[12]) * w;
+  this.y = (e[1] * x + e[5] * y + e[9] * z + e[13]) * w;
+  this.z = (e[2] * x + e[6] * y + e[10] * z + e[14]) * w;
+  return this;
+};
+function run() {
+  var a = new Matrix4();
+  var b = new Matrix4();
+  var c = new Matrix4();
+  var ae = a.elements, be = b.elements;
+  ae[0] = 0.98; ae[1] = 0.02; ae[4] = -0.02; ae[5] = 0.98; ae[10] = 1.0; ae[12] = 0.01; ae[15] = 1.0;
+  be[0] = 0.99; be[2] = 0.01; be[8] = -0.01; be[10] = 0.99; be[5] = 1.0; be[13] = 0.005; be[15] = 1.0;
+  var v = new Vector3(1.0, 2.0, 3.0);
+  var acc = 0;
+  for (var i = 0; i < 10000; i++) {
+    c.multiplyMatrices(a, b);
+    v.x = (i & 15) * 0.1;
+    v.y = ((i >> 4) & 15) * 0.1;
+    v.z = ((i >> 8) & 15) * 0.1;
+    v.applyMatrix4(c);
+    acc = (acc + (((v.x + v.y + v.z) * 100) | 0)) | 0;
+  }
+  return acc | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B24",
+            name: "canvas2d_dispatch_6k",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: None,
+            source: r#"
+function Ctx() {
+  this.cx = 0.0;
+  this.cy = 0.0;
+  this.minX = 1e9;
+  this.minY = 1e9;
+  this.maxX = -1e9;
+  this.maxY = -1e9;
+  this.strokes = 0;
+  this.sum = 0.0;
+}
+Ctx.prototype.beginPath = function() {
+  this.cx = 0.0;
+  this.cy = 0.0;
+};
+Ctx.prototype.moveTo = function(x, y) {
+  this.cx = x;
+  this.cy = y;
+  if (x < this.minX) this.minX = x;
+  if (y < this.minY) this.minY = y;
+  if (x > this.maxX) this.maxX = x;
+  if (y > this.maxY) this.maxY = y;
+};
+Ctx.prototype.lineTo = function(x, y) {
+  var dx = x - this.cx;
+  var dy = y - this.cy;
+  this.sum += dx * dx + dy * dy;
+  this.cx = x;
+  this.cy = y;
+  if (x < this.minX) this.minX = x;
+  if (y < this.minY) this.minY = y;
+  if (x > this.maxX) this.maxX = x;
+  if (y > this.maxY) this.maxY = y;
+};
+Ctx.prototype.stroke = function() {
+  this.strokes++;
+};
+function run() {
+  var ctx = new Ctx();
+  for (var i = 0; i < 1200; i++) {
+    var x1 = (i & 63) * 4.0;
+    var y1 = ((i >> 6) & 31) * 4.0;
+    var x2 = x1 + 12.5;
+    var y2 = y1 + 3.25;
+    var x3 = x1 + 4.75;
+    var y3 = y1 + 15.0;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.lineTo(x3, y3);
+    ctx.stroke();
+  }
+  return (ctx.strokes + ((ctx.sum * 0.01) | 0) + ((ctx.maxX + ctx.maxY) | 0)) | 0;
 }
 run();
 "#
