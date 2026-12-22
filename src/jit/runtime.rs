@@ -2249,8 +2249,8 @@ pub extern "C" fn jit_string_replace(
                     && let (Some(s), Some(rep)) = (s_obj.as_flat_str(), rep_obj.as_flat_str())
                     && s.is_ascii()
                     && rep.is_ascii()
+                    && let Some((m0_start, m0_end)) = hit.spans[0]
                 {
-                    if let Some((m0_start, m0_end)) = hit.spans[0] {
                         let s_bytes = s.as_bytes();
                         let r_bytes = rep.as_bytes();
                         if m0_start <= m0_end && m0_end <= s_bytes.len() {
@@ -2275,20 +2275,20 @@ pub extern "C" fn jit_string_replace(
                                             || !r_bytes[ri + 2].is_ascii_digit())
                                     {
                                         let idx = (d - b'0') as usize;
-                                        if idx < hit.spans_len as usize {
-                                            if let Some((sp_s, sp_e)) = hit.spans[idx] {
-                                                if sp_s <= sp_e && sp_e <= s_bytes.len() {
-                                                    let len = sp_e - sp_s;
-                                                    if out_len + len <= buf.len() {
-                                                        buf[out_len..out_len + len]
-                                                            .copy_from_slice(&s_bytes[sp_s..sp_e]);
-                                                        out_len += len;
-                                                    } else {
-                                                        ok = false;
-                                                    }
+                                        if idx < hit.spans_len as usize
+                                            && let Some((sp_s, sp_e)) = hit.spans[idx]
+                                        {
+                                            if sp_s <= sp_e && sp_e <= s_bytes.len() {
+                                                let len = sp_e - sp_s;
+                                                if out_len + len <= buf.len() {
+                                                    buf[out_len..out_len + len]
+                                                        .copy_from_slice(&s_bytes[sp_s..sp_e]);
+                                                    out_len += len;
                                                 } else {
                                                     ok = false;
                                                 }
+                                            } else {
+                                                ok = false;
                                             }
                                         }
                                         ri += 2;
@@ -2331,7 +2331,6 @@ pub extern "C" fn jit_string_replace(
                     }
                 }
             }
-        }
         if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
             return fallback;
         }

@@ -1966,6 +1966,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
     let mut in_class = false;
     let mut at_class_start = false;
     let mut after_shorthand = false;
+    let mut expecting_range_end = false;
+    let mut after_range = false;
     let mut can_quantify = false;
     while i < chars.len() {
         let ch = chars[i];
@@ -1978,11 +1980,15 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     }
                     at_class_start = false;
                     after_shorthand = true;
+                    expecting_range_end = false;
+                    after_range = false;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
                     out.push_str("\\u{FFFD}");
                     at_class_start = false;
                     after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
                     i += 6;
                 }
                 '\\' if try_octal_class_escape(&chars, i).is_some() => {
@@ -1992,6 +1998,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     }
                     at_class_start = false;
                     after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
                 }
                 '\\' if i + 1 < chars.len() => {
                     let next = chars[i + 1];
@@ -2007,6 +2015,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         after_shorthand = matches!(next, 'w' | 'W' | 'd' | 'D' | 's' | 'S');
                     }
                     at_class_start = false;
+                    after_range = !after_shorthand && expecting_range_end;
+                    expecting_range_end = false;
                     i += 2;
                 }
                 '-' => {
@@ -2015,10 +2025,22 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         && i + 2 < chars.len()
                         && chars[i + 1] == '\\'
                         && matches!(chars[i + 2], 'd' | 'D' | 'w' | 'W' | 's' | 'S');
-                    if at_class_start || after_shorthand || at_end || before_shorthand {
+                    if expecting_range_end {
                         out.push_str("\\-");
+                        expecting_range_end = false;
+                        after_range = true;
+                    } else if at_class_start
+                        || after_shorthand
+                        || after_range
+                        || at_end
+                        || before_shorthand
+                    {
+                        out.push_str("\\-");
+                        after_range = false;
                     } else {
                         out.push('-');
+                        expecting_range_end = true;
+                        after_range = false;
                     }
                     at_class_start = false;
                     after_shorthand = false;
@@ -2029,12 +2051,16 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     out.push_str("\\[");
                     at_class_start = false;
                     after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
                     i += 1;
                 }
                 ']' => {
                     in_class = false;
                     at_class_start = false;
                     after_shorthand = false;
+                    expecting_range_end = false;
+                    after_range = false;
                     can_quantify = true;
                     out.push(']');
                     i += 1;
@@ -2043,6 +2069,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     out.push(ch);
                     at_class_start = false;
                     after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
                     i += 1;
                 }
             }
@@ -2216,6 +2244,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         in_class = true;
                         at_class_start = true;
                         after_shorthand = false;
+                        expecting_range_end = false;
+                        after_range = false;
                         can_quantify = false;
                         out.push_str("[^");
                         i += 2;
@@ -2223,6 +2253,8 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                         in_class = true;
                         at_class_start = true;
                         after_shorthand = false;
+                        expecting_range_end = false;
+                        after_range = false;
                         can_quantify = false;
                         out.push('[');
                         i += 1;
@@ -7849,6 +7881,25 @@ mod tests {
                         try { new RegExp("]", "u"); return false; }
                         catch (e) { return e instanceof SyntaxError; }
                     })();
+            "#,
+        )?;
+        assert_eq!(realm.format_value(res), "true");
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_class_hyphen_after_range() -> EcmaResult<()> {
+        let mut realm = Realm::new()?;
+        let res = realm.eval(
+            r#"
+                const re1 = /^[a-zA-Z0-9-._]+$/;
+                const re2 = /^[a-z0-9-_]+$/;
+                const re3 = /^[\x20--]+$/;
+                re1.test("maps-v1.0_ok")
+                    && !re1.test("bad space")
+                    && re2.test("abc-123_z")
+                    && re3.test(" !-")
+                    && !re3.test("a")
             "#,
         )?;
         assert_eq!(realm.format_value(res), "true");
