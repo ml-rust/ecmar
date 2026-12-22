@@ -708,9 +708,10 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let is_str_handle = arg0
+    let str_handle = arg0
         .as_handle()
-        .is_some_and(|ah| ah.kind() == crate::value::HeapKind::String);
+        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
+    let is_str_handle = str_handle.is_some();
     let owned_input = if is_str_handle {
         None
     } else {
@@ -722,19 +723,33 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         BacktrackLimit,
         NoMatch {
             reset_last_index: bool,
+            cache_update: Option<(usize, bool)>,
         },
         Match {
             start_byte: usize,
             next_last_index: Option<usize>,
+            cache_update: Option<(usize, bool)>,
         },
     }
 
     let stateful = global || sticky;
+    let cached_test = if !stateful || !sticky {
+        str_handle.and_then(|ih| {
+            let (sb, matched, spans) = vm.lookup_regex_exec_cache_entry(&regex, ih)?;
+            Some((
+                sb,
+                matched,
+                spans.and_then(|s| s.first().copied().flatten()),
+            ))
+        })
+    } else {
+        None
+    };
     let outcome = {
         let input_str = if owned_input.is_some() {
             None
         } else {
-            arg0.as_handle().and_then(|ah| vm.heap.flatten_string(ah))
+            str_handle.and_then(|ah| vm.heap.flatten_string(ah))
         };
         let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
         let is_ascii = input.is_ascii();
@@ -746,19 +761,34 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if input.len() > MAX_INPUT_BYTES {
             TestOutcome::TooLong
         } else if !stateful {
-            match regex.try_is_match(input) {
-                Ok(true) => TestOutcome::Match {
+            let cache_hit = cached_test.and_then(|(sb, matched, _)| (sb == 0).then_some(matched));
+            match cache_hit {
+                Some(true) => TestOutcome::Match {
                     start_byte: 0,
                     next_last_index: None,
+                    cache_update: None,
                 },
-                Ok(false) => TestOutcome::NoMatch {
+                Some(false) => TestOutcome::NoMatch {
                     reset_last_index: false,
+                    cache_update: None,
                 },
-                Err(_) => TestOutcome::BacktrackLimit,
+                None => match regex.try_is_match(input) {
+                    Ok(true) => TestOutcome::Match {
+                        start_byte: 0,
+                        next_last_index: None,
+                        cache_update: str_handle.map(|_| (0, true)),
+                    },
+                    Ok(false) => TestOutcome::NoMatch {
+                        reset_last_index: false,
+                        cache_update: str_handle.map(|_| (0, false)),
+                    },
+                    Err(_) => TestOutcome::BacktrackLimit,
+                },
             }
         } else if last_index > input_u16_len {
             TestOutcome::NoMatch {
                 reset_last_index: true,
+                cache_update: None,
             }
         } else {
             let start = if is_ascii {
@@ -766,36 +796,74 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             } else {
                 crate::builtins::string::utf16_offset_to_byte_ceil(input, last_index)
             };
-            let slice = &input[start..];
-            match regex.try_find(slice) {
-                Ok(Some(m)) if !sticky || m.start() == 0 => {
-                    let abs_start = start + m.start();
-                    let abs_end = start + m.end();
-                    let next_byte = if abs_start == abs_end && global {
-                        if abs_end == input.len() {
-                            input.len().saturating_add(1)
-                        } else {
-                            ceil_char_boundary(input, abs_end.saturating_add(1))
+            let cache_hit = if !sticky {
+                cached_test.and_then(|(sb, matched, first_span)| {
+                    if sb != start {
+                        None
+                    } else if !matched {
+                        Some(None)
+                    } else {
+                        first_span.map(Some)
+                    }
+                })
+            } else {
+                None
+            };
+            let advance = |abs_start: usize, abs_end: usize| {
+                let next_byte = if abs_start == abs_end && global {
+                    if abs_end == input.len() {
+                        input.len().saturating_add(1)
+                    } else {
+                        ceil_char_boundary(input, abs_end.saturating_add(1))
+                    }
+                } else {
+                    abs_end
+                };
+                if is_ascii {
+                    next_byte
+                } else if next_byte > input.len() {
+                    input_u16_len.saturating_add(1)
+                } else {
+                    crate::builtins::string::byte_to_utf16_offset(input, false, next_byte)
+                }
+            };
+            match cache_hit {
+                Some(Some((abs_start, abs_end))) => TestOutcome::Match {
+                    start_byte: start,
+                    next_last_index: Some(advance(abs_start, abs_end)),
+                    cache_update: None,
+                },
+                Some(None) => TestOutcome::NoMatch {
+                    reset_last_index: true,
+                    cache_update: None,
+                },
+                None => {
+                    let slice = &input[start..];
+                    match regex.try_find(slice) {
+                        Ok(Some(m)) if !sticky || m.start() == 0 => {
+                            let abs_start = start + m.start();
+                            let abs_end = start + m.end();
+                            TestOutcome::Match {
+                                start_byte: start,
+                                next_last_index: Some(advance(abs_start, abs_end)),
+                                cache_update: if !sticky {
+                                    str_handle.map(|_| (start, true))
+                                } else {
+                                    None
+                                },
+                            }
                         }
-                    } else {
-                        abs_end
-                    };
-                    let next = if is_ascii {
-                        next_byte
-                    } else if next_byte > input.len() {
-                        input_u16_len.saturating_add(1)
-                    } else {
-                        crate::builtins::string::byte_to_utf16_offset(input, false, next_byte)
-                    };
-                    TestOutcome::Match {
-                        start_byte: start,
-                        next_last_index: Some(next),
+                        Ok(_) => TestOutcome::NoMatch {
+                            reset_last_index: true,
+                            cache_update: if !sticky {
+                                str_handle.map(|_| (start, false))
+                            } else {
+                                None
+                            },
+                        },
+                        Err(_) => TestOutcome::BacktrackLimit,
                     }
                 }
-                Ok(_) => TestOutcome::NoMatch {
-                    reset_last_index: true,
-                },
-                Err(_) => TestOutcome::BacktrackLimit,
             }
         }
     };
@@ -812,7 +880,15 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 "RegExp backtracking limit exceeded".into(),
             ))
         }
-        TestOutcome::NoMatch { reset_last_index } => {
+        TestOutcome::NoMatch {
+            reset_last_index,
+            cache_update,
+        } => {
+            if let Some((start_byte, matched)) = cache_update
+                && let Some(ih) = str_handle
+            {
+                vm.store_regex_exec_cache(regex, ih, start_byte, matched, None);
+            }
             if reset_last_index {
                 set_last_index(vm, h, 0);
             }
@@ -821,7 +897,13 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         TestOutcome::Match {
             start_byte,
             next_last_index,
+            cache_update,
         } => {
+            if let Some((cache_start, matched)) = cache_update
+                && let Some(ih) = str_handle
+            {
+                vm.store_regex_exec_cache(Arc::clone(&regex), ih, cache_start, matched, None);
+            }
             let input_val = if is_str_handle {
                 arg0
             } else {
@@ -849,9 +931,10 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let is_str_handle = arg0
+    let str_handle = arg0
         .as_handle()
-        .is_some_and(|ah| ah.kind() == crate::value::HeapKind::String);
+        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
+    let is_str_handle = str_handle.is_some();
     let owned_input = if is_str_handle {
         None
     } else {
@@ -864,6 +947,7 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         [Option<(usize, usize)>; 10],
         Option<(usize, usize)>,
     );
+    type ExecCacheUpdate = (usize, bool, Option<Vec<Option<(usize, usize)>>>);
     #[allow(clippy::large_enum_variant)]
     enum ExecSpans {
         Inline([Option<(usize, usize)>; 16], usize),
@@ -903,16 +987,33 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
     }
 
+    fn capture_groups_from_spans(spans: &[Option<CaptureSpan>]) -> CaptureGroupsResult {
+        let mut groups = [None; 10];
+        for (slot, span) in groups.iter_mut().zip(spans.iter().skip(1)) {
+            *slot = *span;
+        }
+        let last_paren = if spans.len() > 1 {
+            spans[spans.len() - 1]
+        } else {
+            None
+        };
+        (groups, last_paren)
+    }
+
     #[allow(clippy::large_enum_variant)]
     enum ExecOutcome {
         TooLong,
         BacktrackLimit,
-        NoMatch,
+        NoMatch {
+            cache_update: Option<ExecCacheUpdate>,
+        },
         Match {
             match_index_u16: usize,
+            input_byte_len: usize,
             statics: Option<ExecStatics>,
             spans: ExecSpans,
             next_last_index: Option<usize>,
+            cache_update: Option<ExecCacheUpdate>,
         },
     }
 
@@ -921,19 +1022,20 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let input_str = if owned_input.is_some() {
             None
         } else {
-            arg0.as_handle().and_then(|ah| vm.heap.flatten_string(ah))
+            str_handle.and_then(|ah| vm.heap.flatten_string(ah))
         };
         let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
+        let input_byte_len = input.len();
         let is_ascii = input.is_ascii();
         let input_u16_len = if is_ascii {
-            input.len()
+            input_byte_len
         } else {
             input.encode_utf16().count()
         };
-        if input.len() > MAX_INPUT_BYTES {
+        if input_byte_len > MAX_INPUT_BYTES {
             ExecOutcome::TooLong
         } else if stateful && last_index > input_u16_len {
-            ExecOutcome::NoMatch
+            ExecOutcome::NoMatch { cache_update: None }
         } else {
             let start = if stateful {
                 if is_ascii {
@@ -944,17 +1046,47 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             } else {
                 0
             };
-            let slice = &input[start..];
-            match regex.try_captures(slice) {
-                Ok(Some(caps)) => {
-                    if let Some(m0) = caps.get(0) {
-                        if sticky && m0.start() != 0 {
-                            ExecOutcome::NoMatch
+            let cache_hit = str_handle.and_then(|ih| {
+                let c = vm.regex_exec_cache.as_ref()?;
+                if std::sync::Arc::ptr_eq(&c.regex, &regex)
+                    && c.input == ih
+                    && c.start_byte == start
+                {
+                    if !c.matched {
+                        Some(None)
+                    } else {
+                        c.spans.as_deref().map(|s| Some(s.to_vec()))
+                    }
+                } else {
+                    None
+                }
+            });
+            let advance = |abs_start: usize, abs_end: usize| {
+                let next_byte = if abs_start == abs_end && global {
+                    if abs_end == input_byte_len {
+                        input_byte_len.saturating_add(1)
+                    } else {
+                        ceil_char_boundary(input, abs_end.saturating_add(1))
+                    }
+                } else {
+                    abs_end
+                };
+                if is_ascii {
+                    next_byte
+                } else if next_byte > input_byte_len {
+                    input_u16_len.saturating_add(1)
+                } else {
+                    crate::builtins::string::byte_to_utf16_offset(input, false, next_byte)
+                }
+            };
+            match cache_hit {
+                Some(None) => ExecOutcome::NoMatch { cache_update: None },
+                Some(Some(cached_spans)) => {
+                    if let Some((abs_start, abs_end)) = cached_spans.first().copied().flatten() {
+                        if sticky && abs_start != start {
+                            ExecOutcome::NoMatch { cache_update: None }
                         } else {
-                            let abs_start = start + m0.start();
-                            let abs_end = start + m0.end();
-                            let (groups, last_paren) = capture_groups(&caps, start);
-                            let spans = collect_spans(&caps, start);
+                            let (groups, last_paren) = capture_groups_from_spans(&cached_spans);
                             let match_index_u16 = if is_ascii {
                                 abs_start
                             } else {
@@ -963,36 +1095,20 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                 )
                             };
                             let next_last_index = if stateful {
-                                let next_byte = if abs_start == abs_end && global {
-                                    if abs_end == input.len() {
-                                        input.len().saturating_add(1)
-                                    } else {
-                                        ceil_char_boundary(input, abs_end.saturating_add(1))
-                                    }
-                                } else {
-                                    abs_end
-                                };
-                                Some(if is_ascii {
-                                    next_byte
-                                } else if next_byte > input.len() {
-                                    input_u16_len.saturating_add(1)
-                                } else {
-                                    crate::builtins::string::byte_to_utf16_offset(
-                                        input, false, next_byte,
-                                    )
-                                })
+                                Some(advance(abs_start, abs_end))
                             } else {
                                 None
                             };
                             ExecOutcome::Match {
                                 match_index_u16,
+                                input_byte_len,
                                 statics: Some((abs_start, abs_end, groups, last_paren)),
-                                spans,
+                                spans: ExecSpans::Heap(cached_spans),
                                 next_last_index,
+                                cache_update: None,
                             }
                         }
                     } else {
-                        let spans = collect_spans(&caps, start);
                         let match_index_u16 = if is_ascii {
                             start
                         } else {
@@ -1000,25 +1116,98 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         };
                         ExecOutcome::Match {
                             match_index_u16,
+                            input_byte_len,
                             statics: None,
-                            spans,
+                            spans: ExecSpans::Heap(cached_spans),
                             next_last_index: None,
+                            cache_update: None,
                         }
                     }
                 }
-                Ok(None) => ExecOutcome::NoMatch,
-                Err(_) => ExecOutcome::BacktrackLimit,
+                None => {
+                    let slice = &input[start..];
+                    match regex.try_captures(slice) {
+                        Ok(Some(caps)) => {
+                            if let Some(m0) = caps.get(0) {
+                                if sticky && m0.start() != 0 {
+                                    ExecOutcome::NoMatch { cache_update: None }
+                                } else {
+                                    let abs_start = start + m0.start();
+                                    let abs_end = start + m0.end();
+                                    let (groups, last_paren) = capture_groups(&caps, start);
+                                    let spans = collect_spans(&caps, start);
+                                    let cache_update = if str_handle.is_some() {
+                                        Some((start, true, Some(spans.as_slice().to_vec())))
+                                    } else {
+                                        None
+                                    };
+                                    let match_index_u16 = if is_ascii {
+                                        abs_start
+                                    } else {
+                                        crate::builtins::string::byte_to_utf16_offset(
+                                            input, false, abs_start,
+                                        )
+                                    };
+                                    let next_last_index = if stateful {
+                                        Some(advance(abs_start, abs_end))
+                                    } else {
+                                        None
+                                    };
+                                    ExecOutcome::Match {
+                                        match_index_u16,
+                                        input_byte_len,
+                                        statics: Some((abs_start, abs_end, groups, last_paren)),
+                                        spans,
+                                        next_last_index,
+                                        cache_update,
+                                    }
+                                }
+                            } else {
+                                let spans = collect_spans(&caps, start);
+                                let cache_update = if str_handle.is_some() {
+                                    Some((start, true, Some(spans.as_slice().to_vec())))
+                                } else {
+                                    None
+                                };
+                                let match_index_u16 = if is_ascii {
+                                    start
+                                } else {
+                                    crate::builtins::string::byte_to_utf16_offset(
+                                        input, false, start,
+                                    )
+                                };
+                                ExecOutcome::Match {
+                                    match_index_u16,
+                                    input_byte_len,
+                                    statics: None,
+                                    spans,
+                                    next_last_index: None,
+                                    cache_update,
+                                }
+                            }
+                        }
+                        Ok(None) => ExecOutcome::NoMatch {
+                            cache_update: str_handle.map(|_| (start, false, None)),
+                        },
+                        Err(_) => ExecOutcome::BacktrackLimit,
+                    }
+                }
             }
         }
     };
 
-    let (match_index_u16, statics, spans, next_last_index) = match outcome {
+    let (match_index_u16, input_byte_len, statics, spans, next_last_index) = match outcome {
         ExecOutcome::TooLong => {
             return Err(EcmaError::RangeError(
                 "RegExp input exceeds maximum allowed length".into(),
             ));
         }
-        ExecOutcome::NoMatch => {
+        ExecOutcome::NoMatch { cache_update } => {
+            if let Some((start_byte, matched, cached_spans)) = cache_update
+                && let Some(ih) = str_handle
+            {
+                vm.store_regex_exec_cache(regex, ih, start_byte, matched, cached_spans);
+            }
             if stateful {
                 set_last_index(vm, h, 0);
             }
@@ -1034,10 +1223,31 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         ExecOutcome::Match {
             match_index_u16,
+            input_byte_len,
             statics,
             spans,
             next_last_index,
-        } => (match_index_u16, statics, spans, next_last_index),
+            cache_update,
+        } => {
+            if let Some((start_byte, matched, cached_spans)) = cache_update
+                && let Some(ih) = str_handle
+            {
+                vm.store_regex_exec_cache(
+                    Arc::clone(&regex),
+                    ih,
+                    start_byte,
+                    matched,
+                    cached_spans,
+                );
+            }
+            (
+                match_index_u16,
+                input_byte_len,
+                statics,
+                spans,
+                next_last_index,
+            )
+        }
     };
 
     if let Some(next) = next_last_index {
@@ -1051,15 +1261,38 @@ fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     };
 
     let mut items = Vec::with_capacity(spans.len());
+    let input_handle = if is_str_handle {
+        input_val.as_handle()
+    } else {
+        None
+    };
     for g in spans.as_slice() {
         let val = match g {
             Some((s, e)) => {
-                let slice_owned = if is_str_handle {
-                    vm.heap.as_str(input_val).as_deref().unwrap_or("")[*s..*e].to_owned()
+                if let Some(ih) = input_handle {
+                    if *s == 0 && *e == input_byte_len {
+                        input_val
+                    } else if *e - *s == 1 {
+                        let single_byte = vm
+                            .heap
+                            .flatten_string(ih)
+                            .and_then(|st| st.as_bytes().get(*s).copied());
+                        if let Some(b) = single_byte
+                            && b < 128
+                        {
+                            vm.get_or_alloc_ascii_char(b)?
+                        } else {
+                            let sh = vm.heap.alloc_sliced_string(ih, *s, *e)?;
+                            JsValue::from_handle(sh)
+                        }
+                    } else {
+                        let sh = vm.heap.alloc_sliced_string(ih, *s, *e)?;
+                        JsValue::from_handle(sh)
+                    }
                 } else {
-                    owned_input.as_deref().unwrap_or("")[*s..*e].to_owned()
-                };
-                vm.heap.alloc_string(slice_owned)?
+                    let slice_owned = owned_input.as_deref().unwrap_or("")[*s..*e].to_owned();
+                    vm.heap.alloc_string(slice_owned)?
+                }
             }
             None => JsValue::undefined(),
         };
@@ -1354,5 +1587,64 @@ mod tests {
             realm.vm().heap.as_str(res).as_deref(),
             Some("1,2,3,4,true,1,3,4,6,true")
         );
+    }
+
+    #[test]
+    fn regexp_exec_cache_reuse_and_gc_invalidation() {
+        let mut realm = crate::Realm::new().expect("realm");
+        let res = realm
+            .eval(
+                r#"
+                const re = /(\w+)-(\d+)/;
+                const s1 = "foo-123";
+                const s2 = "bar-456";
+                const sNo = "nope";
+                const ok1 =
+                    re.test(s1) === true &&
+                    re.exec(s1)[1] === "foo" &&
+                    re.exec(s1)[2] === "123" &&
+                    s1.replace(re, "$1:$2") === "foo:123" &&
+                    re.test(s2) === true &&
+                    s2.replace(re, "$2/$1") === "456/bar" &&
+                    re.test(sNo) === false &&
+                    re.exec(sNo) === null &&
+                    sNo.replace(re, "$1:$2") === sNo;
+
+                // Stateful global/sticky lastIndex behavior must not return stale cached results
+                const rg = /a./g;
+                const g1 = rg.exec("abac");
+                const g2 = rg.exec("abac");
+                const g3 = rg.exec("abac");
+                const okGlobal =
+                    g1 && g1[0] === "ab" &&
+                    g2 && g2[0] === "ac" &&
+                    g3 === null;
+
+                const ry = /a/y;
+                const y1 = ry.test("ab");
+                const y2 = ry.test("ab");
+                const okSticky = y1 === true && y2 === false && ry.lastIndex === 0;
+
+                ok1 && okGlobal && okSticky;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(realm.format_value(res), "true");
+
+        // Trigger GC and verify cache is cleared cleanly without dangling handles or stale results
+        let _ = realm.collect_garbage();
+        let after_gc = realm
+            .eval(
+                r#"
+                for (let i = 0; i < 64; i++) { const tmp = { k: i, v: "gc" + i }; }
+                const re = /(\w+)-(\d+)/;
+                const s = "baz-789";
+                re.test(s) === true &&
+                    re.exec(s)[1] === "baz" &&
+                    s.replace(re, "$1:$2") === "baz:789";
+                "#,
+            )
+            .expect("eval after gc");
+        assert_eq!(realm.format_value(after_gc), "true");
     }
 }

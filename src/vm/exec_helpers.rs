@@ -2046,9 +2046,15 @@ impl Vm {
     }
 
     pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
+        let (cached_epoch, cached_val) = self.virtual_alloc_clean_cache.get();
+        if cached_epoch == self.proto_epoch {
+            return cached_val;
+        }
         let obj_clean = match self.object_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
                 if o.dict.is_some() {
+                    self.virtual_alloc_clean_cache
+                        .set((self.proto_epoch, false));
                     return false;
                 }
                 let proto_slot = self.shapes.slot_of(o.shape, "__proto__");
@@ -2065,6 +2071,8 @@ impl Vm {
         let arr_clean = match self.array_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
                 if o.dict.is_some() {
+                    self.virtual_alloc_clean_cache
+                        .set((self.proto_epoch, false));
                     return false;
                 }
                 o.descriptors.as_ref().is_none_or(|d| {
@@ -2076,7 +2084,10 @@ impl Vm {
             }
             _ => true,
         };
-        obj_clean && arr_clean
+        let clean = obj_clean && arr_clean;
+        self.virtual_alloc_clean_cache
+            .set((self.proto_epoch, clean));
+        clean
     }
 
     #[cfg(feature = "jit")]

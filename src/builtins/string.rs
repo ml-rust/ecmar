@@ -423,14 +423,39 @@ fn is_callable(val: JsValue) -> bool {
         .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
 }
 
-fn expand_replacement_into(
+enum CaptureSource<'c, 't> {
+    Regex(&'c regexr::Captures<'t>),
+    Spans(&'c [Option<(usize, usize)>]),
+}
+
+impl<'c, 't> CaptureSource<'c, 't> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Regex(c) => c.len(),
+            Self::Spans(s) => s.len(),
+        }
+    }
+
+    fn get_str(&self, idx: usize, input: &'t str) -> Option<&'t str> {
+        match self {
+            Self::Regex(c) => c.get(idx).map(|m| m.as_str()),
+            Self::Spans(s) => s
+                .get(idx)
+                .copied()
+                .flatten()
+                .and_then(|(a, b)| input.get(a..b)),
+        }
+    }
+}
+
+fn expand_replacement_into<'t>(
     out: &mut String,
     template: &str,
     full_match: &str,
-    input: &str,
+    input: &'t str,
     match_start: usize,
     match_end: usize,
-    caps: Option<&regexr::Captures<'_>>,
+    caps: Option<CaptureSource<'_, 't>>,
 ) {
     let bytes = template.as_bytes();
     if !bytes.contains(&b'$') {
@@ -463,7 +488,7 @@ fn expand_replacement_into(
                 }
                 d @ b'0'..=b'9' => {
                     let first = (d - b'0') as usize;
-                    if let Some(c) = caps {
+                    if let Some(c) = &caps {
                         let (idx, step) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
                             let two = first * 10 + (bytes[i + 2] - b'0') as usize;
                             if two > 0 && two < c.len() {
@@ -479,8 +504,8 @@ fn expand_replacement_into(
                             out.push(d as char);
                             i += 2;
                         } else {
-                            if let Some(m) = c.get(idx) {
-                                out.push_str(m.as_str());
+                            if let Some(m) = c.get_str(idx, input) {
+                                out.push_str(m);
                             }
                             i += step;
                         }
@@ -505,13 +530,46 @@ fn expand_replacement_into(
     }
 }
 
+type OptCaptureSpan = Option<(usize, usize)>;
+type PlainReplaceCacheUpdate = (bool, Option<Vec<OptCaptureSpan>>);
+
 fn replace_with_regex_plain(
     s: &str,
     regex: &regexr::Regex,
     global: bool,
+    sticky: bool,
     rep_str: &str,
-) -> EcmaResult<Option<String>> {
+    cached_hit: Option<(bool, Option<&[OptCaptureSpan]>)>,
+    record_cache: bool,
+) -> EcmaResult<(Option<String>, Option<PlainReplaceCacheUpdate>)> {
+    if !global
+        && !sticky
+        && let Some((matched, spans_opt)) = cached_hit
+    {
+        if !matched {
+            return Ok((None, None));
+        }
+        if let Some(spans) = spans_opt {
+            let Some((abs_start, abs_end)) = spans.first().copied().flatten() else {
+                return Ok((None, None));
+            };
+            let mut buf = String::with_capacity(s.len());
+            buf.push_str(&s[..abs_start]);
+            expand_replacement_into(
+                &mut buf,
+                rep_str,
+                &s[abs_start..abs_end],
+                s,
+                abs_start,
+                abs_end,
+                Some(CaptureSource::Spans(spans)),
+            );
+            buf.push_str(&s[abs_end..]);
+            return Ok((Some(buf), None));
+        }
+    }
     let mut out: Option<String> = None;
+    let mut cache_update: Option<PlainReplaceCacheUpdate> = None;
     let mut pos = 0usize;
     let mut replaced_any = false;
     loop {
@@ -521,7 +579,12 @@ fn replace_with_regex_plain(
         let slice = &s[pos..];
         let caps = match regex.try_captures(slice) {
             Ok(Some(c)) => c,
-            Ok(None) => break,
+            Ok(None) => {
+                if record_cache && !replaced_any {
+                    cache_update = Some((false, None));
+                }
+                break;
+            }
             Err(_) => {
                 return Err(EcmaError::RangeError(
                     "RegExp backtracking limit exceeded".into(),
@@ -533,6 +596,13 @@ fn replace_with_regex_plain(
         };
         let abs_start = pos + m0.start();
         let abs_end = pos + m0.end();
+        if record_cache && !replaced_any {
+            let mut spans = Vec::with_capacity(caps.len());
+            for idx in 0..caps.len() {
+                spans.push(caps.get(idx).map(|m| (m.start(), m.end())));
+            }
+            cache_update = Some((true, Some(spans)));
+        }
         let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
         buf.push_str(&s[pos..abs_start]);
         expand_replacement_into(
@@ -542,7 +612,7 @@ fn replace_with_regex_plain(
             s,
             abs_start,
             abs_end,
-            Some(&caps),
+            Some(CaptureSource::Regex(&caps)),
         );
         replaced_any = true;
         if abs_start == abs_end {
@@ -560,7 +630,7 @@ fn replace_with_regex_plain(
     if let Some(buf) = &mut out {
         buf.push_str(&s[pos..]);
     }
-    Ok(out)
+    Ok((out, cache_update))
 }
 
 fn replace_with_regex_fn(
@@ -663,13 +733,20 @@ fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
 }
 
 fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let receiver_handle = this
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if let Some(replacer_fn) = lookup_symbol_replace(vm, search) {
         return vm.call_value(replacer_fn, search, &[this, rep_arg]);
     }
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
+        let sticky = matches!(
+            vm.heap.get(handle),
+            Some(crate::heap::HeapObject::RegExp(re)) if re.sticky
+        );
         if global {
             set_regexp_last_index(vm, handle, 0);
         }
@@ -681,10 +758,29 @@ fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
         let rep_cow = value_as_cow(vm, rep_arg);
-        let out = {
-            let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(&s, &regex, global, rep_cow.as_ref())?
+        let (out, cache_update) = {
+            let cached_hit = if !global && !sticky {
+                vm.lookup_regex_exec_cache(&regex, receiver_handle, 0)
+            } else {
+                None
+            };
+            let s = vm
+                .heap
+                .as_str(this)
+                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            replace_with_regex_plain(
+                &s,
+                &regex,
+                global,
+                sticky,
+                rep_cow.as_ref(),
+                cached_hit,
+                !global && !sticky,
+            )?
         };
+        if let Some((matched, spans)) = cache_update {
+            vm.store_regex_exec_cache(regex, receiver_handle, 0, matched, spans);
+        }
         return match out {
             Some(s) => vm.heap.alloc_string(s),
             None => Ok(this),
@@ -766,9 +862,9 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, true, rep_arg);
         }
         let rep_str = vm.format_value(rep_arg);
-        let out = {
+        let (out, _) = {
             let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(&s, &regex, true, &rep_str)?
+            replace_with_regex_plain(&s, &regex, true, false, &rep_str, None, false)?
         };
         return match out {
             Some(s) => vm.heap.alloc_string(s),

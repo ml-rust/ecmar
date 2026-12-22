@@ -268,6 +268,22 @@ pub(crate) struct LastRegExpMatch {
     pub(crate) pending_regex: Option<(std::sync::Arc<regexr::Regex>, usize)>,
 }
 
+/// Byte-span pair for a regex capture group (`None` if unmatched).
+pub(crate) type OptCaptureSpan = Option<(usize, usize)>;
+
+/// Single-entry weak cache of the most recent regex match/capture result,
+/// avoiding redundant `regexr` runs across `re.test(s)` → `re.exec(s)` → `s.replace(re, ...)`.
+/// Cleared on every GC cycle (Minor and Major) so `input` is never dangling.
+#[derive(Debug, Clone)]
+pub(crate) struct RegexExecCache {
+    pub(crate) regex: std::sync::Arc<regexr::Regex>,
+    pub(crate) input: Handle,
+    pub(crate) start_byte: usize,
+    pub(crate) matched: bool,
+    /// `Some(spans)` when captures were computed (`exec`/`replace`), `None` when only `is_match` was computed (`test`).
+    pub(crate) spans: Option<Vec<OptCaptureSpan>>,
+}
+
 /// `#[repr(C)]` entry in the epoch-gated `GetGlobal` inline cache.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +316,8 @@ pub struct Vm {
     pub(crate) regexp_proto_replace_epoch: u64,
     /// Whether `RegExp.prototype` defines a callable `[Symbol.replace]`.
     pub(crate) regexp_proto_has_custom_replace: bool,
+    /// Cached `(proto_epoch, is_clean)` result for `is_virtual_alloc_proto_clean`.
+    pub(crate) virtual_alloc_clean_cache: std::cell::Cell<(u64, bool)>,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -413,6 +431,8 @@ pub struct Vm {
     pub(crate) regexp_match_bag_shape: Option<ShapeId>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
     pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
+    /// Single-entry weak cache of the most recent regex match/capture result (cleared on GC).
+    pub(crate) regex_exec_cache: Option<RegexExecCache>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -532,6 +552,7 @@ impl Vm {
             symbol_replace_key: None,
             regexp_proto_replace_epoch: u64::MAX,
             regexp_proto_has_custom_replace: false,
+            virtual_alloc_clean_cache: std::cell::Cell::new((u64::MAX, false)),
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             microtasks: VecDeque::new(),
@@ -589,6 +610,7 @@ impl Vm {
             last_regexp_match: None,
             regexp_match_bag_shape: None,
             regex_cache: FxHashMap::default(),
+            regex_exec_cache: None,
             pending_exception: None,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
@@ -731,6 +753,57 @@ impl Vm {
             groups: [None; 10],
             last_paren: None,
             pending_regex: Some((regex, start_byte)),
+        });
+    }
+
+    /// Looks up the single-entry regex match/capture cache for `(regex, input, start_byte)`.
+    #[inline]
+    pub(crate) fn lookup_regex_exec_cache(
+        &self,
+        regex: &std::sync::Arc<regexr::Regex>,
+        input: Handle,
+        start_byte: usize,
+    ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
+        let c = self.regex_exec_cache.as_ref()?;
+        if std::sync::Arc::ptr_eq(&c.regex, regex) && c.input == input && c.start_byte == start_byte
+        {
+            Some((c.matched, c.spans.as_deref()))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(start_byte, matched, spans)` if the cache entry matches `(regex, input)`.
+    #[inline]
+    pub(crate) fn lookup_regex_exec_cache_entry(
+        &self,
+        regex: &std::sync::Arc<regexr::Regex>,
+        input: Handle,
+    ) -> Option<(usize, bool, Option<&[OptCaptureSpan]>)> {
+        let c = self.regex_exec_cache.as_ref()?;
+        if std::sync::Arc::ptr_eq(&c.regex, regex) && c.input == input {
+            Some((c.start_byte, c.matched, c.spans.as_deref()))
+        } else {
+            None
+        }
+    }
+
+    /// Updates the single-entry regex match/capture cache (cleared on every GC cycle).
+    #[inline]
+    pub(crate) fn store_regex_exec_cache(
+        &mut self,
+        regex: std::sync::Arc<regexr::Regex>,
+        input: Handle,
+        start_byte: usize,
+        matched: bool,
+        spans: Option<Vec<Option<(usize, usize)>>>,
+    ) {
+        self.regex_exec_cache = Some(RegexExecCache {
+            regex,
+            input,
+            start_byte,
+            matched,
+            spans,
         });
     }
 
@@ -1554,6 +1627,7 @@ impl Vm {
     }
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
+        self.regex_exec_cache = None;
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
