@@ -4832,4 +4832,56 @@ mod jit_deopt_tests {
         assert_eq!(neg_init.as_bool(), Some(true));
         Ok(())
     }
+
+    #[test]
+    fn jit_local_ta_cse_straight_line_and_invalidation() -> Result<(), Box<dyn std::error::Error>> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            "function add8(out, a, b) { \
+                out[0] = a[0] + b[0]; \
+                out[1] = a[1] + b[1]; \
+                out[2] = a[2] + b[2]; \
+                out[3] = a[3] + b[3]; \
+                out[4] = a[4] + b[4]; \
+                out[5] = a[5] + b[5]; \
+                out[6] = a[6] + b[6]; \
+                out[7] = a[7] + b[7]; \
+                return out[0] + out[7]; \
+             } \
+             const a = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]); \
+             const b = new Float32Array([10, 20, 30, 40, 50, 60, 70, 80]); \
+             const out = new Float32Array(8); \
+             let last = 0; \
+             for (var i = 0; i < 200; i++) { last = add8(out, a, b); } \
+             last === 99 && out[3] === 44 && out[7] === 88;",
+        )?;
+        assert_eq!(ok.as_bool(), Some(true));
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts on straight-line TA CSE path"
+        );
+
+        // Regular array fallback
+        let arr_ok = realm.eval(
+            "const arr = [1, 2, 3, 4, 5, 6, 7, 8]; \
+             const out2 = new Float32Array(8); \
+             add8(out2, arr, b) === 99 && out2[4] === 55;",
+        )?;
+        assert_eq!(arr_ok.as_bool(), Some(true));
+
+        // Shorter Float32Array fallback (OOB reads undefined -> NaN)
+        let short_ok = realm.eval(
+            "const shortA = new Float32Array([1, 2, 3, 4]); \
+             const out3 = new Float32Array(8); \
+             Number.isNaN(add8(out3, shortA, b)) && out3[0] === 11 && out3[3] === 44 && Number.isNaN(out3[4]);",
+        )?;
+        assert_eq!(short_ok.as_bool(), Some(true));
+        Ok(())
+    }
 }

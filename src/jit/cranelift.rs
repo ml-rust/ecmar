@@ -800,6 +800,15 @@ impl HelperSigs {
 
 type HoistedTaSlot = (u16, u32, Variable, Variable, Option<u16>);
 
+#[derive(Clone, Copy)]
+struct LocalTaEntry {
+    reg: u16,
+    ta_tag: u32,
+    ptr_var: Variable,
+    len_var: Variable,
+    writable: bool,
+}
+
 struct IrState<'a> {
     proto: &'a FunctionProto,
     protos: &'a [FunctionProto],
@@ -820,6 +829,7 @@ struct IrState<'a> {
     active_loop_range: Cell<Option<(usize, usize)>>,
     active_loop_idx: Cell<Option<usize>>,
     hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
+    local_ta_cache: std::cell::RefCell<Vec<LocalTaEntry>>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
     virtual_allocs: VirtualAllocPlan,
@@ -933,6 +943,32 @@ impl<'a> IrState<'a> {
                 builder.def_var(ptr_var, zero_ptr);
             }
         }
+        let local_cache = self.local_ta_cache.borrow();
+        if !local_cache.is_empty() {
+            let zero_ptr = builder.ins().iconst(self.ptr_ty, 0);
+            for e in local_cache.iter() {
+                builder.def_var(e.ptr_var, zero_ptr);
+            }
+        }
+    }
+
+    fn clear_local_ta_cache(&self) {
+        self.local_ta_cache.borrow_mut().clear();
+    }
+
+    fn invalidate_local_ta_reg(&self, reg: u16) {
+        let mut cache = self.local_ta_cache.borrow_mut();
+        if !cache.is_empty() {
+            cache.retain(|e| e.reg != reg);
+        }
+    }
+
+    fn find_local_ta(&self, reg: u16, need_writable: bool) -> Option<LocalTaEntry> {
+        self.local_ta_cache
+            .borrow()
+            .iter()
+            .copied()
+            .find(|e| e.reg == reg && (!need_writable || e.writable))
     }
 
     fn find_active_hoisted_ta(&self, reg: u16) -> Option<(u32, Variable, Variable, Option<u16>)> {
@@ -1051,6 +1087,7 @@ impl<'a> IrState<'a> {
     }
 
     fn set_local_f64(&self, reg: u16, fv: Value) {
+        self.invalidate_local_ta_reg(reg);
         if !self.val_vars.is_empty()
             && (reg as usize) < 64
             && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
@@ -1159,6 +1196,7 @@ impl<'a> IrState<'a> {
         pc: u32,
     ) -> Option<()> {
         self.clear_local_f64_reg(reg);
+        self.invalidate_local_ta_reg(reg);
         let idx = reg as usize;
         if *self.boxed_mask.get(idx)? {
             let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, set_boxed));
@@ -2259,6 +2297,7 @@ fn build_ir<'a>(
         active_loop_range: Cell::new(None),
         active_loop_idx: Cell::new(None),
         hoisted_ta_vars,
+        local_ta_cache: std::cell::RefCell::new(Vec::new()),
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
         virtual_allocs: ir_analysis.virtual_allocs,
@@ -2542,6 +2581,7 @@ fn build_ir<'a>(
                 builder.ins().jump(fall_target, &[]);
             }
             state.clear_all_local_f64();
+            state.clear_local_ta_cache();
             builder.switch_to_block(blk);
         } else if block_terminated {
             idx += 1;
@@ -5624,7 +5664,13 @@ fn emit_get_index(
     obj: u16,
     key: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = state.find_active_hoisted_ta(obj) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
+        state.find_active_hoisted_ta(obj).or_else(|| {
+            state
+                .find_local_ta(obj, false)
+                .map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
+        })
+    {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
@@ -5799,6 +5845,30 @@ fn emit_get_index(
     let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
     let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
     let emit_ta = emit_f32 || emit_i32 || emit_f64;
+    let cache_get_tag = if emit_ta
+        && (u8::from(emit_f32) + u8::from(emit_i32) + u8::from(emit_f64)) == 1
+        && state.find_local_ta(obj, false).is_none()
+        && obj != dst
+    {
+        if emit_f32 {
+            Some(FAST_META_TA_F32)
+        } else if emit_i32 {
+            Some(FAST_META_TA_I32)
+        } else {
+            Some(FAST_META_TA_F64)
+        }
+    } else {
+        None
+    };
+    let get_cache_vars = cache_get_tag.map(|tag| {
+        let pv = builder.declare_var(state.ptr_ty);
+        let lv = builder.declare_var(types::I32);
+        let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
+        let zero_i32 = builder.ins().iconst(types::I32, 0);
+        builder.def_var(pv, zero_ptr);
+        builder.def_var(lv, zero_i32);
+        (tag, pv, lv)
+    });
     let use_local_f64 = !emit_arr
         && !emit_i32
         && (emit_f32 || emit_f64)
@@ -5974,6 +6044,10 @@ fn emit_get_index(
                 builder.ins().brif(is_f32, ta_f32_blk, &[], else_blk, &[]);
 
                 builder.switch_to_block(ta_f32_blk);
+                if let Some((FAST_META_TA_F32, pv, lv)) = get_cache_vars {
+                    builder.def_var(pv, ta_data_ptr);
+                    builder.def_var(lv, ta_len);
+                }
                 let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
                 let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
                 let val_f32 = builder
@@ -6010,6 +6084,10 @@ fn emit_get_index(
                 builder.ins().brif(is_i32, ta_i32_blk, &[], else_blk, &[]);
 
                 builder.switch_to_block(ta_i32_blk);
+                if let Some((FAST_META_TA_I32, pv, lv)) = get_cache_vars {
+                    builder.def_var(pv, ta_data_ptr);
+                    builder.def_var(lv, ta_len);
+                }
                 let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
                 let ptr_i32 = builder.ins().iadd(ta_data_ptr, off_4);
                 let val_i32 = builder
@@ -6031,6 +6109,10 @@ fn emit_get_index(
                 builder.ins().brif(is_f64, ta_f64_blk, &[], slow_block, &[]);
 
                 builder.switch_to_block(ta_f64_blk);
+                if let Some((FAST_META_TA_F64, pv, lv)) = get_cache_vars {
+                    builder.def_var(pv, ta_data_ptr);
+                    builder.def_var(lv, ta_len);
+                }
                 let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
                 let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
                 let val_f64 = builder
@@ -6105,6 +6187,15 @@ fn emit_get_index(
     }
 
     builder.switch_to_block(done_block);
+    if let Some((ta_tag, ptr_var, len_var)) = get_cache_vars {
+        state.local_ta_cache.borrow_mut().push(LocalTaEntry {
+            reg: obj,
+            ta_tag,
+            ptr_var,
+            len_var,
+            writable: false,
+        });
+    }
     if use_local_f64 {
         let fv = builder.block_params(done_block)[0];
         state.set_local_f64(dst, fv);
@@ -6123,7 +6214,13 @@ fn emit_set_index(
     key: u16,
     val: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = state.find_active_hoisted_ta(obj) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
+        state.find_active_hoisted_ta(obj).or_else(|| {
+            state
+                .find_local_ta(obj, true)
+                .map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
+        })
+    {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
@@ -6267,6 +6364,29 @@ fn emit_set_index(
     let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
     let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
     let emit_ta = emit_f32 || emit_i32 || emit_f64;
+    let cache_set_tag = if emit_ta
+        && (u8::from(emit_f32) + u8::from(emit_i32) + u8::from(emit_f64)) == 1
+        && state.find_local_ta(obj, true).is_none()
+    {
+        if emit_f32 {
+            Some(FAST_META_TA_F32)
+        } else if emit_i32 {
+            Some(FAST_META_TA_I32)
+        } else {
+            Some(FAST_META_TA_F64)
+        }
+    } else {
+        None
+    };
+    let set_cache_vars = cache_set_tag.map(|tag| {
+        let pv = builder.declare_var(state.ptr_ty);
+        let lv = builder.declare_var(types::I32);
+        let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
+        let zero_i32 = builder.ins().iconst(types::I32, 0);
+        builder.def_var(pv, zero_ptr);
+        builder.def_var(lv, zero_i32);
+        (tag, pv, lv)
+    });
 
     let obj_v = state.read_reg(builder, obj, pc)?;
     let key_v = state.read_reg(builder, key, pc)?;
@@ -6468,6 +6588,12 @@ fn emit_set_index(
 
                 // Share one is_number + F64 unbox path for F32/F64.
                 builder.switch_to_block(ta_float_blk);
+                if let Some((tag, pv, lv)) = set_cache_vars
+                    && (tag == FAST_META_TA_F32 || tag == FAST_META_TA_F64)
+                {
+                    builder.def_var(pv, ta_data_ptr);
+                    builder.def_var(lv, ta_len);
+                }
                 let unboxed_f64 = if let Some(fv) = state
                     .active_f64_var(val)
                     .map(|v| builder.use_var(v))
@@ -6563,6 +6689,10 @@ fn emit_set_index(
                     .brif(is_i32_store, ta_i32_blk, &[], slow_block, &[]);
 
                 builder.switch_to_block(ta_i32_blk);
+                if let Some((FAST_META_TA_I32, pv, lv)) = set_cache_vars {
+                    builder.def_var(pv, ta_data_ptr);
+                    builder.def_var(lv, ta_len);
+                }
                 let v_i32 = builder.ins().ireduce(types::I32, val_v);
                 let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
                 let ptr_32 = builder.ins().iadd(ta_data_ptr, off_4);
@@ -6593,6 +6723,17 @@ fn emit_set_index(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    if let Some((ta_tag, ptr_var, len_var)) = set_cache_vars {
+        let mut cache = state.local_ta_cache.borrow_mut();
+        cache.retain(|e| e.reg != obj);
+        cache.push(LocalTaEntry {
+            reg: obj,
+            ta_tag,
+            ptr_var,
+            len_var,
+            writable: true,
+        });
+    }
     Some(false)
 }
 
