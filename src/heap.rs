@@ -1807,7 +1807,7 @@ impl Heap {
     #[inline]
     pub const fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && (self.young_bytes >= self.minor_gc_threshold
+            && ((!self.has_weak_or_finalizer && self.young_bytes >= self.minor_gc_threshold)
                 || self.live_bytes >= self.gc_threshold())
     }
 
@@ -4205,6 +4205,31 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn weak_map_does_not_trigger_major_gc_at_minor_threshold() -> EcmaResult<()> {
+        let mut heap = Heap::new(16 * 1024 * 1024);
+        assert_eq!(heap.minor_gc_threshold, 512 * 1024);
+        let _wm = heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
+        assert!(heap.has_weak_or_finalizer);
+
+        // Allocate ~1 MiB (and up to minor_gc_threshold) without exceeding gc_threshold.
+        let _s1 = heap.alloc(HeapObject::String(JsString::from_flat(
+            "a".repeat(1024 * 1024),
+        )))?;
+        assert!(!heap.should_collect());
+        let _s2 = heap.alloc(HeapObject::String(JsString::from_flat(
+            "b".repeat(1024 * 1024),
+        )))?;
+        assert!(heap.young_bytes >= heap.minor_gc_threshold);
+        assert!(heap.live_bytes < heap.gc_threshold());
+        assert!(!heap.should_collect());
+
+        // Exceeding gc_threshold must still trigger collection.
+        heap.live_bytes = heap.gc_threshold();
+        assert!(heap.should_collect());
         Ok(())
     }
 }
