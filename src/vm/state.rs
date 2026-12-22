@@ -3444,9 +3444,11 @@ mod tests {
         // All 40 one-shot tagged template cache entries must be swept in the same Major GC.
         assert_eq!(realm.vm().template_cache.len(), 1);
         let dead_protos = realm.vm().protos.iter().filter(|p| p.is_dead()).count();
+        let truncated_protos = proto_count.saturating_sub(realm.vm().protos.len());
+        let reclaimed_protos = dead_protos + truncated_protos;
         assert!(
-            dead_protos >= 40,
-            "expected >=40 dead protos reclaimed out of {proto_count}, got {dead_protos}"
+            reclaimed_protos >= 40,
+            "expected >=40 dead protos reclaimed out of {proto_count}, got {reclaimed_protos} (dead={dead_protos}, truncated={truncated_protos})"
         );
         // Dead protos must also have empty proto_str_cache rows.
         for (pid, p) in realm.vm().protos.iter().enumerate() {
