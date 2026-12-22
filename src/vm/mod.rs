@@ -16,8 +16,10 @@ pub(crate) use state::CallFrame;
 pub(crate) use state::FrameExit;
 
 pub(crate) use state::lookup_regexp_results_cache_slice;
+#[cfg(test)]
+pub(crate) use state::RegExpMatchMeta;
 pub(crate) use state::{
-    ArrayPropBag, AsyncContinuation, BuiltinFn, LastRegExpMatch, NativeCallable, RegExpMatchMeta,
+    ArrayPropBag, AsyncContinuation, BuiltinFn, LastRegExpMatch, NativeCallable,
 };
 pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
