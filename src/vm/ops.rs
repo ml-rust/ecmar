@@ -1448,8 +1448,38 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Object => {
-                let name = self.to_property_key(key).into_owned();
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                let mut stack_buf = [0u8; 64];
+                let owned_name;
+                let name: &str = if let Some(kh) = key.as_handle()
+                    && kh.kind() == HeapKind::String
+                    && let Some(s) = self.heap.flatten_string(kh)
+                    && s.len() <= stack_buf.len()
+                {
+                    let len = s.len();
+                    stack_buf[..len].copy_from_slice(s.as_bytes());
+                    match std::str::from_utf8(&stack_buf[..len]) {
+                        Ok(st) => st,
+                        Err(_) => {
+                            owned_name = self.to_property_key(key).into_owned();
+                            &owned_name
+                        }
+                    }
+                } else {
+                    owned_name = self.to_property_key(key).into_owned();
+                    &owned_name
+                };
+                let skip_setter = name != "__proto__"
+                    && self.is_virtual_alloc_proto_clean()
+                    && matches!(
+                        self.heap.get(handle),
+                        Some(HeapObject::Object(o))
+                            if o.proto == self.object_proto
+                                && o.descriptors.is_none()
+                                && o.dict.is_none()
+                    );
+                if !skip_setter
+                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), name)
+                {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                     }
@@ -1457,7 +1487,7 @@ impl Vm {
                 }
                 let _ = self
                     .heap
-                    .set_property(handle, &name, val, &mut self.shapes)?;
+                    .set_property(handle, name, val, &mut self.shapes)?;
                 if matches!(
                     self.heap.get(handle),
                     Some(HeapObject::Object(o)) if o.is_prototype
