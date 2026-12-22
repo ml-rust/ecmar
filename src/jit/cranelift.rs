@@ -21,7 +21,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use target_lexicon::Triple;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
-use crate::heap::{FAST_META_ARRAY, FAST_META_READONLY_BIT, FastSlotMeta, INLINE_PROP_SLOTS};
+use crate::heap::{
+    FAST_META_ARRAY, FAST_META_READONLY_BIT, FAST_META_STRING, FastSlotMeta, INLINE_PROP_SLOTS,
+};
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
     self, VirtualAccess, VirtualAllocKind, VirtualAllocPlan, WrappingFusion, WrappingOp,
@@ -64,6 +66,8 @@ const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
 const FUNCTION_HANDLE_PREFIX: i64 = 0xfffd_0003_u32 as i64;
 const BIGINT_HANDLE_PREFIX: i64 =
     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::BigInt as u8 as i64);
+const REGEXP_HANDLE_PREFIX: i64 =
+    0xfffd_0000_u32 as i64 | (crate::value::HeapKind::RegExp as u8 as i64);
 const INT_TAG_PREFIX: i64 = 0xfff9_0000_u32 as i64;
 
 /// Outcome of executing a [`CompiledNativeFn`].
@@ -4103,6 +4107,14 @@ fn emit_inlined_pure_callee(
                                 let ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
+                            crate::value::HeapKind::RegExp => {
+                                let shift_32 = builder.ins().iconst(types::I64, 32);
+                                let prefix = builder.ins().ushr(obj_v, shift_32);
+                                let want_prefix =
+                                    builder.ins().iconst(types::I64, REGEXP_HANDLE_PREFIX);
+                                let ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
+                            }
                             _ => {
                                 builder.ins().jump(slow_blk, &[]);
                             }
@@ -4259,6 +4271,7 @@ fn emit_get_prop(
             crate::value::HeapKind::Object
                 | crate::value::HeapKind::Array
                 | crate::value::HeapKind::String
+                | crate::value::HeapKind::RegExp
         );
         if !kind_ok {
             return false;
@@ -4274,7 +4287,12 @@ fn emit_get_prop(
         }
     });
 
-    if ic_entries.is_empty() && proto_ic.is_none() {
+    let is_length = matches!(
+        state.proto.constants.get(name_idx as usize),
+        Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "length"
+    );
+
+    if !is_length && ic_entries.is_empty() && proto_ic.is_none() {
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
@@ -4301,6 +4319,58 @@ fn emit_get_prop(
         None
     };
     let own_miss_block = proto_block.unwrap_or(slow_block);
+
+    if is_length {
+        let len_miss = builder.create_block();
+        let (_, str_tag, str_len) =
+            emit_load_fast_meta_entry(builder, state, obj_v, STRING_HANDLE_PREFIX, len_miss);
+        let want_str_tag = builder
+            .ins()
+            .iconst(types::I32, i64::from(FAST_META_STRING));
+        let str_tag_ok = builder.ins().icmp(IntCC::Equal, str_tag, want_str_tag);
+        let str_len_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, str_len, i64::from(i32::MAX));
+        let str_ok = builder.ins().band(str_tag_ok, str_len_ok);
+        let str_hit = builder.create_block();
+        builder.ins().brif(str_ok, str_hit, &[], len_miss, &[]);
+
+        builder.switch_to_block(str_hit);
+        let boxed = state.box_i32(builder, str_len);
+        let hits = builder.use_var(state.ic_hits_var);
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.def_var(state.ic_hits_var, hits_next);
+        builder.def_var(state.tmp_i64, boxed);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(len_miss);
+        let arr_miss = builder.create_block();
+        let (_, arr_tag, arr_len) =
+            emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, arr_miss);
+        let want_arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+        let arr_tag_ok = builder.ins().icmp(IntCC::Equal, arr_tag, want_arr_tag);
+        let arr_len_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, arr_len, i64::from(i32::MAX));
+        let arr_ok = builder.ins().band(arr_tag_ok, arr_len_ok);
+        let arr_hit = builder.create_block();
+        builder.ins().brif(arr_ok, arr_hit, &[], arr_miss, &[]);
+
+        builder.switch_to_block(arr_hit);
+        let boxed = state.box_i32(builder, arr_len);
+        let hits = builder.use_var(state.ic_hits_var);
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.def_var(state.ic_hits_var, hits_next);
+        builder.def_var(state.tmp_i64, boxed);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(arr_miss);
+        if ic_entries.is_empty() && proto_ic.is_none() {
+            builder.ins().jump(slow_block, &[]);
+        }
+    }
 
     if !ic_entries.is_empty() {
         let (entry_ptr, raw_shape, actual_len) =
@@ -4427,6 +4497,15 @@ fn emit_get_prop(
                 let shift_32 = builder.ins().iconst(types::I64, 32);
                 let prefix = builder.ins().ushr(obj_v, shift_32);
                 let want_prefix = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                builder
+                    .ins()
+                    .brif(prefix_ok, holder_check, &[], slow_block, &[]);
+            }
+            crate::value::HeapKind::RegExp => {
+                let shift_32 = builder.ins().iconst(types::I64, 32);
+                let prefix = builder.ins().ushr(obj_v, shift_32);
+                let want_prefix = builder.ins().iconst(types::I64, REGEXP_HANDLE_PREFIX);
                 let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
                 builder
                     .ins()

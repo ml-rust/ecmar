@@ -160,7 +160,7 @@ impl Vm {
                         && o.proto == entry.expected_proto
             ),
             HeapKind::Array => !self.array_props.contains_key(&handle),
-            HeapKind::String => true,
+            HeapKind::String | HeapKind::RegExp => true,
             _ => false,
         }
     }
@@ -675,6 +675,17 @@ impl Vm {
                         _ => {}
                     }
                 }
+                if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
+                    return res;
+                }
+                self.record_proto_ic(
+                    handle,
+                    (crate::shape::ShapeId::ROOT, self.regexp_proto),
+                    self.regexp_proto,
+                    name,
+                    proto_id,
+                    ic_idx,
+                );
                 self.get_proto_property(self.regexp_proto, obj, name)
             }
             HeapKind::Generator => {

@@ -862,6 +862,44 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             other => other?,
                         };
                         JsValue::from_handle(h)
+                    } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
+                        && ha.kind() == crate::value::HeapKind::String
+                    {
+                        use std::fmt::Write;
+                        let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                        let mut buf = String::with_capacity(sa.len() + 12);
+                        buf.push_str(sa);
+                        let _ = write!(&mut buf, "{bi}");
+                        match vm.heap.alloc_string(buf) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                                let mut retry = String::with_capacity(sa.len() + 12);
+                                retry.push_str(sa);
+                                let _ = write!(&mut retry, "{bi}");
+                                vm.heap.alloc_string(retry)?
+                            }
+                            other => other?,
+                        }
+                    } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
+                        && hb.kind() == crate::value::HeapKind::String
+                    {
+                        use std::fmt::Write;
+                        let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                        let mut buf = String::with_capacity(sb.len() + 12);
+                        let _ = write!(&mut buf, "{ai}");
+                        buf.push_str(sb);
+                        match vm.heap.alloc_string(buf) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                                let mut retry = String::with_capacity(sb.len() + 12);
+                                let _ = write!(&mut retry, "{ai}");
+                                retry.push_str(sb);
+                                vm.heap.alloc_string(retry)?
+                            }
+                            other => other?,
+                        }
                     } else {
                         let sa = vm.to_js_string(va)?;
                         let sb = vm.to_js_string(vb)?;

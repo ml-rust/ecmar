@@ -1291,6 +1291,9 @@ pub const FAST_META_READONLY_BIT: u32 = 1 << 30;
 /// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id`.
 pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
 
+/// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
+pub const FAST_META_STRING: u32 = u32::MAX - 3;
+
 /// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1437,6 +1440,17 @@ impl Heap {
                 FastSlotMeta {
                     shape_or_tag: f.proto_id,
                     len: FAST_META_DIRECT_FN_TAG,
+                    proto_index: u32::MAX,
+                    data_ptr: std::ptr::null_mut(),
+                }
+            }
+            HeapObject::String(s) => {
+                let Ok(len) = u32::try_from(s.utf16_len()) else {
+                    return FastSlotMeta::default();
+                };
+                FastSlotMeta {
+                    shape_or_tag: FAST_META_STRING,
+                    len,
                     proto_index: u32::MAX,
                     data_ptr: std::ptr::null_mut(),
                 }

@@ -1091,10 +1091,15 @@ impl Vm {
             && !proto.is_arrow
             && proto.arguments_reg.is_none()
             && proto.upvalues.is_empty()
-            && !proto
-                .code
-                .iter()
-                .any(|op| matches!(op, OpCode::BoxLocal { .. } | OpCode::CloseLocal { .. }));
+            && !proto.code.iter().any(|op| {
+                matches!(
+                    op,
+                    OpCode::BoxLocal { .. }
+                        | OpCode::CloseLocal { .. }
+                        | OpCode::MakeClosure { .. }
+                        | OpCode::LoadNewTarget { .. }
+                )
+            });
         let fn_ptr = if eligible {
             self.jit_table
                 .get(idx)

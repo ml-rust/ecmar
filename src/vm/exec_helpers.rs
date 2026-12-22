@@ -80,6 +80,24 @@ impl Vm {
             {
                 let h = self.heap.alloc_cons_string(ha, hb)?;
                 JsValue::from_handle(h)
+            } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
+                && ha.kind() == HeapKind::String
+            {
+                use std::fmt::Write;
+                let sa = self.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                let mut out = String::with_capacity(sa.len() + 12);
+                out.push_str(sa);
+                let _ = write!(&mut out, "{bi}");
+                self.heap.alloc_string(out)?
+            } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
+                && hb.kind() == HeapKind::String
+            {
+                use std::fmt::Write;
+                let sb = self.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                let mut out = String::with_capacity(sb.len() + 12);
+                let _ = write!(&mut out, "{ai}");
+                out.push_str(sb);
+                self.heap.alloc_string(out)?
             } else {
                 let sa = self.to_js_string(va)?;
                 let sb = self.to_js_string(vb)?;
@@ -3194,6 +3212,55 @@ mod jit_deopt_tests {
         assert!(
             !any_mul_deopt,
             "expected zero deopts for overflowing WrappingOp::Mul"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn jit_direct_call_excludes_make_closure_capturing_local() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let val = run_script(
+            &mut vm,
+            r#"
+            function getElementById(id) {
+                var key = "" + id;
+                var getter = function() { return key; };
+                return getter();
+            }
+            function caller(n) {
+                var last = "";
+                for (var i = 0; i < n; i++) {
+                    var res = getElementById(i);
+                    if (res !== "" + i) {
+                        return "BAD:" + i + ":" + res;
+                    }
+                    last = res;
+                }
+                return last;
+            }
+            caller(150);
+            "#,
+        )?;
+        assert_eq!(vm.heap.as_str(val).as_deref(), Some("149"));
+        let callee_proto_id = vm
+            .protos
+            .iter()
+            .position(|p| {
+                p.code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::MakeClosure { .. }))
+            })
+            .ok_or_else(|| EcmaError::TypeError("missing MakeClosure proto".into()))?;
+        let target = vm
+            .jit_direct_targets
+            .get(callee_proto_id)
+            .ok_or_else(|| EcmaError::TypeError("missing jit_direct_targets slot".into()))?;
+        assert!(
+            target.fn_ptr.is_null(),
+            "callee with MakeClosure must be excluded from jit_direct_targets"
         );
         Ok(())
     }
