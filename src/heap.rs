@@ -49,7 +49,7 @@ use crate::value::{Handle, HeapKind, JsValue};
 pub const CONS_MIN_BYTES: usize = 32;
 
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
-pub const SLICE_MIN_BYTES: usize = 8;
+pub const SLICE_MIN_BYTES: usize = 4;
 
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
