@@ -2425,6 +2425,261 @@ impl Vm {
         let _ = self.pop_frame();
         Some(result)
     }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn prepare_fast_cmp(
+        &mut self,
+        cmp_fn: JsValue,
+        elem_len: usize,
+    ) -> Option<FastJsComparator> {
+        if self.jit_compiler.is_none() || elem_len < 16 {
+            return None;
+        }
+        let h = cmp_fn.as_handle()?;
+        let (proto_id, bound_this) = match self.heap.get(h)? {
+            HeapObject::Function(f) if f.upvalues.is_none() && f.bound_new_target.is_none() => {
+                (f.proto_id, f.bound_this)
+            }
+            _ => return None,
+        };
+        let needs_compile = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_none_or(|entry| entry.compiled.is_none() && !entry.disabled);
+        if needs_compile {
+            self.maybe_compile_native_jit(proto_id);
+        }
+        let compiled = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .filter(|entry| !entry.disabled)
+            .and_then(|entry| entry.compiled.as_ref().cloned())?;
+        let (reg_count, param_count, is_strict, is_arrow) =
+            self.protos.get(proto_id as usize).and_then(|p| {
+                if p.arguments_reg.is_some()
+                    || p.reg_count < 2
+                    || p.param_count > 2
+                    || p.code.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::bytecode::OpCode::BoxLocal { .. }
+                                | crate::bytecode::OpCode::CloseLocal { .. }
+                                | crate::bytecode::OpCode::MakeClosure { .. }
+                                | crate::bytecode::OpCode::LoadNewTarget { .. }
+                        )
+                    })
+                {
+                    None
+                } else {
+                    Some((
+                        p.reg_count as usize,
+                        p.param_count as usize,
+                        p.is_strict,
+                        p.is_arrow,
+                    ))
+                }
+            })?;
+        let _ = param_count;
+        let typeof_bits = self.ensure_typeof_bits()?;
+        self.heap.enable_fast_meta();
+        self.ensure_jit_reg_headroom();
+        let mut effective_this = bound_this.unwrap_or(JsValue::undefined());
+        if !is_arrow
+            && !is_strict
+            && effective_this.is_nullish()
+            && !self.global_this.is_undefined()
+        {
+            effective_this = self.global_this;
+        }
+        let this_bits = effective_this.to_bits();
+        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let inline_slots_ptr = self.heap.inline_slots_raw();
+        let slot_gen_ptr = self.heap.slot_gen_raw();
+        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
+        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
+        let jit_frames_cap = self.jit_frames.len();
+        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        let reg_stack_cap = self.reg_stack.len();
+        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        let global_this_bits = self.global_this.to_bits();
+        let vm_ptr = std::ptr::from_mut(self);
+        let ctx = crate::jit::JitContext {
+            vm: vm_ptr,
+            frame_idx: usize::MAX,
+            proto_id,
+            has_error: 0,
+            reg_base: 0,
+            regs_ptr: reg_stack_base_ptr,
+            reg_count,
+            fuel: self.fuel,
+            out_bits: JsValue::undefined().to_bits(),
+            resume_pc: 0,
+            helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
+            this_bits,
+            fast_meta_ptr,
+            fast_meta_len,
+            inline_slots_ptr,
+            slot_gen_ptr,
+            global_epoch_ptr,
+            proto_epoch_ptr,
+            array_props_len_ptr,
+            global_ics_ptr,
+            global_ics_len,
+            ic_hits: 0,
+            typeof_bits,
+            builtin_fn_bits: self.builtin_fn_bits,
+            direct_targets_ptr,
+            direct_targets_len,
+            jit_frames_ptr,
+            jit_frames_len_ptr,
+            jit_frames_cap,
+            reg_stack_base_ptr,
+            reg_top_ptr,
+            reg_stack_cap,
+            global_this_bits,
+            vm_frames_depth: self.frames.len() as u32,
+            upvalues_ptr: std::ptr::null(),
+            upvalues_len: 0,
+            pending_error: None,
+        };
+        Some(FastJsComparator {
+            proto_id,
+            compiled,
+            reg_count,
+            this_bits,
+            callee_bits: cmp_fn.to_bits(),
+            ctx,
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn call_fast_cmp(
+        &mut self,
+        fast: &mut FastJsComparator,
+        cmp_fn: JsValue,
+        a: JsValue,
+        b: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let still_valid = self
+            .jit_table
+            .get(fast.proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| {
+                !entry.disabled
+                    && entry
+                        .compiled
+                        .as_ref()
+                        .is_some_and(|c| std::sync::Arc::ptr_eq(c, &fast.compiled))
+            });
+        if !still_valid || self.jit_frames_len >= self.jit_frames.len() {
+            return self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+        }
+        if self.reg_top + fast.reg_count > self.reg_stack.len() {
+            self.ensure_jit_reg_headroom();
+            if self.reg_top + fast.reg_count > self.reg_stack.len() {
+                self.reg_stack
+                    .resize(self.reg_top + fast.reg_count, JsValue::undefined());
+            }
+        }
+        let base = self.reg_top;
+        self.reg_top = base + fast.reg_count;
+        if let Some(regs) = self.reg_stack.get_mut(base..base + fast.reg_count) {
+            regs[0] = a;
+            regs[1] = b;
+            for slot in &mut regs[2..] {
+                *slot = JsValue::undefined();
+            }
+        }
+        let saved_jit_frames_len = self.jit_frames_len;
+        if let Some(jf) = self.jit_frames.get_mut(saved_jit_frames_len) {
+            *jf = crate::jit::runtime::JitFrame {
+                proto_id: fast.proto_id,
+                reg_base: base as u32,
+                reg_count: fast.reg_count as u32,
+                this_bits: fast.this_bits,
+                callee_bits: fast.callee_bits,
+                vm_frames_depth: self.frames.len() as u32,
+            };
+        }
+        self.jit_frames_len = saved_jit_frames_len + 1;
+
+        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
+        fast.ctx.vm = std::ptr::from_mut(self);
+        fast.ctx.reg_base = base;
+        fast.ctx.regs_ptr = self.reg_stack.as_mut_ptr().wrapping_add(base).cast::<u64>();
+        fast.ctx.reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        fast.ctx.reg_stack_cap = self.reg_stack.len();
+        fast.ctx.fast_meta_ptr = fast_meta_ptr;
+        fast.ctx.fast_meta_len = fast_meta_len;
+        fast.ctx.inline_slots_ptr = self.heap.inline_slots_raw();
+        fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
+        fast.ctx.global_ics_ptr = global_ics_ptr;
+        fast.ctx.global_ics_len = global_ics_len;
+        fast.ctx.direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        fast.ctx.direct_targets_len = self.jit_direct_targets.len();
+        fast.ctx.jit_frames_ptr = self.jit_frames.as_mut_ptr();
+        fast.ctx.jit_frames_cap = self.jit_frames.len();
+        fast.ctx.jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        fast.ctx.fuel = self.fuel;
+        fast.ctx.has_error = 0;
+        fast.ctx.out_bits = JsValue::undefined().to_bits();
+        fast.ctx.resume_pc = 0;
+        fast.ctx.ic_hits = 0;
+        fast.ctx.vm_frames_depth = self.frames.len() as u32;
+        fast.ctx.pending_error = None;
+
+        let outcome = fast.compiled.execute(&mut fast.ctx);
+        self.fuel = fast.ctx.fuel;
+        self.stats.ic_hits += fast.ctx.ic_hits;
+        self.stats.native_jit_executions += 1;
+        self.jit_frames_len = saved_jit_frames_len;
+        self.reg_top = base;
+
+        match outcome {
+            crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
+            crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
+            crate::jit::JitOutcome::Error { .. } => Err(fast
+                .ctx
+                .pending_error
+                .take()
+                .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
+            crate::jit::JitOutcome::Bailout { .. } => {
+                let mut disable_direct = false;
+                if let Some(Some(entry)) = self.jit_table.get_mut(fast.proto_id as usize) {
+                    entry.deopt_count = entry.deopt_count.saturating_add(1);
+                    if entry.deopt_count >= MAX_JIT_DEOPTS {
+                        entry.disabled = true;
+                        disable_direct = true;
+                    }
+                }
+                if disable_direct {
+                    self.disable_direct_call_target(fast.proto_id);
+                }
+                self.call_value(cmp_fn, JsValue::undefined(), &[a, b])
+            }
+        }
+    }
+}
+
+/// Pre-bound native JIT comparator state hoisted out of `Array.prototype.sort` loops.
+#[cfg(feature = "jit")]
+pub(crate) struct FastJsComparator {
+    proto_id: u32,
+    compiled: std::sync::Arc<crate::jit::CompiledNativeFn>,
+    reg_count: usize,
+    this_bits: u64,
+    callee_bits: u64,
+    ctx: crate::jit::JitContext,
 }
 
 /// Outcome returned by `Vm::try_exec_osr`.
@@ -4188,6 +4443,52 @@ mod jit_deopt_tests {
                 .filter_map(Option::as_ref)
                 .any(|e| e.deopt_count > 0);
         assert!(!any_deopt, "expected zero deopts in large function");
+        Ok(())
+    }
+
+    #[test]
+    fn jit_array_sort_fast_comparator_and_error_fallback() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let ok = realm.eval(
+            "let arr = []; \
+             for (let i = 0; i < 200; i++) { arr.push({ id: i, z: (i * 37) % 100 }); } \
+             arr.sort((a, b) => b.z - a.z || a.id - b.id); \
+             let valid = arr.length === 200; \
+             for (let i = 1; i < arr.length; i++) { \
+               if (arr[i - 1].z < arr[i].z) valid = false; \
+               if (arr[i - 1].z === arr[i].z && arr[i - 1].id > arr[i].id) valid = false; \
+             } \
+             valid;",
+        )?;
+        assert_eq!(ok.as_bool(), Some(true));
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts in fast comparator sort");
+
+        let thrown = realm.eval(
+            "let caught = ''; \
+             let a = []; for (let i = 0; i < 40; i++) a.push(40 - i); \
+             try { a.sort((x, y) => { if (x === 10 || y === 10) throw new Error('boom'); return x - y; }); } \
+             catch (e) { caught = e.message; } \
+             caught;",
+        )?;
+        assert_eq!(realm.vm().format_value(thrown), "boom");
+
+        let gc_ok = realm.eval(
+            "let b = []; for (let i = 0; i < 120; i++) b.push({ id: i, z: (120 - i) }); \
+             b.sort((x, y) => { let tmp = { v: x.z + y.z }; return (x.z + tmp.v * 0) - y.z; }); \
+             let good = b.length === 120; \
+             for (let i = 1; i < b.length; i++) { if (b[i - 1].z > b[i].z) good = false; } \
+             good;",
+        )?;
+        assert_eq!(gc_ok.as_bool(), Some(true));
         Ok(())
     }
 }

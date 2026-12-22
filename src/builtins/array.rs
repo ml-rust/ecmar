@@ -1337,18 +1337,41 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     Ok(JsValue::from_handle(out))
 }
 
+#[inline]
+fn call_sort_cmp(
+    vm: &mut Vm,
+    cmp_fn: JsValue,
+    #[cfg(feature = "jit")] fast_cmp: &mut Option<crate::vm::FastJsComparator>,
+    a: JsValue,
+    b: JsValue,
+) -> EcmaResult<JsValue> {
+    #[cfg(feature = "jit")]
+    if let Some(fast) = fast_cmp.as_mut() {
+        return vm.call_fast_cmp(fast, cmp_fn, a, b);
+    }
+    vm.call_value(cmp_fn, JsValue::undefined(), &[a, b])
+}
+
 fn merge_sort_with_cmp(
     vm: &mut Vm,
     slice: &mut [JsValue],
     scratch: &mut [JsValue],
     cmp_fn: JsValue,
+    #[cfg(feature = "jit")] fast_cmp: &mut Option<crate::vm::FastJsComparator>,
 ) -> EcmaResult<()> {
     let len = slice.len();
     if len <= 16 {
         for i in 1..len {
             let mut j = i;
             while j > 0 {
-                let res = vm.call_value(cmp_fn, JsValue::undefined(), &[slice[j - 1], slice[j]])?;
+                let res = call_sort_cmp(
+                    vm,
+                    cmp_fn,
+                    #[cfg(feature = "jit")]
+                    fast_cmp,
+                    slice[j - 1],
+                    slice[j],
+                )?;
                 if vm.to_number(res) > 0.0 {
                     slice.swap(j - 1, j);
                     j -= 1;
@@ -1360,13 +1383,34 @@ fn merge_sort_with_cmp(
         return Ok(());
     }
     let mid = len / 2;
-    merge_sort_with_cmp(vm, &mut slice[..mid], &mut scratch[..mid], cmp_fn)?;
-    merge_sort_with_cmp(vm, &mut slice[mid..], &mut scratch[mid..], cmp_fn)?;
+    merge_sort_with_cmp(
+        vm,
+        &mut slice[..mid],
+        &mut scratch[..mid],
+        cmp_fn,
+        #[cfg(feature = "jit")]
+        fast_cmp,
+    )?;
+    merge_sort_with_cmp(
+        vm,
+        &mut slice[mid..],
+        &mut scratch[mid..],
+        cmp_fn,
+        #[cfg(feature = "jit")]
+        fast_cmp,
+    )?;
     let mut i = 0usize;
     let mut j = mid;
     let mut k = 0usize;
     while i < mid && j < len {
-        let res = vm.call_value(cmp_fn, JsValue::undefined(), &[slice[i], slice[j]])?;
+        let res = call_sort_cmp(
+            vm,
+            cmp_fn,
+            #[cfg(feature = "jit")]
+            fast_cmp,
+            slice[i],
+            slice[j],
+        )?;
         if vm.to_number(res) > 0.0 {
             scratch[k] = slice[j];
             j += 1;
@@ -1410,7 +1454,16 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
         } else {
             Vec::new()
         };
-        let res = merge_sort_with_cmp(vm, &mut defined, &mut scratch, cmp_fn);
+        #[cfg(feature = "jit")]
+        let mut fast_cmp = vm.prepare_fast_cmp(cmp_fn, defined.len());
+        let res = merge_sort_with_cmp(
+            vm,
+            &mut defined,
+            &mut scratch,
+            cmp_fn,
+            #[cfg(feature = "jit")]
+            &mut fast_cmp,
+        );
         vm.restore_roots(mark);
         res?;
     } else {
