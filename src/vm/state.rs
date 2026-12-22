@@ -289,6 +289,8 @@ pub(crate) enum NativeCallable {
         this_arg: JsValue,
         bound_args: Vec<JsValue>,
     },
+    /// Reclaimed slot whose `HeapObject::NativeFn` was swept by major GC.
+    Dead,
 }
 
 /// Queued microtask job executed in FIFO order by `drain_microtasks`.
@@ -2111,25 +2113,14 @@ impl Vm {
         for ns in self.modules.values() {
             roots.push(JsValue::from_handle(*ns));
         }
-        for native in &self.natives {
-            match native {
-                NativeCallable::HostCtor { prototype, .. } => {
+        if include_proto_caches {
+            // Minor GC: `NativeCallable::Bound` is immutable and traced from young
+            // `HeapObject::NativeFn` slots, while mutable `HostCtor.prototype`,
+            // `native_props`, and `native_protos` remain rooted until major GC.
+            for native in &self.natives {
+                if let NativeCallable::HostCtor { prototype, .. } = native {
                     roots.push(JsValue::from_handle(*prototype));
                 }
-                NativeCallable::Bound {
-                    target,
-                    this_arg,
-                    bound_args,
-                } => {
-                    roots.push(*target);
-                    roots.push(*this_arg);
-                    roots.extend(bound_args.iter().copied());
-                }
-                NativeCallable::Builtin(_, _)
-                | NativeCallable::Host(_)
-                | NativeCallable::HostMethod(_)
-                | NativeCallable::HostMethodFast { .. }
-                | NativeCallable::HostGetterFast { .. } => {}
             }
         }
         for proto in [
@@ -2172,11 +2163,13 @@ impl Vm {
         for proto in self.error_protos.values() {
             roots.push(JsValue::from_handle(*proto));
         }
-        for bag in self.native_props.values() {
-            roots.push(JsValue::from_handle(*bag));
-        }
-        for proto in self.native_protos.values() {
-            roots.push(JsValue::from_handle(*proto));
+        if include_proto_caches {
+            for bag in self.native_props.values() {
+                roots.push(JsValue::from_handle(*bag));
+            }
+            for proto in self.native_protos.values() {
+                roots.push(JsValue::from_handle(*proto));
+            }
         }
         for s in self.typeof_strings.iter().copied().flatten() {
             roots.push(JsValue::from_handle(s));
@@ -2326,22 +2319,48 @@ impl Vm {
         let _ = reclaimed_any;
     }
 
+    /// Tombstones unreachable `NativeCallable` slots and removes their `native_props`
+    /// and `native_protos` entries so dead `.bind()` / host closures do not leak.
+    fn reclaim_dead_natives(&mut self, live_natives: &[bool]) {
+        for (id, &is_live) in live_natives.iter().enumerate() {
+            if is_live {
+                continue;
+            }
+            if let Some(slot) = self.natives.get_mut(id)
+                && !matches!(slot, NativeCallable::Dead)
+            {
+                *slot = NativeCallable::Dead;
+            }
+            let id_u32 = id as u32;
+            self.native_props.remove(&id_u32);
+            self.native_protos.remove(&id_u32);
+        }
+    }
+
     /// Collects all GC roots and runs a full major mark-sweep collection, also reclaiming
-    /// unreachable `FunctionProto`s, `proto_str_cache` rows, and `template_cache` entries.
+    /// unreachable `FunctionProto`s, `proto_str_cache` rows, `template_cache` entries,
+    /// and dead `NativeCallable` / `native_props` / `native_protos` entries.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
         self.gather_gc_roots(&mut roots, Some(&mut root_upvalues), false);
         let mut live_protos = vec![false; self.protos.len()];
+        let mut live_natives = vec![false; self.natives.len()];
         let protos = &self.protos;
         let frames = &self.frames;
         let async_continuations = &self.async_continuations;
         let proto_str_cache = &self.proto_str_cache;
         let template_cache = &self.template_cache;
+        let native_tables = crate::heap::NativeGcTables {
+            natives: &self.natives,
+            native_props: &self.native_props,
+            native_protos: &self.native_protos,
+        };
         let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_proto_roots(
             &roots,
             &root_upvalues,
             &self.array_props,
+            &native_tables,
             |slots, marks, worklist| {
                 let mut proto_stack: Vec<u32> = Vec::new();
                 let mut mark_proto = |pid: u32| {
@@ -2366,6 +2385,11 @@ impl Vm {
                     match slot {
                         Some(HeapObject::Function(f)) => mark_proto(f.proto_id),
                         Some(HeapObject::Generator(g)) => mark_proto(g.proto_id),
+                        Some(HeapObject::NativeFn(id)) => {
+                            if let Some(flag) = live_natives.get_mut(id.0 as usize) {
+                                *flag = true;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2411,6 +2435,7 @@ impl Vm {
         self.gc_roots_scratch = roots;
         self.gc_upvalues_scratch = root_upvalues;
         self.reclaim_dead_protos(&live_protos);
+        self.reclaim_dead_natives(&live_natives);
         self.finish_gc_sweep(pending_finalizers);
         reclaimed
     }
@@ -3087,6 +3112,109 @@ mod tests {
         assert_eq!(same_identity, JsValue::from_bool(true));
         let child_val = realm.eval("liveFn()[1]")?;
         assert_eq!(realm.format_value(child_val), "child-const");
+        Ok(())
+    }
+
+    #[test]
+    fn dead_bound_functions_and_native_props_reclaimed_on_major_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let bound_val = realm.eval(
+            r#"
+            globalThis.__liveBound = (function() {
+                const payload = { big: "x".repeat(4096) };
+                const extra = { y: "y".repeat(4096) };
+                function target(a, b) { return this.big.length + a.y.length + b; }
+                const b = target.bind(payload, extra);
+                b.customTag = "bound-tag";
+                Object.setPrototypeOf(b, { customProtoVal: 99 });
+                return b;
+            })();
+            globalThis.__liveBound
+            "#,
+        )?;
+        let bound_h = bound_val
+            .as_handle()
+            .ok_or_else(|| EcmaError::TypeError("expected bound fn handle".into()))?;
+        let bound_id = match realm.vm().heap.get(bound_h) {
+            Some(HeapObject::NativeFn(id)) => id.0,
+            _ => return Err(EcmaError::TypeError("expected NativeFn".into())),
+        };
+
+        // Live bound function must retain its target, thisArg, boundArgs, props, and proto across Major GC.
+        let _ = realm.collect_garbage();
+        assert_eq!(realm.eval("__liveBound(7)")?, JsValue::from_int(8199));
+        let tag_val = realm.eval("__liveBound.customTag")?;
+        assert_eq!(realm.format_value(tag_val), "bound-tag");
+        assert_eq!(
+            realm.eval("__liveBound.customProtoVal")?,
+            JsValue::from_int(99)
+        );
+        assert!(realm.vm().native_props.contains_key(&bound_id));
+        assert!(realm.vm().native_protos.contains_key(&bound_id));
+
+        // Drop the bound function and create 30 more unreachable bound functions.
+        realm.eval(
+            r#"
+            globalThis.__liveBound = null;
+            for (let i = 0; i < 30; i++) {
+                const ctx = { data: "z".repeat(1024) };
+                const f = (function() { return this.data.length; }).bind(ctx, { n: i });
+                f.ephemeral = i;
+            }
+            "#,
+        )?;
+        let before_bytes = realm.vm().heap.live_bytes();
+        let reclaimed = realm.collect_garbage();
+        let after_bytes = realm.vm().heap.live_bytes();
+        assert!(
+            reclaimed >= 30_000,
+            "expected dead bound graphs reclaimed, got {reclaimed} (before={before_bytes}, after={after_bytes})"
+        );
+        assert!(
+            matches!(
+                realm.vm().natives.get(bound_id as usize),
+                Some(NativeCallable::Dead)
+            ),
+            "expected dead bound native slot tombstoned"
+        );
+        assert!(
+            !realm.vm().native_props.contains_key(&bound_id),
+            "expected dead bound native_props removed"
+        );
+        assert!(
+            !realm.vm().native_protos.contains_key(&bound_id),
+            "expected dead bound native_protos removed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dead_young_bound_function_reclaimed_in_minor_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        // Establish baseline after a major GC so young gen is clean.
+        let _ = realm.collect_garbage();
+        let before_minor = realm.vm().heap.minor_gc_runs();
+
+        // Keep one live young bound fn and drop a dead young bound fn with a large thisArg.
+        realm.eval(
+            r#"
+            globalThis.__keep = (function(x) { return this.n + x; }).bind({ n: 40 }, 2);
+            (function() {
+                const deadThis = { blob: "m".repeat(16384) };
+                return (function() { return this.blob.length; }).bind(deadThis);
+            })();
+            "#,
+        )?;
+        let reclaimed = realm.vm_mut().collect_garbage_auto();
+        assert!(
+            realm.vm().heap.minor_gc_runs() > before_minor,
+            "expected minor GC to run"
+        );
+        assert!(
+            reclaimed >= 16_384,
+            "expected dead young bound thisArg reclaimed in minor GC, got {reclaimed}"
+        );
+        assert_eq!(realm.eval("__keep()")?, JsValue::from_int(42));
         Ok(())
     }
 }

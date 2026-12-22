@@ -284,6 +284,9 @@ impl Vm {
                     NativeCallable::HostMethod(f) => f(self, this_val, args),
                     NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
                     NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
+                    NativeCallable::Dead => {
+                        Err(EcmaError::TypeError("Unknown native function".into()))
+                    }
                     NativeCallable::HostCtor { ctor, prototype } => {
                         let root_mark = self.save_roots();
                         self.push_root(JsValue::from_handle(*prototype));

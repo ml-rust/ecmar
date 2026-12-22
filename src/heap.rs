@@ -250,6 +250,13 @@ pub(crate) const WEAK_SET_ENTRY_BYTES: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeFnId(pub u32);
 
+/// Borrowed VM-owned side tables traced lazily when `HeapObject::NativeFn(id)` is marked.
+pub(crate) struct NativeGcTables<'a> {
+    pub(crate) natives: &'a [crate::vm::NativeCallable],
+    pub(crate) native_props: &'a FxHashMap<u32, Handle>,
+    pub(crate) native_protos: &'a FxHashMap<u32, Handle>,
+}
+
 /// Identifier referencing a heap-tracked mutable upvalue cell.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3399,7 +3406,20 @@ impl Heap {
         root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) -> (usize, Vec<(JsValue, JsValue)>) {
-        self.collect_garbage_with_proto_roots(roots, root_upvalues, array_props, |_, _, _| {})
+        let empty_props = FxHashMap::default();
+        let empty_protos = FxHashMap::default();
+        let empty_natives = NativeGcTables {
+            natives: &[],
+            native_props: &empty_props,
+            native_protos: &empty_protos,
+        };
+        self.collect_garbage_with_proto_roots(
+            roots,
+            root_upvalues,
+            array_props,
+            &empty_natives,
+            |_, _, _| {},
+        )
     }
 
     /// Runs tracing mark-sweep collection with an optional post-mark hook that inspects
@@ -3410,6 +3430,7 @@ impl Heap {
         roots: &[JsValue],
         root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+        native_tables: &NativeGcTables<'_>,
         extra_roots_from_marked: F,
     ) -> (usize, Vec<(JsValue, JsValue)>)
     where
@@ -3441,6 +3462,7 @@ impl Heap {
             &mut weak_refs,
             &mut finalizers,
             array_props,
+            native_tables,
         );
 
         // Ephemeron fixed-point: for every reachable WeakMap, mark values whose keys are marked.
@@ -3492,6 +3514,7 @@ impl Heap {
                 &mut weak_refs,
                 &mut finalizers,
                 array_props,
+                native_tables,
             );
             if weak_maps.len() > prev_len {
                 weak_map_active.resize(weak_maps.len(), true);
@@ -3507,6 +3530,7 @@ impl Heap {
                 &mut weak_refs,
                 &mut finalizers,
                 array_props,
+                native_tables,
             );
         }
 
@@ -3662,6 +3686,7 @@ impl Heap {
         &mut self,
         roots: &[JsValue],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+        natives: &[crate::vm::NativeCallable],
     ) -> usize {
         if !self.can_minor_collect() {
             return 0;
@@ -3749,12 +3774,32 @@ impl Heap {
                 let inline_row = self.inline_slots.get(idx);
                 trace_buf.clear();
                 Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
-                if !self.native_fn_roots.is_empty()
-                    && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
-                {
-                    for v in roots {
-                        if let Some(h) = v.as_handle() {
+                if let HeapObject::NativeFn(id) = obj {
+                    if !self.native_fn_roots.is_empty()
+                        && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
+                    {
+                        for v in roots {
+                            if let Some(h) = v.as_handle() {
+                                trace_buf.push(h);
+                            }
+                        }
+                    }
+                    if let Some(crate::vm::NativeCallable::Bound {
+                        target,
+                        this_arg,
+                        bound_args,
+                    }) = natives.get(id.0 as usize)
+                    {
+                        if let Some(h) = target.as_handle() {
                             trace_buf.push(h);
+                        }
+                        if let Some(h) = this_arg.as_handle() {
+                            trace_buf.push(h);
+                        }
+                        for v in bound_args {
+                            if let Some(h) = v.as_handle() {
+                                trace_buf.push(h);
+                            }
                         }
                     }
                 }
@@ -3842,6 +3887,7 @@ impl Heap {
         reclaimed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_mark_worklist(
         &mut self,
         worklist: &mut Vec<Handle>,
@@ -3850,6 +3896,7 @@ impl Heap {
         weak_refs: &mut Vec<Handle>,
         finalizers: &mut Vec<Handle>,
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+        native_tables: &NativeGcTables<'_>,
     ) {
         while let Some(handle) = worklist.pop() {
             let idx = handle.index() as usize;
@@ -3876,7 +3923,7 @@ impl Heap {
                             worklist,
                         );
                     }
-                    HeapObject::NativeFn(_) => {
+                    HeapObject::NativeFn(id) => {
                         if !self.native_fn_roots.is_empty()
                             && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
                         {
@@ -3885,6 +3932,35 @@ impl Heap {
                                     worklist.push(h);
                                 }
                             }
+                        }
+                        match native_tables.natives.get(id.0 as usize) {
+                            Some(crate::vm::NativeCallable::HostCtor { prototype, .. }) => {
+                                worklist.push(*prototype);
+                            }
+                            Some(crate::vm::NativeCallable::Bound {
+                                target,
+                                this_arg,
+                                bound_args,
+                            }) => {
+                                if let Some(h) = target.as_handle() {
+                                    worklist.push(h);
+                                }
+                                if let Some(h) = this_arg.as_handle() {
+                                    worklist.push(h);
+                                }
+                                for v in bound_args {
+                                    if let Some(h) = v.as_handle() {
+                                        worklist.push(h);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Some(&bag) = native_tables.native_props.get(&id.0) {
+                            worklist.push(bag);
+                        }
+                        if let Some(&proto) = native_tables.native_protos.get(&id.0) {
+                            worklist.push(proto);
                         }
                     }
                     HeapObject::Array(_) => {
