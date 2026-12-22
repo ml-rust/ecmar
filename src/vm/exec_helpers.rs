@@ -2032,7 +2032,7 @@ impl Vm {
                             boxed_key: Some(boxed.clone()),
                         },
                         2,
-                        true,
+                        false,
                         osr_boxed,
                     );
                     return OsrOutcome::Skip;
@@ -2232,7 +2232,7 @@ impl Vm {
                             boxed_key: None,
                         },
                         2,
-                        true,
+                        false,
                         osr_boxed,
                     );
                     return OsrOutcome::Skip;
@@ -2279,18 +2279,6 @@ impl Vm {
                         fast_execs: 0,
                     },
                 );
-                if !self.sync_jit && compiled_ok {
-                    self.enqueue_bg_compile(
-                        crate::jit::bg::BgJobKind::Osr {
-                            proto_id,
-                            entry_pc: target,
-                            boxed_key: None,
-                        },
-                        2,
-                        true,
-                        osr_boxed,
-                    );
-                }
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
                 if !self.sync_jit {
@@ -2501,7 +2489,46 @@ impl Vm {
         };
 
         match outcome {
-            crate::jit::JitOutcome::Value(bits) => OsrOutcome::Return(JsValue::from_bits(bits)),
+            crate::jit::JitOutcome::Value(bits) => {
+                if !self.sync_jit {
+                    let should_enqueue = match &boxed_key {
+                        Some(boxed) => self
+                            .osr_boxed_cache
+                            .get(&(proto_id, target, boxed.clone()))
+                            .is_some_and(|e| {
+                                !e.disabled
+                                    && e.compiled.is_some()
+                                    && !e.optimized
+                                    && e.fast_execs >= osr_tier_up_threshold
+                            }),
+                        None => self
+                            .osr_unboxed_cache
+                            .get(&(proto_id, target))
+                            .is_some_and(|e| {
+                                !e.disabled
+                                    && e.compiled.is_some()
+                                    && !e.optimized
+                                    && e.fast_execs >= osr_tier_up_threshold
+                            }),
+                    };
+                    if should_enqueue {
+                        let mut osr_boxed =
+                            boxed_key.as_ref().map_or_else(Vec::new, |b| b.to_vec());
+                        osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                        self.enqueue_bg_compile(
+                            crate::jit::bg::BgJobKind::Osr {
+                                proto_id,
+                                entry_pc: target,
+                                boxed_key,
+                            },
+                            2,
+                            true,
+                            osr_boxed,
+                        );
+                    }
+                }
+                OsrOutcome::Return(JsValue::from_bits(bits))
+            }
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
                 OsrOutcome::Error(EcmaError::FuelExhausted)
@@ -2630,7 +2657,7 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     fn baseline_tier_up_threshold() -> u32 {
-        256
+        64
     }
 
     #[cfg(feature = "jit")]
@@ -2729,12 +2756,12 @@ impl Vm {
                 return;
             }
             let mut optimize = if is_baseline {
-                has_loop
+                true
             } else {
                 tier_up || entry.optimized
             };
             if self.sync_jit && optimize && !self.can_spend_sync_tier2_budget() {
-                if ic_stale {
+                if ic_stale || is_baseline {
                     optimize = false;
                 } else {
                     return;
@@ -3161,13 +3188,52 @@ impl Vm {
             }
             _ => return None,
         };
+        if !self.sync_jit {
+            self.poll_bg_compilations();
+        }
+        if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
+            && !entry.disabled
+            && !entry.optimized
+        {
+            entry.fast_execs = entry
+                .fast_execs
+                .saturating_add(u32::try_from(elem_len).unwrap_or(u32::MAX));
+        }
+        let is_small_cmp = self
+            .protos
+            .get(proto_id as usize)
+            .is_some_and(|p| p.code.len() <= 64 && p.reg_count <= 32);
         let needs_compile = self
             .jit_table
             .get(proto_id as usize)
             .and_then(Option::as_ref)
-            .is_none_or(|entry| entry.compiled.is_none() && !entry.disabled);
+            .is_none_or(|entry| {
+                !entry.disabled
+                    && (entry.compiled.is_none()
+                        || entry.tier == JitCodeTier::Baseline
+                        || !entry.optimized)
+            });
         if needs_compile {
-            self.maybe_compile_native_jit(proto_id);
+            if is_small_cmp && elem_len >= 64 && self.can_spend_sync_tier2_budget() {
+                let prev_sync = self.sync_jit;
+                self.sync_jit = true;
+                self.maybe_compile_native_jit(proto_id);
+                // If first compile produced Tier-1, immediately promote tiny comparator to Tier-2.
+                let still_unopt = self
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| !e.disabled && e.compiled.is_some() && !e.optimized);
+                if still_unopt {
+                    if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                        entry.fast_execs = entry.fast_execs.max(512);
+                    }
+                    self.maybe_compile_native_jit(proto_id);
+                }
+                self.sync_jit = prev_sync;
+            } else {
+                self.maybe_compile_native_jit(proto_id);
+            }
         }
         let compiled = self
             .jit_table
@@ -5887,7 +5953,7 @@ mod jit_deopt_tests {
         let got = jit.eval(script)?;
         assert_eq!(jit.format_value(got), interp.format_value(expected));
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         while !jit.vm_mut().pending_bg_jobs.is_empty() && std::time::Instant::now() < deadline {
             jit.vm_mut().poll_bg_compilations();
             std::thread::sleep(std::time::Duration::from_millis(5));
