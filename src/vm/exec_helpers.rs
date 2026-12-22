@@ -3498,12 +3498,14 @@ impl Vm {
                 }
             }
             let extra_boxed = self.collect_captured_local_regs(proto_id);
-            let use_sync_tier2 = self.sync_jit
-                || (is_baseline
-                    && optimize
-                    && has_loop
-                    && !is_large_fn
-                    && self.can_spend_sync_tier2_budget());
+            let has_osr = is_baseline
+                && optimize
+                && has_loop
+                && !is_large_fn
+                && (self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
+                    || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
+            let use_sync_tier2 =
+                self.sync_jit || (has_osr && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {

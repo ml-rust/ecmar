@@ -138,7 +138,7 @@ mod x86_64_impl {
         FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FAST_META_TA_F32,
         FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
-    use crate::ic::{CallTarget, LiveProtoIc};
+    use crate::ic::{BuiltinId, CallTarget, LiveProtoIc};
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
@@ -195,6 +195,9 @@ mod x86_64_impl {
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
     const OFF_FAST_STATUS: i32 = offset_of!(JitContext, fast_status) as i32;
 
+    const OFF_MATH_FLOOR: i32 = offset_of!(JitHelpers, math_floor) as i32;
+    const OFF_MATH_SIN: i32 = offset_of!(JitHelpers, math_sin) as i32;
+    const OFF_MATH_COS: i32 = offset_of!(JitHelpers, math_cos) as i32;
     const OFF_EXEC_SINGLE_OP: i32 = offset_of!(JitHelpers, exec_single_op) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
     const OFF_GET_UPVALUE: i32 = offset_of!(JitHelpers, get_upvalue) as i32;
@@ -1094,20 +1097,69 @@ mod x86_64_impl {
 
             let mut j_after_host = None;
             let mut j_after_fast_host = None;
-            let mut j_miss = None;
-            let mut j_fast_fallback = None;
-            if let Some(CallTarget::FastHost {
-                fast_id,
-                callee_bits,
-            }) = proto
+            let mut miss = Vec::new();
+            let call_target = proto
                 .call_ics
                 .get(usize::from(call_ic_idx))
-                .map(|ic| ic.target)
+                .map(|ic| ic.target);
+            if let Some(CallTarget::NativeBuiltin { id }) = call_target
+                && argc == 1
+                && matches!(
+                    id,
+                    BuiltinId::MathSqrt
+                        | BuiltinId::MathAbs
+                        | BuiltinId::MathFloor
+                        | BuiltinId::MathSin
+                        | BuiltinId::MathCos
+                )
+            {
+                let b_off = (offset_of!(JitContext, builtin_fn_bits) + id.index() * 8) as i32;
+                self.a.mov_rm(Reg::Rcx, CTX, b_off);
+                self.a.test_rr(Reg::Rcx, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::E));
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.emit_load_number_xmm(base, Xmm::Xmm0, &mut miss);
+                match id {
+                    BuiltinId::MathSqrt => {
+                        self.a.sqrtsd(Xmm::Xmm0, Xmm::Xmm0);
+                    }
+                    BuiltinId::MathAbs => {
+                        self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
+                        self.a.mov_ri64(Reg::R10, 0x7fff_ffff_ffff_ffff);
+                        self.a.and_rr(Reg::Rax, Reg::R10);
+                        self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+                    }
+                    BuiltinId::MathFloor => {
+                        self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                        self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_MATH_FLOOR);
+                        self.a.call_r(Reg::Rax);
+                    }
+                    BuiltinId::MathSin => {
+                        self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                        self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_MATH_SIN);
+                        self.a.call_r(Reg::Rax);
+                    }
+                    BuiltinId::MathCos => {
+                        self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                        self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_MATH_COS);
+                        self.a.call_r(Reg::Rax);
+                    }
+                    _ => {}
+                }
+                self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+                j_after_fast_host = Some(self.a.jmp_rel32());
+            } else if let Some(CallTarget::FastHost {
+                fast_id,
+                callee_bits,
+            }) = call_target
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
                 self.a.mov_ri64(Reg::Rcx, callee_bits);
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-                j_miss = Some(self.a.jcc_rel32(Cond::Ne));
+                miss.push(self.a.jcc_rel32(Cond::Ne));
 
                 if let Some(tr) = this_reg {
                     self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));
@@ -1124,21 +1176,18 @@ mod x86_64_impl {
 
                 self.a.mov_rm32(Reg::Rcx, CTX, OFF_FAST_STATUS);
                 self.a.test_rr32(Reg::Rcx, Reg::Rcx);
-                j_fast_fallback = Some(self.a.jcc_rel32(Cond::Ne));
+                miss.push(self.a.jcc_rel32(Cond::Ne));
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 j_after_fast_host = Some(self.a.jmp_rel32());
             } else if let Some(CallTarget::HostMethod {
                 native_id,
                 callee_bits,
-            }) = proto
-                .call_ics
-                .get(usize::from(call_ic_idx))
-                .map(|ic| ic.target)
+            }) = call_target
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
                 self.a.mov_ri64(Reg::Rcx, callee_bits);
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-                j_miss = Some(self.a.jcc_rel32(Cond::Ne));
+                miss.push(self.a.jcc_rel32(Cond::Ne));
 
                 self.a.mov_mr(CTX, OFF_FUEL, FUEL);
                 if let Some(tr) = this_reg {
@@ -1157,11 +1206,8 @@ mod x86_64_impl {
             }
 
             let generic_pos = self.a.pos();
-            if let Some(jm) = j_miss {
+            for jm in miss {
                 self.a.patch_rel32(jm, generic_pos);
-            }
-            if let Some(jf) = j_fast_fallback {
-                self.a.patch_rel32(jf, generic_pos);
             }
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             if let Some(tr) = this_reg {

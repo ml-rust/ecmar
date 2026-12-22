@@ -1455,7 +1455,13 @@ impl SmallStrBuf {
                     .map_err(|_| EcmaError::RangeError("Invalid UTF-8 string".into()))?;
                 heap.alloc_str(s).map(JsValue::from_handle)
             }
-            Self::Heap(s) => heap.alloc_string(s),
+            Self::Heap(s) => {
+                if s.len() <= crate::heap::INLINE_STR_MAX_BYTES {
+                    heap.alloc_str(&s).map(JsValue::from_handle)
+                } else {
+                    heap.alloc_string(s)
+                }
+            }
         }
     }
 }
@@ -1920,16 +1926,44 @@ pub(crate) fn str_replace_plain(
                         return Err(EcmaError::TypeError("Expected RegExp search value".into()));
                     }
                 };
-                let s = vm
-                    .heap
-                    .as_str(this)
-                    .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-                let rep_cow = if owned_rep.is_none() {
+                let s_flat = match vm.heap.get(receiver_handle) {
+                    Some(crate::heap::HeapObject::String(js_s)) => js_s.as_flat_str(),
+                    _ => None,
+                };
+                let s_cow = if s_flat.is_some() {
+                    None
+                } else {
+                    Some(
+                        vm.heap
+                            .as_str(this)
+                            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?,
+                    )
+                };
+                let s: &str = match (s_flat, s_cow.as_deref()) {
+                    (Some(f), _) => f,
+                    (None, Some(c)) => c,
+                    (None, None) => {
+                        return Err(EcmaError::TypeError("Expected string receiver".into()));
+                    }
+                };
+                let rep_flat = if owned_rep.is_none() {
+                    match rep_arg.as_handle().and_then(|rh| vm.heap.get(rh)) {
+                        Some(crate::heap::HeapObject::String(js_rep)) => js_rep.as_flat_str(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let rep_cow = if owned_rep.is_none() && rep_flat.is_none() {
                     vm.heap.as_str(rep_arg)
                 } else {
                     None
                 };
-                let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
+                let rep_str: &str = owned_rep
+                    .as_deref()
+                    .or(rep_flat)
+                    .or(rep_cow.as_deref())
+                    .unwrap_or("");
                 if let Some((matched, spans_opt)) =
                     vm.lookup_last_regexp_hit(regex_arc, receiver_handle, 0)
                 {
@@ -1947,7 +1981,7 @@ pub(crate) fn str_replace_plain(
                                 &mut buf,
                                 rep_str,
                                 &s[abs_start..abs_end],
-                                &s,
+                                s,
                                 abs_start,
                                 abs_end,
                                 Some(CaptureSource::Spans(spans)),
@@ -1960,7 +1994,7 @@ pub(crate) fn str_replace_plain(
                         }
                     } else {
                         let (out, upd) = replace_with_regex_plain(
-                            &s,
+                            s,
                             regex_arc,
                             false,
                             false,
@@ -1975,9 +2009,9 @@ pub(crate) fn str_replace_plain(
                 } else {
                     let cached_hit = vm
                         .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
-                        .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
+                        .or_else(|| vm.lookup_regexp_results_cache(regex_arc, s, 0));
                     let (out, upd) = replace_with_regex_plain(
-                        &s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
+                        s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
                     )?;
                     let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
                     (out, upd)
@@ -2115,7 +2149,7 @@ pub(crate) fn str_replace_plain(
         match s.find(needle) {
             None => return Ok(this),
             Some(pos) => {
-                let new_len = s.len() - needle.len() + rep.len();
+                let new_len = (s.len() - needle.len()).saturating_add(rep.len());
                 if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
                     let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
                     let after_start = pos + needle.len();
@@ -2125,6 +2159,15 @@ pub(crate) fn str_replace_plain(
                     if let Ok(out_str) = std::str::from_utf8(&out[..new_len]) {
                         return vm.heap.alloc_str(out_str).map(JsValue::from_handle);
                     }
+                } else if new_len <= max_len {
+                    let mut out = String::with_capacity(new_len);
+                    let after_start = pos + needle.len();
+                    out.push_str(&s[..pos]);
+                    out.push_str(rep);
+                    out.push_str(&s[after_start..]);
+                    return vm.heap.alloc_string(out);
+                } else {
+                    return Err(EcmaError::RangeError("Invalid string length".into()));
                 }
             }
         }

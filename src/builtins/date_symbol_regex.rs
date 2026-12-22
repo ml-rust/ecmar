@@ -519,6 +519,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         global,
         sticky,
         last_index: 0,
+        has_named_groups: regex.capture_names().any(|n| n.is_some()),
         regex,
     })
 }
@@ -5986,13 +5987,30 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 return Ok(JsValue::from_bool(false));
             }
             Some(true) => {
-                let regex_arc = Arc::clone(regex);
-                if let Some((regex_ptr, matched, has_spans, spans_len, spans)) = results_hit {
+                let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
+                let reused = if let Some(m) = vm.last_regexp_match.as_mut()
+                    && m.pending_regex.as_ref().is_some_and(|(r, sb)| {
+                        *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
+                    })
+                {
+                    m.input = ih;
+                    m.start = 0;
+                    m.end = 0;
+                    m.groups = [None; 10];
+                    m.last_paren = None;
+                    true
+                } else {
+                    false
+                };
+                if !reused {
+                    let regex_arc = Arc::clone(regex);
+                    vm.record_regexp_match_lazy(ih, regex_arc, 0);
+                }
+                if let Some((rp, matched, has_spans, spans_len, spans)) = results_hit {
                     vm.store_last_regexp_hit_raw(
-                        regex_ptr, ih, 0, matched, has_spans, spans_len, spans,
+                        rp, ih, 0, matched, has_spans, spans_len, spans,
                     );
                 }
-                vm.record_regexp_match_lazy(ih, regex_arc, 0);
                 return Ok(JsValue::from_bool(true));
             }
             None => {}
@@ -6289,7 +6307,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 }
                 if hit.has_spans
                     && hit.spans_len > 0
-                    && regex.capture_names().next().is_none()
+                    && !re.has_named_groups
                     && let Some(HeapObject::String(js_s)) = vm.heap.get(ih)
                     && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
                     && let Some((m0_start, _m0_end)) = hit.spans[0]

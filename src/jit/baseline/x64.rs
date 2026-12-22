@@ -526,6 +526,14 @@ impl X64Asm {
         self.emit_u8(0xC0 | (dst.idx() << 3) | src.idx());
     }
 
+    /// `sqrtsd dst, src` (scalar `f64` square root).
+    pub fn sqrtsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x51);
+        self.emit_u8(0xC0 | (dst.idx() << 3) | src.idx());
+    }
+
     /// `ucomisd a, b` (unordered scalar `f64` compare; sets `PF=1` on NaN).
     pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
         self.emit_u8(0x66);

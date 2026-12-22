@@ -1276,6 +1276,8 @@ pub struct JsRegExp {
     pub last_index: usize,
     /// Compiled `regexr` matcher.
     pub regex: std::sync::Arc<regexr::Regex>,
+    /// Whether the pattern declares any named capture groups.
+    pub has_named_groups: bool,
 }
 
 /// Heap-allocated object variants managed by [`Heap`].
