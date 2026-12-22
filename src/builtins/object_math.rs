@@ -1471,6 +1471,9 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(b) = val.as_bool() {
         vm.heap.set_host_data(obj, Box::new(BooleanData(b)))?;
+    } else if let Some(bi) = vm.heap.as_bigint(val) {
+        vm.heap
+            .set_host_data(obj, Box::new(crate::builtins::bigint::BigIntData(bi)))?;
     } else if let Some(s) = vm.heap.as_str(val).map(std::borrow::Cow::into_owned) {
         let units: Vec<u16> = s.encode_utf16().collect();
         let len = units.len();

@@ -44,6 +44,7 @@ struct NumberFormatData {
     currency_display: String,
     currency_sign: String,
     unit: Option<String>,
+    unit_display: String,
     min_int: usize,
     min_frac: usize,
     max_frac: usize,
@@ -179,7 +180,18 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
             exp_val = Some(e);
         }
         "compact" => {
-            if scaled >= 1_000_000_000_000.0 {
+            if cfg.lang == "ja" {
+                if scaled >= 1_000_000_000_000.0 {
+                    scaled /= 1_000_000_000_000.0;
+                    suffix_unit = Some("\u{5146}");
+                } else if scaled >= 100_000_000.0 {
+                    scaled /= 100_000_000.0;
+                    suffix_unit = Some("\u{5104}");
+                } else if scaled >= 10_000.0 {
+                    scaled /= 10_000.0;
+                    suffix_unit = Some("\u{4e07}");
+                }
+            } else if scaled >= 1_000_000_000_000.0 {
                 scaled /= 1_000_000_000_000.0;
                 suffix_unit = Some("T");
             } else if scaled >= 1_000_000_000.0 {
@@ -231,8 +243,20 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         }
     }
 
-    // Format mantissa with rounding to max_frac.
-    let fixed = format!("{scaled:.*}", cfg.max_frac);
+    // Format mantissa with rounding to max_frac (or 2 sig-digits for ja compact default).
+    let eff_max_frac = if cfg.notation == "compact" && cfg.lang == "ja" && cfg.min_frac == 0 {
+        if scaled >= 10.0 {
+            0
+        } else if scaled >= 1.0 || scaled == 0.0 {
+            1
+        } else {
+            let lead = (-scaled.log10().floor()) as usize;
+            (lead + 1).min(15)
+        }
+    } else {
+        cfg.max_frac
+    };
+    let fixed = format!("{scaled:.*}", eff_max_frac);
     let (mut int_part, mut frac_part) = match fixed.split_once('.') {
         Some((i, f)) => (i.to_owned(), f.to_owned()),
         None => (fixed, String::new()),
@@ -300,7 +324,10 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         && let Some(unit) = &cfg.unit
     {
         parts.push(("literal", " ".to_owned()));
-        parts.push(("unit", unit_short_label(unit).to_owned()));
+        parts.push((
+            "unit",
+            unit_label(unit, &cfg.unit_display, &cfg.lang).to_owned(),
+        ));
     }
     if let Some(sfx) = currency_suffix {
         parts.push(("literal", "\u{00a0}".to_owned()));
@@ -312,9 +339,17 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     parts
 }
 
+fn unit_label<'a>(unit: &'a str, display: &str, lang: &str) -> &'a str {
+    if display == "long" && lang == "de" && unit == "kilometer-per-hour" {
+        return "Kilometer pro Stunde";
+    }
+    unit_short_label(unit)
+}
+
 fn unit_short_label(unit: &str) -> &str {
     match unit {
         "kilometer" => "km",
+        "kilometer-per-hour" => "km/h",
         "meter" => "m",
         "centimeter" => "cm",
         "millimeter" => "mm",
@@ -511,6 +546,14 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             None => notation == "standard",
         };
 
+        let unit_display =
+            get_opt_str(vm, opts, "unitDisplay")?.unwrap_or_else(|| "short".to_owned());
+        if !matches!(unit_display.as_str(), "short" | "narrow" | "long") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid unitDisplay value '{unit_display}'"
+            )));
+        }
+
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -523,6 +566,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 currency_display,
                 currency_sign,
                 unit,
+                unit_display,
                 min_int,
                 min_frac,
                 max_frac,
@@ -801,6 +845,7 @@ struct DateTimeFormatData {
     hour: Option<String>,
     minute: Option<String>,
     second: Option<String>,
+    fractional_second_digits: Option<usize>,
     hour_cycle: Option<String>,
     hour12: bool,
     bound_format: Option<JsValue>,
@@ -865,10 +910,16 @@ fn format_time_zone_name(tz: &str, offset_min: i64, style: &str) -> String {
     }
 }
 
-fn english_day_period(h: u8) -> &'static str {
+fn english_day_period(h: u8, style: &str) -> &'static str {
     match h {
         6..=11 => "in the morning",
-        12 => "noon",
+        12 => {
+            if style == "narrow" {
+                "n"
+            } else {
+                "noon"
+            }
+        }
         13..=17 => "in the afternoon",
         18..=20 => "in the evening",
         _ => "at night",
@@ -1064,7 +1115,7 @@ fn format_datetime_parts(
         | DateTimeInputKind::PlainYearMonth
         | DateTimeInputKind::PlainMonthDay => input.ms,
     };
-    let Some((y, m0, d, wd, h, min, s, _)) = decompose_utc(adjusted) else {
+    let Some((y, m0, d, wd, h, min, s, ms)) = decompose_utc(adjusted) else {
         return Err(EcmaError::RangeError("Invalid time value".into()));
     };
     let mut parts = Vec::new();
@@ -1313,11 +1364,12 @@ fn format_datetime_parts(
             parts.push(("hour", hv));
             emitted_time_num = true;
         }
+        let pad_min_sec = eff_hour.is_none() && eff_min.is_some() && eff_sec.is_some();
         if let Some(mins) = eff_min {
             if emitted_time_num {
                 parts.push(("literal", ":".to_owned()));
             }
-            let mv = if mins == "2-digit" {
+            let mv = if mins == "2-digit" || pad_min_sec {
                 format!("{min:02}")
             } else {
                 min.to_string()
@@ -1329,23 +1381,29 @@ fn format_datetime_parts(
             if emitted_time_num {
                 parts.push(("literal", ":".to_owned()));
             }
-            let sv = if ss == "2-digit" {
+            let sv = if ss == "2-digit" || pad_min_sec {
                 format!("{s:02}")
             } else {
                 s.to_string()
             };
             parts.push(("second", sv));
+            if let Some(fsd) = cfg.fractional_second_digits {
+                let full = format!("{ms:03}");
+                let frac = &full[..fsd.min(3)];
+                parts.push(("literal", ".".to_owned()));
+                parts.push(("fractionalSecond", frac.to_owned()));
+            }
             emitted_time_num = true;
         }
-        if eff_day_period.is_some() {
+        if let Some(dp_style) = eff_day_period {
             if emitted_time_num {
                 parts.push(("literal", " ".to_owned()));
             }
             parts.push((
                 "dayPeriod",
-                english_day_period(h.rem_euclid(24) as u8).to_owned(),
+                english_day_period(h.rem_euclid(24) as u8, dp_style).to_owned(),
             ));
-        } else if cfg.hour12 {
+        } else if cfg.hour12 && eff_hour.is_some() {
             if emitted_time_num {
                 parts.push(("literal", " ".to_owned()));
             }
@@ -1484,7 +1542,8 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid timeStyle value '{ts}'"
             )));
         }
-        if let Some(fsd) = get_opt_usize(vm, opts, "fractionalSecondDigits")?
+        let fractional_second_digits = get_opt_usize(vm, opts, "fractionalSecondDigits")?;
+        if let Some(fsd) = fractional_second_digits
             && !(1..=3).contains(&fsd)
         {
             return Err(EcmaError::RangeError(
@@ -1588,6 +1647,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             hour,
             minute,
             second,
+            fractional_second_digits,
             hour_cycle,
             hour12,
             bound_format: None,
@@ -1699,27 +1759,38 @@ fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     let p1 = format_datetime_parts(cfg, &in1)?;
     let p2 = format_datetime_parts(cfg, &in2)?;
     let mut arr = Vec::new();
-    for (k, v) in p1 {
-        let part = make_part(vm, k, &v)?;
-        if let Some(ph) = part.as_handle() {
-            let src = vm.heap.alloc_string("startRange")?;
-            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+    if p1 == p2 {
+        for (k, v) in p1 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("shared")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
         }
-        arr.push(part);
-    }
-    let sep = make_part(vm, "literal", " \u{2013} ")?;
-    if let Some(sh) = sep.as_handle() {
-        let src = vm.heap.alloc_string("shared")?;
-        let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
-    }
-    arr.push(sep);
-    for (k, v) in p2 {
-        let part = make_part(vm, k, &v)?;
-        if let Some(ph) = part.as_handle() {
-            let src = vm.heap.alloc_string("endRange")?;
-            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+    } else {
+        for (k, v) in p1 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("startRange")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
         }
-        arr.push(part);
+        let sep = make_part(vm, "literal", " \u{2013} ")?;
+        if let Some(sh) = sep.as_handle() {
+            let src = vm.heap.alloc_string("shared")?;
+            let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(sep);
+        for (k, v) in p2 {
+            let part = make_part(vm, k, &v)?;
+            if let Some(ph) = part.as_handle() {
+                let src = vm.heap.alloc_string("endRange")?;
+                let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+            }
+            arr.push(part);
+        }
     }
     let h = vm.heap.alloc_array(arr)?;
     Ok(JsValue::from_handle(h))

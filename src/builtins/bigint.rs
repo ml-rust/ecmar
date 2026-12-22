@@ -27,6 +27,31 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     Ok(())
 }
 
+/// Internal `[[BigIntData]]` slot attached to boxed `BigInt` wrapper objects.
+pub(crate) struct BigIntData(pub(crate) i128);
+
+impl crate::HostData for BigIntData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn receiver_bigint(vm: &Vm, this: JsValue) -> EcmaResult<i128> {
+    if let Some(n) = vm.heap.as_bigint(this) {
+        return Ok(n);
+    }
+    if let Some(h) = this.as_handle()
+        && let Some(bd) = vm.heap.host_data::<BigIntData>(h)
+    {
+        return Ok(bd.0);
+    }
+    Err(EcmaError::TypeError("Expected BigInt receiver".into()))
+}
+
 /// Installs the global `BigInt` function and `BigInt.prototype`.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let non_enum = crate::property::PropertyDescriptor::data(
@@ -154,26 +179,21 @@ fn bigint_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn bigint_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = receiver_bigint(vm, this)?;
     if vm.heap.as_bigint(this).is_some() {
         Ok(this)
     } else {
-        Err(EcmaError::TypeError("Expected BigInt receiver".into()))
+        vm.heap.alloc_bigint(n)
     }
 }
 
 fn bigint_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = vm
-        .heap
-        .as_bigint(this)
-        .ok_or_else(|| EcmaError::TypeError("Expected BigInt receiver".into()))?;
+    let n = receiver_bigint(vm, this)?;
     vm.heap.alloc_string(format_i128_radix(n, 10))
 }
 
 fn bigint_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = vm
-        .heap
-        .as_bigint(this)
-        .ok_or_else(|| EcmaError::TypeError("Expected BigInt receiver".into()))?;
+    let n = receiver_bigint(vm, this)?;
     let radix = match args.first().copied() {
         None => 10u32,
         Some(v) if v.is_undefined() => 10u32,

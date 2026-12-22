@@ -200,9 +200,66 @@ fn receiver_num(vm: &Vm, this: JsValue) -> EcmaResult<f64> {
     Err(EcmaError::TypeError("Expected Number receiver".into()))
 }
 
+fn parse_radix_prefix_number(s: &str) -> Option<f64> {
+    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let (radix, digits) = if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        (16u32, rest)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        (2u32, rest)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        (8u32, rest)
+    } else {
+        let rest = trimmed
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('+'))?;
+        if rest.starts_with("0x")
+            || rest.starts_with("0X")
+            || rest.starts_with("0b")
+            || rest.starts_with("0B")
+            || rest.starts_with("0o")
+            || rest.starts_with("0O")
+        {
+            return Some(f64::NAN);
+        }
+        return None;
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Some(f64::NAN);
+    }
+    if let Ok(v) = u128::from_str_radix(digits, radix) {
+        return Some(v as f64);
+    }
+    let r = f64::from(radix);
+    let mut acc = 0.0f64;
+    for c in digits.chars() {
+        if let Some(d) = c.to_digit(radix) {
+            acc = acc * r + f64::from(d);
+        }
+    }
+    Some(acc)
+}
+
 fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let n = match args.first() {
-        Some(&val) => vm.to_number(val),
+        Some(&val) => {
+            let prim = vm.to_primitive_hint(val, "number")?;
+            if let Some(bi) = vm.heap.as_bigint(prim) {
+                bi as f64
+            } else if let Some(s) = vm.heap.as_str(prim) {
+                parse_radix_prefix_number(&s).unwrap_or_else(|| vm.to_number(prim))
+            } else {
+                vm.to_number(prim)
+            }
+        }
         None => 0.0,
     };
     if let Some(h) = is_fresh_instance_of(vm, this, vm.number_proto) {

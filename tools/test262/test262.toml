@@ -13,7 +13,6 @@ unsupported_features = [
     "explicit-resource-management",
     "source-phase-imports",
     "import-defer",
-    "Float16Array",
     "IsHTMLDDA",
 ]
 

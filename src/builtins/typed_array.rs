@@ -440,15 +440,16 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         ("with", typed_array_with, 2),
         ("at", typed_array_at, 1),
     ];
-    for (name, f, len) in methods {
-        let val = vm.alloc_builtin(f)?;
-        set_fn_meta(vm, val, name, len)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
-    }
-
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
+    for (name, f, len) in methods {
+        let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, len)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
+    }
     if let Some(arr_proto) = vm.array_proto
         && let Ok(to_str) = vm.get_property(JsValue::from_handle(arr_proto), "toString")
         && Vm::is_callable_value(to_str)
@@ -1444,7 +1445,7 @@ fn typed_array_get_byte_offset(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let ta = require_typed_array(vm, this, "byteOffset")?;
-    if typed_array_buffer_detached(&vm.heap, ta.buffer) {
+    if typed_array_current_length(&vm.heap, ta).is_none() {
         return Ok(JsValue::from_int(0));
     }
     Ok(JsValue::from_f64(ta.byte_offset as f64))
@@ -1998,10 +1999,10 @@ fn typed_array_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     };
     let new_len = end.saturating_sub(start);
     let out = typed_array_species_create(vm, this, ta, new_len)?;
-    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
-        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-    };
     if new_len > 0 {
+        let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        };
         let copy_end = end.min(cur_len);
         for i in 0..copy_end.saturating_sub(start) {
             if let Some(v) = typed_array_get_mut(&mut vm.heap, h, start + i) {

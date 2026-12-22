@@ -383,7 +383,7 @@ fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     if body_has_use_strict(&body) {
         validate_strict_params(&params)?;
     }
-    let source = format!("(function({params}) {{\n{body}\n}})");
+    let source = format!("(function({params}\n) {{\n{body}\n}})");
     let func = vm.eval_source(&source)?;
     if let Some(fh) = func.as_handle() {
         let bag = vm.resolve_prop_target(fh)?;

@@ -231,7 +231,12 @@ pub(crate) fn proxy_get(
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             return vm.call_value(trap, handler, &[target, key, receiver]);
         }
-        vm.get_index(target, key)
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_get(vm, th, key, receiver);
+        }
+        reflect_get(vm, JsValue::undefined(), &[target, key, receiver])
     })
 }
 
@@ -249,7 +254,12 @@ pub(crate) fn proxy_get_with_handle(
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             return vm.call_value(trap, handler, &[target, key, receiver]);
         }
-        vm.get_index(target, key)
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_get(vm, th, key, receiver);
+        }
+        reflect_get(vm, JsValue::undefined(), &[target, key, receiver])
     })
 }
 
@@ -268,8 +278,13 @@ pub(crate) fn proxy_set(
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
             return Ok(vm.is_truthy(out));
         }
-        vm.set_index(target, key, value)?;
-        Ok(true)
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_set(vm, th, key, value, receiver);
+        }
+        let ok = reflect_set(vm, JsValue::undefined(), &[target, key, value, receiver])?;
+        Ok(vm.is_truthy(ok))
     })
 }
 
@@ -289,8 +304,13 @@ pub(crate) fn proxy_set_with_handle(
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
             return Ok(vm.is_truthy(out));
         }
-        vm.set_index(target, key, value)?;
-        Ok(true)
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_set(vm, th, key, value, receiver);
+        }
+        let ok = reflect_set(vm, JsValue::undefined(), &[target, key, value, receiver])?;
+        Ok(vm.is_truthy(ok))
     })
 }
 
@@ -345,6 +365,11 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
             }
             return Ok(result);
         }
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_has(vm, th, key);
+        }
         Ok(vm.has_property(target, key))
     })
 }
@@ -378,6 +403,11 @@ pub(crate) fn proxy_delete_property(
             }
             return Ok(result);
         }
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_delete_property(vm, th, key);
+        }
         vm.delete_property(target, key)
     })
 }
@@ -398,6 +428,11 @@ pub(crate) fn proxy_apply(
                 handler,
                 &[target, this_arg, JsValue::from_handle(arr)],
             );
+        }
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_apply(vm, th, this_arg, args);
         }
         vm.call_value(target, this_arg, args)
     })
@@ -425,6 +460,11 @@ pub(crate) fn proxy_construct(
                 ));
             }
             return Ok(out);
+        }
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_construct(vm, th, args, new_target);
         }
         vm.exec_new_with_target(target, args, Some(new_target))
     })
@@ -589,6 +629,19 @@ pub(crate) fn proxy_get_own_descriptor(
                             "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for property which is configurable in the proxy target".into(),
                         ));
                     }
+                    if is_non_configurable(&desc_opt)
+                        && !result_configurable
+                        && let Some(td) = desc_opt
+                        && matches!(td.kind, PropertyKind::Data)
+                        && td.attrs.writable
+                    {
+                        let writable_val = vm.get_property(out, "writable")?;
+                        if !writable_val.is_undefined() && !vm.is_truthy(writable_val) {
+                            return Err(EcmaError::TypeError(
+                                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property which is writable in the proxy target".into(),
+                            ));
+                        }
+                    }
                 }
             }
             return Ok(out);
@@ -649,12 +702,57 @@ pub(crate) fn proxy_define_property(
                             ));
                         }
                     }
-                    Some((_, desc_opt)) => {
+                    Some((target_val, desc_opt)) => {
                         if is_non_configurable(&desc_opt) {
                             if !cfg_val.is_undefined() && vm.is_truthy(cfg_val) {
                                 return Err(EcmaError::TypeError(
                                     "'defineProperty' on proxy: trap returned truish for redefining non-configurable property as configurable".into(),
                                 ));
+                            }
+                            if let Some(td) = desc_opt
+                                && matches!(td.kind, PropertyKind::Data)
+                            {
+                                let writable_key = vm.heap.alloc_string("writable")?;
+                                let has_writable = vm.has_property(desc, writable_key);
+                                if has_writable {
+                                    let w_val = vm.get_property(desc, "writable")?;
+                                    let w_bool = vm.is_truthy(w_val);
+                                    if td.attrs.writable && !w_bool {
+                                        return Err(EcmaError::TypeError(
+                                            "'defineProperty' on proxy: trap returned truish for defining non-configurable writable property as non-writable".into(),
+                                        ));
+                                    }
+                                    if !td.attrs.writable && w_bool {
+                                        return Err(EcmaError::TypeError(
+                                            "'defineProperty' on proxy: trap returned truish for defining non-configurable non-writable property as writable".into(),
+                                        ));
+                                    }
+                                }
+                                if !td.attrs.writable {
+                                    let value_key = vm.heap.alloc_string("value")?;
+                                    if vm.has_property(desc, value_key) {
+                                        let desc_val = vm.get_property(desc, "value")?;
+                                        let same = if let (Some(a), Some(b)) = (
+                                            target_val
+                                                .as_handle()
+                                                .and_then(|h| vm.heap.get_string(h)),
+                                            desc_val
+                                                .as_handle()
+                                                .and_then(|h| vm.heap.get_string(h)),
+                                        ) {
+                                            a == b
+                                        } else {
+                                            target_val.to_bits() == desc_val.to_bits()
+                                                || (target_val.as_f64().is_some_and(f64::is_nan)
+                                                    && desc_val.as_f64().is_some_and(f64::is_nan))
+                                        };
+                                        if !same {
+                                            return Err(EcmaError::TypeError(
+                                                "'defineProperty' on proxy: trap returned truish for changing value of non-configurable non-writable property".into(),
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                         } else if setting_config_false {
                             return Err(EcmaError::TypeError(
@@ -997,9 +1095,41 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::from_bool(vm.has_property(target, key)))
 }
 
+fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec<JsValue>> {
+    if !is_object_like(arg_list) {
+        return Err(EcmaError::TypeError(
+            "CreateListFromArrayLike called on non-object".into(),
+        ));
+    }
+    if let Some(HeapObject::Array(a)) = arg_list.as_handle().and_then(|h| vm.heap.get(h)) {
+        return Ok(a.clone());
+    }
+    let len_val = vm.get_property(arg_list, "length")?;
+    let raw_len = vm.to_number(len_val);
+    let len = if raw_len.is_finite() && raw_len > 0.0 {
+        (raw_len.trunc() as usize).min(65_535)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let key = i32::try_from(i)
+            .map(JsValue::from_int)
+            .unwrap_or_else(|_| JsValue::from_f64(i as f64));
+        out.push(vm.get_index(arg_list, key)?);
+    }
+    Ok(out)
+}
+
 fn reflect_delete_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "deleteProperty")?;
     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = target.as_handle()
+        && h.kind() == HeapKind::Proxy
+    {
+        let ok = proxy_delete_property(vm, h, key)?;
+        return Ok(JsValue::from_bool(ok));
+    }
     let ok = vm.delete_property(target, key)?;
     Ok(JsValue::from_bool(ok))
 }
@@ -1013,10 +1143,7 @@ fn reflect_apply(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let arg_list = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-    let call_args = match arg_list.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Array(a)) => a.clone(),
-        _ => Vec::new(),
-    };
+    let call_args = create_list_from_array_like(vm, arg_list)?;
     vm.call_value(target, this_arg, &call_args)
 }
 
@@ -1028,27 +1155,7 @@ fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
         ));
     }
     let arg_list = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let call_args = match arg_list.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Array(a)) => a.clone(),
-        Some(_) => {
-            let len_val = vm.get_property(arg_list, "length")?;
-            let raw_len = vm.to_number(len_val);
-            let len = if raw_len.is_finite() && raw_len > 0.0 {
-                (raw_len.trunc() as usize).min(65_535)
-            } else {
-                0
-            };
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let key = i32::try_from(i)
-                    .map(JsValue::from_int)
-                    .unwrap_or_else(|_| JsValue::from_f64(i as f64));
-                out.push(vm.get_index(arg_list, key)?);
-            }
-            out
-        }
-        None => Vec::new(),
-    };
+    let call_args = create_list_from_array_like(vm, arg_list)?;
     let new_target = args.get(2).copied().filter(|v| !v.is_undefined());
     if let Some(nt) = new_target
         && !is_callable(nt)
@@ -1142,6 +1249,11 @@ fn reflect_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
 fn reflect_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "setPrototypeOf")?;
     let proto = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if !proto.is_null() && !is_object_like(proto) {
+        return Err(EcmaError::TypeError(
+            "Object prototype may only be an Object or null".into(),
+        ));
+    }
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {

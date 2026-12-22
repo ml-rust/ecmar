@@ -2160,19 +2160,28 @@ fn parse_iso_date_core_inner(s: &str, check_date_bounds: bool) -> EcmaResult<(i3
     } else {
         (false, 1i32, s)
     };
-    let parts: Vec<&str> = rest.split('-').collect();
-    if parts.len() != 3 {
+    let (y_str, m_str, d_str) = if rest.contains('-') {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() != 3 {
+            return Err(EcmaError::RangeError(format!("Invalid ISO date: {s}")));
+        }
+        let year_len = parts[0].len();
+        if (has_sign && year_len != 6)
+            || (!has_sign && year_len != 4)
+            || parts[1].len() != 2
+            || parts[2].len() != 2
+        {
+            return Err(EcmaError::RangeError(format!("Invalid ISO date: {s}")));
+        }
+        (parts[0], parts[1], parts[2])
+    } else if has_sign && rest.len() == 10 {
+        (&rest[0..6], &rest[6..8], &rest[8..10])
+    } else if !has_sign && rest.len() == 8 {
+        (&rest[0..4], &rest[4..6], &rest[6..8])
+    } else {
         return Err(EcmaError::RangeError(format!("Invalid ISO date: {s}")));
-    }
-    let year_len = parts[0].len();
-    if (has_sign && year_len != 6)
-        || (!has_sign && year_len != 4)
-        || parts[1].len() != 2
-        || parts[2].len() != 2
-    {
-        return Err(EcmaError::RangeError(format!("Invalid ISO date: {s}")));
-    }
-    let y_mag = parse_digits(parts[0])?;
+    };
+    let y_mag = parse_digits(y_str)?;
     if sign < 0 && y_mag == 0 {
         return Err(EcmaError::RangeError(
             "Negative zero extended year is invalid".into(),
@@ -2182,8 +2191,8 @@ fn parse_iso_date_core_inner(s: &str, check_date_bounds: bool) -> EcmaResult<(i3
         return Err(EcmaError::RangeError("Year out of range".into()));
     }
     let year = sign * (y_mag as i32);
-    let month = parse_digits(parts[1])? as u8;
-    let day = parse_digits(parts[2])? as u8;
+    let month = parse_digits(m_str)? as u8;
+    let day = parse_digits(d_str)? as u8;
     if check_date_bounds {
         validate_iso_date(year, month, day)?;
     } else {
@@ -2245,6 +2254,9 @@ fn parse_iso_time_core(s: &str) -> EcmaResult<TemporalPlainTimeData> {
             }
         }
     } else if (2..=3).contains(&parts.len()) {
+        if parts.iter().any(|p| p.len() != 2) {
+            return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
+        }
         if frac.is_some() && parts.len() != 3 {
             return Err(EcmaError::RangeError(format!(
                 "Fractional hours or minutes are not allowed in ISO time: {s}"
@@ -4291,6 +4303,12 @@ fn to_instant_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalInstantData>
     Ok(TemporalInstantData { epoch_ns })
 }
 
+/// Returns `true` if the core ISO date-time string carries a `Z`/`z` UTC designator.
+fn has_utc_designator(core: &str) -> bool {
+    core.find(['T', 't', ' '])
+        .is_some_and(|i| core[i + 1..].ends_with(['Z', 'z']))
+}
+
 /// Converts a JS value to `TemporalPlainDateData` with `overflow` handling.
 fn to_plain_date_data_with_overflow(
     vm: &mut Vm,
@@ -4311,14 +4329,10 @@ fn to_plain_date_data_with_overflow(
         }
     }
     if let Some(s) = vm.heap.as_str(val) {
-        let (core, tz_ann, _) = strip_annotations(s.trim())?;
-        if tz_ann.is_none()
-            && core
-                .find(['T', 't', ' '])
-                .is_some_and(|i| core[i + 1..].ends_with(['Z', 'z']))
-        {
+        let (core, _, _) = strip_annotations(s.trim())?;
+        if has_utc_designator(core) {
             return Err(EcmaError::RangeError(format!(
-                "UTC designator Z without time zone annotation is invalid for PlainDate: {s}"
+                "UTC designator Z is invalid for PlainDate: {s}"
             )));
         }
         let (d, _, _, _) = parse_iso_datetime_full(&s)?;
@@ -4339,7 +4353,11 @@ fn to_plain_date_data_with_overflow(
     if raw_day < 1 {
         return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
     }
-    let max_d = cal_days_in_month(&calendar, cal_year, cal_month);
+    let max_d = if is_arithmetic_calendar(&calendar) {
+        cal_days_in_month(&calendar, cal_year, cal_month)
+    } else {
+        days_in_month(cal_year, cal_month)
+    };
     let cal_day = if raw_day > i32::from(max_d) {
         if overflow == "reject" {
             return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
@@ -4560,7 +4578,14 @@ fn to_plain_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlai
         }
     }
     if let Some(s) = vm.heap.as_str(val) {
+        let (core, _, _) = strip_annotations(s.trim())?;
+        if has_utc_designator(core) {
+            return Err(EcmaError::RangeError(format!(
+                "UTC designator Z is invalid for PlainDateTime: {s}"
+            )));
+        }
         let (date, time, _, _) = parse_iso_datetime_full(&s)?;
+        validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
         return Ok(TemporalPlainDateTimeData { date, time });
     }
     if !is_js_object(val) {
@@ -4580,6 +4605,7 @@ fn to_plain_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlai
         nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
     };
     validate_iso_time(&time)?;
+    validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
     Ok(TemporalPlainDateTimeData { date, time })
 }
 
@@ -4596,6 +4622,11 @@ fn to_plain_year_month_data_with_overflow(
     }
     if let Some(s) = vm.heap.as_str(val) {
         let (core, _, cal_ann) = strip_annotations(s.trim())?;
+        if has_utc_designator(core) {
+            return Err(EcmaError::RangeError(format!(
+                "UTC designator Z is invalid for PlainYearMonth: {s}"
+            )));
+        }
         let calendar = normalize_calendar(cal_ann.as_deref())?;
         let parts: Vec<&str> = core.split('-').collect();
         let (sign, y_str, m_str) = if core.starts_with('-') && parts.len() >= 3 {
@@ -4672,6 +4703,11 @@ fn to_plain_month_day_data_with_overflow(
     if let Some(s) = vm.heap.as_str(val) {
         let raw = s.trim();
         let (core, _, cal_ann) = strip_annotations(raw)?;
+        if has_utc_designator(core) {
+            return Err(EcmaError::RangeError(format!(
+                "UTC designator Z is invalid for PlainMonthDay: {s}"
+            )));
+        }
         let calendar = normalize_calendar(cal_ann.as_deref())?;
         let is_extended_or_dt = core.contains(['T', 't', ' '])
             || (core.starts_with(['+', '-']) && !core.starts_with("--"));
@@ -4729,10 +4765,10 @@ fn to_zoned_date_time_data_with_offset(
     }
     if let Some(s) = vm.heap.as_str(val) {
         let (date, time, offset_ns, tz_ann) = parse_iso_datetime_full(&s)?;
-        let time_zone = tz_ann.ok_or_else(|| {
+        let raw_tz = tz_ann.ok_or_else(|| {
             EcmaError::RangeError("ZonedDateTime string must include [TimeZone]".into())
         })?;
-        let tz_off = parse_tz_id_offset_ns(&time_zone)?;
+        let (time_zone, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
         if offset_opt == "reject" {
             validate_offset_matches_tz_annotation(&s)?;
         }
@@ -4764,9 +4800,9 @@ fn to_zoned_date_time_data_with_offset(
         microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
         nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
     };
-    let time_zone = opt_prop_tz_str(vm, val, "timeZone")?
+    let raw_tz = opt_prop_tz_str(vm, val, "timeZone")?
         .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
-    let tz_off = parse_tz_id_offset_ns(&time_zone)?;
+    let (time_zone, tz_off) = canonicalize_tz_id(&raw_tz)?;
     let off = if let Some(off_s) = opt_prop_str(vm, val, "offset")? {
         let parsed_off = parse_tz_offset_ns(&off_s)?;
         match offset_opt {
@@ -5980,7 +6016,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             return alloc_with_data(vm, "PlainDate", d);
         }
         if let Some(y) = opt_prop_f64(vm, like, "year")? {
-            d.year = y.trunc() as i32;
+            d.year = iso_year_from_calendar_year(&d.calendar, y.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
         let mc_opt = opt_prop_str(vm, like, "monthCode")?;
@@ -6565,7 +6601,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let like = arg(args, 0);
         let overflow = parse_overflow(vm, arg(args, 1))?;
         if let Some(v) = opt_prop_f64(vm, like, "year")? {
-            dt.date.year = v.trunc() as i32;
+            dt.date.year = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
         let mc_opt = opt_prop_str(vm, like, "monthCode")?;
@@ -7379,8 +7415,8 @@ fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     if tz_val.is_undefined() {
         return Err(EcmaError::TypeError("timeZone is required".into()));
     }
-    let time_zone = to_tz_id_arg(vm, tz_val)?;
-    let _ = parse_tz_id_offset_ns(&time_zone)?;
+    let raw_tz = to_tz_id_arg(vm, tz_val)?;
+    let (time_zone, _) = canonicalize_tz_id(&raw_tz)?;
     let calendar = to_calendar_arg(vm, arg(args, 2))?;
     let h = ctor_target(vm, this, "ZonedDateTime")?;
     vm.set_host_data(
@@ -7621,7 +7657,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let mut any_defined = false;
         if let Some(v) = opt_prop_f64(vm, like, "year")? {
             any_defined = true;
-            d.year = v.trunc() as i32;
+            d.year = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
         let mc_opt = opt_prop_str(vm, like, "monthCode")?;

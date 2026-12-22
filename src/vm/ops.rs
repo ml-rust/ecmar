@@ -1668,6 +1668,35 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                let read_only = if let Some(p) = props
+                    && let Some((_, desc)) =
+                        self.heap.get_property_descriptor(p, name, &self.shapes)
+                {
+                    !desc.attrs.writable
+                } else {
+                    match name {
+                        "name" => !props.is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                                .is_some()
+                        }),
+                        "length" => !props.is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                                .is_some()
+                        }),
+                        _ => false,
+                    }
+                };
+                if read_only {
+                    if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
                 let props_handle = match props {
                     Some(p) => p,
                     None => {
@@ -1712,6 +1741,35 @@ impl Vm {
                     if let Some(setter_opt) = setter_opt {
                         if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;
+                        }
+                        return Ok(());
+                    }
+                    let read_only = if let Some(b) = bag_opt
+                        && let Some((_, desc)) =
+                            self.heap.get_property_descriptor(b, name, &self.shapes)
+                    {
+                        !desc.attrs.writable
+                    } else {
+                        match name {
+                            "name" => !bag_opt.is_some_and(|p| {
+                                self.heap
+                                    .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                                    .is_some()
+                            }),
+                            "length" => !bag_opt.is_some_and(|p| {
+                                self.heap
+                                    .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                                    .is_some()
+                            }),
+                            _ => false,
+                        }
+                    };
+                    if read_only {
+                        if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
                         }
                         return Ok(());
                     }
@@ -2107,20 +2165,7 @@ impl Vm {
             }
             HeapKind::NativeFn => {
                 let prop = self.to_property_key(key).into_owned();
-                if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
-                    let nid = id.0;
-                    let bag = match self.native_props.get(&nid).copied() {
-                        Some(h) => h,
-                        None => {
-                            let h = self.heap.alloc_object(self.object_proto)?;
-                            self.native_props.insert(nid, h);
-                            self.bump_proto_epoch();
-                            h
-                        }
-                    };
-                    let _ = self.heap.set_property(bag, &prop, val, &mut self.shapes)?;
-                }
-                Ok(())
+                self.set_prop_ic(obj, &prop, val, u32::MAX, 0)
             }
             HeapKind::Promise => {
                 let name = self.to_property_key(key).into_owned();

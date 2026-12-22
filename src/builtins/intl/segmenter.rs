@@ -1020,33 +1020,36 @@ fn format_duration_parts(
     vm: &mut Vm,
     data: &DurationFormatData,
     duration: JsValue,
-) -> EcmaResult<Vec<(&'static str, String)>> {
+) -> EcmaResult<Vec<(&'static str, String, Option<&'static str>)>> {
     let (vals, is_negative) = read_duration_record(vm, duration)?;
     let mut parts = Vec::new();
     let mut emitted_any = false;
     let mut need_sign = is_negative;
 
-    let push_sep = |parts: &mut Vec<(&'static str, String)>, emitted: bool, style: &str| {
+    let push_sep = |parts: &mut Vec<(&'static str, String, Option<&'static str>)>,
+                    emitted: bool,
+                    style: &str| {
         if emitted {
             parts.push((
                 "literal",
                 if style == "narrow" { " " } else { ", " }.to_owned(),
+                None,
             ));
         }
     };
 
-    let push_unit = |parts: &mut Vec<(&'static str, String)>,
+    let push_unit = |parts: &mut Vec<(&'static str, String, Option<&'static str>)>,
                      idx: usize,
                      mag: i128,
                      unit_style: &str,
                      with_sign: bool| {
         let &(_, singular, plural, short, narrow) = &DURATION_FIELDS[idx];
         if with_sign {
-            parts.push(("minusSign", "-".to_owned()));
+            parts.push(("minusSign", "-".to_owned(), Some(singular)));
         }
-        parts.push(("integer", format!("{mag}")));
+        parts.push(("integer", format!("{mag}"), Some(singular)));
         if unit_style != "narrow" {
-            parts.push(("literal", " ".to_owned()));
+            parts.push(("literal", " ".to_owned(), Some(singular)));
         }
         let label = match unit_style {
             "short" => short,
@@ -1059,7 +1062,7 @@ fn format_duration_parts(
                 }
             }
         };
-        parts.push(("unit", label.to_owned()));
+        parts.push(("unit", label.to_owned(), Some(singular)));
     };
 
     let mut idx = 0usize;
@@ -1082,46 +1085,62 @@ fn format_duration_parts(
         }
 
         // Numeric / 2-digit group (hours/minutes/seconds and optional sub-seconds).
-        let show_hours = idx == 4 && (vals[4] != 0 || data.units[4].display == "always");
-        let show_minutes =
-            idx <= 5 && (show_hours || vals[5] != 0 || data.units[5].display == "always");
+        let sub_ns = vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs();
+        let has_sub_seconds = sub_ns != 0;
+        let show_hours = idx == 4 && (vals[4] != 0 || data.units[4].display != "auto");
         let show_seconds =
-            idx <= 6 && (show_minutes || vals[6] != 0 || data.units[6].display == "always");
+            idx <= 6 && (vals[6] != 0 || has_sub_seconds || data.units[6].display != "auto");
+        let show_minutes = idx <= 5
+            && (vals[5] != 0 || data.units[5].display != "auto" || (show_hours && show_seconds));
 
         if idx == 4 && (show_hours || show_minutes || show_seconds) {
             push_sep(&mut parts, emitted_any, &data.style);
-            if need_sign {
-                parts.push(("minusSign", "-".to_owned()));
-            }
+            let mut emitted_num = false;
             if show_hours {
+                if need_sign {
+                    parts.push(("minusSign", "-".to_owned(), Some("hour")));
+                    need_sign = false;
+                }
                 let h = vals[4].abs();
                 let h_s = if data.units[4].style == "2-digit" {
                     format!("{h:02}")
                 } else {
                     format!("{h}")
                 };
-                parts.push(("integer", h_s));
-                parts.push(("literal", ":".to_owned()));
+                parts.push(("integer", h_s, Some("hour")));
+                emitted_num = true;
             }
             if show_minutes {
+                if emitted_num {
+                    parts.push(("literal", ":".to_owned(), None));
+                }
+                if need_sign {
+                    parts.push(("minusSign", "-".to_owned(), Some("minute")));
+                    need_sign = false;
+                }
                 let m = vals[5].abs();
                 let m_s = if data.units[5].style == "2-digit" {
                     format!("{m:02}")
                 } else {
                     format!("{m}")
                 };
-                parts.push(("integer", m_s));
-                parts.push(("literal", ":".to_owned()));
+                parts.push(("integer", m_s, Some("minute")));
+                emitted_num = true;
             }
             if show_seconds {
+                if emitted_num {
+                    parts.push(("literal", ":".to_owned(), None));
+                }
+                if need_sign {
+                    parts.push(("minusSign", "-".to_owned(), Some("second")));
+                }
                 let s = vals[6].abs();
                 let s_s = if data.units[6].style == "2-digit" {
                     format!("{s:02}")
                 } else {
                     format!("{s}")
                 };
-                parts.push(("integer", s_s));
-                let sub_ns = vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs();
+                parts.push(("integer", s_s, Some("second")));
                 let frac_str = match data.fractional_digits {
                     Some(0) => String::new(),
                     Some(fd) => {
@@ -1138,24 +1157,26 @@ fn format_duration_parts(
                     }
                 };
                 if !frac_str.is_empty() {
-                    parts.push(("decimal", ".".to_owned()));
-                    parts.push(("fraction", frac_str));
+                    parts.push(("decimal", ".".to_owned(), Some("second")));
+                    parts.push(("fraction", frac_str, Some("second")));
                 }
             }
             break;
         }
 
         // Standalone numeric start at minutes/seconds/subseconds.
-        if idx == 5 && (vals[5] != 0 || cfg.display == "always") {
+        if idx == 5 && (vals[5] != 0 || cfg.display != "auto") {
             push_sep(&mut parts, emitted_any, &data.style);
             if need_sign {
-                parts.push(("minusSign", "-".to_owned()));
+                parts.push(("minusSign", "-".to_owned(), Some("minute")));
             }
             let m = vals[5].abs();
             let s = vals[6].abs();
-            parts.push(("integer", format!("{m}")));
-            parts.push(("literal", ":".to_owned()));
-            parts.push(("integer", format!("{s:02}")));
+            parts.push(("integer", format!("{m}"), Some("minute")));
+            if show_seconds {
+                parts.push(("literal", ":".to_owned(), None));
+                parts.push(("integer", format!("{s:02}"), Some("second")));
+            }
             break;
         }
 
@@ -1338,7 +1359,7 @@ fn df_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let dur = args.first().copied().unwrap_or_else(JsValue::undefined);
     let parts = format_duration_parts(vm, &data, dur)?;
     let mut out = String::new();
-    for (_, v) in parts {
+    for (_, v, _) in parts {
         out.push_str(&v);
     }
     vm.heap.alloc_string(out)
@@ -1361,8 +1382,15 @@ fn df_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let dur = args.first().copied().unwrap_or_else(JsValue::undefined);
     let parts = format_duration_parts(vm, &data, dur)?;
     let mut arr = Vec::with_capacity(parts.len());
-    for (k, v) in parts {
-        arr.push(make_part(vm, k, &v)?);
+    for (k, v, unit) in parts {
+        let part = make_part(vm, k, &v)?;
+        if let Some(u) = unit
+            && let Some(ph) = part.as_handle()
+        {
+            let us = vm.heap.alloc_string(u.to_owned())?;
+            let _ = vm.heap.set_property(ph, "unit", us, &mut vm.shapes)?;
+        }
+        arr.push(part);
     }
     let ah = vm.heap.alloc_array(arr)?;
     Ok(JsValue::from_handle(ah))

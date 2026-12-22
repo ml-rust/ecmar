@@ -1862,60 +1862,121 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::undefined())
 }
 
-fn map_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Map(m)) => m.entries.iter().map(|(k, _)| *k).collect(),
-        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
+#[derive(Clone, Copy)]
+enum MapIterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> EcmaResult<JsValue> {
+    let Some(map_h) = this
+        .as_handle()
+        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Map(_))))
+    else {
+        return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    let arr = vm.heap.alloc_array(vals)?;
-    let it = vm
+    let iter = vm.heap.alloc_object(vm.iterator_proto)?;
+    let iter_val = JsValue::from_handle(iter);
+    let cursor = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let last_key_bits = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+    let exhausted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let next_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, _args| {
+            if exhausted.get() {
+                let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+                let _ =
+                    vm.heap
+                        .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
+                let _ = vm.heap.set_property(
+                    res_obj,
+                    "done",
+                    JsValue::from_bool(true),
+                    &mut vm.shapes,
+                )?;
+                return Ok(JsValue::from_handle(res_obj));
+            }
+            let mut i = cursor.get();
+            if let Some(prev_bits) = last_key_bits.get()
+                && let Some(HeapObject::Map(m)) = vm.heap.get(map_h)
+            {
+                let at_prev = i > 0
+                    && m.entries
+                        .get(i - 1)
+                        .is_some_and(|(ek, _)| ek.to_bits() == prev_bits);
+                if !at_prev {
+                    let end = i.min(m.entries.len());
+                    if let Some(pos) = (0..end).rev().find(|&idx| {
+                        m.entries
+                            .get(idx)
+                            .is_some_and(|(ek, _)| ek.to_bits() == prev_bits)
+                    }) {
+                        i = pos + 1;
+                    } else {
+                        i = i.saturating_sub(1);
+                    }
+                }
+            }
+            let entry = match vm.heap.get(map_h) {
+                Some(HeapObject::Map(m)) => m.entries.get(i).copied(),
+                _ => None,
+            };
+            let Some((k, v)) = entry else {
+                exhausted.set(true);
+                last_key_bits.set(None);
+                let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+                let _ =
+                    vm.heap
+                        .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
+                let _ = vm.heap.set_property(
+                    res_obj,
+                    "done",
+                    JsValue::from_bool(true),
+                    &mut vm.shapes,
+                )?;
+                return Ok(JsValue::from_handle(res_obj));
+            };
+            cursor.set(i + 1);
+            last_key_bits.set(Some(k.to_bits()));
+            let value = match kind {
+                MapIterKind::Keys => k,
+                MapIterKind::Values => v,
+                MapIterKind::Entries => {
+                    let pair = vm.heap.alloc_array(vec![k, v])?;
+                    JsValue::from_handle(pair)
+                }
+            };
+            let rm = vm.save_roots();
+            vm.push_root(value);
+            let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+            vm.restore_roots(rm);
+            let _ = vm
+                .heap
+                .set_property(res_obj, "value", value, &mut vm.shapes)?;
+            let _ =
+                vm.heap
+                    .set_property(res_obj, "done", JsValue::from_bool(false), &mut vm.shapes)?;
+            Ok(JsValue::from_handle(res_obj))
+        }),
+        &[this],
+    )?;
+    set_fn_meta(vm, next_fn, "next", 0)?;
+    let _ = vm
         .heap
-        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: arr,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(it))
+        .set_property(iter, "next", next_fn, &mut vm.shapes)?;
+    Ok(iter_val)
+}
+
+fn map_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    make_live_map_iterator(vm, this, MapIterKind::Keys)
 }
 
 fn map_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Map(m)) => m.entries.iter().map(|(_, v)| *v).collect(),
-        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
-    };
-    let arr = vm.heap.alloc_array(vals)?;
-    let it = vm
-        .heap
-        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: arr,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(it))
+    make_live_map_iterator(vm, this, MapIterKind::Values)
 }
 
 fn map_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let entries: Vec<(JsValue, JsValue)> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Map(m)) => m.entries.iter().copied().collect(),
-        _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
-    };
-    let mut pairs = Vec::with_capacity(entries.len());
-    for (k, v) in entries {
-        let pair = vm.heap.alloc_array(vec![k, v])?;
-        pairs.push(JsValue::from_handle(pair));
-    }
-    let arr = vm.heap.alloc_array(pairs)?;
-    let it = vm
-        .heap
-        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: arr,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(it))
+    make_live_map_iterator(vm, this, MapIterKind::Entries)
 }
 
 pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
@@ -2567,43 +2628,115 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::undefined())
 }
 
-fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(s)) => s.entries.iter().copied().collect(),
-        _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
+#[derive(Clone, Copy)]
+enum SetIterKind {
+    Values,
+    Entries,
+}
+
+fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> EcmaResult<JsValue> {
+    let Some(set_h) = this
+        .as_handle()
+        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+    else {
+        return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    let arr = vm.heap.alloc_array(vals)?;
-    let it = vm
+    let iter = vm.heap.alloc_object(vm.iterator_proto)?;
+    let iter_val = JsValue::from_handle(iter);
+    let cursor = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let last_val_bits = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+    let exhausted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let next_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, _args| {
+            if exhausted.get() {
+                let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+                let _ =
+                    vm.heap
+                        .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
+                let _ = vm.heap.set_property(
+                    res_obj,
+                    "done",
+                    JsValue::from_bool(true),
+                    &mut vm.shapes,
+                )?;
+                return Ok(JsValue::from_handle(res_obj));
+            }
+            let mut i = cursor.get();
+            if let Some(prev_bits) = last_val_bits.get()
+                && let Some(HeapObject::Set(s)) = vm.heap.get(set_h)
+            {
+                let at_prev = i > 0
+                    && s.entries
+                        .get(i - 1)
+                        .is_some_and(|ev| ev.to_bits() == prev_bits);
+                if !at_prev {
+                    let end = i.min(s.entries.len());
+                    if let Some(pos) = (0..end).rev().find(|&idx| {
+                        s.entries
+                            .get(idx)
+                            .is_some_and(|ev| ev.to_bits() == prev_bits)
+                    }) {
+                        i = pos + 1;
+                    } else {
+                        i = i.saturating_sub(1);
+                    }
+                }
+            }
+            let entry = match vm.heap.get(set_h) {
+                Some(HeapObject::Set(s)) => s.entries.get(i).copied(),
+                _ => None,
+            };
+            let Some(v) = entry else {
+                exhausted.set(true);
+                last_val_bits.set(None);
+                let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+                let _ =
+                    vm.heap
+                        .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
+                let _ = vm.heap.set_property(
+                    res_obj,
+                    "done",
+                    JsValue::from_bool(true),
+                    &mut vm.shapes,
+                )?;
+                return Ok(JsValue::from_handle(res_obj));
+            };
+            cursor.set(i + 1);
+            last_val_bits.set(Some(v.to_bits()));
+            let value = match kind {
+                SetIterKind::Values => v,
+                SetIterKind::Entries => {
+                    let pair = vm.heap.alloc_array(vec![v, v])?;
+                    JsValue::from_handle(pair)
+                }
+            };
+            let rm = vm.save_roots();
+            vm.push_root(value);
+            let res_obj = vm.heap.alloc_object(vm.object_proto)?;
+            vm.restore_roots(rm);
+            let _ = vm
+                .heap
+                .set_property(res_obj, "value", value, &mut vm.shapes)?;
+            let _ =
+                vm.heap
+                    .set_property(res_obj, "done", JsValue::from_bool(false), &mut vm.shapes)?;
+            Ok(JsValue::from_handle(res_obj))
+        }),
+        &[this],
+    )?;
+    set_fn_meta(vm, next_fn, "next", 0)?;
+    let _ = vm
         .heap
-        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: arr,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(it))
+        .set_property(iter, "next", next_fn, &mut vm.shapes)?;
+    Ok(iter_val)
+}
+
+fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    make_live_set_iterator(vm, this, SetIterKind::Values)
 }
 
 fn set_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let vals: Vec<JsValue> = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(s)) => s.entries.iter().copied().collect(),
-        _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
-    };
-    let mut pairs = Vec::with_capacity(vals.len());
-    for v in vals {
-        let pair = vm.heap.alloc_array(vec![v, v])?;
-        pairs.push(JsValue::from_handle(pair));
-    }
-    let arr = vm.heap.alloc_array(pairs)?;
-    let it = vm
-        .heap
-        .alloc(HeapObject::Iterator(crate::heap::JsIterator {
-            source: crate::heap::IteratorSource::Array {
-                array: arr,
-                index: 0,
-            },
-        }))?;
-    Ok(JsValue::from_handle(it))
+    make_live_set_iterator(vm, this, SetIterKind::Entries)
 }
 
 #[cfg(test)]
