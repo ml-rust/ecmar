@@ -2775,6 +2775,45 @@ impl Vm {
                     && entry.compiled_ic_epoch != proto_ic_epoch
                     && entry.recompile_count < max_recompiles
             });
+            let baseline_enabled =
+                self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
+            let needs_baseline_respec = !self.sync_jit
+                && baseline_enabled
+                && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.compiled_ic_epoch != proto_ic_epoch
+                        && entry.recompile_count < 2
+                });
+            if needs_baseline_respec {
+                let mut osr_boxed = boxed.to_vec();
+                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let respec = self.protos.get(proto_id as usize).and_then(|proto| {
+                    let t0 = std::time::Instant::now();
+                    let f = crate::jit::baseline::compile_baseline_osr(
+                        proto,
+                        target as usize,
+                        &osr_boxed,
+                        Some(&mut self.code_arena),
+                    )
+                    .map(std::sync::Arc::new);
+                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                    self.stats.jit_fg_compile_ns =
+                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    if f.is_some() {
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_baseline_compiles += 1;
+                    }
+                    f
+                });
+                if let (Some(f), Some(entry)) = (respec, self.osr_boxed_cache.get_mut(&key)) {
+                    entry.compiled = Some(f);
+                    entry.compiled_ic_epoch = proto_ic_epoch;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                }
+            }
             if !self.osr_boxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                     >= MAX_OSR_CACHE_ENTRIES
@@ -3022,6 +3061,44 @@ impl Vm {
                     && entry.compiled_ic_epoch != proto_ic_epoch
                     && entry.recompile_count < max_recompiles
             });
+            let baseline_enabled =
+                self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
+            let needs_baseline_respec = !self.sync_jit
+                && baseline_enabled
+                && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.compiled_ic_epoch != proto_ic_epoch
+                        && entry.recompile_count < 2
+                });
+            if needs_baseline_respec {
+                let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let respec = self.protos.get(proto_id as usize).and_then(|proto| {
+                    let t0 = std::time::Instant::now();
+                    let f = crate::jit::baseline::compile_baseline_osr(
+                        proto,
+                        target as usize,
+                        &osr_boxed,
+                        Some(&mut self.code_arena),
+                    )
+                    .map(std::sync::Arc::new);
+                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                    self.stats.jit_fg_compile_ns =
+                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    if f.is_some() {
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_baseline_compiles += 1;
+                    }
+                    f
+                });
+                if let (Some(f), Some(entry)) = (respec, self.osr_unboxed_cache.get_mut(&key)) {
+                    entry.compiled = Some(f);
+                    entry.compiled_ic_epoch = proto_ic_epoch;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                }
+            }
             if !self.osr_unboxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                     >= MAX_OSR_CACHE_ENTRIES
@@ -3679,7 +3756,7 @@ impl Vm {
                     || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
             let use_sync_tier2 = self.sync_jit
                 || (has_osr
-                    && self.frames.len() <= 2
+                    && self.frames.len() <= 1
                     && self.jit_frames_len == 0
                     && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
