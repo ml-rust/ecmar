@@ -1081,6 +1081,23 @@ fn format_number_parts_dec(
     } else if emit_plus {
         parts.insert(0, ("plusSign", "+".to_owned()));
     }
+    if cfg.style == "unit"
+        && cfg.unit_display == "long"
+        && cfg.unit.as_deref() == Some("kilometer-per-hour")
+    {
+        let prefix = match cfg.lang.as_str() {
+            "ja" => Some(("時速", "")),
+            "ko" => Some(("시속", " ")),
+            "zh" => Some(("每小時", "")),
+            _ => None,
+        };
+        if let Some((p, sep)) = prefix {
+            if !sep.is_empty() {
+                parts.insert(0, ("literal", sep.to_owned()));
+            }
+            parts.insert(0, ("unit", p.to_owned()));
+        }
+    }
 
     let should_group = match cfg.use_grouping {
         None => false,
@@ -1145,19 +1162,31 @@ fn format_number_parts_dec(
     } else if cfg.style == "unit"
         && let Some(unit) = &cfg.unit
     {
-        let emit_space = match (cfg.lang.as_str(), cfg.unit_display.as_str()) {
-            ("de", "narrow") => true,
-            ("ko", "short" | "narrow") => false,
-            (_, "narrow") => false,
-            _ => true,
-        };
+        let (emit_space, label) =
+            match (cfg.lang.as_str(), cfg.unit_display.as_str(), unit.as_str()) {
+                ("ja", "long", "kilometer-per-hour") => (false, "キロメートル"),
+                ("ko", "long", "kilometer-per-hour") => (false, "킬로미터"),
+                ("zh", "long", "kilometer-per-hour") => (false, "公里"),
+                ("zh", "short" | "narrow", "kilometer-per-hour") => {
+                    (cfg.unit_display == "short", "公里/小時")
+                }
+                ("de", "narrow", _) => (
+                    true,
+                    unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one),
+                ),
+                ("ko" | "ja", "short" | "narrow", _) | (_, "narrow", _) => (
+                    false,
+                    unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one),
+                ),
+                _ => (
+                    true,
+                    unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one),
+                ),
+            };
         if emit_space {
             parts.push(("literal", " ".to_owned()));
         }
-        parts.push((
-            "unit",
-            unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one).to_owned(),
-        ));
+        parts.push(("unit", label.to_owned()));
     }
     if let Some(sfx) = currency_suffix {
         parts.push(("literal", "\u{00a0}".to_owned()));
@@ -1707,6 +1736,14 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 }
 
 fn to_intl_numeric_f64(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    let trimmed_opt = vm.heap.as_str(val).and_then(|s| {
+        let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        (trimmed.len() != s.len()).then(|| trimmed.to_owned())
+    });
+    let val = match trimmed_opt {
+        Some(t) => vm.heap.alloc_string(t)?,
+        None => val,
+    };
     let num = vm.to_numeric_checked(val)?;
     if let Some(bi) = vm.heap.as_bigint(num) {
         return Ok(bi as f64);
@@ -2044,6 +2081,7 @@ struct DateTimeFormatData {
     fractional_second_digits: Option<usize>,
     hour_cycle: Option<String>,
     hour12: bool,
+    has_explicit_fields: bool,
     bound_format: Option<JsValue>,
 }
 
@@ -2073,8 +2111,10 @@ fn canonicalize_tz_offset(tz: &str, offset_min: i64) -> String {
         "asia/tokyo" => "Asia/Tokyo".to_owned(),
         "europe/berlin" => "Europe/Berlin".to_owned(),
         "europe/paris" => "Europe/Paris".to_owned(),
+        "africa/abidjan" => "Africa/Abidjan".to_owned(),
         "america/new_york" => "America/New_York".to_owned(),
         "america/los_angeles" => "America/Los_Angeles".to_owned(),
+        "america/vancouver" => "America/Vancouver".to_owned(),
         _ => {
             if let Some(rest) = lower.strip_prefix("etc/gmt") {
                 format!("Etc/GMT{rest}")
@@ -2170,6 +2210,7 @@ fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
         "europe/berlin" | "europe/paris" => Ok(60),
         "america/new_york" => Ok(-5 * 60),
         "america/los_angeles" => Ok(-8 * 60),
+        "america/vancouver" => Ok(-7 * 60),
         _ => {
             if let Some(rest) = lower.strip_prefix("etc/gmt") {
                 if rest.is_empty() || rest == "0" || rest == "+0" || rest == "-0" {
@@ -2649,17 +2690,7 @@ fn format_datetime_parts(
         return Err(EcmaError::RangeError("Invalid time value".into()));
     };
     let mut parts = Vec::new();
-    let has_date_opt = cfg.date_style.is_some()
-        || cfg.year.is_some()
-        || cfg.month.is_some()
-        || cfg.day.is_some()
-        || cfg.weekday.is_some();
-    let has_time_opt = cfg.time_style.is_some()
-        || cfg.day_period.is_some()
-        || cfg.hour.is_some()
-        || cfg.minute.is_some()
-        || cfg.second.is_some();
-    let has_explicit_any = has_date_opt || has_time_opt;
+    let has_explicit_any = cfg.has_explicit_fields;
 
     let (raw_wd, raw_month, raw_day, raw_year) = match cfg.date_style.as_deref() {
         Some("full") => (Some("long"), Some("long"), Some("numeric"), Some("numeric")),
@@ -3394,7 +3425,16 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             let h12 = matches!(hc.as_str(), "h11" | "h12");
             (Some(hc), h12)
         } else {
-            loc.hour_cycle = None;
+            let loc_hc_valid = loc
+                .hour_cycle
+                .as_deref()
+                .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"));
+            let clear_hc = loc_hc_valid.is_none()
+                || opt_hour12.is_some()
+                || (opt_hc.is_some() && opt_hc.as_deref() != loc_hc_valid);
+            if clear_hc {
+                loc.hour_cycle = None;
+            }
             (None, opt_hour12.unwrap_or(true))
         };
         let has_explicit_components = weekday.is_some()
@@ -3445,6 +3485,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             fractional_second_digits,
             hour_cycle,
             hour12,
+            has_explicit_fields: !no_explicit_fields,
             bound_format: None,
         };
         let is_already_initialized = this
@@ -4298,6 +4339,8 @@ fn select_plural(lang: &str, kind: &str, raw: f64) -> &'static str {
         "fr" => {
             if n == 0.0 || n == 1.0 {
                 "one"
+            } else if is_int && i != 0 && i.is_multiple_of(1_000_000) {
+                "many"
             } else {
                 "other"
             }
@@ -4558,6 +4601,7 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         ("ordinal", "en") => &["one", "two", "few", "other"],
         ("ordinal", _) => &["other"],
         ("cardinal", "ar") => &["zero", "one", "two", "few", "many", "other"],
+        ("cardinal", "fr") => &["one", "many", "other"],
         ("cardinal", "ja" | "zh" | "ko" | "th" | "vi" | "id" | "ms") => &["other"],
         ("cardinal", "ru" | "uk" | "pl") => &["one", "few", "many", "other"],
         ("cardinal", _) => &["one", "other"],

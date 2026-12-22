@@ -227,11 +227,56 @@ fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let Some(source) = vm.heap.as_str(first).map(std::borrow::Cow::into_owned) else {
         return Ok(first);
     };
-    let caller_strict = vm
+    let caller_ctx = vm
         .frames
         .last()
         .and_then(|f| vm.protos.get(f.proto_id as usize))
-        .is_some_and(|p| p.is_strict);
+        .map(|p| {
+            (
+                p.is_strict,
+                p.eval_allow_super_property,
+                p.eval_allow_super_call,
+                p.eval_allow_new_target,
+                p.eval_in_class_field_init,
+                p.eval_param_names.clone(),
+            )
+        });
+    let caller_strict = caller_ctx.as_ref().is_some_and(|(s, ..)| *s);
+    if let Some((
+        strict,
+        allow_super_property,
+        allow_super_call,
+        allow_new_target,
+        in_class_field_init,
+        param_names,
+    )) = caller_ctx
+        && (allow_super_property
+            || allow_super_call
+            || in_class_field_init
+            || !param_names.is_empty())
+    {
+        if source.trim().is_empty() {
+            return Ok(JsValue::undefined());
+        }
+        vm.pending_exception = None;
+        let eval_src = if strict {
+            format!("\"use strict\";\n{source}")
+        } else {
+            source.clone()
+        };
+        let program = crate::parser::Parser::parse_direct_eval_source(
+            &eval_src,
+            strict,
+            allow_super_property,
+            false,
+            allow_new_target,
+            in_class_field_init,
+            &param_names,
+        )?;
+        let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;
+        let base_id = vm.rebase_and_load_protos(&mut new_protos);
+        return vm.run_script(base_id + entry_id);
+    }
     vm.eval_source_with_strict(&source, caller_strict)
 }
 

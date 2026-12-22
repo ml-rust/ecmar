@@ -1216,6 +1216,7 @@ impl Parser {
             self.in_derived_ctor = false;
             self.in_function = true;
             self.in_new_target = true;
+            self.in_class_field_init = false;
             self.loop_depth = 0;
             self.switch_depth = 0;
             self.active_labels.clear();
@@ -1261,6 +1262,7 @@ impl Parser {
             self.in_derived_ctor = false;
             self.in_function = true;
             self.in_new_target = true;
+            self.in_class_field_init = false;
             self.loop_depth = 0;
             self.switch_depth = 0;
             self.active_labels.clear();

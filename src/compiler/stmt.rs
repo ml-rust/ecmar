@@ -493,7 +493,7 @@ impl Compiler {
                 }
                 _ => self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
-                    c.compile_expr(expr, tmp)?;
+                    c.compile_expr_named(expr, tmp, "default")?;
                     if let Some(ns_global) = c.module_ns_global.clone() {
                         c.emit_set_module_export(&ns_global, "default", tmp)?;
                     }
@@ -1402,6 +1402,44 @@ impl Compiler {
         };
         let parent_strict = self.funcs.last().is_some_and(|f| f.is_strict);
         let is_strict = parent_strict || super::scope::has_use_strict_directive(&func.body);
+        let (
+            eval_allow_super_property,
+            eval_allow_super_call,
+            eval_allow_new_target,
+            eval_in_class_field_init,
+        ) = if func.is_arrow {
+            self.funcs
+                .last()
+                .map(|p| {
+                    (
+                        p.eval_allow_super_property || effective_super.is_some(),
+                        p.eval_allow_super_call,
+                        p.eval_allow_new_target,
+                        p.eval_in_class_field_init,
+                    )
+                })
+                .unwrap_or((effective_super.is_some(), false, false, false))
+        } else {
+            (
+                effective_super.is_some(),
+                is_derived_ctor_return,
+                true,
+                false,
+            )
+        };
+        let eval_has_non_simple_params = func
+            .params
+            .iter()
+            .any(|p| p.default.is_some() || p.is_rest || !matches!(p.pattern, Pattern::Ident(_)));
+        let eval_param_names: Vec<String> = if eval_has_non_simple_params {
+            let mut refs = std::collections::HashSet::new();
+            for p in &func.params {
+                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
+            }
+            refs.into_iter().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
 
         let can_defer = !func.is_async
             && !func.is_generator
@@ -1476,6 +1514,11 @@ impl Compiler {
                     is_strict,
                     upvalue_names,
                 })),
+                eval_allow_super_property,
+                eval_allow_super_call,
+                eval_allow_new_target,
+                eval_in_class_field_init,
+                eval_param_names,
             };
             let expected_arg_count = func
                 .params
@@ -1501,6 +1544,11 @@ impl Compiler {
         );
         state.super_ctx = effective_super;
         state.is_derived_ctor = is_derived_ctor_return;
+        state.eval_allow_super_property = eval_allow_super_property;
+        state.eval_allow_super_call = eval_allow_super_call;
+        state.eval_allow_new_target = eval_allow_new_target;
+        state.eval_in_class_field_init = eval_in_class_field_init;
+        state.eval_param_names = eval_param_names;
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
@@ -2289,6 +2337,11 @@ impl Compiler {
         )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
+            proto.eval_allow_super_property = true;
+            proto.eval_allow_new_target = true;
+            if inst_super_ctx.is_some() {
+                proto.eval_allow_super_call = true;
+            }
         }
 
         if let Some((super_name, local_reg)) = &super_binding {
@@ -2367,6 +2420,10 @@ impl Compiler {
             self.with_saved_regs(|c| {
                 let mreg = c.alloc_temp()?;
                 c.compile_func_value_with_super(&method.func, mreg, method_super)?;
+                if let Some(proto) = c.finished.last_mut() {
+                    proto.eval_allow_super_property = true;
+                    proto.eval_allow_new_target = true;
+                }
                 if let Some(key_expr) = &method.computed_key {
                     let key_reg = c.alloc_temp()?;
                     c.compile_expr(key_expr, key_reg)?;
@@ -2492,6 +2549,13 @@ impl Compiler {
                     static_super_ctx.clone(),
                     false,
                 )?;
+                if let Some(proto) = c.finished.last_mut() {
+                    proto.eval_allow_super_property = true;
+                    proto.eval_allow_new_target = true;
+                    if !static_fields.is_empty() && class.static_blocks.is_empty() {
+                        proto.eval_in_class_field_init = true;
+                    }
+                }
                 let ignore_dst = c.alloc_temp()?;
                 let call_ic_idx = c.cur_mut()?.alloc_call_ic();
                 c.cur_mut()?.emit(OpCode::CallMethod {

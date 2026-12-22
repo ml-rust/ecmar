@@ -2064,7 +2064,8 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        vm.set_property(this, "length", JsValue::from_int(0))?;
+        let len_key = vm.heap.alloc_string("length")?;
+        vm.set_index_strict(this, len_key, JsValue::from_int(0))?;
         return Ok(JsValue::undefined());
     }
     let first = vm.get_index(this, JsValue::from_int(0))?;
@@ -2073,7 +2074,7 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
         let to = Vm::number_to_value((k - 1) as f64);
         if has_property_mop(vm, this, from)? {
             let val = vm.get_index(this, from)?;
-            vm.set_index(this, to, val)?;
+            vm.set_index_strict(this, to, val)?;
         } else {
             let _ = vm.delete_property(this, to)?;
         }
@@ -2087,7 +2088,8 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
             "Cannot modify a non-extensible or frozen array".into(),
         ));
     }
-    vm.set_property(this, "length", new_len)?;
+    let len_key = vm.heap.alloc_string("length")?;
+    vm.set_index_strict(this, len_key, new_len)?;
     Ok(first.or_undefined())
 }
 
@@ -4041,7 +4043,7 @@ fn arr_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
 }
 
 fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
+    if let Some(h) = dense_array_handle(vm, this) {
         let len = match vm.heap.get(h) {
             Some(HeapObject::Array(a)) => a.len(),
             _ => 0,
@@ -4079,7 +4081,7 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         _ => len,
     };
     for i in start..end {
-        vm.set_index(this, JsValue::from_int(i as i32), val)?;
+        vm.set_index_strict(this, Vm::number_to_value(i as f64), val)?;
     }
     Ok(this)
 }

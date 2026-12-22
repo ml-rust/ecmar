@@ -960,6 +960,16 @@ pub struct FunctionProto {
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
     pub lazy_body: Option<Box<LazyFunctionBody>>,
+    /// Whether direct `eval` inside this function allows `super.prop` / `super[key]`.
+    pub eval_allow_super_property: bool,
+    /// Whether direct `eval` inside this function allows `super(...)`.
+    pub eval_allow_super_call: bool,
+    /// Whether direct `eval` inside this function allows `new.target`.
+    pub eval_allow_new_target: bool,
+    /// Whether direct `eval` inside this function runs inside a class field initializer.
+    pub eval_in_class_field_init: bool,
+    /// Non-simple parameter names declared by this function for direct-eval conflict checks.
+    pub eval_param_names: Vec<String>,
 }
 
 static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
@@ -1011,5 +1021,6 @@ impl FunctionProto {
         self.template_sites = Vec::new();
         self.index_feedback = Vec::new();
         self.lazy_body = None;
+        self.eval_param_names = Vec::new();
     }
 }

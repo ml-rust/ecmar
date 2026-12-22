@@ -23,6 +23,7 @@ pub(super) struct ParserCtx {
     in_derived_ctor: bool,
     in_function: bool,
     in_new_target: bool,
+    in_class_field_init: bool,
     loop_depth: u32,
     switch_depth: u32,
     active_labels: Vec<(String, bool)>,
@@ -43,6 +44,7 @@ pub struct Parser {
     pub(super) in_derived_ctor: bool,
     pub(super) in_function: bool,
     pub(super) in_new_target: bool,
+    pub(super) in_class_field_init: bool,
     pub(super) loop_depth: u32,
     pub(super) switch_depth: u32,
     pub(super) active_labels: Vec<(String, bool)>,
@@ -65,6 +67,7 @@ impl Parser {
             in_derived_ctor: false,
             in_function: false,
             in_new_target: false,
+            in_class_field_init: false,
             loop_depth: 0,
             switch_depth: 0,
             active_labels: Vec::new(),
@@ -82,6 +85,7 @@ impl Parser {
             in_derived_ctor: self.in_derived_ctor,
             in_function: self.in_function,
             in_new_target: self.in_new_target,
+            in_class_field_init: self.in_class_field_init,
             loop_depth: self.loop_depth,
             switch_depth: self.switch_depth,
             active_labels: self.active_labels.clone(),
@@ -98,6 +102,7 @@ impl Parser {
         self.in_derived_ctor = ctx.in_derived_ctor;
         self.in_function = ctx.in_function;
         self.in_new_target = ctx.in_new_target;
+        self.in_class_field_init = ctx.in_class_field_init;
         self.loop_depth = ctx.loop_depth;
         self.switch_depth = ctx.switch_depth;
         self.active_labels = ctx.active_labels;
@@ -119,6 +124,11 @@ impl Parser {
             return Err(EcmaError::SyntaxError(
                 "Identifier 'yield' may not be used as an identifier reference in this context"
                     .into(),
+            ));
+        }
+        if self.in_class_field_init && name == "arguments" {
+            return Err(EcmaError::SyntaxError(
+                "'arguments' is not allowed in class field initializer".into(),
             ));
         }
         Ok(())
@@ -296,6 +306,40 @@ impl Parser {
         parser.parse_program(false)
     }
 
+    /// Lexes and parses direct `eval` source using the caller frame's static context.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn parse_direct_eval_source(
+        source: &str,
+        strict: bool,
+        allow_super_property: bool,
+        allow_super_call: bool,
+        allow_new_target: bool,
+        in_class_field_init: bool,
+        param_names: &[String],
+    ) -> EcmaResult<Program> {
+        let tokens = Lexer::new(source).tokenize()?;
+        let mut parser = Self::new(tokens);
+        parser.in_method = allow_super_property;
+        parser.in_derived_ctor = allow_super_call;
+        parser.in_new_target = allow_new_target;
+        parser.in_class_field_init = in_class_field_init;
+        let program = parser.parse_program_with_initial_strict(false, strict)?;
+        if !param_names.is_empty() {
+            let mut var_names = Vec::new();
+            for stmt in &program.body {
+                collect_var_declared_names(stmt, &mut var_names);
+            }
+            for name in &var_names {
+                if param_names.iter().any(|p| p == name) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+        }
+        Ok(program)
+    }
+
     /// Lexes and parses an ES module source string into a [`Program`].
     pub fn parse_module_source(source: &str) -> EcmaResult<Program> {
         let tokens = Lexer::new_module(source).tokenize()?;
@@ -358,8 +402,16 @@ impl Parser {
 
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
+        self.parse_program_with_initial_strict(is_module, is_module)
+    }
+
+    fn parse_program_with_initial_strict(
+        &mut self,
+        is_module: bool,
+        initial_strict: bool,
+    ) -> EcmaResult<Program> {
         self.is_module = is_module;
-        self.is_strict = is_module;
+        self.is_strict = initial_strict;
         let mut body = Vec::new();
         let mut in_directive_prologue = true;
         let mut escaped_directive_indices = Vec::new();
@@ -938,6 +990,7 @@ impl Parser {
         self.in_derived_ctor = false;
         self.in_function = true;
         self.in_new_target = true;
+        self.in_class_field_init = false;
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.active_labels.clear();
@@ -1173,6 +1226,7 @@ impl Parser {
                     self.in_derived_ctor = is_derived_ctor;
                     self.in_function = true;
                     self.in_new_target = true;
+                    self.in_class_field_init = false;
                     self.loop_depth = 0;
                     self.switch_depth = 0;
                     self.active_labels.clear();

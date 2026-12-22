@@ -82,6 +82,16 @@ pub(super) struct FuncState {
     pub(super) super_ctx: Option<(String, bool)>,
     /// True while compiling a derived class constructor body.
     pub(super) is_derived_ctor: bool,
+    /// Whether direct `eval` inside this function allows `super.prop` / `super[key]`.
+    pub(super) eval_allow_super_property: bool,
+    /// Whether direct `eval` inside this function allows `super(...)`.
+    pub(super) eval_allow_super_call: bool,
+    /// Whether direct `eval` inside this function allows `new.target`.
+    pub(super) eval_allow_new_target: bool,
+    /// Whether direct `eval` inside this function runs inside a class field initializer.
+    pub(super) eval_in_class_field_init: bool,
+    /// Non-simple parameter names declared by this function for direct-eval conflict checks.
+    pub(super) eval_param_names: Vec<String>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -132,6 +142,11 @@ impl FuncState {
             pending_labels: Vec::new(),
             super_ctx: None,
             is_derived_ctor: false,
+            eval_allow_super_property: false,
+            eval_allow_super_call: false,
+            eval_allow_new_target: false,
+            eval_in_class_field_init: false,
+            eval_param_names: Vec::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             annex_b_fn_ptrs: HashSet::new(),
@@ -265,6 +280,11 @@ impl FuncState {
             index_feedback: Vec::new(),
             has_loop,
             lazy_body: None,
+            eval_allow_super_property: self.eval_allow_super_property,
+            eval_allow_super_call: self.eval_allow_super_call,
+            eval_allow_new_target: self.eval_allow_new_target,
+            eval_in_class_field_init: self.eval_in_class_field_init,
+            eval_param_names: self.eval_param_names,
         }
     }
 }

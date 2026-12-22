@@ -2220,6 +2220,11 @@ mod tests {
             index_feedback: Vec::new(),
             has_loop: false,
             lazy_body: None,
+            eval_allow_super_property: false,
+            eval_allow_super_call: false,
+            eval_allow_new_target: false,
+            eval_in_class_field_init: false,
+            eval_param_names: Vec::new(),
         }
     }
 

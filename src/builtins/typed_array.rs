@@ -2305,6 +2305,9 @@ fn ensure_ta_writable(vm: &Vm, ta: JsTypedArray) -> EcmaResult<()> {
 fn typed_array_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_h, ta) = require_ta(vm, this)?;
     ensure_ta_writable(vm, ta)?;
+    let Some(len) = typed_array_current_length(&vm.heap, ta) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
     let raw_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let (num, bi) = if ta.kind.is_bigint() {
         (0.0, to_bigint_strict(vm, raw_val)?)
@@ -2312,14 +2315,14 @@ fn typed_array_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         (to_number_checked(vm, raw_val)?, 0)
     };
     let start = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
         0
     };
     let end = if let Some(v) = args.get(2).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, ta.length)
+        resolve_rel_idx(to_integer_or_infinity(vm, v)?, len)
     } else {
-        ta.length
+        len
     };
     let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
@@ -3056,8 +3059,11 @@ fn typed_array_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 fn typed_array_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
     ensure_ta_writable(vm, ta)?;
-    let mut vals = Vec::with_capacity(ta.length);
-    for i in 0..ta.length {
+    let Some(len) = typed_array_current_length(&vm.heap, ta) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
+    let mut vals = Vec::with_capacity(len);
+    for i in 0..len {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
             vals.push(v);
         }
@@ -4027,7 +4033,7 @@ fn atomics_wait(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     };
     let timeout_arg = args.get(3).copied().unwrap_or_else(JsValue::undefined);
     let q = to_number_checked(vm, timeout_arg)?;
-    let _t = if q.is_nan() {
+    let t = if q.is_nan() {
         f64::INFINITY
     } else {
         q.max(0.0)
@@ -4039,7 +4045,15 @@ fn atomics_wait(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     } else {
         to_int32(vm.to_number(cur)) == expected_i32
     };
-    let status = if matches { "timed-out" } else { "not-equal" };
+    let status = if matches {
+        if t.is_finite() && t > 0.0 {
+            let ms = t.ceil().min(1000.0) as u64;
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        "timed-out"
+    } else {
+        "not-equal"
+    };
     vm.heap.alloc_string(status)
 }
 
@@ -4096,6 +4110,10 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         let ph = vm.heap.alloc_promise()?;
         let p = JsValue::from_handle(ph);
         if t.is_finite() {
+            if t > 0.0 {
+                let ms = t.ceil().min(1000.0) as u64;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             let s = vm.heap.alloc_string("timed-out")?;
             vm.fulfill_promise(ph, s);
         }

@@ -4513,26 +4513,20 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
             Some(HeapObject::NativeFn(id)) => {
                 let bag = vm.native_props.get(&id.0).copied();
                 let in_bag =
-                    bag.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
+                    props.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
                 in_bag
                     || match key.as_ref() {
-                        "name" => !bag.is_some_and(|p| {
+                        "name" => !props.is_some_and(|p| {
                             vm.heap
                                 .get_own_property(p, "__ecmar_del_name", &vm.shapes)
                                 .is_some()
                         }),
-                        "length" => !bag.is_some_and(|p| {
+                        "length" => !props.is_some_and(|p| {
                             vm.heap
                                 .get_own_property(p, "__ecmar_del_length", &vm.shapes)
                                 .is_some()
                         }),
-                        "prototype" => matches!(
-                            vm.natives.get(id.0 as usize),
-                            Some(
-                                crate::vm::NativeCallable::HostCtor { .. }
-                                    | crate::vm::NativeCallable::BuiltinCtor { .. }
-                            )
-                        ),
+                        "prototype" => true,
                         _ => false,
                     }
             }
