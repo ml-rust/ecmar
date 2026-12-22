@@ -541,7 +541,7 @@ pub(crate) fn byte_to_utf16_offset(s: &str, is_ascii: bool, byte_idx: usize) -> 
 }
 
 /// Extracts the scalar value covering UTF-16 offset `idx` in a non-ASCII string.
-fn non_ascii_char_at_utf16(s: &str, idx: usize) -> Option<char> {
+pub(crate) fn non_ascii_char_at_utf16(s: &str, idx: usize) -> Option<char> {
     let mut u16_pos = 0usize;
     for ch in s.chars() {
         let width = ch.len_utf16();
@@ -2929,6 +2929,52 @@ mod tests {
             [full, limited, zero, overridden, calls > 0].join(";")
         "#;
         assert_eq!(eval_str(src), "a|1|b|22|c;a|1|b;0;a|1|b|22|c;true");
+    }
+
+    #[test]
+    fn string_split_and_sticky_unicode_zero_length_and_custom_symbol() {
+        let src = r#"
+            const unicodeSplit = "a😀b😀c".split(/😀/).join("|");
+            const zeroLenSplit = "abc".split(/(?:)/).join("|");
+            const res = "a1b".split(/(x)?(\d)/);
+            const optCaptureOk = res.length === 4 && res[0] === "a" && res[1] === undefined && res[2] === "1" && res[3] === "b";
+            const r = /a/;
+            r[Symbol.split] = () => ["custom"];
+            const customSplit = "aba".split(r).join("|");
+
+            const text = "😀 foo 😀 bar";
+            const stickyU = /[^\s]+/yu;
+            const tokensU = [];
+            let posU = 0;
+            while (posU < text.length) {
+                while (posU < text.length && text[posU] === " ") posU++;
+                if (posU >= text.length) break;
+                stickyU.lastIndex = posU;
+                const m = stickyU.exec(text);
+                if (!m) break;
+                tokensU.push(m[0]);
+                posU = stickyU.lastIndex;
+            }
+
+            const sticky = /[^\s]+/y;
+            const tokens = [];
+            let pos = 0;
+            while (pos < text.length) {
+                while (pos < text.length && text[pos] === " ") pos++;
+                if (pos >= text.length) break;
+                sticky.lastIndex = pos;
+                const m = sticky.exec(text);
+                if (!m) break;
+                tokens.push(m[0]);
+                pos = sticky.lastIndex;
+            }
+
+            [unicodeSplit, zeroLenSplit, optCaptureOk, customSplit, tokensU.join("|"), tokens.join("|")].join(";")
+        "#;
+        assert_eq!(
+            eval_str(src),
+            "a|b|c;a|b|c;true;custom;😀|foo|😀|bar;😀|foo|😀|bar"
+        );
     }
 
     #[test]

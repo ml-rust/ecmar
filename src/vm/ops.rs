@@ -184,8 +184,10 @@ impl Vm {
                         && o.shape == entry.receiver_shape
                         && o.proto == entry.expected_proto
             ),
-            HeapKind::Array => !self.array_props.contains_key(&handle),
-            HeapKind::String | HeapKind::RegExp => true,
+            HeapKind::Array | HeapKind::RegExp => {
+                self.array_props_len == 0 || !self.array_props.contains_key(&handle)
+            }
+            HeapKind::String => true,
             _ => false,
         }
     }
@@ -862,17 +864,28 @@ impl Vm {
                         _ => {}
                     }
                 }
-                if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
-                    return res;
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
                 }
-                self.record_proto_ic(
-                    handle,
-                    (crate::shape::ShapeId::ROOT, self.regexp_proto),
-                    self.regexp_proto,
-                    name,
-                    proto_id,
-                    ic_idx,
-                );
+                if own_bag.is_none() {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.regexp_proto),
+                        self.regexp_proto,
+                        name,
+                        proto_id,
+                        ic_idx,
+                    );
+                }
                 self.get_proto_property(self.regexp_proto, obj, name)
             }
             HeapKind::Generator => {
@@ -1355,6 +1368,9 @@ impl Vm {
                     if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
                         re.last_index = next;
                     }
+                } else {
+                    let bag = self.ensure_promise_prop_bag(handle)?;
+                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
@@ -1504,7 +1520,8 @@ impl Vm {
                     let idx = num as usize;
                     let ch = match self.heap.flatten_string_info(handle) {
                         Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
-                        Some((s, false)) => s.chars().nth(idx).map(|c| Err(c.to_string())),
+                        Some((s, false)) => crate::builtins::non_ascii_char_at_utf16(s, idx)
+                            .map(|c| Err(c.to_string())),
                         None => None,
                     };
                     match ch {
@@ -1762,6 +1779,10 @@ impl Vm {
                 let bag = self.ensure_promise_prop_bag(handle)?;
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
                 Ok(())
+            }
+            HeapKind::RegExp => {
+                let name = self.to_property_key(key).into_owned();
+                self.set_prop_ic(obj, &name, val, u32::MAX, 0)
             }
             _ => Ok(()),
         }

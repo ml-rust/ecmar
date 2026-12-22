@@ -2215,7 +2215,7 @@ impl Vm {
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
-        const BASELINE_OSR_TIER_UP_SLICE: u64 = 8_192;
+        const BASELINE_OSR_TIER_UP_SLICE: u64 = 24_576;
         let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
         let (compiled, is_unopt_osr) = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
@@ -3065,6 +3065,22 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
+        if self
+            .protos
+            .get(idx)
+            .is_some_and(|p| p.tier != crate::bytecode::Tier::Tier1)
+        {
+            let captured = self.collect_captured_local_regs(proto_id);
+            if let Some(proto) = self.protos.get_mut(idx) {
+                if crate::tier1::optimize_proto(proto, &captured) {
+                    self.stats.tier1_compilations += 1;
+                }
+                proto.has_loop = proto
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+            }
+        }
         let Some((proto_ic_epoch, is_large_fn, allow_sync_tier2, has_loop)) =
             self.protos.get(idx).map(|p| {
                 (
@@ -6615,8 +6631,8 @@ mod jit_deopt_tests {
         // Long single-call loop exits Baseline OSR at the slice and promotes to Tier-2.
         let mut long_realm = crate::Realm::with_config(cfg(u64::MAX))?;
         let long_val =
-            long_realm.eval("let s = 0; for (let i = 0; i < 10000; i++) { s = s + i; } s;")?;
-        assert_eq!(long_val.as_number(), Some(49_995_000.0));
+            long_realm.eval("let s = 0; for (let i = 0; i < 30000; i++) { s = s + i; } s;")?;
+        assert_eq!(long_val.as_number(), Some(449_985_000.0));
         assert!(long_realm.stats().jit_baseline_compiles >= 1);
         assert!(long_realm.stats().jit_tier2_compiles >= 1);
         for entry in long_realm.vm().osr_unboxed_cache.values() {
@@ -6624,10 +6640,10 @@ mod jit_deopt_tests {
         }
 
         // Finite fuel below and above the slice still exhausts fuel accurately.
-        for fuel in [500_u64, 9_000_u64] {
+        for fuel in [500_u64, 26_000_u64] {
             let mut fuel_realm = crate::Realm::with_config(cfg(fuel))?;
             let err =
-                fuel_realm.eval("let s = 0; for (let i = 0; i < 10000; i++) { s = s + i; } s;");
+                fuel_realm.eval("let s = 0; for (let i = 0; i < 30000; i++) { s = s + i; } s;");
             assert!(
                 matches!(err, Err(EcmaError::FuelExhausted)),
                 "expected FuelExhausted for fuel={fuel}, got {err:?}"
@@ -6639,14 +6655,53 @@ mod jit_deopt_tests {
         let mut call_realm = crate::Realm::with_config(cfg(u64::MAX))?;
         let call_val = call_realm.eval(
             "function addOne(x) { return x + 1; } \
-             let s = 0; for (let i = 0; i < 10000; i++) { s = s + addOne(i); } s;",
+             let s = 0; for (let i = 0; i < 30000; i++) { s = s + addOne(i); } s;",
         )?;
-        assert_eq!(call_val.as_number(), Some(50_005_000.0));
+        assert_eq!(call_val.as_number(), Some(450_015_000.0));
         assert!(call_realm.stats().jit_baseline_compiles >= 1);
         assert!(call_realm.stats().jit_tier2_compiles >= 1);
         for entry in call_realm.vm().osr_unboxed_cache.values() {
             assert_eq!(entry.deopt_count, 0);
         }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_baseline_runs_tier1_before_compile() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 100,
+            baseline_threshold: 7,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..crate::vm::VmConfig::default()
+        })?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let res = realm.eval(
+            "function loopy(n) { \
+                let s = 0; \
+                for (let i = 0; i < n; i++) { s = s + i; } \
+                return s; \
+             } \
+             let total = 0; \
+             for (let k = 0; k < 20; k++) { total = total + loopy(2); } \
+             total;",
+        )?;
+        assert_eq!(res.as_number(), Some(20.0));
+        let loopy = realm
+            .vm()
+            .protos
+            .iter()
+            .find(|p| p.name.as_deref() == Some("loopy"));
+        let Some(proto) = loopy else {
+            return Err(EcmaError::TypeError("expected loopy proto".into()));
+        };
+        assert_eq!(proto.tier, crate::bytecode::Tier::Tier1);
+        assert!(proto.has_loop);
+        assert!(realm.stats().tier1_compilations >= 1);
+        assert!(realm.stats().jit_baseline_compiles >= 1);
         Ok(())
     }
 }

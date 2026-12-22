@@ -40,6 +40,7 @@ pub(crate) use proxy::{
     proxy_get_own_descriptor, proxy_get_with_handle, proxy_has, proxy_is_extensible,
     proxy_own_keys, proxy_prevent_extensions, proxy_set, proxy_set_with_handle,
 };
+pub(crate) use string::non_ascii_char_at_utf16;
 #[cfg(feature = "jit")]
 pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 pub(crate) use typed_array::{typed_array_get, typed_array_get_mut, typed_array_set_num};

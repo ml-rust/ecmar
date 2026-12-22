@@ -588,10 +588,10 @@ impl Vm {
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
-        let should_collect = self
-            .protos
-            .get(proto_id as usize)
-            .is_some_and(|p| p.hotness.saturating_add(1) == self.hot_threshold);
+        let should_collect = self.protos.get(proto_id as usize).is_some_and(|p| {
+            p.tier != crate::bytecode::Tier::Tier1
+                && p.hotness.saturating_add(1) == self.hot_threshold
+        });
         let captured_locals = if should_collect {
             self.collect_captured_local_regs(proto_id)
         } else {

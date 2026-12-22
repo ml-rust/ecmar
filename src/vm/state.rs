@@ -3389,4 +3389,60 @@ mod tests {
         assert_eq!(ok, JsValue::from_bool(true));
         Ok(())
     }
+
+    #[test]
+    fn derived_ctor_return_edge_cases() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            class Base {
+              constructor(id) { this._id = id; }
+            }
+            class ReturnBeforeSuper extends Base {
+              constructor() {
+                return;
+                super(1);
+              }
+            }
+            let threwRef = false;
+            try {
+              new ReturnBeforeSuper();
+            } catch (e) {
+              threwRef = e instanceof ReferenceError;
+            }
+            class ObjectBeforeSuper extends Base {
+              constructor() {
+                return { custom: 99 };
+                super(2);
+              }
+            }
+            const beforeObj = new ObjectBeforeSuper();
+            class ObjectAfterSuper extends Base {
+              constructor(id) {
+                super(id);
+                return { custom: 77 };
+              }
+            }
+            const afterObj = new ObjectAfterSuper(3);
+            class ReturnUndefinedAfterSuper extends Base {
+              constructor(id) {
+                super(id);
+                this._extra = 123;
+                return undefined;
+              }
+            }
+            const undefRet = new ReturnUndefinedAfterSuper(4);
+            threwRef
+              && beforeObj.custom === 99
+              && !(beforeObj instanceof ObjectBeforeSuper)
+              && afterObj.custom === 77
+              && !(afterObj instanceof ObjectAfterSuper)
+              && undefRet instanceof ReturnUndefinedAfterSuper
+              && undefRet._id === 4
+              && undefRet._extra === 123
+            "#,
+        )?;
+        assert_eq!(ok, JsValue::from_bool(true));
+        Ok(())
+    }
 }
