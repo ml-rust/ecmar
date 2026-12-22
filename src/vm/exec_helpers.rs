@@ -1623,6 +1623,7 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_bg_tier2(
         &mut self,
         key: crate::jit::cranelift::BgJobKey,
@@ -1631,6 +1632,7 @@ impl Vm {
         boxed_regs: Vec<u16>,
         cache_boxed_regs: Box<[u16]>,
         compiled_ic_epoch: u32,
+        speculative: bool,
     ) -> bool {
         if self.jit_compiler.is_none() || self.jit_bg_in_flight.contains(&key) {
             return false;
@@ -1674,7 +1676,7 @@ impl Vm {
             generation: self.jit_generation,
             reply,
         };
-        if crate::jit::cranelift::enqueue_bg_compile(job) {
+        if crate::jit::cranelift::enqueue_bg_compile(job, speculative) {
             self.jit_bg_in_flight.insert(key);
             self.jit_bg_pending = self.jit_bg_pending.saturating_add(1);
             true
@@ -1913,6 +1915,7 @@ impl Vm {
                         osr_boxed,
                         boxed.clone(),
                         proto_ic_epoch,
+                        false,
                     );
                 }
             } else if needs_tier_up {
@@ -2086,6 +2089,7 @@ impl Vm {
                         osr_boxed,
                         Box::new([]),
                         proto_ic_epoch,
+                        false,
                     );
                 }
             } else if needs_tier_up {
@@ -2412,6 +2416,7 @@ impl Vm {
                     extra_boxed,
                     Box::new([]),
                     proto_ic_epoch,
+                    false,
                 ) {
                     return;
                 }
@@ -2523,6 +2528,7 @@ impl Vm {
                     extra_boxed,
                     Box::new([]),
                     proto_ic_epoch,
+                    true,
                 );
             }
         }
@@ -3374,6 +3380,12 @@ mod jit_deopt_tests {
             e.disabled = true;
             e.deopt_count = MAX_JIT_DEOPTS;
         }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while vm.jit_bg_pending > 0 && std::time::Instant::now() < deadline {
+            vm.poll_background_compiles();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        vm.poll_background_compiles();
         let compiles_before_disabled = vm.stats.native_jit_compilations;
         vm.protos[get_y_id].ic_epoch = vm.protos[get_y_id].ic_epoch.wrapping_add(1);
         vm.maybe_compile_native_jit(get_y_id as u32);

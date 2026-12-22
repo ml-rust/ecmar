@@ -247,10 +247,22 @@ pub(crate) struct BgCompileResult {
     pub(crate) elapsed_ns: u64,
 }
 
+static BG_QUEUE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const BG_QUEUE_SPECULATIVE_LIMIT: usize = 32;
+const BG_QUEUE_HARD_LIMIT: usize = 64;
+
 /// Enqueues a Tier-2 background compilation job on the process-wide daemon worker thread.
 ///
-/// Returns `false` if the worker thread could not be initialized or has exited.
-pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
+/// Returns `false` if the global queue budget is full or the worker thread is unavailable.
+pub(crate) fn enqueue_bg_compile(job: BgCompileJob, speculative: bool) -> bool {
+    let limit = if speculative {
+        BG_QUEUE_SPECULATIVE_LIMIT
+    } else {
+        BG_QUEUE_HARD_LIMIT
+    };
+    if BG_QUEUE_DEPTH.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+        return false;
+    }
     static BG_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BgCompileJob>>> =
         std::sync::OnceLock::new();
     let Some(tx) = BG_WORKER.get_or_init(|| {
@@ -262,6 +274,7 @@ pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
                     return;
                 };
                 while let Ok(job) = rx.recv() {
+                    BG_QUEUE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     if job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
@@ -283,7 +296,12 @@ pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
     }) else {
         return false;
     };
-    tx.send(job).is_ok()
+    BG_QUEUE_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tx.send(job).is_err() {
+        BG_QUEUE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 impl JitCompiler {
@@ -981,6 +999,8 @@ struct IrState<'a> {
     sigs: HelperSigs,
     has_native_floor: bool,
     has_fuel_limit: bool,
+    optimize: bool,
+    is_large_fn: bool,
     args_slot: Option<StackSlot>,
     lit_vals_slot: Option<StackSlot>,
     child_ctx_slot: Option<StackSlot>,
@@ -2510,6 +2530,8 @@ fn build_ir<'a>(
         sigs,
         has_native_floor,
         has_fuel_limit,
+        optimize,
+        is_large_fn,
         args_slot,
         lit_vals_slot,
         child_ctx_slot,
@@ -5496,7 +5518,12 @@ fn emit_get_prop(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let ic = state.proto.ics.get(ic_idx as usize);
-    let ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
+    let raw_ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
+    let ic_entries = if state.is_large_fn && !state.optimize {
+        &raw_ic_entries[..raw_ic_entries.len().min(1)]
+    } else {
+        raw_ic_entries
+    };
     let proto_ic = ic.and_then(|ic| ic.proto_entry()).filter(|e| {
         let kind_ok = matches!(
             e.receiver_kind,
@@ -5513,9 +5540,10 @@ fn emit_get_prop(
                 .checked_mul(8)
                 .is_some_and(|v| i32::try_from(v).is_ok())
         } else {
-            e.getter_proto_id
-                .and_then(|pid| state.protos.get(pid as usize))
-                .is_some_and(is_pure_inline_callee)
+            !(state.is_large_fn && !state.optimize)
+                && e.getter_proto_id
+                    .and_then(|pid| state.protos.get(pid as usize))
+                    .is_some_and(is_pure_inline_callee)
         }
     });
 
@@ -5838,6 +5866,7 @@ fn emit_get_prop(
         // 3. Either inline a pure prototype getter or load a plain data slot.
         builder.switch_to_block(holder_check);
         if entry.getter.is_some()
+            && !(state.is_large_fn && !state.optimize)
             && let Some(g_pid) = entry.getter_proto_id
             && let Some(getter_proto) = state.protos.get(g_pid as usize)
             && is_pure_inline_callee(getter_proto)
@@ -6117,7 +6146,12 @@ fn emit_set_prop(
     let obj_v = state.read_reg(builder, obj, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
     let ic = state.proto.ics.get(ic_idx as usize);
-    let ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
+    let raw_ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
+    let ic_entries = if state.is_large_fn && !state.optimize {
+        &raw_ic_entries[..raw_ic_entries.len().min(1)]
+    } else {
+        raw_ic_entries
+    };
     let transition_entry = if state.object_proto_clean {
         ic.and_then(|ic| ic.transition_entry())
     } else {
@@ -8584,7 +8618,8 @@ fn emit_call(
             _ => None,
         });
 
-    if let Some(target_proto_id) = expected_proto_id
+    if !(state.is_large_fn && !state.optimize)
+        && let Some(target_proto_id) = expected_proto_id
         && let Some(callee_proto) = state.protos.get(target_proto_id as usize)
         && is_pure_inline_callee(callee_proto)
     {
