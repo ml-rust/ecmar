@@ -51,6 +51,13 @@ pub const CONS_MIN_BYTES: usize = 32;
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
 pub const SLICE_MIN_BYTES: usize = 4;
 
+/// Minimum root backing buffer length (in bytes) before the slice retention guard applies.
+pub const SLICE_RETENTION_PARENT_MIN_BYTES: usize = 256;
+
+/// Copy a slice into a standalone flat string when `slice_len * SLICE_RETENTION_MAX_RATIO < parent_len`
+/// on parents larger than [`SLICE_RETENTION_PARENT_MIN_BYTES`], preventing small slices from pinning huge buffers.
+pub const SLICE_RETENTION_MAX_RATIO: usize = 8;
+
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
 pub enum JsString {
@@ -2042,6 +2049,19 @@ impl Heap {
                         utf16_len,
                         is_ascii,
                     } => {
+                        let parent_len = text.len();
+                        if slice_len < 64
+                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                        {
+                            let sub = text
+                                .get(byte_start..byte_end)
+                                .ok_or_else(|| {
+                                    EcmaError::RangeError("Invalid string slice bounds".into())
+                                })?
+                                .to_owned();
+                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                        }
                         let shared: Arc<str> = Arc::from(text.as_str());
                         let is_ascii = *is_ascii;
                         let utf16_len = *utf16_len;
@@ -2053,6 +2073,19 @@ impl Heap {
                         (shared, byte_start, is_ascii, true)
                     }
                     JsString::Shared { text, is_ascii, .. } => {
+                        let parent_len = text.len();
+                        if slice_len < 64
+                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                        {
+                            let sub = text
+                                .get(byte_start..byte_end)
+                                .ok_or_else(|| {
+                                    EcmaError::RangeError("Invalid string slice bounds".into())
+                                })?
+                                .to_owned();
+                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                        }
                         (Arc::clone(text), byte_start, *is_ascii, false)
                     }
                     JsString::Sliced {
@@ -2065,12 +2098,22 @@ impl Heap {
                         if byte_end > *byte_len as usize {
                             return Err(EcmaError::RangeError("slice end out of bounds".into()));
                         }
-                        (
-                            Arc::clone(parent),
-                            (*base as usize) + byte_start,
-                            *is_ascii,
-                            false,
-                        )
+                        let abs_start = (*base as usize) + byte_start;
+                        let parent_len = parent.len();
+                        if slice_len < 64
+                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                        {
+                            let abs_end = abs_start.saturating_add(slice_len);
+                            let sub = parent
+                                .get(abs_start..abs_end)
+                                .ok_or_else(|| {
+                                    EcmaError::RangeError("Invalid string slice bounds".into())
+                                })?
+                                .to_owned();
+                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                        }
+                        (Arc::clone(parent), abs_start, *is_ascii, false)
                     }
                     JsString::Cons { .. } => {
                         return Err(EcmaError::TypeError("Expected string receiver".into()));
@@ -4316,6 +4359,47 @@ mod tests {
         // Exceeding gc_threshold must still trigger collection.
         heap.live_bytes = heap.gc_threshold();
         assert!(heap.should_collect());
+        Ok(())
+    }
+
+    #[test]
+    fn small_slice_of_large_string_copies_instead_of_pinning_parent() -> EcmaResult<()> {
+        let mut heap = Heap::new(16 * 1024 * 1024);
+
+        let large = heap.alloc(HeapObject::String(JsString::from_flat("x".repeat(4096))))?;
+        let small_slice = heap.alloc_sliced_string(large, 10, 16)?;
+        match heap.get(small_slice) {
+            Some(HeapObject::String(JsString::Flat { text, .. })) => {
+                assert_eq!(text, "xxxxxx");
+            }
+            other => {
+                return Err(EcmaError::TypeError(format!(
+                    "expected JsString::Flat, got {other:?}"
+                )));
+            }
+        }
+        assert!(matches!(
+            heap.get(large),
+            Some(HeapObject::String(JsString::Flat { .. }))
+        ));
+
+        let short = heap.alloc(HeapObject::String(JsString::from_flat("item-123".into())))?;
+        let short_slice = heap.alloc_sliced_string(short, 0, 4)?;
+        match heap.get(short_slice) {
+            Some(HeapObject::String(JsString::Sliced {
+                byte_start,
+                byte_len,
+                ..
+            })) => {
+                assert_eq!(*byte_start, 0);
+                assert_eq!(*byte_len, 4);
+            }
+            other => {
+                return Err(EcmaError::TypeError(format!(
+                    "expected JsString::Sliced, got {other:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }
