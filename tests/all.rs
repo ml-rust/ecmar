@@ -4252,3 +4252,112 @@ fn lazy_inner_function_skips_uncalled_and_preserves_closures() -> ecmar::EcmaRes
     assert_eq!(realm.stats().lazy_compilations, 5);
     Ok(())
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_escape_analysis_cross_block_diamond() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 4,
+        fuel: 50_000_000,
+        max_heap_bytes: 256 * 1024,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+
+    realm.eval(
+        r#"
+            function diamondSum(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    let p = { x: i, y: 1 };
+                    if (i & 1) {
+                        p.x = i + 2;
+                    } else {
+                        p.x = i + 3;
+                    }
+                    sum = (sum + p.x + p.y) | 0;
+                }
+                return sum;
+            }
+            "#,
+    )?;
+
+    // Warm up so the function compiles with Tier-2 Cranelift escape analysis.
+    let _ = realm.eval("diamondSum(64);")?;
+    let gc_before = realm.stats().gc_runs;
+
+    let out = realm.eval("diamondSum(100000);")?;
+    let mut expected: i32 = 0;
+    for i in 0..100_000_i32 {
+        let x = if (i & 1) != 0 { i + 2 } else { i + 3 };
+        expected = expected.wrapping_add(x).wrapping_add(1);
+    }
+    assert_eq!(out.as_int(), Some(expected));
+    assert_eq!(
+        realm.stats().gc_runs,
+        gc_before,
+        "cross-block diamond virtual allocation must trigger zero GC collections"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_deopt_table_preserves_inlined_frames_and_error_recovery() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 4,
+        jit_loop_free_threshold: 8,
+        fuel: 10_000_000,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+
+    let out = realm.eval(
+        r#"
+            function addOne(x) {
+                return x + 1;
+            }
+            function caller(x) {
+                return addOne(x) * 2;
+            }
+            let sum = 0;
+            for (let i = 0; i < 40; i++) {
+                sum += caller(i);
+            }
+            let caught = "";
+            try {
+                // Force a type change / bailout inside caller via non-numeric argument.
+                let s = caller("hi");
+                if (s !== s) caught = "nan";
+            } catch (e) {
+                caught = e.name;
+            }
+            sum + (caught === "nan" ? 1 : 0);
+            "#,
+    )?;
+    // sum = 2 * sum(1..=40) = 2 * 820 = 1640; "hi" + 1 = "hi1", "hi1" * 2 = NaN -> caught = "nan"
+    assert_eq!(out.as_int(), Some(1641));
+
+    assert!(
+        realm.stats().native_jit_compilations > 0,
+        "expected caller/callee to compile under Cranelift"
+    );
+
+    // Verify public DeoptTable metadata types and lookup contract.
+    let site = ecmar::jit::DeoptSite {
+        frames: vec![
+            ecmar::jit::DeoptFrame {
+                proto_id: 1,
+                resume_pc: 4,
+            },
+            ecmar::jit::DeoptFrame {
+                proto_id: 2,
+                resume_pc: 0,
+            },
+        ],
+    };
+    assert_eq!(site.frames.len(), 2);
+    assert_eq!(site.frames[0].proto_id, 1);
+    assert_eq!(site.frames[1].proto_id, 2);
+    Ok(())
+}

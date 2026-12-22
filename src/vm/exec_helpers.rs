@@ -1795,15 +1795,18 @@ impl Vm {
                 crate::jit::bg::BgJobKind::WholeFn { .. } => param_count,
                 crate::jit::bg::BgJobKind::Osr { .. } => reg_count,
             };
-            let installed = res.compiled.and_then(|(code_bytes, boxed_regs)| {
-                crate::jit::CompiledNativeFn::from_bytes(
-                    &code_bytes,
-                    slot_count,
-                    boxed_regs,
-                    Some(&mut self.code_arena),
-                )
-                .map(std::sync::Arc::new)
-            });
+            let installed = res
+                .compiled
+                .and_then(|(code_bytes, boxed_regs, deopt_sites)| {
+                    crate::jit::CompiledNativeFn::from_bytes_with_deopt(
+                        &code_bytes,
+                        slot_count,
+                        boxed_regs,
+                        deopt_sites,
+                        Some(&mut self.code_arena),
+                    )
+                    .map(std::sync::Arc::new)
+                });
             if installed.is_some() {
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
@@ -2465,6 +2468,7 @@ impl Vm {
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
             fast_status: 0,
+            deopt_site_id: u32::MAX,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -3032,12 +3036,23 @@ impl Vm {
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
             fast_status: 0,
+            deopt_site_id: u32::MAX,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
         self.fuel = ctx.fuel;
         self.stats.ic_hits += ctx.ic_hits;
         self.stats.native_jit_executions += 1;
+
+        let deopt_outer_pc = |fallback: u32| -> u32 {
+            if ctx.deopt_site_id != u32::MAX
+                && let Some(site) = compiled.deopt_sites().get(ctx.deopt_site_id as usize)
+                && let Some(outer) = site.frames.first()
+            {
+                return outer.resume_pc;
+            }
+            fallback
+        };
 
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
@@ -3047,8 +3062,9 @@ impl Vm {
                     .pending_error
                     .take()
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+                let effective_pc = deopt_outer_pc(resume_pc);
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
-                    frame.ip = resume_pc as usize;
+                    frame.ip = effective_pc as usize;
                 }
                 match self.handle_exception(frame_idx, &err) {
                     Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
@@ -3074,8 +3090,9 @@ impl Vm {
                         self.disable_direct_call_target(proto_id);
                     }
                 }
+                let effective_pc = deopt_outer_pc(resume_pc);
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
-                    frame.ip = resume_pc as usize;
+                    frame.ip = effective_pc as usize;
                 }
                 self.run_frame_loop(frame_idx).map(|exit| match exit {
                     FrameExit::Return(v) => v,
@@ -3235,6 +3252,7 @@ impl Vm {
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
             fast_status: 0,
+            deopt_site_id: u32::MAX,
             pending_error: None,
         };
         Some(FastJsComparator {

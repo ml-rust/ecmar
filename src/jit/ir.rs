@@ -619,13 +619,17 @@ fn classify_virtual_window_op(op: OpCode, constants: &[Constant]) -> Option<(boo
             (false, reg_bit(obj) | reg_bit(key) | reg_bit(val), 0)
         }
         OpCode::GetIndex { dst, obj, key } => (false, reg_bit(obj) | reg_bit(key), reg_bit(dst)),
+        OpCode::Jump { .. } => (false, 0, 0),
+        OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => {
+            (false, reg_bit(cond), 0)
+        }
         _ => return None,
     };
     Some((can_deopt, use_mask, def_mask))
 }
 
-/// Scans `proto.code` for intra-block non-escaping `NewObject` and `NewArray` allocations
-/// eligible for scalar replacement.
+/// Scans `proto.code` for acyclic single-entry (intra-block and cross-block diamond)
+/// non-escaping `NewObject` and `NewArray` allocations eligible for scalar replacement.
 fn find_virtual_allocs(
     proto: &FunctionProto,
     live_at: &[u64],
@@ -687,6 +691,49 @@ fn find_virtual_allocs(
         }
     }
 
+    // Precompute backward-edge targets and predecessor PC bounds for every jump target
+    // so cross-block diamond regions stay strictly acyclic and single-entry.
+    let mut back_edge_targets = vec![false; n];
+    let mut min_pred_pc = vec![usize::MAX; n];
+    let mut max_pred_pc = vec![0usize; n];
+    let mut record_edge = |src_pc: usize, target: u32, force_back: bool| {
+        let t = target as usize;
+        if t < n {
+            if force_back || t <= src_pc {
+                back_edge_targets[t] = true;
+            }
+            if src_pc < min_pred_pc[t] {
+                min_pred_pc[t] = src_pc;
+            }
+            if src_pc > max_pred_pc[t] {
+                max_pred_pc[t] = src_pc;
+            }
+        }
+    };
+    for (pc, &op) in code.iter().enumerate() {
+        match op {
+            OpCode::LoopBack { target } => record_edge(pc, target, true),
+            OpCode::Jump { target }
+            | OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. } => record_edge(pc, target, false),
+            OpCode::PushTry {
+                catch_target,
+                finally_target,
+                ..
+            } => {
+                if catch_target != u32::MAX {
+                    record_edge(pc, catch_target, false);
+                }
+                if finally_target != u32::MAX {
+                    record_edge(pc, finally_target, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut candidates: Vec<VirtualCandidate> = Vec::new();
     for alloc_pc in 0..n {
         let (is_object, r, arr_start, arr_count) = match code[alloc_pc] {
@@ -706,10 +753,12 @@ fn find_virtual_allocs(
         }
         let mut alias_mask: u64 = reg_bit(r);
         let mut keys: Vec<&str> = Vec::new();
-        let mut written_mask: u8 = 0;
+        let mut dom_written_mask: u8 = 0;
         let mut accesses: Vec<(usize, u8, bool, u16)> = Vec::new();
         let mut skip_pcs: Vec<usize> = Vec::new();
         let mut last_use_pc = alloc_pc;
+        let mut max_branch_target = 0usize;
+        let mut branch_aliases: u64 = 0;
         let mut valid = true;
 
         // If dead immediately after allocation with no uses, skip (trivial dead alloc).
@@ -720,21 +769,43 @@ fn find_virtual_allocs(
 
         let mut scan_pc = alloc_pc + 1;
         while scan_pc < n {
-            if jump_targets.contains(&scan_pc) {
-                // Still live at a jump target => escapes basic block.
+            if back_edge_targets[scan_pc] {
                 valid = false;
                 break;
+            }
+            if jump_targets.contains(&scan_pc)
+                && (min_pred_pc[scan_pc] < alloc_pc || max_pred_pc[scan_pc] >= scan_pc)
+            {
+                // External or backward edge enters the region.
+                valid = false;
+                break;
+            }
+            let in_branch = scan_pc < max_branch_target;
+            if !in_branch {
+                let live_here = live_at.get(scan_pc).copied().unwrap_or(0);
+                alias_mask &= live_here;
+                if alias_mask == 0 {
+                    break;
+                }
             }
             if let Some(fusion) = wrapping_i32_ops.get(scan_pc).copied().flatten() {
                 if ((reg_bit(fusion.a) | reg_bit(fusion.b)) & alias_mask) != 0 {
                     valid = false;
                     break;
                 }
-                alias_mask &= !reg_bit(fusion.dst);
-                let live_after = live_at.get(fusion.end_pc).copied().unwrap_or(0);
-                alias_mask &= live_after;
-                if alias_mask == 0 {
+                if in_branch && (reg_bit(fusion.dst) & alias_mask) != 0 {
+                    valid = false;
                     break;
+                }
+                if !in_branch {
+                    alias_mask &= !reg_bit(fusion.dst);
+                    if fusion.end_pc >= max_branch_target {
+                        let live_after = live_at.get(fusion.end_pc).copied().unwrap_or(0);
+                        alias_mask &= live_after;
+                        if alias_mask == 0 {
+                            break;
+                        }
+                    }
                 }
                 scan_pc = fusion.end_pc;
                 continue;
@@ -747,6 +818,33 @@ fn find_virtual_allocs(
                 break;
             };
 
+            if let OpCode::Jump { target }
+            | OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. } = op
+            {
+                let t = target as usize;
+                if t <= scan_pc || t >= n || (use_mask & alias_mask) != 0 {
+                    valid = false;
+                    break;
+                }
+                if t > max_branch_target {
+                    max_branch_target = t;
+                }
+                // Leaving the current arm via unconditional forward jump: arm-local
+                // Move aliases must be dead at the target and must not leak into sibling arms.
+                if matches!(op, OpCode::Jump { .. }) && branch_aliases != 0 {
+                    let live_at_target = live_at.get(t).copied().unwrap_or(0);
+                    if (live_at_target & branch_aliases) != 0 {
+                        valid = false;
+                        break;
+                    }
+                    alias_mask &= !branch_aliases;
+                    branch_aliases = 0;
+                }
+                scan_pc += 1;
+                continue;
+            }
+
             let mut handled_virtual = false;
             if let OpCode::Move { dst: new_r, src } = op {
                 if (alias_mask & reg_bit(src)) != 0 {
@@ -754,10 +852,26 @@ fn find_virtual_allocs(
                         valid = false;
                         break;
                     }
+                    if in_branch {
+                        if (alias_mask & reg_bit(new_r)) != 0 {
+                            valid = false;
+                            break;
+                        }
+                        let live_at_end = live_at.get(max_branch_target).copied().unwrap_or(0);
+                        if (live_at_end & reg_bit(new_r)) != 0 {
+                            valid = false;
+                            break;
+                        }
+                        branch_aliases |= reg_bit(new_r);
+                    }
                     skip_pcs.push(scan_pc);
                     alias_mask |= reg_bit(new_r);
                     handled_virtual = true;
                 } else if (alias_mask & reg_bit(new_r)) != 0 {
+                    if in_branch {
+                        valid = false;
+                        break;
+                    }
                     alias_mask &= !reg_bit(new_r);
                 }
             } else if is_object {
@@ -789,7 +903,9 @@ fn find_virtual_allocs(
                                 valid = false;
                                 break;
                             };
-                        written_mask |= 1u8 << slot_idx;
+                        if !in_branch {
+                            dom_written_mask |= 1u8 << slot_idx;
+                        }
                         accesses.push((scan_pc, slot_idx, true, val));
                         last_use_pc = scan_pc;
                         handled_virtual = true;
@@ -807,12 +923,18 @@ fn find_virtual_allocs(
                             break;
                         };
                         let slot_idx = pos as u8;
-                        if (written_mask & (1u8 << slot_idx)) == 0 {
+                        if (dom_written_mask & (1u8 << slot_idx)) == 0 {
+                            valid = false;
+                            break;
+                        }
+                        if in_branch && (alias_mask & reg_bit(dst)) != 0 {
                             valid = false;
                             break;
                         }
                         accesses.push((scan_pc, slot_idx, false, dst));
-                        alias_mask &= !reg_bit(dst);
+                        if !in_branch {
+                            alias_mask &= !reg_bit(dst);
+                        }
                         last_use_pc = scan_pc;
                         handled_virtual = true;
                     }
@@ -851,8 +973,14 @@ fn find_virtual_allocs(
                             valid = false;
                             break;
                         }
+                        if in_branch && (alias_mask & reg_bit(dst)) != 0 {
+                            valid = false;
+                            break;
+                        }
                         accesses.push((scan_pc, k as u8, false, dst));
-                        alias_mask &= !reg_bit(dst);
+                        if !in_branch {
+                            alias_mask &= !reg_bit(dst);
+                        }
                         last_use_pc = scan_pc;
                         handled_virtual = true;
                     }
@@ -865,13 +993,29 @@ fn find_virtual_allocs(
                     valid = false;
                     break;
                 }
-                alias_mask &= !def_mask;
+                if in_branch && (def_mask & alias_mask) != 0 {
+                    valid = false;
+                    break;
+                }
+                if !in_branch {
+                    alias_mask &= !def_mask;
+                }
             }
 
-            let live_after = live_at.get(scan_pc + 1).copied().unwrap_or(0);
-            alias_mask &= live_after;
-            if alias_mask == 0 {
-                break;
+            if scan_pc + 1 >= max_branch_target {
+                let live_after = live_at.get(scan_pc + 1).copied().unwrap_or(0);
+                if branch_aliases != 0 {
+                    if (live_after & branch_aliases) != 0 {
+                        valid = false;
+                        break;
+                    }
+                    alias_mask &= !branch_aliases;
+                    branch_aliases = 0;
+                }
+                alias_mask &= live_after;
+                if alias_mask == 0 {
+                    break;
+                }
             }
             scan_pc += 1;
         }
@@ -1028,7 +1172,7 @@ fn find_virtual_allocs(
             }
         } else {
             for slot in &mut plan.deopt_rewind_pc[group_start..=group_end] {
-                *slot = Some(group_start as u32);
+                *slot = Some(slot.map_or(group_start as u32, |prev| prev.min(group_start as u32)));
             }
         }
     }
@@ -1943,4 +2087,224 @@ fn find_object_literal_inits(
     }
 
     plan
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::bytecode::Tier;
+
+    fn make_proto(reg_count: u16, code: Vec<OpCode>, constants: Vec<Constant>) -> FunctionProto {
+        FunctionProto {
+            name: None,
+            param_count: 0,
+            has_rest: false,
+            reg_count,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            is_strict: false,
+            arguments_reg: None,
+            code,
+            constants,
+            upvalues: Vec::new(),
+            ics: Vec::new(),
+            live_proto_ics: Box::new([]),
+            call_ics: Vec::new(),
+            template_sites: Vec::new(),
+            tier: Tier::Tier0,
+            hotness: 0,
+            ic_epoch: 0,
+            index_feedback: Vec::new(),
+            has_loop: false,
+            lazy_body: None,
+        }
+    }
+
+    #[test]
+    fn cross_block_diamond_virtual_alloc_and_deopt_rewind() {
+        let constants = vec![
+            Constant::String(std::sync::Arc::from("x")),
+            Constant::String(std::sync::Arc::from("y")),
+        ];
+        let code = vec![
+            OpCode::LoadSmi { dst: 0, val: 10 }, // 0
+            OpCode::LoadSmi { dst: 1, val: 20 }, // 1
+            OpCode::LoadSmi { dst: 2, val: 1 },  // 2
+            OpCode::NewObject { dst: 3 },        // 3: alloc_pc
+            OpCode::SetPropIc {
+                obj: 3,
+                name_idx: 0,
+                val: 0,
+                ic_idx: 0,
+            }, // 4: dom write x
+            OpCode::SetPropIc {
+                obj: 3,
+                name_idx: 1,
+                val: 1,
+                ic_idx: 1,
+            }, // 5: dom write y
+            OpCode::JumpIfFalse { cond: 2, target: 9 }, // 6
+            OpCode::SetPropIc {
+                obj: 3,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 2,
+            }, // 7: then write x
+            OpCode::Jump { target: 10 },         // 8
+            OpCode::SetPropIc {
+                obj: 3,
+                name_idx: 0,
+                val: 0,
+                ic_idx: 3,
+            }, // 9: else write x
+            OpCode::GetPropIc {
+                dst: 4,
+                obj: 3,
+                name_idx: 0,
+                ic_idx: 4,
+            }, // 10: merge read x
+            OpCode::GetPropIc {
+                dst: 5,
+                obj: 3,
+                name_idx: 1,
+                ic_idx: 5,
+            }, // 11: merge read y
+            OpCode::Add { dst: 6, a: 4, b: 5 },  // 12
+            OpCode::Return { src: 6 },           // 13
+        ];
+        let proto = make_proto(7, code, constants);
+        let mut live_at = vec![0u64; proto.code.len() + 1];
+        // r3 (virtual obj) live from 4..=11
+        for slot in &mut live_at[4..=11] {
+            *slot |= reg_bit(3);
+        }
+        let boxed = vec![false; 7];
+        let analysis = analyze(&proto, &live_at, &boxed, None, true);
+        let plan = &analysis.virtual_allocs;
+        assert_eq!(plan.allocs.len(), 1);
+        assert_eq!(plan.alloc_at[3], Some(0));
+        assert!(plan.access_at[4].is_some());
+        assert!(plan.access_at[5].is_some());
+        assert!(plan.access_at[7].is_some());
+        assert!(plan.access_at[9].is_some());
+        assert!(plan.access_at[10].is_some());
+        assert!(plan.access_at[11].is_some());
+        for (pc, &rewind) in plan.deopt_rewind_pc.iter().enumerate().take(12).skip(3) {
+            assert_eq!(rewind, Some(3), "pc={pc}");
+        }
+    }
+
+    #[test]
+    fn cross_block_diamond_rejects_back_edge_and_non_dominating_read() {
+        let constants = vec![
+            Constant::String(std::sync::Arc::from("x")),
+            Constant::String(std::sync::Arc::from("y")),
+        ];
+        // Case 1: property "x" only assigned inside branches, not dominating path.
+        let non_dom_code = vec![
+            OpCode::LoadSmi { dst: 0, val: 1 },
+            OpCode::LoadSmi { dst: 1, val: 2 },
+            OpCode::NewObject { dst: 2 }, // 2
+            OpCode::JumpIfFalse { cond: 0, target: 6 },
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 0,
+            },
+            OpCode::Jump { target: 7 },
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 0,
+                ic_idx: 1,
+            },
+            OpCode::GetPropIc {
+                dst: 3,
+                obj: 2,
+                name_idx: 0,
+                ic_idx: 2,
+            },
+            OpCode::Return { src: 3 },
+        ];
+        let proto1 = make_proto(4, non_dom_code, constants.clone());
+        let mut live1 = vec![0u64; proto1.code.len() + 1];
+        for slot in &mut live1[3..=7] {
+            *slot |= reg_bit(2);
+        }
+        let a1 = analyze(&proto1, &live1, &[false; 4], None, true);
+        assert!(a1.virtual_allocs.allocs.is_empty());
+
+        // Case 2: back-edge targeting inside the diamond region.
+        let back_edge_code = vec![
+            OpCode::LoadSmi { dst: 0, val: 1 },
+            OpCode::LoadSmi { dst: 1, val: 2 },
+            OpCode::NewObject { dst: 2 }, // 2
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 0,
+            },
+            OpCode::JumpIfFalse { cond: 0, target: 7 }, // 4
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 0,
+                ic_idx: 1,
+            },
+            OpCode::LoopBack { target: 4 }, // 6: backward edge into (2..=7]
+            OpCode::GetPropIc {
+                dst: 3,
+                obj: 2,
+                name_idx: 0,
+                ic_idx: 2,
+            },
+            OpCode::Return { src: 3 },
+        ];
+        let proto2 = make_proto(4, back_edge_code, constants);
+        let mut live2 = vec![0u64; proto2.code.len() + 1];
+        for slot in &mut live2[3..=7] {
+            *slot |= reg_bit(2);
+        }
+        let a2 = analyze(&proto2, &live2, &[false; 4], None, true);
+        assert!(a2.virtual_allocs.allocs.is_empty());
+
+        // Case 3: Move creating a new alias inside a diamond branch must be rejected.
+        let branch_alias_code = vec![
+            OpCode::LoadSmi { dst: 0, val: 1 },
+            OpCode::LoadSmi { dst: 1, val: 2 },
+            OpCode::NewObject { dst: 2 }, // 2
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 0,
+            }, // 3
+            OpCode::JumpIfFalse { cond: 0, target: 6 }, // 4
+            OpCode::Move { dst: 3, src: 2 }, // 5: alias inside branch
+            OpCode::GetPropIc {
+                dst: 4,
+                obj: 2,
+                name_idx: 0,
+                ic_idx: 1,
+            }, // 6
+            OpCode::Return { src: 4 },
+        ];
+        let proto3 = make_proto(
+            5,
+            branch_alias_code,
+            vec![Constant::String(std::sync::Arc::from("x"))],
+        );
+        let mut live3 = vec![0u64; proto3.code.len() + 1];
+        for slot in &mut live3[3..=6] {
+            *slot |= reg_bit(2);
+        }
+        // Alias r3 escapes past the branch merge at pc=6.
+        live3[6] |= reg_bit(3);
+        let a3 = analyze(&proto3, &live3, &[false; 5], None, true);
+        assert!(a3.virtual_allocs.allocs.is_empty());
+    }
 }

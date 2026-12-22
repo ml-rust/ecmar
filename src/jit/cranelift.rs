@@ -136,12 +136,29 @@ impl<'a> ProtoView<'a> {
     }
 }
 
+/// Single virtual frame inside a multi-frame deoptimization site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeoptFrame {
+    /// Prototype ID of this virtual frame.
+    pub proto_id: u32,
+    /// Bytecode PC at which to resume or report in stack traces.
+    pub resume_pc: u32,
+}
+
+/// Multi-frame deoptimization metadata (outermost caller to innermost inlined callee).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeoptSite {
+    /// Virtual call-stack frames active at this deoptimization site.
+    pub frames: Vec<DeoptFrame>,
+}
+
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
 pub struct CompiledNativeFn {
     mem: ExecMem,
     code_size: usize,
     boxed_regs: Vec<u16>,
+    deopt_sites: Vec<DeoptSite>,
 }
 
 impl CompiledNativeFn {
@@ -150,6 +167,17 @@ impl CompiledNativeFn {
         code_bytes: &[u8],
         slot_count: usize,
         boxed_regs: Vec<u16>,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> Option<Self> {
+        Self::from_bytes_with_deopt(code_bytes, slot_count, boxed_regs, Vec::new(), arena)
+    }
+
+    /// Installs precompiled machine-code bytes together with its multi-frame [`DeoptSite`] table.
+    pub fn from_bytes_with_deopt(
+        code_bytes: &[u8],
+        slot_count: usize,
+        boxed_regs: Vec<u16>,
+        deopt_sites: Vec<DeoptSite>,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<Self> {
         let code_size = code_bytes.len();
@@ -161,7 +189,14 @@ impl CompiledNativeFn {
             mem,
             code_size,
             boxed_regs,
+            deopt_sites,
         })
+    }
+
+    /// Returns the multi-frame deoptimization table recorded for this compiled function.
+    #[inline]
+    pub fn deopt_sites(&self) -> &[DeoptSite] {
+        &self.deopt_sites
     }
     /// Executes the compiled native function against `ctx`.
     pub fn execute(&self, ctx: &mut JitContext) -> JitOutcome {
@@ -323,9 +358,15 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
+        let caller_proto_id = protos
+            .iter()
+            .position(|p| std::ptr::eq(p, proto))
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let (code_bytes, boxed_regs) = self.compile_bytes_with_view(
+        let (code_bytes, boxed_regs, deopt_sites) = self.compile_bytes_with_view(
             ProtoView::from_live(proto),
+            caller_proto_id,
             None,
             extra_boxed,
             &lookup,
@@ -334,7 +375,13 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        CompiledNativeFn::from_bytes(&code_bytes, proto.param_count as usize, boxed_regs, arena)
+        CompiledNativeFn::from_bytes_with_deopt(
+            &code_bytes,
+            proto.param_count as usize,
+            boxed_regs,
+            deopt_sites,
+            arena,
+        )
     }
 
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
@@ -353,9 +400,15 @@ impl JitCompiler {
         optimize: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
+        let caller_proto_id = protos
+            .iter()
+            .position(|p| std::ptr::eq(p, proto))
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let (code_bytes, boxed_regs) = self.compile_bytes_with_view(
+        let (code_bytes, boxed_regs, deopt_sites) = self.compile_bytes_with_view(
             ProtoView::from_live(proto),
+            caller_proto_id,
             Some(entry_pc),
             initial_boxed,
             &lookup,
@@ -364,10 +417,17 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        CompiledNativeFn::from_bytes(&code_bytes, proto.reg_count as usize, boxed_regs, arena)
+        CompiledNativeFn::from_bytes_with_deopt(
+            &code_bytes,
+            proto.reg_count as usize,
+            boxed_regs,
+            deopt_sites,
+            arena,
+        )
     }
 
-    /// Compiles `main` to raw machine-code bytes and boxed-register metadata without touching any `CodeArena`.
+    /// Compiles `main` to raw machine-code bytes, boxed-register metadata, and deopt table
+    /// without touching any `CodeArena`.
     ///
     /// Safe to run on a background worker thread using cloned snapshots whose `live_proto_ics_base`
     /// fields carry the target VM's slice pointers (never dereferenced by the worker).
@@ -375,6 +435,7 @@ impl JitCompiler {
     pub fn compile_bytes_with_view<'a>(
         &mut self,
         main: ProtoView<'a>,
+        caller_proto_id: u32,
         entry_pc: Option<u32>,
         extra_boxed: &[u16],
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
@@ -382,7 +443,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
-    ) -> Option<(Vec<u8>, Vec<u16>)> {
+    ) -> Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)> {
         if !is_eligible(main.proto) {
             return None;
         }
@@ -397,8 +458,9 @@ impl JitCompiler {
             None => None,
         };
         let boxed_regs = collect_boxed_regs(main.proto, extra_boxed);
-        let code_bytes = self.emit_machine_code(
+        let (code_bytes, deopt_sites) = self.emit_machine_code(
             main,
+            caller_proto_id,
             osr_entry,
             &boxed_regs,
             lookup_callee,
@@ -407,13 +469,14 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        Some((code_bytes, boxed_regs))
+        Some((code_bytes, boxed_regs, deopt_sites))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_machine_code<'a>(
         &mut self,
         main: ProtoView<'a>,
+        caller_proto_id: u32,
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
@@ -421,7 +484,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, Vec<DeoptSite>)> {
         self.ctx.clear();
         let isa = if optimize {
             self.isa.as_ref()
@@ -435,11 +498,12 @@ impl JitCompiler {
         signature.returns.push(AbiParam::new(types::I32));
         self.ctx.func.signature = signature;
 
-        let built = {
+        let deopt_sites = {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
-            let built = build_ir(
+            let sites = build_ir(
                 &mut builder,
                 main,
+                caller_proto_id,
                 osr_entry,
                 boxed_regs,
                 lookup_callee,
@@ -450,22 +514,21 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
-            )
-            .is_some();
-            if built {
+            );
+            if sites.is_some() {
                 builder.seal_all_blocks();
                 builder.finalize(isa.frontend_config());
             }
-            built
+            sites
         };
-        if !built {
+        let Some(deopt_sites) = deopt_sites else {
             self.fb_ctx = FunctionBuilderContext::new();
             return None;
-        }
+        };
 
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
         let compiled = self.ctx.compile(isa, &mut trap_sink).ok()?;
-        Some(compiled.code_buffer().to_vec())
+        Some((compiled.code_buffer().to_vec(), deopt_sites))
     }
 }
 
@@ -920,6 +983,8 @@ struct LocalTaEntry {
 
 struct IrState<'a> {
     proto: &'a FunctionProto,
+    caller_proto_id: u32,
+    deopt_sites: std::cell::RefCell<Vec<DeoptSite>>,
     live_proto_ics_base: usize,
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
     object_proto_clean: bool,
@@ -974,6 +1039,13 @@ struct IrState<'a> {
 }
 
 impl<'a> IrState<'a> {
+    fn record_deopt_site(&self, frames: Vec<DeoptFrame>) -> u32 {
+        let mut sites = self.deopt_sites.borrow_mut();
+        let id = sites.len() as u32;
+        sites.push(DeoptSite { frames });
+        id
+    }
+
     fn load_helper_fn(&self, builder: &mut FunctionBuilder<'_>, offset: usize) -> Value {
         builder.ins().load(
             self.ptr_ty,
@@ -2070,6 +2142,7 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
 fn build_ir<'a>(
     builder: &mut FunctionBuilder<'_>,
     main: ProtoView<'a>,
+    caller_proto_id: u32,
     osr_entry: Option<usize>,
     boxed_regs: &[u16],
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
@@ -2080,7 +2153,7 @@ fn build_ir<'a>(
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
-) -> Option<()> {
+) -> Option<Vec<DeoptSite>> {
     let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -2449,6 +2522,8 @@ fn build_ir<'a>(
 
     let state = IrState {
         proto,
+        caller_proto_id,
+        deopt_sites: std::cell::RefCell::new(Vec::new()),
         live_proto_ics_base: main.live_proto_ics_base,
         lookup_callee,
         object_proto_clean,
@@ -3053,7 +3128,7 @@ fn build_ir<'a>(
     if !block_terminated {
         state.jump_deopt(builder, proto.code.len() as u32);
     }
-    Some(())
+    Some(state.deopt_sites.into_inner())
 }
 
 fn emit_op(
@@ -4100,12 +4175,27 @@ fn emit_inlined_pure_callee(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     callee_view: ProtoView<'_>,
+    callee_proto_id: u32,
+    call_pc: u32,
     this_v: Value,
     arg_vals: &[Value],
     slow_blk: Block,
     done_blk: Block,
 ) {
     let callee = callee_view.proto;
+    let inlined_site_id = state.record_deopt_site(vec![
+        DeoptFrame {
+            proto_id: state.caller_proto_id,
+            resume_pc: call_pc,
+        },
+        DeoptFrame {
+            proto_id: callee_proto_id,
+            resume_pc: 0,
+        },
+    ]);
+    let orig_slow_blk = slow_blk;
+    let inlined_slow_blk = builder.create_block();
+    let slow_blk = inlined_slow_blk;
     let reg_count = callee.reg_count as usize;
     let mut vars = Vec::with_capacity(reg_count);
     for _ in 0..reg_count {
@@ -5438,6 +5528,15 @@ fn emit_inlined_pure_callee(
         builder.def_var(state.tmp_i64, undef);
         builder.ins().jump(done_blk, &[]);
     }
+    builder.switch_to_block(inlined_slow_blk);
+    let site_id_v = builder.ins().iconst(types::I32, i64::from(inlined_site_id));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        site_id_v,
+        state.ctx_ptr,
+        offset_of!(JitContext, deopt_site_id) as i32,
+    );
+    builder.ins().jump(orig_slow_blk, &[]);
 }
 
 fn emit_get_prop(
@@ -5857,6 +5956,8 @@ fn emit_get_prop(
                 builder,
                 state,
                 getter_view,
+                g_pid,
+                pc,
                 obj_v,
                 &[],
                 slow_block,
@@ -6086,6 +6187,14 @@ fn emit_get_prop(
     let slow_val = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
+    // Reset after check_helper_error so slow-helper errors preserve inlined_site_id.
+    let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX as i32));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        no_site,
+        state.ctx_ptr,
+        offset_of!(JitContext, deopt_site_id) as i32,
+    );
     state.reload_fast_meta(builder);
     builder.def_var(state.tmp_i64, slow_val);
     builder.ins().jump(done_block, &[]);
@@ -8629,6 +8738,8 @@ fn emit_call(
             builder,
             state,
             callee_view,
+            target_proto_id,
+            pc,
             effective_this,
             &arg_vals,
             slow_blk,
@@ -8661,6 +8772,14 @@ fn emit_call(
         state.reload_fuel(builder);
         state.reload_fast_meta(builder);
         state.check_helper_error(builder, pc + 1);
+        // Reset after check_helper_error so slow-helper errors preserve inlined_site_id.
+        let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX as i32));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            no_site,
+            state.ctx_ptr,
+            offset_of!(JitContext, deopt_site_id) as i32,
+        );
         builder.def_var(state.tmp_i64, slow_ret);
         builder.ins().jump(done_blk, &[]);
 
@@ -10801,6 +10920,7 @@ mod tests {
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
             fast_status: 0,
+            deopt_site_id: u32::MAX,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -10817,6 +10937,61 @@ mod tests {
         );
         let (_, outcome) = run_proto(proto, &[], JsValue::from_int(42));
         assert_eq!(outcome, JitOutcome::Value(JsValue::from_int(42).to_bits()));
+    }
+
+    #[test]
+    fn jit_inlined_callee_records_multi_frame_deopt_site() {
+        let callee = make_proto(
+            1,
+            3,
+            vec![
+                OpCode::LoadSmi { dst: 1, val: 1 },
+                OpCode::Add { dst: 2, a: 0, b: 1 },
+                OpCode::Return { src: 2 },
+            ],
+            Vec::new(),
+        );
+        let mut caller = make_proto(
+            1,
+            4,
+            vec![
+                OpCode::Nop,
+                OpCode::Nop,
+                OpCode::Nop,
+                OpCode::Nop,
+                OpCode::LoadUndef { dst: 1 },
+                OpCode::Move { dst: 2, src: 0 },
+                OpCode::Call {
+                    dst: 3,
+                    callee: 1,
+                    base: 2,
+                    argc: 1,
+                    call_ic_idx: 0,
+                },
+                OpCode::Return { src: 3 },
+            ],
+            Vec::new(),
+        );
+        caller.call_ics.push(crate::ic::CallIc {
+            target: crate::ic::CallTarget::JsProto { proto_id: 1 },
+            call_count: 100,
+        });
+        let protos = vec![caller, callee];
+        let mut compiler = JitCompiler::new().expect("create compiler");
+        let compiled = compiler
+            .compile_with_boxed(&protos[0], &[], &protos, 0, true, false, true, None)
+            .expect("compile caller with inlined callee");
+        assert!(
+            compiled.deopt_sites().iter().any(|s| {
+                s.frames.len() == 2
+                    && s.frames[0].proto_id == 0
+                    && s.frames[0].resume_pc == 6
+                    && s.frames[1].proto_id == 1
+                    && s.frames[1].resume_pc == 0
+            }),
+            "expected DeoptSite for inlined callee, got {:?}",
+            compiled.deopt_sites()
+        );
     }
 
     #[test]
@@ -11184,6 +11359,7 @@ mod tests {
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
             fast_status: 0,
+            deopt_site_id: u32::MAX,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);

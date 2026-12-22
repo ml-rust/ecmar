@@ -136,6 +136,8 @@ pub struct JitContext {
     pub upvalues_len: u32,
     /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
     pub fast_status: i32,
+    /// Index into `CompiledNativeFn::deopt_sites` on inlined error/bailout (`u32::MAX` when none).
+    pub deopt_site_id: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }

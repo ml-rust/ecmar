@@ -12,7 +12,7 @@ use std::time::Instant;
 use crate::fxhash::FxHashMap;
 
 use crate::bytecode::FunctionProto;
-use crate::jit::cranelift::{JitCompiler, ProtoView};
+use crate::jit::cranelift::{DeoptSite, JitCompiler, ProtoView};
 
 /// Maximum number of pending jobs retained in the global background compile queue.
 pub const MAX_BG_QUEUE_LEN: usize = 128;
@@ -97,8 +97,8 @@ pub struct BgCompileResult {
     pub main_live_proto_ics_base: usize,
     /// Target VM's `(proto_id, live_proto_ics_base)` for every snapshotted callee.
     pub callee_live_bases: Vec<(u32, usize)>,
-    /// Raw compiled machine-code bytes and boxed register list, or `None` if ineligible/failed.
-    pub compiled: Option<(Vec<u8>, Vec<u16>)>,
+    /// Raw compiled machine-code bytes, boxed register list, and deopt table, or `None` if ineligible/failed.
+    pub compiled: Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)>,
     /// Wall-clock compile time in nanoseconds.
     pub compile_ns: u64,
     /// `true` when the job was evicted from a full queue before compiling.
@@ -239,9 +239,11 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             continue;
         }
 
-        let entry_pc = match job.kind {
-            BgJobKind::WholeFn { .. } => None,
-            BgJobKind::Osr { entry_pc, .. } => Some(entry_pc),
+        let (caller_proto_id, entry_pc) = match job.kind {
+            BgJobKind::WholeFn { proto_id } => (proto_id, None),
+            BgJobKind::Osr {
+                proto_id, entry_pc, ..
+            } => (proto_id, Some(entry_pc)),
         };
         let main_view = ProtoView {
             proto: &job.main,
@@ -257,6 +259,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let t0 = Instant::now();
         let compiled = compiler.compile_bytes_with_view(
             main_view,
+            caller_proto_id,
             entry_pc,
             &job.extra_boxed,
             &lookup,
