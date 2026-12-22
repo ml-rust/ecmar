@@ -707,7 +707,11 @@ impl Vm {
             let target_jit_threshold = if proto.has_loop {
                 self.jit_threshold
             } else {
-                self.loop_free_work_call_threshold(proto.code.len())
+                Self::compute_loop_free_work_call_threshold(
+                    self.jit_loop_free_threshold,
+                    self.sync_jit,
+                    proto.code.len(),
+                )
             };
             #[cfg(feature = "jit")]
             let jit_crossed = proto.hotness == target_jit_threshold;
@@ -749,17 +753,30 @@ impl Vm {
     ///   - 64-op function -> 256 calls (unchanged)
     ///   - 200-op straight-line function -> 82 calls (promotes 3x faster!)
     #[cfg(feature = "jit")]
-    pub(super) fn loop_free_work_call_threshold(&self, code_len: usize) -> u32 {
-        if self.jit_loop_free_threshold == u32::MAX {
+    pub(super) fn compute_loop_free_work_call_threshold(
+        jit_loop_free_threshold: u32,
+        sync_jit: bool,
+        code_len: usize,
+    ) -> u32 {
+        if jit_loop_free_threshold == u32::MAX {
             return u32::MAX;
         }
-        if self.sync_jit {
-            return self.jit_loop_free_threshold;
+        if sync_jit {
+            return jit_loop_free_threshold;
         }
         let ops = (code_len as u64).max(1);
-        let work_target = u64::from(self.jit_loop_free_threshold.max(64)).saturating_mul(64);
+        let work_target = u64::from(jit_loop_free_threshold.max(64)).saturating_mul(64);
         let calls = work_target.div_ceil(ops);
         u32::try_from(calls.clamp(32, 4_096)).unwrap_or(4_096)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn loop_free_work_call_threshold(&self, code_len: usize) -> u32 {
+        Self::compute_loop_free_work_call_threshold(
+            self.jit_loop_free_threshold,
+            self.sync_jit,
+            code_len,
+        )
     }
 
     pub(crate) fn read_const_str_arc(
