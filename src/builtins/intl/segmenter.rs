@@ -7,9 +7,45 @@ use crate::property::HostData;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{
-    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_str, make_part, resolve_locale,
-};
+use super::{attach_methods_meta, create_intl_ctor, ctor_instance, make_part, resolve_locale};
+
+/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
+/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
+/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
+fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
+    if options.is_undefined() {
+        return Ok(None);
+    }
+    if options.is_null() {
+        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    }
+    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let prim = if val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            crate::value::HeapKind::Object
+                | crate::value::HeapKind::Array
+                | crate::value::HeapKind::Function
+                | crate::value::HeapKind::NativeFn
+        )
+    }) {
+        vm.to_primitive_hint(val, "string")?
+    } else {
+        val
+    };
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(Some(vm.format_value(prim)))
+}
 
 /// Installs `Segmenter`, `ListFormat`, `DisplayNames`, and `DurationFormat`.
 pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
@@ -274,7 +310,7 @@ fn segments_containing(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let Some(h) = this.as_handle() else {
         return Ok(JsValue::undefined());
     };
-    let idx_f = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let idx_f = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
     if !idx_f.is_finite() || idx_f < 0.0 {
         return Ok(JsValue::undefined());
     }
@@ -451,7 +487,16 @@ fn collect_list_strings(vm: &mut Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let vals = collect_iterable(vm, arg)?;
-    Ok(vals.into_iter().map(|v| vm.format_value(v)).collect())
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        let Some(s) = vm.heap.as_str(v) else {
+            return Err(EcmaError::TypeError(
+                "Iterable element is not a string".into(),
+            ));
+        };
+        out.push(s.into_owned());
+    }
+    Ok(out)
 }
 
 fn lf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -522,6 +567,8 @@ fn lf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 struct DisplayNamesData {
     locale: String,
     kind: String,
+    style: String,
+    fallback: String,
 }
 
 impl HostData for DisplayNamesData {
@@ -621,18 +668,16 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid localeMatcher value '{lm}'"
             )));
         }
-        if let Some(style) = get_opt_str(vm, opts, "style")?
-            && !matches!(style.as_str(), "long" | "short" | "narrow")
-        {
+        let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
+        if !matches!(style.as_str(), "long" | "short" | "narrow") {
             return Err(EcmaError::RangeError(format!(
                 "Invalid style value '{style}' for DisplayNames"
             )));
         }
-        if let Some(fb) = get_opt_str(vm, opts, "fallback")?
-            && !matches!(fb.as_str(), "code" | "none")
-        {
+        let fallback = get_opt_str(vm, opts, "fallback")?.unwrap_or_else(|| "code".to_owned());
+        if !matches!(fallback.as_str(), "code" | "none") {
             return Err(EcmaError::RangeError(format!(
-                "Invalid fallback value '{fb}' for DisplayNames"
+                "Invalid fallback value '{fallback}' for DisplayNames"
             )));
         }
         let kind = get_opt_str(vm, opts, "type")?.ok_or_else(|| {
@@ -652,6 +697,8 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             Box::new(DisplayNamesData {
                 locale: loc.to_tag(),
                 kind,
+                style,
+                fallback,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -695,12 +742,22 @@ fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.DisplayNames receiver".into(),
         ));
     };
-    let (locale, kind) = (d.locale.clone(), d.kind.clone());
+    let (locale, kind, style, fallback) = (
+        d.locale.clone(),
+        d.kind.clone(),
+        d.style.clone(),
+        d.fallback.clone(),
+    );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
-    let ls = vm.heap.alloc_string(locale)?;
-    let ts = vm.heap.alloc_string(kind)?;
-    let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
-    let _ = vm.heap.set_property(obj, "type", ts, &mut vm.shapes)?;
+    for (k, v) in [
+        ("locale", locale),
+        ("style", style),
+        ("type", kind),
+        ("fallback", fallback),
+    ] {
+        let s = vm.heap.alloc_string(v)?;
+        let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
+    }
     Ok(JsValue::from_handle(obj))
 }
 
@@ -746,6 +803,17 @@ fn format_duration_parts(
     style: &str,
     duration: JsValue,
 ) -> EcmaResult<Vec<(&'static str, String)>> {
+    let is_obj = duration.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            crate::value::HeapKind::Object | crate::value::HeapKind::Array
+        )
+    });
+    if !is_obj {
+        return Err(EcmaError::TypeError(
+            "Duration argument must be an object".into(),
+        ));
+    }
     let mut parts = Vec::new();
     if style == "digital" {
         let mut h = 0i64;

@@ -2,11 +2,13 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
-use crate::property::HostData;
+use crate::property::{HostData, PropertyAttributes};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str};
+use super::{
+    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, set_fn_meta,
+};
 
 /// Parsed representation of a BCP 47 locale tag with Unicode extension fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,55 +370,6 @@ pub(crate) fn canonicalize_tag(raw: &str) -> EcmaResult<String> {
 }
 
 fn populate_locale_props(vm: &mut Vm, obj: Handle, loc: &ParsedLocale) -> EcmaResult<()> {
-    let lang = vm.heap.alloc_string(&loc.language)?;
-    let _ = vm
-        .heap
-        .set_property(obj, "language", lang, &mut vm.shapes)?;
-
-    let script = match &loc.script {
-        Some(s) => vm.heap.alloc_string(s)?,
-        None => JsValue::undefined(),
-    };
-    let _ = vm
-        .heap
-        .set_property(obj, "script", script, &mut vm.shapes)?;
-
-    let region = match &loc.region {
-        Some(r) => vm.heap.alloc_string(r)?,
-        None => JsValue::undefined(),
-    };
-    let _ = vm
-        .heap
-        .set_property(obj, "region", region, &mut vm.shapes)?;
-
-    let base_name = vm.heap.alloc_string(loc.base_name())?;
-    let _ = vm
-        .heap
-        .set_property(obj, "baseName", base_name, &mut vm.shapes)?;
-
-    let opt_str_fields: [(&str, &Option<String>); 5] = [
-        ("calendar", &loc.calendar),
-        ("collation", &loc.collation),
-        ("hourCycle", &loc.hour_cycle),
-        ("numberingSystem", &loc.numbering_system),
-        ("caseFirst", &loc.case_first),
-    ];
-    for (name, val) in opt_str_fields {
-        let jv = match val {
-            Some(s) => vm.heap.alloc_string(s)?,
-            None => JsValue::undefined(),
-        };
-        let _ = vm.heap.set_property(obj, name, jv, &mut vm.shapes)?;
-    }
-
-    let numeric = match loc.numeric {
-        Some(b) => JsValue::from_bool(b),
-        None => JsValue::undefined(),
-    };
-    let _ = vm
-        .heap
-        .set_property(obj, "numeric", numeric, &mut vm.shapes)?;
-
     vm.heap
         .set_host_data(obj, Box::new(LocaleData(loc.clone())))?;
     Ok(())
@@ -497,6 +450,25 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
         Ok(JsValue::from_handle(obj))
     })?;
 
+    let getter_attrs = PropertyAttributes::new(false, false, true);
+    let getters: [(&str, crate::vm::BuiltinFn); 10] = [
+        ("baseName", locale_get_base_name),
+        ("calendar", locale_get_calendar),
+        ("caseFirst", locale_get_case_first),
+        ("collation", locale_get_collation),
+        ("hourCycle", locale_get_hour_cycle),
+        ("language", locale_get_language),
+        ("numberingSystem", locale_get_numbering_system),
+        ("numeric", locale_get_numeric),
+        ("region", locale_get_region),
+        ("script", locale_get_script),
+    ];
+    for (name, f) in getters {
+        let getter = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, getter, &format!("get {name}"), 0)?;
+        vm.define_accessor(proto, name, Some(getter), None, getter_attrs)?;
+    }
+
     attach_methods_meta(
         vm,
         proto,
@@ -504,6 +476,13 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             ("toString", locale_to_string, 0),
             ("maximize", locale_maximize, 0),
             ("minimize", locale_minimize, 0),
+            ("getCalendars", locale_get_calendars, 0),
+            ("getCollations", locale_get_collations, 0),
+            ("getHourCycles", locale_get_hour_cycles, 0),
+            ("getNumberingSystems", locale_get_numbering_systems, 0),
+            ("getTextInfo", locale_get_text_info, 0),
+            ("getTimeZones", locale_get_time_zones, 0),
+            ("getWeekInfo", locale_get_week_info, 0),
         ],
     )?;
 
@@ -547,4 +526,204 @@ fn locale_minimize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
         _ => None,
     });
     alloc_locale_obj(vm, proto, &loc.minimized())
+}
+
+fn opt_str_to_js(vm: &mut Vm, opt: Option<String>) -> EcmaResult<JsValue> {
+    match opt {
+        Some(s) => vm.heap.alloc_string(s),
+        None => Ok(JsValue::undefined()),
+    }
+}
+
+fn locale_get_base_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    vm.heap.alloc_string(loc.base_name())
+}
+
+fn locale_get_calendar(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.calendar)
+}
+
+fn locale_get_case_first(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.case_first)
+}
+
+fn locale_get_collation(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.collation)
+}
+
+fn locale_get_hour_cycle(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.hour_cycle)
+}
+
+fn locale_get_language(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    vm.heap.alloc_string(loc.language)
+}
+
+fn locale_get_numbering_system(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.numbering_system)
+}
+
+fn locale_get_numeric(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    Ok(JsValue::from_bool(loc.numeric.unwrap_or(false)))
+}
+
+fn locale_get_region(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.region)
+}
+
+fn locale_get_script(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    opt_str_to_js(vm, loc.script)
+}
+
+fn string_array(vm: &mut Vm, items: &[&str]) -> EcmaResult<JsValue> {
+    let mut vals = Vec::with_capacity(items.len());
+    for item in items {
+        vals.push(vm.heap.alloc_string(*item)?);
+    }
+    let arr = vm.heap.alloc_array(vals)?;
+    Ok(JsValue::from_handle(arr))
+}
+
+fn locale_get_calendars(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    if let Some(cal) = loc.calendar.as_deref() {
+        return string_array(vm, &[cal]);
+    }
+    string_array(vm, &["gregory"])
+}
+
+fn locale_get_collations(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    if let Some(col) = loc.collation.as_deref() {
+        return string_array(vm, &[col]);
+    }
+    let list: &[&str] = match loc.language.as_str() {
+        "zh" => &["pinyin", "stroke", "zhuyin", "unihan", "big5han", "gb2312"],
+        "de" => &["phonebk", "emoji", "eor"],
+        "es" => &["trad", "emoji", "eor"],
+        _ => &["emoji", "eor"],
+    };
+    string_array(vm, list)
+}
+
+fn locale_get_hour_cycles(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    if let Some(hc) = loc.hour_cycle.as_deref() {
+        return string_array(vm, &[hc]);
+    }
+    let hc = match (loc.language.as_str(), loc.region.as_deref()) {
+        (_, Some("US" | "CA" | "AU" | "NZ" | "PH" | "IN" | "EG")) => "h12",
+        ("en", None) => "h12",
+        _ => "h23",
+    };
+    string_array(vm, &[hc])
+}
+
+fn locale_get_numbering_systems(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    if let Some(nu) = loc.numbering_system.as_deref() {
+        return string_array(vm, &[nu]);
+    }
+    string_array(vm, &["latn"])
+}
+
+fn script_text_direction(script: &str) -> Option<&'static str> {
+    match script {
+        "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Rohg" | "Samr" | "Mand" => {
+            Some("rtl")
+        }
+        "Zzzz" | "Zyyy" | "Zinh" => None,
+        _ => Some("ltr"),
+    }
+}
+
+fn locale_get_text_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    let script = loc.script.clone().or_else(|| loc.maximized().script);
+    let direction = script.as_deref().and_then(script_text_direction);
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let dir_val = match direction {
+        Some(d) => vm.heap.alloc_string(d)?,
+        None => JsValue::undefined(),
+    };
+    let _ = vm
+        .heap
+        .set_property(obj, "direction", dir_val, &mut vm.shapes)?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn locale_get_time_zones(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    let Some(region) = loc.region.as_deref() else {
+        return Ok(JsValue::undefined());
+    };
+    let zones: &[&str] = match region {
+        "US" => &[
+            "America/New_York",
+            "America/Chicago",
+            "America/Denver",
+            "America/Los_Angeles",
+        ],
+        "GB" => &["Europe/London"],
+        "DE" => &["Europe/Berlin"],
+        "FR" => &["Europe/Paris"],
+        "JP" => &["Asia/Tokyo"],
+        "CN" => &["Asia/Shanghai"],
+        "SG" => &["Asia/Singapore"],
+        "MY" => &["Asia/Kuala_Lumpur"],
+        "ID" => &["Asia/Jakarta"],
+        "KR" => &["Asia/Seoul"],
+        "IN" => &["Asia/Kolkata"],
+        "AU" => &["Australia/Sydney"],
+        _ => return Ok(JsValue::undefined()),
+    };
+    string_array(vm, zones)
+}
+
+fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    let region = loc.region.clone().or_else(|| loc.maximized().region);
+    let first_day: i32 = match region.as_deref() {
+        Some("US" | "CA" | "JP" | "BR" | "IL" | "SA" | "EG") => 7,
+        Some("AE" | "AF" | "BH" | "IQ" | "IR" | "KW" | "OM" | "QA") => 6,
+        _ => 1,
+    };
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "firstDay",
+        JsValue::from_int(first_day),
+        &mut vm.shapes,
+    )?;
+    let weekend = vm
+        .heap
+        .alloc_array(vec![JsValue::from_int(6), JsValue::from_int(7)])?;
+    let _ = vm.heap.set_property(
+        obj,
+        "weekend",
+        JsValue::from_handle(weekend),
+        &mut vm.shapes,
+    )?;
+    let _ = vm
+        .heap
+        .set_property(obj, "minimalDays", JsValue::from_int(1), &mut vm.shapes)?;
+    Ok(JsValue::from_handle(obj))
 }

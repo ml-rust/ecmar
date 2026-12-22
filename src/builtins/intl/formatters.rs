@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use crate::builtins::date::{DateData, decompose_utc, now_ms, parse_date_str};
+use crate::builtins::date::{DateData, decompose_utc, now_ms};
 use crate::builtins::temporal::{
     TemporalInstantData, TemporalPlainDateData, TemporalPlainDateTimeData,
     TemporalPlainMonthDayData, TemporalPlainTimeData, TemporalPlainYearMonthData,
@@ -135,16 +135,18 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     let accounting_wrap =
         show_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
 
-    if accounting_wrap {
-        parts.push(("literal", "(".to_owned()));
-    } else if show_minus {
-        parts.push(("minusSign", "-".to_owned()));
-    } else if show_plus {
-        parts.push(("plusSign", "+".to_owned()));
-    }
-
     if abs.is_infinite() {
+        if accounting_wrap {
+            parts.push(("literal", "(".to_owned()));
+        } else if show_minus {
+            parts.push(("minusSign", "-".to_owned()));
+        } else if show_plus {
+            parts.push(("plusSign", "+".to_owned()));
+        }
         parts.push(("infinity", "\u{221e}".to_owned()));
+        if accounting_wrap {
+            parts.push(("literal", ")".to_owned()));
+        }
         return parts;
     }
 
@@ -227,6 +229,26 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         int_part.insert(0, '0');
     }
 
+    let is_rounded_zero =
+        int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0');
+    let emit_minus = match cfg.sign_display.as_str() {
+        "negative" | "exceptZero" => negative && !is_rounded_zero,
+        _ => show_minus,
+    };
+    let emit_plus = match cfg.sign_display.as_str() {
+        "exceptZero" => !negative && !is_rounded_zero,
+        _ => show_plus,
+    };
+    let accounting_wrap =
+        emit_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
+    if accounting_wrap {
+        parts.insert(0, ("literal", "(".to_owned()));
+    } else if emit_minus {
+        parts.insert(0, ("minusSign", "-".to_owned()));
+    } else if emit_plus {
+        parts.insert(0, ("plusSign", "+".to_owned()));
+    }
+
     if cfg.use_grouping && cfg.notation == "standard" {
         let grouped = group_int_digits(&int_part, group_sep);
         let chunks: Vec<&str> = grouped.split(group_sep).collect();
@@ -250,7 +272,12 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     }
     if let Some(e) = exp_val {
         parts.push(("exponentSeparator", "E".to_owned()));
-        parts.push(("exponentInteger", e.to_string()));
+        if e < 0 {
+            parts.push(("exponentMinusSign", "-".to_owned()));
+            parts.push(("exponentInteger", e.unsigned_abs().to_string()));
+        } else {
+            parts.push(("exponentInteger", e.to_string()));
+        }
     }
     if cfg.style == "percent" {
         parts.push(("percentSign", "%".to_owned()));
@@ -420,19 +447,28 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         } else {
             3
         };
-        let min_frac = get_opt_usize(vm, opts, "minimumFractionDigits")?.unwrap_or(default_frac);
-        if min_frac > 100 {
+        let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
+        let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
+        if let Some(mn) = min_frac_opt
+            && mn > 100
+        {
             return Err(EcmaError::RangeError(
                 "minimumFractionDigits is out of range".into(),
             ));
         }
-        let max_frac = get_opt_usize(vm, opts, "maximumFractionDigits")?
-            .unwrap_or_else(|| default_max.max(min_frac));
-        if max_frac > 100 {
+        if let Some(mx) = max_frac_opt
+            && mx > 100
+        {
             return Err(EcmaError::RangeError(
                 "maximumFractionDigits is out of range".into(),
             ));
         }
+        let min_frac = match (min_frac_opt, max_frac_opt) {
+            (Some(mn), _) => mn,
+            (None, Some(mx)) => default_frac.min(mx),
+            (None, None) => default_frac,
+        };
+        let max_frac = max_frac_opt.unwrap_or_else(|| default_max.max(min_frac));
         if min_frac > max_frac {
             return Err(EcmaError::RangeError(
                 "minimumFractionDigits is out of range".into(),
@@ -1186,12 +1222,6 @@ fn extract_datetime_input(vm: &Vm, val: JsValue) -> EcmaResult<DateTimeInput> {
             });
         }
     }
-    if let Some(s) = vm.heap.as_str(val) {
-        return Ok(DateTimeInput {
-            kind: DateTimeInputKind::Instant,
-            ms: parse_date_str(&s),
-        });
-    }
     Ok(DateTimeInput {
         kind: DateTimeInputKind::Instant,
         ms: vm.to_number(val),
@@ -1671,15 +1701,40 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         Ok(JsValue::from_handle(obj))
     })?;
 
+    let compare_getter = vm.alloc_builtin(collator_compare_getter)?;
+    set_fn_meta(vm, compare_getter, "get compare", 0)?;
+    let getter_attrs = PropertyAttributes::new(false, false, true);
+    vm.define_accessor(proto, "compare", Some(compare_getter), None, getter_attrs)?;
+
     attach_methods_meta(
         vm,
         proto,
-        &[
-            ("compare", collator_compare, 2),
-            ("resolvedOptions", collator_resolved_options, 0),
-        ],
+        &[("resolvedOptions", collator_resolved_options, 0)],
     )?;
     Ok(())
+}
+
+fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    };
+    if vm.heap.host_data::<CollatorData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    }
+    let target = vm.alloc_builtin(collator_compare)?;
+    let id = NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::Bound {
+        target,
+        this_arg: this,
+        bound_args: Vec::new(),
+    });
+    let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    set_fn_meta(vm, JsValue::from_handle(bh), "", 2)?;
+    Ok(JsValue::from_handle(bh))
 }
 
 fn collator_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2050,20 +2105,38 @@ fn format_rtf_parts(
         return Ok(vec![("literal", phrase.to_owned())]);
     }
     let abs = value.abs();
-    let num_s = if abs.fract() == 0.0 {
+    let raw_num = if abs.fract() == 0.0 {
         format!("{}", abs as i64)
     } else {
         format!("{abs}")
     };
+    let (int_digits, frac_digits) = match raw_num.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw_num.as_str(), None),
+    };
+    let (group_sep, dec_sep) =
+        number_separators(cfg.locale.split('-').next().unwrap_or("en"), None);
     let singular = abs == 1.0;
     let label = rtf_unit_label(unit, &cfg.style, singular);
     let mut parts = Vec::new();
+    if !value.is_sign_negative() {
+        parts.push(("literal", "in ".to_owned()));
+    }
+    let grouped = group_int_digits(int_digits, group_sep);
+    let chunks: Vec<&str> = grouped.split(group_sep).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if idx > 0 {
+            parts.push(("group", group_sep.to_owned()));
+        }
+        parts.push(("integer", (*chunk).to_owned()));
+    }
+    if let Some(frac) = frac_digits {
+        parts.push(("decimal", dec_sep.to_owned()));
+        parts.push(("fraction", frac.to_owned()));
+    }
     if value.is_sign_negative() {
-        parts.push(("integer", num_s));
         parts.push(("literal", format!(" {label} ago")));
     } else {
-        parts.push(("literal", "in ".to_owned()));
-        parts.push(("integer", num_s));
         parts.push(("literal", format!(" {label}")));
     }
     Ok(parts)

@@ -614,13 +614,13 @@ impl<'a> Lexer<'a> {
         }
 
         if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
-            let kind = self.read_ident_or_keyword()?;
+            let (kind, has_escape) = self.read_ident_or_keyword()?;
             self.regex_allowed = token_allows_regex(&kind);
             self.after_dot = false;
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
+                has_escape,
                 has_legacy_octal: false,
             });
         }
@@ -1048,21 +1048,34 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(val as f64))
     }
 
-    fn read_ident_or_keyword(&mut self) -> EcmaResult<TokenKind> {
+    fn read_ident_or_keyword(&mut self) -> EcmaResult<(TokenKind, bool)> {
         let mut s = String::new();
         let mut has_escape = false;
+        let mut first = true;
         while let Some(c) = self.peek() {
             if c == '\\' && self.peek_at(1) == Some('u') {
                 has_escape = true;
                 self.advance();
                 self.advance();
-                s.push(self.read_unicode_escape()?);
+                let decoded = self.read_unicode_escape()?;
+                let valid = if first {
+                    is_ident_start(decoded)
+                } else {
+                    is_ident_part(decoded)
+                };
+                if !valid {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid Unicode escape sequence in identifier".into(),
+                    ));
+                }
+                s.push(decoded);
             } else if is_ident_part(c) {
                 s.push(c);
                 self.advance();
             } else {
                 break;
             }
+            first = false;
         }
         if has_escape {
             if is_reserved_word(s.as_str())
@@ -1073,9 +1086,9 @@ impl<'a> Lexer<'a> {
                     "Keyword must not contain escaped characters: {s}"
                 )));
             }
-            return Ok(TokenKind::Ident(s));
+            return Ok((TokenKind::Ident(s), true));
         }
-        Ok(match s.as_str() {
+        let kind = match s.as_str() {
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
@@ -1117,7 +1130,8 @@ impl<'a> Lexer<'a> {
             "instanceof" => TokenKind::Instanceof,
             "with" => TokenKind::With,
             _ => TokenKind::Ident(s),
-        })
+        };
+        Ok((kind, false))
     }
 
     fn read_punct_or_op(&mut self) -> EcmaResult<TokenKind> {

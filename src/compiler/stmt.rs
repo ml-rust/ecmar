@@ -851,6 +851,15 @@ impl Compiler {
             }
         }
 
+        if func.is_generator {
+            let init_reg = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: init_reg });
+            self.cur_mut()?.emit(OpCode::Yield {
+                dst: init_reg,
+                src: init_reg,
+            });
+        }
+
         let param_shadows_arguments = func
             .params
             .iter()

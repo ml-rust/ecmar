@@ -1044,6 +1044,8 @@ pub struct JsArrayBuffer {
     pub on_before_read: Option<BufferReadHook>,
     /// Whether this buffer has been detached via host/transfer API.
     pub detached: bool,
+    /// Whether this buffer is immutable (`transferToImmutable`).
+    pub immutable: bool,
 }
 
 impl std::fmt::Debug for JsArrayBuffer {
@@ -1054,6 +1056,7 @@ impl std::fmt::Debug for JsArrayBuffer {
             .field("dirty", &self.dirty)
             .field("has_on_before_read", &self.on_before_read.is_some())
             .field("detached", &self.detached)
+            .field("immutable", &self.immutable)
             .finish()
     }
 }
@@ -1069,6 +1072,8 @@ pub struct JsTypedArray {
     pub byte_offset: usize,
     /// Number of elements exposed by this view.
     pub length: usize,
+    /// Whether this view tracks the backing resizable/growable buffer length.
+    pub auto_length: bool,
 }
 
 /// Unstructured byte view over an `ArrayBuffer` or `SharedArrayBuffer`.

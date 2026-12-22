@@ -512,35 +512,81 @@ impl Vm {
         };
 
         if is_generator {
-            let mut gen_regs = vec![JsValue::undefined(); reg_count as usize];
-            for i in 0..param_count {
-                if let Some(slot) = gen_regs.get_mut(i) {
-                    *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
+            let mut frame =
+                CallFrame::new(proto_id, 0, reg_count as usize, upvalues, effective_this);
+            frame.new_target = effective_new_target;
+            let frame_idx = self.push_frame(frame)?;
+            {
+                let regs = self.frame_regs_mut(frame_idx);
+                for i in 0..param_count {
+                    if let Some(slot) = regs.get_mut(i) {
+                        *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
+                    }
+                }
+                if let Some(rv) = rest_val
+                    && let Some(slot) = regs.get_mut(param_count)
+                {
+                    *slot = rv;
+                }
+                if let Some(reg) = arguments_reg
+                    && let Some(av) = args_val
+                    && let Some(slot) = regs.get_mut(reg as usize)
+                {
+                    *slot = av;
                 }
             }
-            if let Some(rv) = rest_val
-                && let Some(slot) = gen_regs.get_mut(param_count)
-            {
-                *slot = rv;
-            }
-            if let Some(reg) = arguments_reg
-                && let Some(av) = args_val
-                && let Some(slot) = gen_regs.get_mut(reg as usize)
-            {
-                *slot = av;
-            }
-            let gen_obj = crate::heap::JsGenerator {
-                proto_id,
-                ip: 0,
-                regs: gen_regs,
-                boxed: Vec::new(),
-                has_boxed: false,
-                upvalues,
-                this_val: effective_this,
-                try_stack: Vec::new(),
-                yield_dst: 0,
-                state: crate::heap::GeneratorState::SuspendedStart,
-                is_async,
+            let res = self.run_frame_loop(frame_idx);
+            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
+                self.frame_regs(frame_idx).to_vec()
+            } else {
+                Vec::new()
+            };
+            let saved = self.pop_frame();
+            let gen_obj = match res? {
+                FrameExit::SuspendedYield { dst, .. } => {
+                    let (ip, boxed, has_boxed, try_stack, saved_upvalues) = match saved {
+                        Some(f) => (
+                            f.ip,
+                            f.boxed,
+                            f.has_boxed,
+                            f.try_stack
+                                .into_iter()
+                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
+                                .collect(),
+                            f.upvalues,
+                        ),
+                        None => (0, Vec::new(), false, Vec::new(), None),
+                    };
+                    crate::heap::JsGenerator {
+                        proto_id,
+                        ip,
+                        regs: saved_regs,
+                        boxed,
+                        has_boxed,
+                        upvalues: saved_upvalues,
+                        this_val: effective_this,
+                        try_stack,
+                        yield_dst: dst,
+                        state: crate::heap::GeneratorState::SuspendedStart,
+                        is_async,
+                    }
+                }
+                FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => {
+                    let saved_upvalues = saved.and_then(|f| f.upvalues);
+                    crate::heap::JsGenerator {
+                        proto_id,
+                        ip: 0,
+                        regs: Vec::new(),
+                        boxed: Vec::new(),
+                        has_boxed: false,
+                        upvalues: saved_upvalues,
+                        this_val: effective_this,
+                        try_stack: Vec::new(),
+                        yield_dst: 0,
+                        state: crate::heap::GeneratorState::Completed,
+                        is_async,
+                    }
+                }
             };
             let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
             return Ok(JsValue::from_handle(gh));

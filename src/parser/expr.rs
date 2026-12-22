@@ -71,7 +71,45 @@ impl Parser {
         Ok(left)
     }
 
+    fn is_optional_chain(expr: &Expr) -> bool {
+        match expr {
+            Expr::Member { optional: true, .. }
+            | Expr::Index { optional: true, .. }
+            | Expr::Call { optional: true, .. } => true,
+            Expr::Member { object, .. } | Expr::Index { object, .. } => {
+                Self::is_optional_chain(object)
+            }
+            Expr::Call { callee, .. } => Self::is_optional_chain(callee),
+            _ => false,
+        }
+    }
+
     pub(super) fn validate_assign_target(&self, expr: &Expr) -> EcmaResult<()> {
+        match expr {
+            _ if Self::is_optional_chain(expr) => {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
+            Expr::Array(elems) => {
+                for elem in elems {
+                    if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
+                        self.validate_assign_target(e)?;
+                    }
+                }
+                return Ok(());
+            }
+            Expr::Object(props) => {
+                for prop in props {
+                    if let ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) = prop {
+                        self.validate_assign_target(value)?;
+                    }
+                }
+                return Ok(());
+            }
+            Expr::Assign { target, .. } => return self.validate_assign_target(target),
+            _ => {}
+        }
         if !self.is_strict {
             return Ok(());
         }
@@ -79,29 +117,6 @@ impl Parser {
             Expr::Ident(name) if name == "eval" || name == "arguments" => Err(
                 EcmaError::SyntaxError(format!("Unexpected '{name}' in strict mode")),
             ),
-            Expr::Assign { target, .. } => self.validate_assign_target(target),
-            Expr::Array(elems) => {
-                for elem in elems {
-                    match elem {
-                        ArrayElem::Value(e) | ArrayElem::Spread(e) => {
-                            self.validate_assign_target(e)?;
-                        }
-                        ArrayElem::Hole => {}
-                    }
-                }
-                Ok(())
-            }
-            Expr::Object(props) => {
-                for prop in props {
-                    match prop {
-                        ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) => {
-                            self.validate_assign_target(value)?;
-                        }
-                        ObjectProp::Accessor { .. } => {}
-                    }
-                }
-                Ok(())
-            }
             _ => Ok(()),
         }
     }
@@ -240,6 +255,17 @@ impl Parser {
     }
 
     fn parse_binary(&mut self, min_bp: u8) -> EcmaResult<Expr> {
+        let left_is_unary = matches!(
+            self.peek(),
+            TokenKind::Bang
+                | TokenKind::Tilde
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Typeof
+                | TokenKind::Void
+                | TokenKind::Delete
+        ) || (matches!(self.peek(), TokenKind::Await)
+            && (self.in_async || self.is_module));
         let mut left = if min_bp <= 14
             && matches!(self.peek_at(1), TokenKind::In)
             && let TokenKind::PrivateIdent(name) = self.peek().clone()
@@ -257,6 +283,11 @@ impl Parser {
         while let Some((l_bp, r_bp, op)) = Self::binary_bp(self.peek()) {
             if l_bp < min_bp {
                 break;
+            }
+            if op == BinOp::Pow && left_is_unary {
+                return Err(EcmaError::SyntaxError(
+                    "Unary operator used immediately before exponentiation expression".into(),
+                ));
             }
             self.advance();
             let right = self.parse_binary(r_bp)?;
@@ -455,9 +486,15 @@ impl Parser {
             self.parse_primary()?
         };
 
+        let mut is_optional = false;
         loop {
             match self.peek().clone() {
                 TokenKind::TemplateNoSub { cooked, raw } => {
+                    if is_optional {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid tagged template on optional chain".into(),
+                        ));
+                    }
                     self.advance();
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
@@ -468,6 +505,11 @@ impl Parser {
                     };
                 }
                 TokenKind::TemplateHead { cooked, raw } => {
+                    if is_optional {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid tagged template on optional chain".into(),
+                        ));
+                    }
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
                     expr = Expr::Call {
@@ -480,6 +522,11 @@ impl Parser {
                     self.advance();
                     let property = match self.peek().clone() {
                         TokenKind::PrivateIdent(s) => {
+                            if matches!(expr, Expr::Super) {
+                                return Err(EcmaError::SyntaxError(
+                                    "Private fields cannot be accessed on super".into(),
+                                ));
+                            }
                             self.advance();
                             s
                         }
@@ -510,6 +557,7 @@ impl Parser {
                     };
                 }
                 TokenKind::QuestionDot => {
+                    is_optional = true;
                     self.advance();
                     if matches!(self.peek(), TokenKind::LBracket) {
                         self.advance();
@@ -556,6 +604,11 @@ impl Parser {
                     self.advance();
                     let property = match self.peek().clone() {
                         TokenKind::PrivateIdent(s) => {
+                            if matches!(expr, Expr::Super) {
+                                return Err(EcmaError::SyntaxError(
+                                    "Private fields cannot be accessed on super".into(),
+                                ));
+                            }
                             self.advance();
                             s
                         }
@@ -910,13 +963,16 @@ impl Parser {
                     | TokenKind::Eq
             )
         };
-        let is_async =
-            matches!(self.peek(), TokenKind::Async) && !is_non_modifier_next(self.peek_at(1));
+        let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+        let is_async = matches!(self.peek(), TokenKind::Async)
+            && !cur_has_escape
+            && self.peek_line_at(1) == self.current_line()
+            && !is_non_modifier_next(self.peek_at(1));
         if is_async {
             self.advance();
         }
         let is_generator = self.eat(&TokenKind::Star);
-        let accessor_is_setter = if !is_async && !is_generator {
+        let accessor_is_setter = if !is_async && !is_generator && !cur_has_escape {
             match self.peek() {
                 TokenKind::Ident(s) if s == "get" && !is_non_modifier_next(self.peek_at(1)) => {
                     self.advance();
@@ -1041,6 +1097,11 @@ impl Parser {
         } else if self.eat(&TokenKind::Eq) {
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
+            if self.is_strict && Self::is_strict_future_reserved(&name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Unexpected strict mode reserved word '{name}'"
+                )));
+            }
             let default = self.parse_assign_expr()?;
             Ok(ObjectProp::KeyValue {
                 key,
@@ -1054,12 +1115,32 @@ impl Parser {
         } else {
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
+            if self.is_strict && Self::is_strict_future_reserved(&name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Unexpected strict mode reserved word '{name}'"
+                )));
+            }
             Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Ident(name),
                 computed: false,
             })
         }
+    }
+
+    fn is_strict_future_reserved(name: &str) -> bool {
+        matches!(
+            name,
+            "implements"
+                | "interface"
+                | "let"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "static"
+                | "yield"
+        )
     }
 }
 

@@ -209,6 +209,7 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     if let Some(nid) = ctor_nid {
         let esc_fn = vm.alloc_builtin(regexp_escape)?;
+        set_fn_meta(vm, esc_fn, "escape", 1)?;
         vm.set_native_prop(nid, "escape", esc_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
@@ -486,8 +487,9 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
     if has_u_or_v {
         validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
     }
+    let annex_b = preprocess_annex_b_backrefs(source, has_u_or_v);
     let preprocessed =
-        preprocess_unicode_property_escapes(source, has_u_or_v, parsed.unicode_sets)?;
+        preprocess_unicode_property_escapes(&annex_b, has_u_or_v, parsed.unicode_sets)?;
     let effective = build_effective_pattern(
         &preprocessed,
         parsed.ignore_case,
@@ -581,8 +583,18 @@ fn regexp_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             '\u{000c}' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
             ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\''
-            | '"' | '`' | ' ' => {
+            | '"' | '`' | ' ' | '\u{00a0}' => {
                 out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
+            '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}' => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
             }
             other => out.push(other),
         }
@@ -2359,6 +2371,146 @@ fn validate_unicode_char_class_ranges(pattern: &str, unicode_sets: bool) -> Ecma
     Ok(())
 }
 
+/// In Annex B non-Unicode mode (`!u && !v`), numeric escapes `\1`..`\N` whose decimal value
+/// exceeds the total capturing group count are treated as legacy octal escapes (`\0`..`\377`)
+/// or identity escapes (`\8`, `\9`). Leading-zero octal escapes (`\00`..`\0377`) outside
+/// character classes are converted to `\xHH` as well.
+fn preprocess_annex_b_backrefs(pattern: &str, has_u_or_v: bool) -> Cow<'_, str> {
+    if has_u_or_v || !pattern.contains('\\') {
+        return Cow::Borrowed(pattern);
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut capture_count = 0usize;
+    let mut has_candidate = false;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_class {
+            if ch == '\\' {
+                i += if i + 1 < chars.len() { 2 } else { 1 };
+            } else {
+                if ch == ']' {
+                    in_class = false;
+                }
+                i += 1;
+            }
+        } else if ch == '\\' {
+            if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                has_candidate = true;
+            }
+            i += if i + 1 < chars.len() { 2 } else { 1 };
+        } else if ch == '[' {
+            in_class = true;
+            i += 1;
+        } else if ch == '(' {
+            let next = chars.get(i + 1).copied();
+            let is_capturing = match next {
+                Some('?') => {
+                    chars.get(i + 2) == Some(&'<') && !matches!(chars.get(i + 3), Some('=' | '!'))
+                }
+                _ => true,
+            };
+            if is_capturing {
+                capture_count += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if !has_candidate {
+        return Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut changed = false;
+    in_class = false;
+    i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_class {
+            if ch == '\\' {
+                out.push('\\');
+                if i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                if ch == ']' {
+                    in_class = false;
+                }
+                out.push(ch);
+                i += 1;
+            }
+        } else if ch == '\\' {
+            if i + 1 >= chars.len() {
+                out.push('\\');
+                i += 1;
+            } else if chars[i + 1] == '0' {
+                if i + 2 < chars.len() && ('0'..='7').contains(&chars[i + 2]) {
+                    if let Some((byte, len)) = try_octal_class_escape(&chars, i) {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                        changed = true;
+                        i += len;
+                    } else {
+                        out.push('\\');
+                        out.push('0');
+                        i += 2;
+                    }
+                } else {
+                    out.push('\\');
+                    out.push('0');
+                    i += 2;
+                }
+            } else if ('1'..='9').contains(&chars[i + 1]) {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let mut dec_val = 0usize;
+                for &d in &chars[i + 1..j] {
+                    dec_val = dec_val
+                        .saturating_mul(10)
+                        .saturating_add((d as u32 - '0' as u32) as usize);
+                }
+                if dec_val >= 1 && dec_val <= capture_count {
+                    for &c in &chars[i..j] {
+                        out.push(c);
+                    }
+                    i = j;
+                } else if let Some((byte, len)) = try_octal_class_escape(&chars, i) {
+                    out.push_str(&format!("\\x{byte:02x}"));
+                    changed = true;
+                    i += len;
+                } else {
+                    // `\8` or `\9`: identity escape in Annex B non-Unicode mode.
+                    out.push(chars[i + 1]);
+                    changed = true;
+                    i += 2;
+                }
+            } else {
+                out.push('\\');
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+        } else if ch == '[' {
+            in_class = true;
+            out.push('[');
+            i += 1;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(pattern)
+    }
+}
+
 fn preprocess_unicode_property_escapes(
     pattern: &str,
     has_u_or_v: bool,
@@ -2889,11 +3041,12 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    let (regex, global, sticky, last_index, flags) = match vm.heap.get(h) {
+    let (regex, global, sticky, has_indices, last_index, flags) = match vm.heap.get(h) {
         Some(HeapObject::RegExp(re)) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
+            re.flags.contains('d'),
             re.last_index,
             if re.sticky {
                 re.flags.clone()
@@ -3335,6 +3488,56 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     }
     let arr = vm.heap.alloc_array(items)?;
     let arr_val = JsValue::from_handle(arr);
+    if has_indices {
+        let non_ascii_owned = if let Some(ih) = input_val.as_handle() {
+            vm.heap
+                .flatten_string(ih)
+                .filter(|s| !s.is_ascii())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let mut indices_items = Vec::with_capacity(spans.len());
+        for g in spans.as_slice() {
+            let entry = match g {
+                Some((s, e)) => {
+                    let (s_u16, e_u16) = if let Some(text) = &non_ascii_owned {
+                        (
+                            crate::builtins::string::byte_to_utf16_offset(text, false, *s),
+                            crate::builtins::string::byte_to_utf16_offset(text, false, *e),
+                        )
+                    } else {
+                        (*s, *e)
+                    };
+                    let pair = vm.heap.alloc_array(vec![
+                        JsValue::from_f64(s_u16 as f64),
+                        JsValue::from_f64(e_u16 as f64),
+                    ])?;
+                    JsValue::from_handle(pair)
+                }
+                None => JsValue::undefined(),
+            };
+            indices_items.push(entry);
+        }
+        let indices_arr = vm.heap.alloc_array(indices_items)?;
+        let data_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        let _ = vm.heap.define_property(
+            indices_arr,
+            "groups",
+            JsValue::undefined(),
+            data_desc,
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.define_property(
+            arr,
+            "indices",
+            JsValue::from_handle(indices_arr),
+            data_desc,
+            &mut vm.shapes,
+        )?;
+    }
     if let Some((a_start, a_end, groups, last_paren)) = statics
         && let Some(ih) = input_val.as_handle()
     {

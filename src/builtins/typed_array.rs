@@ -186,6 +186,16 @@ fn ab_get_detached(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     }
 }
 
+fn ab_get_immutable(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
+    };
+    match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => Ok(JsValue::from_bool(b.immutable)),
+        _ => Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
+    }
+}
+
 fn sab_get_byte_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -333,7 +343,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         transfer_fixed_fn,
         &mut vm.shapes,
     )?;
-    let transfer_immutable_fn = vm.alloc_builtin(ab_transfer_to_fixed_length)?;
+    let transfer_immutable_fn = vm.alloc_builtin(ab_transfer_to_immutable)?;
     set_fn_meta(vm, transfer_immutable_fn, "transferToImmutable", 0)?;
     let _ = vm.heap.set_property(
         ab_proto,
@@ -345,6 +355,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, ab_proto, "maxByteLength", ab_get_max_byte_length)?;
     install_getter(vm, ab_proto, "resizable", ab_get_resizable)?;
     install_getter(vm, ab_proto, "detached", ab_get_detached)?;
+    install_getter(vm, ab_proto, "immutable", ab_get_immutable)?;
     vm.array_buffer_proto = Some(ab_proto);
     let ctor = vm.alloc_builtin(array_buffer_ctor)?;
     set_fn_meta(vm, ctor, "ArrayBuffer", 1)?;
@@ -802,6 +813,7 @@ fn array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
             dirty: false,
             on_before_read: None,
             detached: false,
+            immutable: false,
         })))?;
     Ok(JsValue::from_handle(h))
 }
@@ -815,6 +827,9 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         Some(HeapObject::ArrayBuffer(b)) => {
             if b.detached {
                 return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            if b.immutable {
+                return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
             }
             (b.data.len(), b.max_byte_length)
         }
@@ -848,6 +863,7 @@ fn ab_transfer_impl(
     this: JsValue,
     args: &[JsValue],
     preserve_max: bool,
+    immutable: bool,
 ) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
@@ -856,6 +872,9 @@ fn ab_transfer_impl(
         Some(HeapObject::ArrayBuffer(b)) => {
             if b.detached {
                 return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            if b.immutable {
+                return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
             }
             (b.data.len(), b.max_byte_length)
         }
@@ -894,12 +913,13 @@ fn ab_transfer_impl(
             dirty: false,
             on_before_read: None,
             detached: false,
+            immutable,
         })))?;
     Ok(JsValue::from_handle(out))
 }
 
 fn ab_transfer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ab_transfer_impl(vm, this, args, true)
+    ab_transfer_impl(vm, this, args, true, false)
 }
 
 fn ab_transfer_to_fixed_length(
@@ -907,7 +927,11 @@ fn ab_transfer_to_fixed_length(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    ab_transfer_impl(vm, this, args, false)
+    ab_transfer_impl(vm, this, args, false, false)
+}
+
+fn ab_transfer_to_immutable(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    ab_transfer_impl(vm, this, args, false, true)
 }
 
 fn typed_array_get_to_string_tag(
@@ -972,6 +996,7 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             dirty: false,
             on_before_read: None,
             detached: false,
+            immutable: false,
         })))?;
     Ok(JsValue::from_handle(out))
 }
@@ -1020,12 +1045,14 @@ fn alloc_backed_typed_array(
             dirty: false,
             on_before_read: None,
             detached: false,
+            immutable: false,
         })))?;
     vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind,
         buffer: buf_handle,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))
 }
 
@@ -1073,6 +1100,11 @@ fn construct_typed_array(
                     return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
                 }
                 let buf_len = vm.heap.buffer_bytes(h).map_or(0, <[u8]>::len);
+                let is_resizable = matches!(
+                    vm.heap.get(h),
+                    Some(HeapObject::ArrayBuffer(b)) if b.max_byte_length.is_some()
+                );
+                let auto_length = req_len.is_none() && is_resizable;
                 let length = if let Some(req) = req_len {
                     let new_byte_length = req.checked_mul(width).ok_or_else(|| {
                         EcmaError::RangeError("Invalid typed array length".into())
@@ -1085,7 +1117,7 @@ fn construct_typed_array(
                     }
                     req
                 } else {
-                    if !buf_len.is_multiple_of(width) {
+                    if !auto_length && !buf_len.is_multiple_of(width) {
                         return Err(EcmaError::RangeError("Invalid typed array length".into()));
                     }
                     if byte_offset > buf_len {
@@ -1098,6 +1130,7 @@ fn construct_typed_array(
                     buffer: h,
                     byte_offset,
                     length,
+                    auto_length,
                 }))?;
                 return Ok(JsValue::from_handle(ta));
             }
@@ -1200,6 +1233,12 @@ fn typed_array_current_length(heap: &Heap, ta: JsTypedArray) -> Option<usize> {
     }
     let buf_len = heap.buffer_bytes(ta.buffer).map(<[u8]>::len)?;
     let width = ta.kind.byte_width();
+    if ta.auto_length {
+        if ta.byte_offset > buf_len {
+            return None;
+        }
+        return Some((buf_len - ta.byte_offset) / width);
+    }
     let end = ta.byte_offset.checked_add(ta.length.checked_mul(width)?)?;
     if end > buf_len {
         return None;
@@ -1304,6 +1343,14 @@ fn typed_array_species_create(
             ));
         }
     };
+    if matches!(
+        vm.heap.get(res_ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    ) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
     let Some(res_len) = typed_array_current_length(&vm.heap, res_ta) else {
         return Err(EcmaError::TypeError(
             "Species constructor returned a detached or out-of-bounds TypedArray".into(),
@@ -1353,10 +1400,8 @@ fn typed_array_get_byte_length(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let ta = require_typed_array(vm, this, "byteLength")?;
-    if typed_array_buffer_detached(&vm.heap, ta.buffer) {
-        return Ok(JsValue::from_int(0));
-    }
-    Ok(JsValue::from_f64((ta.length * ta.kind.byte_width()) as f64))
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    Ok(JsValue::from_f64((len * ta.kind.byte_width()) as f64))
 }
 
 fn typed_array_get_byte_offset(
@@ -1373,10 +1418,8 @@ fn typed_array_get_byte_offset(
 
 fn typed_array_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta = require_typed_array(vm, this, "length")?;
-    if typed_array_buffer_detached(&vm.heap, ta.buffer) {
-        return Ok(JsValue::from_int(0));
-    }
-    Ok(JsValue::from_f64(ta.length as f64))
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    Ok(JsValue::from_f64(len as f64))
 }
 
 fn typed_array_of_fn(kind: TypedArrayKind) -> crate::vm::BuiltinFn {
@@ -1887,6 +1930,7 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         buffer: ta.buffer,
         byte_offset: new_off,
         length: new_len,
+        auto_length: false,
     }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -3003,7 +3047,18 @@ pub(crate) fn write_element_value(
         Some(HeapObject::TypedArray(ta)) => *ta,
         _ => return Ok(()),
     };
-    if idx >= ta.length {
+    if matches!(
+        vm.heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    ) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
+    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+        return Ok(());
+    };
+    if idx >= cur_len {
         return Ok(());
     }
     let width = ta.kind.byte_width();
@@ -3167,6 +3222,12 @@ fn dv_set(
         Some(HeapObject::ArrayBuffer(b)) if b.detached
     ) {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    }
+    if matches!(
+        vm.heap.get(dv.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    ) {
+        return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
     }
     let buf_len = vm
         .heap

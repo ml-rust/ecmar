@@ -89,12 +89,17 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
 
-    let proto_methods: [(&str, crate::vm::BuiltinFn, i32); 5] = [
+    let proto_methods: [(&str, crate::vm::BuiltinFn, i32); 10] = [
         ("hasOwnProperty", obj_proto_has_own_property, 1),
         ("toString", obj_proto_to_string, 0),
+        ("toLocaleString", obj_proto_to_locale_string, 0),
         ("valueOf", obj_proto_value_of, 0),
         ("isPrototypeOf", obj_proto_is_prototype_of, 1),
         ("propertyIsEnumerable", obj_proto_property_is_enumerable, 1),
+        ("__defineGetter__", obj_proto_define_getter, 2),
+        ("__defineSetter__", obj_proto_define_setter, 2),
+        ("__lookupGetter__", obj_proto_lookup_getter, 1),
+        ("__lookupSetter__", obj_proto_lookup_setter, 1),
     ];
     for (name, f, len) in proto_methods {
         let val = vm.alloc_builtin(f)?;
@@ -105,7 +110,9 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let proto_getter = vm.alloc_builtin(obj_proto_get)?;
+    set_builtin_meta(vm, proto_getter, "get __proto__", 0)?;
     let proto_setter = vm.alloc_builtin(obj_proto_set)?;
+    set_builtin_meta(vm, proto_setter, "set __proto__", 1)?;
     vm.define_accessor(
         proto,
         "__proto__",
@@ -263,8 +270,160 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     vm.heap.alloc_string(format!("[object {tag}]"))
 }
 
+fn obj_proto_to_locale_string(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let to_str = vm.get_property(this, "toString")?;
+    vm.call_value(to_str, this, &[])
+}
+
 fn obj_proto_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     Ok(this)
+}
+
+fn obj_proto_define_accessor(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    is_getter: bool,
+) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let func = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let is_callable = func
+        .as_handle()
+        .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn));
+    if !is_callable {
+        let label = if is_getter { "Getter" } else { "Setter" };
+        return Err(EcmaError::TypeError(format!("{label} must be a function")));
+    }
+    let key_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key = to_property_key_throwing(vm, key_val)?;
+    let Some(h) = this.as_handle().filter(|h| is_object_like_handle(*h)) else {
+        return Ok(JsValue::undefined());
+    };
+    let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+    let acc_field = if is_getter { "get" } else { "set" };
+    let data_default = PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT);
+    let _ = vm
+        .heap
+        .define_property(desc_obj, acc_field, func, data_default, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        desc_obj,
+        "enumerable",
+        JsValue::from_bool(true),
+        data_default,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        desc_obj,
+        "configurable",
+        JsValue::from_bool(true),
+        data_default,
+        &mut vm.shapes,
+    )?;
+    if h.kind() == HeapKind::Proxy {
+        let key_arg = key_string_to_js_value(vm, &key)?;
+        let ok = crate::builtins::proxy::proxy_define_property(
+            vm,
+            h,
+            key_arg,
+            JsValue::from_handle(desc_obj),
+        )?;
+        if !ok {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        }
+        return Ok(JsValue::undefined());
+    }
+    let target_h = resolve_define_target(vm, this, "Object.defineProperty")?;
+    if let Some(target_h) = target_h {
+        apply_define_property(vm, target_h, &key, JsValue::from_handle(desc_obj))?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn obj_proto_define_getter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    obj_proto_define_accessor(vm, this, args, true)
+}
+
+fn obj_proto_define_setter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    obj_proto_define_accessor(vm, this, args, false)
+}
+
+fn obj_proto_lookup_accessor(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    is_getter: bool,
+) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let key_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key = to_property_key_throwing(vm, key_val)?;
+    let Some(mut cur) = this.as_handle().filter(|h| is_object_like_handle(*h)) else {
+        return Ok(JsValue::undefined());
+    };
+    let field = if is_getter { "get" } else { "set" };
+    let mut guard = 0usize;
+    loop {
+        if guard > 128 {
+            return Ok(JsValue::undefined());
+        }
+        guard += 1;
+        if cur.kind() == HeapKind::Proxy {
+            let key_arg = key_string_to_js_value(vm, &key)?;
+            let desc_val = crate::builtins::proxy_get_own_descriptor(vm, cur, key_arg)?;
+            if !desc_val.is_undefined() {
+                if let Some(dh) = desc_val.as_handle()
+                    && (vm.heap.get_own_property(dh, "get", &vm.shapes).is_some()
+                        || vm.heap.get_own_property(dh, "set", &vm.shapes).is_some())
+                {
+                    return vm.get_property(desc_val, field);
+                }
+                return Ok(JsValue::undefined());
+            }
+        } else if let Some((_, desc)) = get_own_descriptor_for(vm, cur, &key, 0)? {
+            return match desc.kind {
+                PropertyKind::Accessor { getter, setter } => {
+                    let acc = if is_getter { getter } else { setter };
+                    Ok(acc.unwrap_or_else(JsValue::undefined))
+                }
+                PropertyKind::Data => Ok(JsValue::undefined()),
+            };
+        }
+        match next_proto_handle(vm, cur)? {
+            Some(next) => cur = next,
+            None => return Ok(JsValue::undefined()),
+        }
+    }
+}
+
+fn obj_proto_lookup_getter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    obj_proto_lookup_accessor(vm, this, args, true)
+}
+
+fn obj_proto_lookup_setter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    obj_proto_lookup_accessor(vm, this, args, false)
 }
 
 fn next_proto_handle(vm: &mut Vm, h: Handle) -> EcmaResult<Option<Handle>> {
@@ -614,34 +773,95 @@ fn obj_is(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 }
 
 fn obj_proto_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let Some(h) = this.as_handle() else {
         return Ok(JsValue::null());
     };
+    if h.kind() == HeapKind::Proxy {
+        return crate::builtins::proxy::proxy_get_prototype_of(vm, h);
+    }
     let proto = get_proto_handle(vm, h);
     Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))
 }
 
 fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
-        return Ok(JsValue::undefined());
-    };
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let new_proto = args.first().copied().unwrap_or_else(JsValue::undefined);
     let target_proto = if new_proto.is_null() {
         None
-    } else if let Some(ph) = new_proto.as_handle()
-        && ph.kind() == HeapKind::Object
-    {
+    } else if let Some(ph) = new_proto.as_handle().filter(|h| is_object_like_handle(*h)) {
         Some(ph)
     } else {
         return Ok(JsValue::undefined());
     };
-    if let Some(p) = target_proto {
-        vm.heap.mark_as_prototype(p);
+    let Some(h) = this.as_handle().filter(|h| is_object_like_handle(*h)) else {
+        return Ok(JsValue::undefined());
+    };
+    if h.kind() == HeapKind::Proxy {
+        let proto_val = target_proto.map_or_else(JsValue::null, JsValue::from_handle);
+        let ok = crate::builtins::proxy::proxy_set_prototype_of(vm, h, proto_val)?;
+        if !ok {
+            return Err(EcmaError::TypeError("Cannot set prototype of proxy".into()));
+        }
+        return Ok(JsValue::undefined());
     }
-    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
-        o.proto = target_proto;
+    let current = match vm.heap.get(h) {
+        Some(HeapObject::Object(o)) => Some((o.proto, o.extensible)),
+        Some(HeapObject::Function(f)) => Some((f.proto, true)),
+        Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), true)),
+        _ => None,
+    };
+    if let Some((cur_proto, extensible)) = current {
+        if cur_proto == target_proto {
+            return Ok(JsValue::undefined());
+        }
+        if !extensible {
+            return Err(EcmaError::TypeError(
+                "Cannot set prototype of non-extensible object".into(),
+            ));
+        }
+        let mut p = target_proto;
+        let mut guard = 0usize;
+        while let Some(ph) = p {
+            if ph == h {
+                return Err(EcmaError::TypeError("Cyclic __proto__ value".into()));
+            }
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            p = get_proto_handle(vm, ph);
+        }
+        if let Some(p) = target_proto {
+            vm.heap.mark_as_prototype(p);
+        }
+        vm.bump_proto_epoch();
+        match vm.heap.get_mut(h) {
+            Some(HeapObject::Object(o)) => {
+                o.proto = target_proto;
+            }
+            Some(HeapObject::Function(f)) => {
+                f.proto = target_proto;
+            }
+            Some(HeapObject::NativeFn(id)) => {
+                let nid = id.0;
+                if let Some(p) = target_proto {
+                    vm.native_protos.insert(nid, p);
+                } else {
+                    vm.native_protos.remove(&nid);
+                }
+            }
+            _ => {}
+        }
     }
-    vm.bump_proto_epoch();
     Ok(JsValue::undefined())
 }
 
@@ -797,6 +1017,11 @@ fn console_emit(vm: &mut Vm, level: ConsoleLevel, args: &[JsValue]) -> EcmaResul
 
 fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let keys = if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {
@@ -814,6 +1039,11 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let mut vals = Vec::new();
     if let Some(h) = target.as_handle() {
         if h.kind() == HeapKind::Proxy {
@@ -826,11 +1056,15 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             let keys = vm.own_keys(target);
             vals.reserve(keys.len());
             for k in keys {
-                let v = vm
-                    .heap
-                    .get_own_property(h, &k, &vm.shapes)
-                    .unwrap_or_else(JsValue::undefined);
-                vals.push(v);
+                if h.kind() == HeapKind::Object
+                    && !vm
+                        .heap
+                        .get_property_descriptor(h, &k, &vm.shapes)
+                        .is_some_and(|(_, d)| d.attrs.enumerable)
+                {
+                    continue;
+                }
+                vals.push(vm.get_property(target, &k)?);
             }
         }
     }
@@ -840,6 +1074,11 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if target.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let mut pairs = Vec::new();
     if let Some(h) = target.as_handle() {
         if h.kind() == HeapKind::Proxy {
@@ -855,10 +1094,15 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             let keys = vm.own_keys(target);
             pairs.reserve(keys.len());
             for k in keys {
-                let v = vm
-                    .heap
-                    .get_own_property(h, &k, &vm.shapes)
-                    .unwrap_or_else(JsValue::undefined);
+                if h.kind() == HeapKind::Object
+                    && !vm
+                        .heap
+                        .get_property_descriptor(h, &k, &vm.shapes)
+                        .is_some_and(|(_, d)| d.attrs.enumerable)
+                {
+                    continue;
+                }
+                let v = vm.get_property(target, &k)?;
                 let kv = vm.heap.alloc_string(k)?;
                 let pair = vm.heap.alloc_array(vec![kv, v])?;
                 pairs.push(JsValue::from_handle(pair));
@@ -995,15 +1239,25 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         };
         for k in keys {
             let v = vm.get_property(*src, &k)?;
-            if target_h.kind() == HeapKind::Object
-                && let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
-                && (!tobj.extensible || tobj.frozen)
-                && vm.heap.get_own_property(target_h, &k, &vm.shapes).is_none()
-                && !has_inherited_accessor(vm, target_h, &k)
-            {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot add property {k}, object is not extensible"
-                )));
+            if target_h.kind() == HeapKind::Object {
+                if let Some((_, desc)) = vm.heap.get_property_descriptor(target_h, &k, &vm.shapes) {
+                    if let PropertyKind::Accessor { setter, .. } = desc.kind {
+                        if let Some(setter_fn) = setter {
+                            vm.call_value(setter_fn, target, &[v])?;
+                            continue;
+                        }
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property {k} of #<Object> which has only a getter"
+                        )));
+                    }
+                } else if let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
+                    && (!tobj.extensible || tobj.frozen)
+                    && !has_inherited_accessor(vm, target_h, &k)
+                {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot add property {k}, object is not extensible"
+                    )));
+                }
             }
             vm.set_property(target, &k, v)?;
         }
