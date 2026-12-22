@@ -1464,6 +1464,10 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
             #[cfg(feature = "jit")]
             &mut fast_cmp,
         );
+        #[cfg(feature = "jit")]
+        if let Some(fast) = fast_cmp {
+            vm.finish_fast_cmp(fast);
+        }
         vm.restore_roots(mark);
         res?;
     } else {

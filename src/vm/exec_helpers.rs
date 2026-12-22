@@ -2504,6 +2504,13 @@ impl Vm {
         let typeof_bits = self.ensure_typeof_bits()?;
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
+        if self.jit_frames_len >= self.jit_frames.len() {
+            return None;
+        }
+        if self.reg_top + reg_count > self.reg_stack.len() {
+            self.reg_stack
+                .resize(self.reg_top + reg_count, JsValue::undefined());
+        }
         let mut effective_this = bound_this.unwrap_or(JsValue::undefined());
         if !is_arrow
             && !is_strict
@@ -2513,6 +2520,23 @@ impl Vm {
             effective_this = self.global_this;
         }
         let this_bits = effective_this.to_bits();
+        let base = self.reg_top;
+        self.reg_top = base + reg_count;
+        if let Some(regs) = self.reg_stack.get_mut(base..base + reg_count) {
+            regs[2..].fill(JsValue::undefined());
+        }
+        let saved_jit_frames_len = self.jit_frames_len;
+        if let Some(jf) = self.jit_frames.get_mut(saved_jit_frames_len) {
+            *jf = crate::jit::runtime::JitFrame {
+                proto_id,
+                reg_base: base as u32,
+                reg_count: reg_count as u32,
+                this_bits,
+                callee_bits: cmp_fn.to_bits(),
+                vm_frames_depth: self.frames.len() as u32,
+            };
+        }
+        self.jit_frames_len = saved_jit_frames_len + 1;
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -2535,8 +2559,8 @@ impl Vm {
             frame_idx: usize::MAX,
             proto_id,
             has_error: 0,
-            reg_base: 0,
-            regs_ptr: reg_stack_base_ptr,
+            reg_base: base,
+            regs_ptr: reg_stack_base_ptr.wrapping_add(base),
             reg_count,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
@@ -2573,10 +2597,16 @@ impl Vm {
             proto_id,
             compiled,
             reg_count,
-            this_bits,
-            callee_bits: cmp_fn.to_bits(),
+            base,
+            saved_jit_frames_len,
             ctx,
         })
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn finish_fast_cmp(&mut self, fast: FastJsComparator) {
+        self.jit_frames_len = fast.saved_jit_frames_len;
+        self.reg_top = fast.base;
     }
 
     #[cfg(feature = "jit")]
@@ -2598,71 +2628,58 @@ impl Vm {
                         .as_ref()
                         .is_some_and(|c| std::sync::Arc::ptr_eq(c, &fast.compiled))
             });
-        if !still_valid || self.jit_frames_len >= self.jit_frames.len() {
-            return self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+        if !still_valid {
+            let prev_frames = self.jit_frames_len;
+            let prev_top = self.reg_top;
+            self.jit_frames_len = fast.saved_jit_frames_len;
+            self.reg_top = fast.base;
+            let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+            self.jit_frames_len = prev_frames;
+            self.reg_top = prev_top;
+            return res;
         }
-        if self.reg_top + fast.reg_count > self.reg_stack.len() {
-            self.ensure_jit_reg_headroom();
-            if self.reg_top + fast.reg_count > self.reg_stack.len() {
-                self.reg_stack
-                    .resize(self.reg_top + fast.reg_count, JsValue::undefined());
-            }
-        }
-        let base = self.reg_top;
-        self.reg_top = base + fast.reg_count;
+        let base = fast.base;
         if let Some(regs) = self.reg_stack.get_mut(base..base + fast.reg_count) {
             regs[0] = a;
             regs[1] = b;
-            for slot in &mut regs[2..] {
-                *slot = JsValue::undefined();
-            }
+            regs[2..].fill(JsValue::undefined());
         }
-        let saved_jit_frames_len = self.jit_frames_len;
-        if let Some(jf) = self.jit_frames.get_mut(saved_jit_frames_len) {
-            *jf = crate::jit::runtime::JitFrame {
-                proto_id: fast.proto_id,
-                reg_base: base as u32,
-                reg_count: fast.reg_count as u32,
-                this_bits: fast.this_bits,
-                callee_bits: fast.callee_bits,
-                vm_frames_depth: self.frames.len() as u32,
-            };
-        }
-        self.jit_frames_len = saved_jit_frames_len + 1;
-
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        if fast.ctx.fast_meta_ptr != fast_meta_ptr
+            || fast.ctx.fast_meta_len != fast_meta_len
+            || fast.ctx.reg_stack_base_ptr != reg_stack_base_ptr
+        {
+            fast.ctx.vm = std::ptr::from_mut(self);
+            fast.ctx.reg_base = base;
+            fast.ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(base);
+            fast.ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+            fast.ctx.fast_meta_ptr = fast_meta_ptr;
+            fast.ctx.fast_meta_len = fast_meta_len;
+            fast.ctx.inline_slots_ptr = self.heap.inline_slots_raw();
+            fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
+            fast.ctx.jit_frames_ptr = self.jit_frames.as_mut_ptr();
+            fast.ctx.jit_frames_cap = self.jit_frames.len();
+            fast.ctx.jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+            fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        }
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
-        fast.ctx.vm = std::ptr::from_mut(self);
-        fast.ctx.reg_base = base;
-        fast.ctx.regs_ptr = self.reg_stack.as_mut_ptr().wrapping_add(base).cast::<u64>();
-        fast.ctx.reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
-        fast.ctx.reg_stack_cap = self.reg_stack.len();
-        fast.ctx.fast_meta_ptr = fast_meta_ptr;
-        fast.ctx.fast_meta_len = fast_meta_len;
-        fast.ctx.inline_slots_ptr = self.heap.inline_slots_raw();
-        fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
         fast.ctx.global_ics_ptr = global_ics_ptr;
         fast.ctx.global_ics_len = global_ics_len;
         fast.ctx.direct_targets_ptr = self.jit_direct_targets.as_ptr();
         fast.ctx.direct_targets_len = self.jit_direct_targets.len();
-        fast.ctx.jit_frames_ptr = self.jit_frames.as_mut_ptr();
-        fast.ctx.jit_frames_cap = self.jit_frames.len();
-        fast.ctx.jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
-        fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        fast.ctx.reg_stack_cap = self.reg_stack.len();
         fast.ctx.fuel = self.fuel;
         fast.ctx.has_error = 0;
         fast.ctx.out_bits = JsValue::undefined().to_bits();
         fast.ctx.resume_pc = 0;
         fast.ctx.ic_hits = 0;
-        fast.ctx.vm_frames_depth = self.frames.len() as u32;
         fast.ctx.pending_error = None;
 
         let outcome = fast.compiled.execute(&mut fast.ctx);
         self.fuel = fast.ctx.fuel;
         self.stats.ic_hits += fast.ctx.ic_hits;
         self.stats.native_jit_executions += 1;
-        self.jit_frames_len = saved_jit_frames_len;
-        self.reg_top = base;
 
         match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
@@ -2684,7 +2701,14 @@ impl Vm {
                 if disable_direct {
                     self.disable_direct_call_target(fast.proto_id);
                 }
-                self.call_value(cmp_fn, JsValue::undefined(), &[a, b])
+                let prev_frames = self.jit_frames_len;
+                let prev_top = self.reg_top;
+                self.jit_frames_len = fast.saved_jit_frames_len;
+                self.reg_top = fast.base;
+                let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+                self.jit_frames_len = prev_frames;
+                self.reg_top = prev_top;
+                res
             }
         }
     }
@@ -2696,8 +2720,8 @@ pub(crate) struct FastJsComparator {
     proto_id: u32,
     compiled: std::sync::Arc<crate::jit::CompiledNativeFn>,
     reg_count: usize,
-    this_bits: u64,
-    callee_bits: u64,
+    base: usize,
+    saved_jit_frames_len: usize,
     ctx: crate::jit::JitContext,
 }
 
