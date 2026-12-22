@@ -1686,9 +1686,23 @@ impl Vm {
                     }
                 }
                 if name == "lastIndex" {
-                    if let Some(n) = val.as_int().filter(|&n| n >= 0) {
+                    let int_idx = val
+                        .as_int()
+                        .filter(|&n| n >= 0)
+                        .map(|n| n as usize)
+                        .or_else(|| {
+                            val.as_number()
+                                .filter(|&f| {
+                                    f.is_finite()
+                                        && f >= 0.0
+                                        && f.fract() == 0.0
+                                        && f <= (u32::MAX as f64)
+                                })
+                                .map(|f| f as usize)
+                        });
+                    if let Some(n) = int_idx {
                         if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
-                            re.last_index = n as usize;
+                            re.last_index = n;
                         }
                         if let Some(bag) = own_data_bag {
                             let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
