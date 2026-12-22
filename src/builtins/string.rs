@@ -268,17 +268,16 @@ fn str_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let units: Vec<u16> = args
-        .iter()
-        .map(|&v| {
-            let n = vm.to_number(v);
-            if n.is_finite() {
-                (n.trunc() as i64) as u16
-            } else {
-                0
-            }
-        })
-        .collect();
+    let mut units: Vec<u16> = Vec::with_capacity(args.len());
+    for &v in args {
+        let n = vm.to_number_checked(v)?;
+        let cu = if n.is_finite() {
+            (n.trunc() as i64) as u16
+        } else {
+            0
+        };
+        units.push(cu);
+    }
     let s = String::from_utf16_lossy(&units);
     vm.heap.alloc_string(s)
 }
@@ -286,7 +285,7 @@ fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
 fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut units: Vec<u16> = Vec::with_capacity(args.len());
     for &v in args {
-        let n = vm.to_number(v);
+        let n = vm.to_number_checked(v)?;
         if !n.is_finite() || n.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&n) {
             return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
         }
@@ -423,7 +422,7 @@ fn str_raw(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     for next_index in 0..literal_segments {
         let next_key = next_index.to_string();
         let next_seg_val = vm.get_property(raw, &next_key)?;
-        let next_seg = vm.to_js_string(next_seg_val)?;
+        let next_seg = to_string_checked(vm, next_seg_val)?;
         out.push_str(&next_seg);
         if next_index + 1 == literal_segments {
             return vm.heap.alloc_string(out);
@@ -431,7 +430,7 @@ fn str_raw(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         if next_index < substitution_count
             && let Some(&sub_val) = args.get(next_index + 1)
         {
-            let next_sub = vm.to_js_string(sub_val)?;
+            let next_sub = to_string_checked(vm, sub_val)?;
             out.push_str(&next_sub);
         }
     }
@@ -1066,7 +1065,7 @@ fn str_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             "First argument to String.prototype.includes must not be a regular expression".into(),
         ));
     }
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
@@ -2001,7 +2000,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let pat = if arg.is_undefined() {
             String::new()
         } else {
-            vm.to_js_string(arg)?
+            to_string_checked(vm, arg)?
         };
         alloc_regexp(vm, &pat, "")?
     };
@@ -2256,7 +2255,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
@@ -2289,7 +2288,7 @@ fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "First argument to String.prototype.startsWith must not be a regular expression".into(),
         ));
     }
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
@@ -2315,7 +2314,7 @@ fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "First argument to String.prototype.endsWith must not be a regular expression".into(),
         ));
     }
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_end = if end_arg.is_undefined() {
         None
@@ -2414,7 +2413,7 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     let pad_str = match args.get(1).copied() {
         None => " ".to_owned(),
         Some(v) if v.is_undefined() => " ".to_owned(),
-        Some(v) => vm.format_value(v),
+        Some(v) => to_string_checked(vm, v)?,
     };
     if pad_str.is_empty() {
         return vm.heap.alloc_string(s);
@@ -2660,7 +2659,7 @@ fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         None

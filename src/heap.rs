@@ -581,6 +581,8 @@ pub struct JsGenerator {
     pub this_val: JsValue,
     /// Saved exception handler stack: `(catch_target, catch_reg, finally_target)`.
     pub try_stack: Vec<(u32, u16, u32)>,
+    /// Saved pending `finally` rethrows across `yield`: `(finally_target, err, pending_exception)`.
+    pub pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
     /// Destination register that receives the argument passed to `.next(val)`.
     pub yield_dst: u16,
     /// Current lifecycle state.
@@ -4476,6 +4478,11 @@ impl Heap {
             HeapObject::Generator(g) => {
                 for val in &g.regs {
                     if let Some(h) = val.as_handle() {
+                        worklist.push(h);
+                    }
+                }
+                for (_, _, exc) in &g.pending_throws {
+                    if let Some(h) = exc.and_then(JsValue::as_handle) {
                         worklist.push(h);
                     }
                 }

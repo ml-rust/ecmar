@@ -7,45 +7,10 @@ use crate::property::HostData;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{attach_methods_meta, create_intl_ctor, ctor_instance, make_part, resolve_locale};
-
-/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
-/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
-/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
-fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
-    if options.is_undefined() {
-        return Ok(None);
-    }
-    if options.is_null() {
-        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
-    }
-    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
-    if val.is_undefined() {
-        return Ok(None);
-    }
-    let prim = if val.as_handle().is_some_and(|h| {
-        matches!(
-            h.kind(),
-            crate::value::HeapKind::Object
-                | crate::value::HeapKind::Array
-                | crate::value::HeapKind::Function
-                | crate::value::HeapKind::NativeFn
-        )
-    }) {
-        vm.to_primitive_hint(val, "string")?
-    } else {
-        val
-    };
-    if prim
-        .as_handle()
-        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
-    {
-        return Err(EcmaError::TypeError(
-            "Cannot convert a Symbol value to a string".into(),
-        ));
-    }
-    Ok(Some(vm.format_value(prim)))
-}
+use super::{
+    attach_methods_meta, create_intl_ctor, get_opt_str, make_part, require_ctor_instance,
+    resolve_locale,
+};
 
 /// Installs `Segmenter`, `ListFormat`, `DisplayNames`, and `DurationFormat`.
 pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
@@ -198,6 +163,7 @@ fn make_segment_obj(vm: &mut Vm, input: &str, entry: &SegmentEntry) -> EcmaResul
 fn install_segmenter(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "Segmenter", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<SegmenterData>(vm, this, proto, "Segmenter")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -214,7 +180,6 @@ fn install_segmenter(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRes
                 "Invalid granularity value '{granularity}'"
             )));
         }
-        let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
             Box::new(SegmenterData {
@@ -437,6 +402,7 @@ fn format_list_parts(cfg: &ListFormatData, items: &[String]) -> Vec<(&'static st
 fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "ListFormat", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<ListFormatData>(vm, this, proto, "ListFormat")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -458,7 +424,6 @@ fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaR
                 "Invalid style value '{style}' for ListFormat"
             )));
         }
-        let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
             Box::new(ListFormatData {
@@ -672,6 +637,7 @@ fn lookup_display_name(kind: &str, code: &str) -> Option<&'static str> {
 fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "DisplayNames", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<DisplayNamesData>(vm, this, proto, "DisplayNames")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -704,7 +670,6 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid type value '{kind}' for DisplayNames"
             )));
         }
-        let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
             Box::new(DisplayNamesData {
@@ -728,6 +693,40 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
     Ok(())
 }
 
+fn is_valid_dn_code(kind: &str, code: &str) -> bool {
+    match kind {
+        "language" => !code.is_empty() && super::parse_bcp47(code).is_ok(),
+        "region" => {
+            (code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        }
+        "script" => code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphabetic()),
+        "currency" => code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()),
+        "calendar" => {
+            !code.is_empty()
+                && code.split('-').all(|s| {
+                    (3..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+        }
+        "dateTimeField" => matches!(
+            code,
+            "era"
+                | "year"
+                | "quarter"
+                | "month"
+                | "weekOfYear"
+                | "weekday"
+                | "day"
+                | "dayPeriod"
+                | "hour"
+                | "minute"
+                | "second"
+                | "timeZoneName"
+        ),
+        _ => false,
+    }
+}
+
 fn dn_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -740,6 +739,12 @@ fn dn_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
             "Expected Intl.DisplayNames receiver".into(),
         ));
     };
+    if !is_valid_dn_code(&d.kind, &code) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid code '{code}' for DisplayNames type '{}'",
+            d.kind
+        )));
+    }
     let name = lookup_display_name(&d.kind, &code).unwrap_or(&code);
     vm.heap.alloc_string(name)
 }
@@ -891,6 +896,7 @@ fn format_duration_parts(
 fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "DurationFormat", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<DurationFormatData>(vm, this, proto, "DurationFormat")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -906,7 +912,6 @@ fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> E
                 "Invalid style value '{style}' for DurationFormat"
             )));
         }
-        let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
             Box::new(DurationFormatData {

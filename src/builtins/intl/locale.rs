@@ -6,45 +6,10 @@ use crate::property::{HostData, PropertyAttributes};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, set_fn_meta};
-
-/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
-/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
-/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
-fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
-    if options.is_undefined() {
-        return Ok(None);
-    }
-    if options.is_null() {
-        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
-    }
-    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
-    if val.is_undefined() {
-        return Ok(None);
-    }
-    let prim = if val.as_handle().is_some_and(|h| {
-        matches!(
-            h.kind(),
-            crate::value::HeapKind::Object
-                | crate::value::HeapKind::Array
-                | crate::value::HeapKind::Function
-                | crate::value::HeapKind::NativeFn
-        )
-    }) {
-        vm.to_primitive_hint(val, "string")?
-    } else {
-        val
-    };
-    if prim
-        .as_handle()
-        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
-    {
-        return Err(EcmaError::TypeError(
-            "Cannot convert a Symbol value to a string".into(),
-        ));
-    }
-    Ok(Some(vm.format_value(prim)))
-}
+use super::{
+    attach_methods_meta, create_intl_ctor, get_opt_bool, get_opt_str, require_ctor_instance,
+    set_fn_meta,
+};
 
 fn is_valid_unicode_type(val: &str) -> bool {
     if val.is_empty() {
@@ -423,12 +388,28 @@ fn populate_locale_props(vm: &mut Vm, obj: Handle, loc: &ParsedLocale) -> EcmaRe
 pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "Locale", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<LocaleData>(vm, this, proto, "Locale")?;
         let tag_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
         let mut parsed = if let Some(h) = tag_arg.as_handle()
             && let Some(existing) = vm.heap.host_data::<LocaleData>(h)
         {
             existing.0.clone()
         } else {
+            let valid_type = tag_arg.as_handle().is_some_and(|h| {
+                matches!(
+                    h.kind(),
+                    crate::value::HeapKind::String
+                        | crate::value::HeapKind::Object
+                        | crate::value::HeapKind::Array
+                        | crate::value::HeapKind::Function
+                        | crate::value::HeapKind::NativeFn
+                )
+            });
+            if !valid_type {
+                return Err(EcmaError::TypeError(
+                    "Invalid language tag: expected string or object".into(),
+                ));
+            }
             let tag = vm.format_value(tag_arg);
             parse_bcp47(&tag)?
         };
@@ -504,7 +485,6 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.numeric = Some(kn);
         }
 
-        let obj = ctor_instance(vm, this, proto)?;
         populate_locale_props(vm, obj, &parsed)?;
         Ok(JsValue::from_handle(obj))
     })?;

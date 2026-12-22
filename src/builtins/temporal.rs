@@ -367,6 +367,17 @@ fn validate_iso_date(year: i32, month: u8, day: u8) -> EcmaResult<()> {
     Ok(())
 }
 
+/// Returns `Ok(())` if `(year, month, ref_day)` is valid per `ISOYearMonthWithinLimits`.
+fn validate_iso_year_month(year: i32, month: u8, ref_day: u8) -> EcmaResult<()> {
+    validate_iso_date_fields(year, month, ref_day)?;
+    if (year, month) < (-271821, 4) || (year, month) > (275760, 9) {
+        return Err(EcmaError::RangeError(
+            "PlainYearMonth out of representable range".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates ISO time fields.
 fn validate_iso_time(t: &TemporalPlainTimeData) -> EcmaResult<()> {
     if t.hour > 23 {
@@ -436,6 +447,28 @@ fn ns_to_time(ns: i128) -> TemporalPlainTimeData {
         microsecond,
         nanosecond,
     }
+}
+
+/// Combines date and time into epoch nanoseconds without clamping to Instant bounds.
+fn ymd_time_to_ns_unchecked(
+    date: &TemporalPlainDateData,
+    time: &TemporalPlainTimeData,
+) -> EcmaResult<i128> {
+    let days = i128::from(epoch_days_from_ymd(date.year, date.month, date.day));
+    days.checked_mul(NS_PER_DAY)
+        .and_then(|d| d.checked_add(time_to_ns(time)))
+        .ok_or_else(|| EcmaError::RangeError("DateTime nanoseconds overflow".into()))
+}
+
+/// Validates that a `PlainDateTime` epoch-nanosecond value is within `ISODateTimeWithinLimits`.
+fn validate_iso_datetime_ns(ns: i128) -> EcmaResult<()> {
+    let limit = MAX_INSTANT_NS + NS_PER_DAY;
+    if ns <= -limit || ns >= limit {
+        return Err(EcmaError::RangeError(
+            "PlainDateTime is outside the representable range".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Combines date, time, and UTC offset nanoseconds into epoch nanoseconds.
@@ -3116,6 +3149,33 @@ fn parse_overflow(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
     }
 }
 
+/// Validates and returns the Temporal `disambiguation` option.
+fn parse_disambiguation(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
+    if opt.is_undefined() {
+        return Ok("compatible");
+    }
+    ensure_options_object(opt)?;
+    let v = vm.get_property(opt, "disambiguation")?;
+    if v.is_undefined() {
+        return Ok("compatible");
+    }
+    if v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol) {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let raw = vm.to_js_string(v)?;
+    match raw.as_str() {
+        "compatible" => Ok("compatible"),
+        "earlier" => Ok("earlier"),
+        "later" => Ok("later"),
+        "reject" => Ok("reject"),
+        _ => Err(EcmaError::RangeError(format!(
+            "Invalid disambiguation: {raw}"
+        ))),
+    }
+}
+
 /// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, `"M05L"` for Hebrew, or `"M01L"`..`"M12L"` for lunisolar calendars).
 fn parse_month_code_for_calendar(
     mc: &str,
@@ -4101,7 +4161,7 @@ fn to_plain_year_month_data_with_overflow(
     } else {
         (cal_year, cal_month, 1)
     };
-    validate_iso_date(year, month, ref_day)?;
+    validate_iso_year_month(year, month, ref_day)?;
     Ok(TemporalPlainYearMonthData {
         year,
         month,
@@ -4127,18 +4187,22 @@ fn to_plain_month_day_data_with_overflow(
         return Ok(md.clone());
     }
     if let Some(s) = vm.heap.as_str(val) {
-        let (core, _, cal_ann) = strip_annotations(s.trim())?;
+        let raw = s.trim();
+        let (core, _, cal_ann) = strip_annotations(raw)?;
         let calendar = normalize_calendar(cal_ann.as_deref())?;
+        let is_extended_or_dt = core.contains(['T', 't', ' '])
+            || (core.starts_with(['+', '-']) && !core.starts_with("--"));
         let trimmed = core.strip_prefix("--").unwrap_or(core);
         let parts: Vec<&str> = trimmed.split('-').collect();
-        let (month, day) = match parts.len() {
-            2 => (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8),
-            3 => (parse_digits(parts[1])? as u8, parse_digits(parts[2])? as u8),
-            _ => {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid PlainMonthDay string: {s}"
-                )));
-            }
+        let (month, day) = if is_extended_or_dt || parts.len() >= 3 {
+            let (date, _, _, _) = parse_iso_datetime_full_inner(raw, true)?;
+            (date.month, date.day)
+        } else if parts.len() == 2 {
+            (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8)
+        } else {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid PlainMonthDay string: {s}"
+            )));
         };
         validate_iso_date(1972, month, day)?;
         return Ok(TemporalPlainMonthDayData {
@@ -4217,10 +4281,6 @@ fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZone
         time_zone,
         calendar: date.calendar,
     })
-}
-
-fn duration_from_ns(ns: i128) -> TemporalDurationData {
-    balance_duration_from_ns(ns, NS_PER_HOUR)
 }
 
 fn register_temporal_ctor(
@@ -4809,10 +4869,9 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         if total.unsigned_abs() > MAX_TIME_DURATION_NS {
             return Err(EcmaError::RangeError("Duration out of range".into()));
         }
-        let days = total / NS_PER_DAY;
-        let rem = total - days * NS_PER_DAY;
-        let mut out = duration_from_ns(rem);
-        out.days = signed_f64(days as i64);
+        let largest_ns = default_largest_unit_ns(&a).max(default_largest_unit_ns(&b));
+        let mut out = balance_duration_from_ns(total, largest_ns);
+        normalize_duration(&mut out)?;
         alloc_with_data(vm, "Duration", out)
     })?;
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
@@ -4824,10 +4883,9 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         if total.unsigned_abs() > MAX_TIME_DURATION_NS {
             return Err(EcmaError::RangeError("Duration out of range".into()));
         }
-        let days = total / NS_PER_DAY;
-        let rem = total - days * NS_PER_DAY;
-        let mut out = duration_from_ns(rem);
-        out.days = signed_f64(days as i64);
+        let largest_ns = default_largest_unit_ns(&a).max(default_largest_unit_ns(&b));
+        let mut out = balance_duration_from_ns(total, largest_ns);
+        normalize_duration(&mut out)?;
         alloc_with_data(vm, "Duration", out)
     })?;
     define_method(vm, proto, "round", 1, |vm, this, args| {
@@ -6023,7 +6081,10 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let dur = to_duration_data(vm, arg(args, 0))?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
         let d_added = add_date_duration(&dt.date, &dur, overflow)?;
-        let ns = ymd_time_to_epoch_ns(&d_added, &dt.time, 0)? + duration_time_ns(&dur, false);
+        let ns = ymd_time_to_ns_unchecked(&d_added, &dt.time)?
+            .checked_add(duration_time_ns(&dur, false))
+            .ok_or_else(|| EcmaError::RangeError("DateTime nanoseconds overflow".into()))?;
+        validate_iso_datetime_ns(ns)?;
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
             vm,
@@ -6043,7 +6104,10 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             ..Default::default()
         };
         let d_sub = add_date_duration(&dt.date, &neg, overflow)?;
-        let ns = ymd_time_to_epoch_ns(&d_sub, &dt.time, 0)? - duration_time_ns(&dur, false);
+        let ns = ymd_time_to_ns_unchecked(&d_sub, &dt.time)?
+            .checked_sub(duration_time_ns(&dur, false))
+            .ok_or_else(|| EcmaError::RangeError("DateTime nanoseconds overflow".into()))?;
+        validate_iso_datetime_ns(ns)?;
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
             vm,
@@ -6055,8 +6119,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let b = to_plain_date_time_data(vm, arg(args, 0))?;
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
-        let mut diff =
-            ymd_time_to_epoch_ns(&b.date, &b.time, 0)? - ymd_time_to_epoch_ns(&a.date, &a.time, 0)?;
+        let mut diff = ymd_time_to_ns_unchecked(&b.date, &b.time)?
+            - ymd_time_to_ns_unchecked(&a.date, &a.time)?;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
                 .checked_mul(opts.rounding_increment)
@@ -6099,8 +6163,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let b = to_plain_date_time_data(vm, arg(args, 0))?;
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
-        let mut diff =
-            ymd_time_to_epoch_ns(&a.date, &a.time, 0)? - ymd_time_to_epoch_ns(&b.date, &b.time, 0)?;
+        let mut diff = ymd_time_to_ns_unchecked(&a.date, &a.time)?
+            - ymd_time_to_ns_unchecked(&b.date, &b.time)?;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
                 .checked_mul(opts.rounding_increment)
@@ -6149,7 +6213,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let ns = round_i128_mode(ymd_time_to_epoch_ns(&dt.date, &dt.time, 0)?, inc, r_mode);
+        let ns = round_i128_mode(ymd_time_to_ns_unchecked(&dt.date, &dt.time)?, inc, r_mode);
+        validate_iso_datetime_ns(ns)?;
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
             vm,
@@ -6185,17 +6250,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else {
             vm.format_value(arg(args, 0))
         };
-        let opts = arg(args, 1);
-        if !opts.is_undefined() {
-            ensure_options_object(opts)?;
-            if let Some(d) = opt_prop_str(vm, opts, "disambiguation")?
-                && !matches!(d.as_str(), "compatible" | "earlier" | "later" | "reject")
-            {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid disambiguation: {d}"
-                )));
-            }
-        }
+        let _ = parse_disambiguation(vm, arg(args, 1))?;
         let off = parse_tz_offset_ns(&tz)?;
         let epoch_ns = ymd_time_to_epoch_ns(&dt.date, &dt.time, off)?;
         alloc_with_data(
@@ -6262,7 +6317,7 @@ fn plain_year_month_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let month = req_i32(vm, arg(args, 1))? as u8;
     let calendar = to_calendar_arg(vm, arg(args, 2))?;
     let ref_day = opt_i32(vm, arg(args, 3), 1)? as u8;
-    validate_iso_date(year, month, ref_day)?;
+    validate_iso_year_month(year, month, ref_day)?;
     let h = ctor_target(vm, this, "PlainYearMonth")?;
     vm.set_host_data(
         h,
@@ -6380,7 +6435,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         if let Some(m) = opt_prop_f64(vm, like, "month")? {
             ym.month = m.trunc() as u8;
         }
-        validate_iso_date(ym.year, ym.month, 1)?;
+        validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
         alloc_with_data(vm, "PlainYearMonth", ym)
     })?;
     define_method(vm, proto, "add", 1, |vm, this, args| {
@@ -6394,7 +6449,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             + (dur.months as i64);
         let year = total.div_euclid(12) as i32;
         let month = (total.rem_euclid(12) + 1) as u8;
-        validate_iso_date(year, month, 1)?;
+        validate_iso_year_month(year, month, 1)?;
         alloc_with_data(
             vm,
             "PlainYearMonth",
@@ -6416,7 +6471,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             - (dur.months as i64);
         let year = total.div_euclid(12) as i32;
         let month = (total.rem_euclid(12) + 1) as u8;
-        validate_iso_date(year, month, 1)?;
+        validate_iso_year_month(year, month, 1)?;
         alloc_with_data(
             vm,
             "PlainYearMonth",
@@ -6761,6 +6816,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_static(vm, cid, "from", 1, |vm, _, args| {
         let z = to_zoned_date_time_data(vm, arg(args, 0))?;
         let _ = parse_overflow(vm, arg(args, 1))?;
+        let _ = parse_disambiguation(vm, arg(args, 1))?;
         alloc_with_data(vm, "ZonedDateTime", z)
     })?;
     define_static(vm, cid, "compare", 2, |vm, _, args| {

@@ -114,16 +114,47 @@ pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaRe
     vm.heap.alloc_object(Some(proto))
 }
 
+/// Returns the fresh `this` instance for constructors that require `new`,
+/// throwing `TypeError` if `this` does not inherit from `proto` or is already initialized.
+pub(crate) fn require_ctor_instance<T: crate::property::HostData>(
+    vm: &Vm,
+    this: JsValue,
+    proto: Handle,
+    name: &str,
+) -> EcmaResult<Handle> {
+    if let Some(h) = this.as_handle()
+        && vm.heap.host_data::<T>(h).is_none()
+    {
+        let mut cur = Some(h);
+        while let Some(ch) = cur {
+            if let Some(HeapObject::Object(o)) = vm.heap.get(ch) {
+                if o.proto == Some(proto) {
+                    return Ok(h);
+                }
+                cur = o.proto;
+            } else {
+                break;
+            }
+        }
+    }
+    Err(EcmaError::TypeError(format!(
+        "Constructor Intl.{name} requires 'new'"
+    )))
+}
+
 /// Attaches a slice of builtin methods onto `proto` with `name`/`length` metadata.
 pub(crate) fn attach_methods_meta(
     vm: &mut Vm,
     proto: Handle,
     methods: &[(&str, crate::vm::BuiltinFn, i32)],
 ) -> EcmaResult<()> {
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     for &(name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
         set_fn_meta(vm, val, name, len)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, desc, &mut vm.shapes)?;
     }
     Ok(())
 }
@@ -135,10 +166,13 @@ pub(crate) fn attach_methods(
     proto: Handle,
     methods: &[(&str, crate::vm::BuiltinFn)],
 ) -> EcmaResult<()> {
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     for &(name, f) in methods {
         let val = vm.alloc_builtin(f)?;
         set_fn_meta(vm, val, name, 0)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, desc, &mut vm.shapes)?;
     }
     Ok(())
 }
@@ -189,17 +223,29 @@ where
         _ => 0,
     };
     set_fn_meta(vm, ctor_val, name, ctor_len)?;
-    vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    if let Some(&bag) = vm.native_props.get(&id.0) {
+        let proto_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
+    }
     if name != "Locale" {
         let slo = vm.alloc_builtin(intl_supported_locales_of)?;
         set_fn_meta(vm, slo, "supportedLocalesOf", 1)?;
         vm.set_native_prop(id.0, "supportedLocalesOf", slo)?;
     }
     set_to_string_tag(vm, proto, &format!("Intl.{name}"))?;
+    let fn_desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let _ = vm
         .heap
-        .set_property(proto, "constructor", ctor_val, &mut vm.shapes)?;
-    let _ = vm.heap.set_property(intl, name, ctor_val, &mut vm.shapes)?;
+        .define_property(proto, "constructor", ctor_val, fn_desc, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .define_property(intl, name, ctor_val, fn_desc, &mut vm.shapes)?;
     Ok(())
 }
 
@@ -224,16 +270,36 @@ fn check_options_arg(options: JsValue) -> EcmaResult<bool> {
     Ok(true)
 }
 
-/// Reads an optional string property from `options` (`undefined` yields `None`, `null` throws `TypeError`).
+/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
+/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
+/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
 pub(crate) fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
     if !check_options_arg(options)? {
         return Ok(None);
     }
     let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
-    if val.is_undefined() || val.is_null() {
+    if val.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(vm.format_value(val)))
+    let prim = if val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn
+        )
+    }) {
+        vm.to_primitive_hint(val, "string")?
+    } else {
+        val
+    };
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(Some(vm.format_value(prim)))
 }
 
 /// Reads an optional boolean property from `options` (`undefined` yields `None`, `null` throws `TypeError`).

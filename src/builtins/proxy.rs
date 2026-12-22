@@ -434,18 +434,99 @@ pub(crate) fn proxy_construct(
 pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
-        if let Some(trap) = get_proxy_trap(vm, handler, "ownKeys")? {
-            let out = vm.call_value(trap, handler, &[target])?;
-            if let Some(h) = out.as_handle()
-                && let Some(HeapObject::Array(items)) = vm.heap.get(h)
+        let Some(trap) = get_proxy_trap(vm, handler, "ownKeys")? else {
+            return if let Some(th) = target.as_handle()
+                && th.kind() == HeapKind::Proxy
             {
-                return Ok(items.iter().map(|v| vm.format_value(*v)).collect());
-            }
+                proxy_own_keys(vm, th)
+            } else {
+                Ok(vm.own_keys(target))
+            };
+        };
+        let trap_result_array = vm.call_value(trap, handler, &[target])?;
+        if !is_object_like(trap_result_array) {
             return Err(EcmaError::TypeError(
-                "Proxy ownKeys trap must return an array".into(),
+                "CreateListFromArrayLike called on non-object".into(),
             ));
         }
-        Ok(vm.own_keys(target))
+        let len_val = vm.get_property(trap_result_array, "length")?;
+        let raw_len = vm.to_number(len_val);
+        let len = if raw_len.is_finite() && raw_len > 0.0 {
+            (raw_len.trunc() as usize).min(65_535)
+        } else {
+            0
+        };
+        let mut trap_result = Vec::with_capacity(len);
+        let mut seen = std::collections::HashSet::with_capacity(len);
+        for i in 0..len {
+            let idx_key = i32::try_from(i)
+                .map(JsValue::from_int)
+                .unwrap_or_else(|_| JsValue::from_f64(i as f64));
+            let next = vm.get_index(trap_result_array, idx_key)?;
+            let is_str_or_sym = next
+                .as_handle()
+                .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::Symbol));
+            if !is_str_or_sym {
+                return Err(EcmaError::TypeError(
+                    "'ownKeys' on proxy: trap result must contain only strings or symbols".into(),
+                ));
+            }
+            let key = vm.to_property_key(next).into_owned();
+            if !seen.insert(key.clone()) {
+                return Err(EcmaError::TypeError(
+                    "'ownKeys' on proxy: trap returned duplicate keys".into(),
+                ));
+            }
+            trap_result.push(key);
+        }
+        let extensible_target = crate::builtins::is_extensible_value(vm, target)?;
+        let target_keys = if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            proxy_own_keys(vm, th)?
+        } else {
+            vm.own_keys(target)
+        };
+        let mut target_configurable_keys = Vec::new();
+        let mut target_nonconfigurable_keys = Vec::new();
+        for key in target_keys {
+            let is_non_cfg = target_own_descriptor(vm, target, &key)
+                .is_some_and(|(_, desc_opt)| is_non_configurable(&desc_opt));
+            if is_non_cfg {
+                target_nonconfigurable_keys.push(key);
+            } else {
+                target_configurable_keys.push(key);
+            }
+        }
+        if extensible_target && target_nonconfigurable_keys.is_empty() {
+            return Ok(trap_result);
+        }
+        let mut unchecked_result_keys = seen;
+        for key in target_nonconfigurable_keys {
+            if !unchecked_result_keys.remove(&key) {
+                return Err(EcmaError::TypeError(
+                    "'ownKeys' on proxy: trap result did not include non-configurable property"
+                        .into(),
+                ));
+            }
+        }
+        if extensible_target {
+            return Ok(trap_result);
+        }
+        for key in target_configurable_keys {
+            if !unchecked_result_keys.remove(&key) {
+                return Err(EcmaError::TypeError(
+                    "'ownKeys' on proxy: trap result did not include property of non-extensible target"
+                        .into(),
+                ));
+            }
+        }
+        if !unchecked_result_keys.is_empty() {
+            return Err(EcmaError::TypeError(
+                "'ownKeys' on proxy: trap returned extra keys for non-extensible target".into(),
+            ));
+        }
+        Ok(trap_result)
     })
 }
 
@@ -590,12 +671,31 @@ pub(crate) fn proxy_define_property(
     })
 }
 
+fn same_object_or_null(a: JsValue, b: JsValue) -> bool {
+    (a.is_null() && b.is_null()) || (a.as_handle().is_some() && a.as_handle() == b.as_handle())
+}
+
 /// Dispatches `Proxy` `getPrototypeOf` trap or forwards to `target`.
 pub(crate) fn proxy_get_prototype_of(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "getPrototypeOf")? {
-            return vm.call_value(trap, handler, &[target]);
+            let handler_proto = vm.call_value(trap, handler, &[target])?;
+            if !handler_proto.is_null() && !is_object_like(handler_proto) {
+                return Err(EcmaError::TypeError(
+                    "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
+                ));
+            }
+            if crate::builtins::is_extensible_value(vm, target)? {
+                return Ok(handler_proto);
+            }
+            let target_proto = reflect_get_prototype_of(vm, JsValue::undefined(), &[target])?;
+            if !same_object_or_null(handler_proto, target_proto) {
+                return Err(EcmaError::TypeError(
+                    "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype".into(),
+                ));
+            }
+            return Ok(handler_proto);
         }
         reflect_get_prototype_of(vm, JsValue::undefined(), &[target])
     })
@@ -611,7 +711,20 @@ pub(crate) fn proxy_set_prototype_of(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "setPrototypeOf")? {
             let out = vm.call_value(trap, handler, &[target, proto])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if !result {
+                return Ok(false);
+            }
+            if crate::builtins::is_extensible_value(vm, target)? {
+                return Ok(true);
+            }
+            let target_proto = reflect_get_prototype_of(vm, JsValue::undefined(), &[target])?;
+            if !same_object_or_null(proto, target_proto) {
+                return Err(EcmaError::TypeError(
+                    "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target".into(),
+                ));
+            }
+            return Ok(true);
         }
         let res = reflect_set_prototype_of(vm, JsValue::undefined(), &[target, proto])?;
         Ok(vm.is_truthy(res))
@@ -670,7 +783,10 @@ fn require_object_arg(args: &[JsValue], fn_name: &str) -> EcmaResult<JsValue> {
 const MAX_PROTO_DEPTH: usize = 64;
 
 enum PropLookup {
-    Data(JsValue),
+    Data {
+        value: JsValue,
+        writable: bool,
+    },
     Accessor {
         getter: Option<JsValue>,
         setter: Option<JsValue>,
@@ -697,10 +813,15 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                         {
                             return PropLookup::Accessor { getter, setter };
                         }
-                        return PropLookup::Data(val);
+                        let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                        return PropLookup::Data {
+                            value: val,
+                            writable,
+                        };
                     }
                 } else if let Some(slot) = vm.shapes.lookup(o.shape, name) {
-                    if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                    let desc_opt = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+                    if let Some(desc) = desc_opt
                         && let PropertyKind::Accessor { getter, setter } = desc.kind
                     {
                         return PropLookup::Accessor { getter, setter };
@@ -709,7 +830,11 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                         .heap
                         .get_object_slot(h, slot)
                         .unwrap_or_else(JsValue::undefined);
-                    return PropLookup::Data(val);
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
                 }
                 cur = o.proto;
             }
@@ -717,6 +842,84 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
         }
     }
     PropLookup::NotFound
+}
+
+fn set_data_on_receiver(
+    vm: &mut Vm,
+    name: &str,
+    key: JsValue,
+    value: JsValue,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    if !is_object_like(receiver) {
+        return Ok(JsValue::from_bool(false));
+    }
+    let Some(recv_h) = receiver.as_handle() else {
+        return Ok(JsValue::from_bool(false));
+    };
+    if recv_h.kind() == HeapKind::Proxy {
+        let existing = proxy_get_own_descriptor(vm, recv_h, key)?;
+        let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+        let _ = vm
+            .heap
+            .set_property(desc_obj, "value", value, &mut vm.shapes)?;
+        if !existing.is_undefined() {
+            let get_p = vm.get_property(existing, "get")?;
+            let set_p = vm.get_property(existing, "set")?;
+            if !get_p.is_undefined() || !set_p.is_undefined() {
+                return Ok(JsValue::from_bool(false));
+            }
+            let writable = vm.get_property(existing, "writable")?;
+            if !writable.is_undefined() && !vm.is_truthy(writable) {
+                return Ok(JsValue::from_bool(false));
+            }
+        } else {
+            let t = JsValue::from_bool(true);
+            let _ = vm
+                .heap
+                .set_property(desc_obj, "writable", t, &mut vm.shapes)?;
+            let _ = vm
+                .heap
+                .set_property(desc_obj, "enumerable", t, &mut vm.shapes)?;
+            let _ = vm
+                .heap
+                .set_property(desc_obj, "configurable", t, &mut vm.shapes)?;
+        }
+        let ok = proxy_define_property(vm, recv_h, key, JsValue::from_handle(desc_obj))?;
+        return Ok(JsValue::from_bool(ok));
+    }
+    if recv_h.kind() == HeapKind::Object {
+        if let Some((_, desc_opt)) = target_own_descriptor(vm, receiver, name) {
+            if let Some(desc) = desc_opt {
+                if matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable {
+                    return Ok(JsValue::from_bool(false));
+                }
+                let ok = vm
+                    .heap
+                    .define_property(recv_h, name, value, desc, &mut vm.shapes)
+                    .is_ok();
+                return Ok(JsValue::from_bool(ok));
+            }
+            let ok = vm
+                .heap
+                .set_property(recv_h, name, value, &mut vm.shapes)
+                .is_ok();
+            return Ok(JsValue::from_bool(ok));
+        }
+        if !crate::builtins::is_extensible_value(vm, receiver)? {
+            return Ok(JsValue::from_bool(false));
+        }
+        let data_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        let ok = vm
+            .heap
+            .define_property(recv_h, name, value, data_desc, &mut vm.shapes)
+            .is_ok();
+        return Ok(JsValue::from_bool(ok));
+    }
+    let ok = vm.set_index(receiver, key, value).is_ok();
+    Ok(JsValue::from_bool(ok))
 }
 
 fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -733,7 +936,7 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 getter: Some(g), ..
             } => return vm.call_value(g, receiver, &[]),
             PropLookup::Accessor { getter: None, .. } => return Ok(JsValue::undefined()),
-            PropLookup::Data(val) => return Ok(val),
+            PropLookup::Data { value, .. } => return Ok(value),
             PropLookup::Proxy(proto_h) => return proxy_get(vm, proto_h, key, receiver),
             PropLookup::NotFound => {}
         }
@@ -743,7 +946,8 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "set")?;
-    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_proxy_key(vm, raw_key)?;
     let value = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     let receiver = args.get(3).copied().unwrap_or(target);
     if let Some(h) = target.as_handle() {
@@ -751,7 +955,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             let ok = proxy_set(vm, h, key, value, receiver)?;
             return Ok(JsValue::from_bool(ok));
         }
-        let name = vm.to_property_key(key);
+        let name = vm.to_property_key(key).into_owned();
         match find_ordinary_property(vm, h, &name) {
             PropLookup::Accessor {
                 setter: Some(s), ..
@@ -766,7 +970,15 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 let ok = proxy_set(vm, proto_h, key, value, receiver)?;
                 return Ok(JsValue::from_bool(ok));
             }
-            PropLookup::Data(_) | PropLookup::NotFound => {}
+            PropLookup::Data { writable, .. } => {
+                if !writable {
+                    return Ok(JsValue::from_bool(false));
+                }
+                return set_data_on_receiver(vm, &name, key, value, receiver);
+            }
+            PropLookup::NotFound => {
+                return set_data_on_receiver(vm, &name, key, value, receiver);
+            }
         }
     }
     let ok = vm.set_index(target, key, value).is_ok();

@@ -1191,6 +1191,7 @@ impl Vm {
             g.boxed.clear();
             g.has_boxed = false;
             g.try_stack.clear();
+            g.pending_throws.clear();
         }
     }
 
@@ -1211,6 +1212,7 @@ impl Vm {
                 .into_iter()
                 .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
                 .collect();
+            g.pending_throws = frame.pending_throws;
             g.yield_dst = yield_dst;
             g.state = GeneratorState::SuspendedYield;
         }
@@ -1386,6 +1388,7 @@ impl Vm {
                     with_depth: 0,
                 })
                 .collect();
+            frame.pending_throws = snapshot.pending_throws;
             let async_promise = if snapshot.is_async {
                 let p = self.heap.alloc_promise()?;
                 frame.async_promise = Some(p);

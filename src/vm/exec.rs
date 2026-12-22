@@ -551,19 +551,21 @@ impl Vm {
             let saved = self.pop_frame();
             let gen_obj = match res? {
                 FrameExit::SuspendedYield { dst, .. } => {
-                    let (ip, boxed, has_boxed, try_stack, saved_upvalues) = match saved {
-                        Some(f) => (
-                            f.ip,
-                            f.boxed,
-                            f.has_boxed,
-                            f.try_stack
-                                .into_iter()
-                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
-                                .collect(),
-                            f.upvalues,
-                        ),
-                        None => (0, Vec::new(), false, Vec::new(), None),
-                    };
+                    let (ip, boxed, has_boxed, try_stack, pending_throws, saved_upvalues) =
+                        match saved {
+                            Some(f) => (
+                                f.ip,
+                                f.boxed,
+                                f.has_boxed,
+                                f.try_stack
+                                    .into_iter()
+                                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
+                                    .collect(),
+                                f.pending_throws,
+                                f.upvalues,
+                            ),
+                            None => (0, Vec::new(), false, Vec::new(), Vec::new(), None),
+                        };
                     crate::heap::JsGenerator {
                         proto_id,
                         ip,
@@ -573,6 +575,7 @@ impl Vm {
                         upvalues: saved_upvalues,
                         this_val: effective_this,
                         try_stack,
+                        pending_throws,
                         yield_dst: dst,
                         state: crate::heap::GeneratorState::SuspendedStart,
                         is_async,
@@ -589,6 +592,7 @@ impl Vm {
                         upvalues: saved_upvalues,
                         this_val: effective_this,
                         try_stack: Vec::new(),
+                        pending_throws: Vec::new(),
                         yield_dst: 0,
                         state: crate::heap::GeneratorState::Completed,
                         is_async,
@@ -1864,6 +1868,7 @@ impl Vm {
                         g.boxed.clear();
                         g.has_boxed = false;
                         g.try_stack.clear();
+                        g.pending_throws.clear();
                         let res = crate::builtins::make_iter_result(self, return_val, true)?;
                         if is_async {
                             let p = self.heap.alloc_promise()?;
@@ -1896,6 +1901,7 @@ impl Vm {
                     with_depth: 0,
                 })
                 .collect();
+            frame.pending_throws = snapshot.pending_throws;
             let async_promise = if snapshot.is_async {
                 let p = self.heap.alloc_promise()?;
                 frame.async_promise = Some(p);
@@ -1925,6 +1931,7 @@ impl Vm {
                     g.boxed.clear();
                     g.has_boxed = false;
                     g.try_stack.clear();
+                    g.pending_throws.clear();
                 }
                 let step = crate::builtins::make_iter_result(self, val, true)?;
                 if let Some(p) = async_promise {
@@ -1955,6 +1962,7 @@ impl Vm {
                             .into_iter()
                             .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
                             .collect();
+                        g.pending_throws = f.pending_throws;
                         g.yield_dst = dst;
                         g.state = GeneratorState::SuspendedYield;
                     }
@@ -1973,6 +1981,7 @@ impl Vm {
                         g.boxed.clear();
                         g.has_boxed = false;
                         g.try_stack.clear();
+                        g.pending_throws.clear();
                     }
                     let step = crate::builtins::make_iter_result(self, val, true)?;
                     if let Some(p) = async_promise {
@@ -1995,6 +2004,7 @@ impl Vm {
                         g.boxed.clear();
                         g.has_boxed = false;
                         g.try_stack.clear();
+                        g.pending_throws.clear();
                     }
                     if matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
                         let val = self.pending_exception.take().unwrap_or(return_val);
@@ -2562,6 +2572,20 @@ impl Vm {
                 {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
                     let _ = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
+                } else if self
+                    .protos
+                    .get(proto_id as usize)
+                    .is_some_and(|p| p.is_strict)
+                    && receiver.as_handle().is_some_and(|h| {
+                        matches!(
+                            self.heap.get(h),
+                            Some(HeapObject::Object(o))
+                                if o.descriptors.is_some() || o.frozen || !o.extensible
+                        )
+                    })
+                {
+                    let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
+                    self.set_index_strict(receiver, JsValue::from_handle(key_h), v)?;
                 } else {
                     let name_arc = self.read_const_str_arc(proto_id, name_idx);
                     let name = name_arc.as_deref().unwrap_or("");
@@ -2578,7 +2602,15 @@ impl Vm {
                 let o = self.read_reg(frame_idx, obj);
                 let k = self.read_reg(frame_idx, key);
                 let v = self.read_reg(frame_idx, val);
-                self.set_index(o, k, v)?;
+                if self
+                    .protos
+                    .get(proto_id as usize)
+                    .is_some_and(|p| p.is_strict)
+                {
+                    self.set_index_strict(o, k, v)?;
+                } else {
+                    self.set_index(o, k, v)?;
+                }
             }
             OpCode::NewObject { dst } => {
                 let h = self.heap.alloc_object(self.object_proto)?;

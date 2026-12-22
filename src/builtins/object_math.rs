@@ -535,12 +535,13 @@ fn obj_proto_property_is_enumerable(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let key =
+        to_property_key_throwing(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     if this.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = vm.to_property_key(args.first().copied().unwrap_or_else(JsValue::undefined));
     let Some(h) = this.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
@@ -1315,6 +1316,11 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             "Cannot set property {k} of #<Object> which has only a getter"
                         )));
                     }
+                    if !desc.attrs.writable {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{k}' of object"
+                        )));
+                    }
                 } else if let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
                     && (!tobj.extensible || tobj.frozen)
                     && !has_inherited_accessor(vm, target_h, &k)
@@ -1858,9 +1864,8 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             "Object.defineProperty called on non-object".into(),
         ));
     }
-    let key = vm
-        .to_property_key(args.get(1).copied().unwrap_or_else(JsValue::undefined))
-        .into_owned();
+    let key =
+        to_property_key_throwing(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     if let Some(orig_h) = unwrap_proxy_target(vm, target)
         && orig_h.kind() == HeapKind::Array
@@ -2313,12 +2318,12 @@ fn obj_get_own_property_descriptor(
         {
             key_val
         } else {
-            let s = vm.to_property_key(key_val).into_owned();
-            vm.heap.alloc_string(s)?
+            let s = to_property_key_throwing(vm, key_val)?;
+            key_string_to_js_value(vm, &s)?
         };
         return crate::builtins::proxy_get_own_descriptor(vm, target_h, key_arg);
     }
-    let key = vm.to_property_key(key_val).into_owned();
+    let key = to_property_key_throwing(vm, key_val)?;
     let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
@@ -2536,10 +2541,76 @@ fn close_iterator(vm: &mut Vm, iter_h: Handle) {
     }
 }
 
+fn format_js_f64(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if f == 0.0 {
+        return "0".into();
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp_str)) = s.split_once('e')
+            && let Ok(exp) = exp_str.parse::<i32>()
+        {
+            return if exp >= 0 {
+                format!("{mant}e+{exp}")
+            } else {
+                format!("{mant}e{exp}")
+            };
+        }
+        return s;
+    }
+    format!("{f}")
+}
+
+fn primitive_to_property_key(vm: &Vm, val: JsValue) -> String {
+    if let Some(f) = val.as_f64() {
+        return format_js_f64(f);
+    }
+    vm.to_property_key(val).into_owned()
+}
+
 fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     if let Some(h) = val.as_handle()
         && is_object_like_handle(h)
     {
+        let to_prim_key = vm
+            .globals
+            .get("Symbol")
+            .copied()
+            .and_then(|sym_ctor| vm.get_property(sym_ctor, "toPrimitive").ok())
+            .filter(|v| !v.is_undefined())
+            .map(|sym| vm.to_property_key(sym).into_owned());
+        if let Some(key) = &to_prim_key {
+            let exotic = vm.get_property(val, key)?;
+            if !exotic.is_nullish() {
+                if !exotic
+                    .as_handle()
+                    .is_some_and(|fh| matches!(fh.kind(), HeapKind::Function | HeapKind::NativeFn))
+                {
+                    return Err(EcmaError::TypeError(
+                        "Symbol.toPrimitive is not a function".into(),
+                    ));
+                }
+                let hint = vm.heap.alloc_string("string")?;
+                let res = vm.call_value(exotic, val, &[hint])?;
+                if res.as_handle().is_some_and(is_object_like_handle) {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert object to primitive value".into(),
+                    ));
+                }
+                return Ok(primitive_to_property_key(vm, res));
+            }
+        }
         let to_string = vm.get_property(val, "toString")?;
         if to_string
             .as_handle()
@@ -2547,7 +2618,7 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
         {
             let res = vm.call_value(to_string, val, &[])?;
             if res.as_handle().is_none_or(|rh| !is_object_like_handle(rh)) {
-                return Ok(vm.to_property_key(res).into_owned());
+                return Ok(primitive_to_property_key(vm, res));
             }
         }
         let value_of = vm.get_property(val, "valueOf")?;
@@ -2557,14 +2628,14 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
         {
             let res = vm.call_value(value_of, val, &[])?;
             if res.as_handle().is_none_or(|rh| !is_object_like_handle(rh)) {
-                return Ok(vm.to_property_key(res).into_owned());
+                return Ok(primitive_to_property_key(vm, res));
             }
         }
         return Err(EcmaError::TypeError(
             "Cannot convert object to primitive value".into(),
         ));
     }
-    Ok(vm.to_property_key(val).into_owned())
+    Ok(primitive_to_property_key(vm, val))
 }
 
 fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2956,6 +3027,9 @@ fn obj_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::null());
     };
+    if h.kind() == HeapKind::Proxy {
+        return crate::builtins::proxy::proxy_get_prototype_of(vm, h);
+    }
     let proto = get_proto_handle(vm, h);
     Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))
 }
@@ -2970,6 +3044,13 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let proto_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let proto = validate_proto_arg(proto_val)?;
     if let Some(th) = target.as_handle() {
+        if th.kind() == HeapKind::Proxy {
+            let ok = crate::builtins::proxy::proxy_set_prototype_of(vm, th, proto_val)?;
+            if !ok {
+                return Err(EcmaError::TypeError("Cannot set prototype of proxy".into()));
+            }
+            return Ok(target);
+        }
         let current = match vm.heap.get(th) {
             Some(HeapObject::Object(o)) => Some((o.proto, o.frozen)),
             Some(HeapObject::Function(f)) => Some((f.proto, false)),
@@ -3134,7 +3215,7 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = vm.to_property_key(key_val);
+    let key = to_property_key_throwing(vm, key_val)?;
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
@@ -3236,7 +3317,7 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
         },
         HeapKind::Map | HeapKind::Set => key == "size",
         HeapKind::Proxy => {
-            let key_owned = key.into_owned();
+            let key_owned = key;
             let key_val = vm.heap.alloc_string(key_owned)?;
             let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
             !desc.is_undefined()

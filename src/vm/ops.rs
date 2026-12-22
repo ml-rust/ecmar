@@ -820,6 +820,12 @@ impl Vm {
                             .unwrap_or_else(JsValue::undefined),
                     );
                 }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 let ta_proto = match self.heap.get(handle) {
                     Some(HeapObject::TypedArray(ta)) => self
                         .typed_array_protos
@@ -848,6 +854,14 @@ impl Vm {
             HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
             HeapKind::Iterator => self.get_proto_property(self.iterator_proto, obj, name),
             HeapKind::RegExp => {
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if let Some(HeapObject::RegExp(re)) = self.heap.get(handle) {
                     match name {
                         "source" => {
@@ -866,14 +880,6 @@ impl Vm {
                         "lastIndex" => return Ok(Self::number_to_value(re.last_index as f64)),
                         _ => {}
                     }
-                }
-                let own_bag = (self.array_props_len > 0)
-                    .then(|| self.array_props.get(&handle).copied())
-                    .flatten();
-                if let Some(ArrayPropBag::Obj(bag)) = own_bag
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
-                {
-                    return Ok(val);
                 }
                 if own_bag.is_none() {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1438,6 +1444,9 @@ impl Vm {
                 if let Ok(idx) = name.parse::<usize>() {
                     let num = self.to_number(val);
                     crate::builtins::typed_array_set_num(&mut self.heap, handle, idx, num);
+                } else {
+                    let bag = self.ensure_promise_prop_bag(handle)?;
+                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
@@ -1696,6 +1705,12 @@ impl Vm {
                         return Ok(JsValue::from_handle(ta.buffer));
                     }
                 }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, &name, obj)?
+                {
+                    return Ok(val);
+                }
                 let ta_proto = match self.heap.get(handle) {
                     Some(HeapObject::TypedArray(ta)) => self
                         .typed_array_protos
@@ -1869,6 +1884,10 @@ impl Vm {
                             num,
                         );
                     }
+                } else {
+                    let name = self.to_property_key(key).into_owned();
+                    let bag = self.ensure_promise_prop_bag(handle)?;
+                    let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
@@ -2321,6 +2340,22 @@ impl Vm {
                 }
                 self.promise_proto
             }
+            Some(HeapObject::TypedArray(ta)) => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && self
+                        .heap
+                        .get_own_property(bag, &key_str, &self.shapes)
+                        .is_some()
+                {
+                    return true;
+                }
+                self.typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(self.typed_array_proto)
+            }
             Some(HeapObject::Function(f)) => {
                 if key_str == "prototype" || key_str == "name" {
                     return true;
@@ -2476,7 +2511,7 @@ impl Vm {
                 }
                 Ok(true)
             }
-            HeapKind::Promise => {
+            HeapKind::Promise | HeapKind::TypedArray => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
                 {

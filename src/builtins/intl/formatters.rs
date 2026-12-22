@@ -17,47 +17,9 @@ use crate::value::{Handle, JsValue};
 use crate::vm::{NativeCallable, Vm};
 
 use super::{
-    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_usize, make_part,
-    resolve_locale, set_fn_meta,
+    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
+    make_part, require_ctor_instance, resolve_locale, set_fn_meta,
 };
-
-/// Spec-compliant `GetOption(options, key, "string", ...)` helper.
-/// Treats `undefined` as omitted (`None`), coerces `null` to `"null"`,
-/// throws `TypeError` on `Symbol`, and propagates abrupt `ToPrimitive`/`ToString`.
-fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
-    if options.is_undefined() {
-        return Ok(None);
-    }
-    if options.is_null() {
-        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
-    }
-    let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
-    if val.is_undefined() {
-        return Ok(None);
-    }
-    let prim = if val.as_handle().is_some_and(|h| {
-        matches!(
-            h.kind(),
-            crate::value::HeapKind::Object
-                | crate::value::HeapKind::Array
-                | crate::value::HeapKind::Function
-                | crate::value::HeapKind::NativeFn
-        )
-    }) {
-        vm.to_primitive_hint(val, "string")?
-    } else {
-        val
-    };
-    if prim
-        .as_handle()
-        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
-    {
-        return Err(EcmaError::TypeError(
-            "Cannot convert a Symbol value to a string".into(),
-        ));
-    }
-    Ok(Some(vm.format_value(prim)))
-}
 
 /// Installs `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, and `RelativeTimeFormat`.
 pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
@@ -1932,6 +1894,7 @@ fn select_plural(lang: &str, kind: &str, raw: f64) -> &'static str {
 fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "PluralRules", proto, move |vm, this, args| {
+        let obj = require_ctor_instance::<PluralRulesData>(vm, this, proto, "PluralRules")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -1947,7 +1910,6 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
                 "Invalid type value '{kind}' for PluralRules"
             )));
         }
-        let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
             Box::new(PluralRulesData {
@@ -1989,8 +1951,35 @@ fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "selectRange requires start and end arguments".into(),
         ));
     }
-    let start = vm.to_number(start_arg);
-    let end = vm.to_number(end_arg);
+    let to_mv = |vm: &mut Vm, v: JsValue| -> f64 {
+        if let Some(h) = v.as_handle() {
+            if let Some(crate::heap::HeapObject::BigInt(bi)) = vm.heap.get(h) {
+                return *bi as f64;
+            }
+            if h.kind() == crate::value::HeapKind::String {
+                let s = vm.format_value(v);
+                let t = s.trim();
+                if let Some(rest) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+                    return u128::from_str_radix(rest, 2)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN);
+                }
+                if let Some(rest) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+                    return u128::from_str_radix(rest, 8)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN);
+                }
+                if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    return u128::from_str_radix(rest, 16)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN);
+                }
+            }
+        }
+        vm.to_number(v)
+    };
+    let start = to_mv(vm, start_arg);
+    let end = to_mv(vm, end_arg);
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in selectRange".into(),
@@ -2198,6 +2187,12 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
         "RelativeTimeFormat",
         proto,
         move |vm, this, args| {
+            let obj = require_ctor_instance::<RelativeTimeFormatData>(
+                vm,
+                this,
+                proto,
+                "RelativeTimeFormat",
+            )?;
             let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
             let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
             if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
@@ -2219,7 +2214,6 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
                     "Invalid style value '{style}' for RelativeTimeFormat"
                 )));
             }
-            let obj = ctor_instance(vm, this, proto)?;
             vm.heap.set_host_data(
                 obj,
                 Box::new(RelativeTimeFormatData {
