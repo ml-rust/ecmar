@@ -260,10 +260,16 @@ pub enum BuiltinId {
     MathImul,
     /// `Object.assign`
     ObjectAssign,
+    /// `RegExp.prototype.test`
+    RegExpTest,
+    /// `RegExp.prototype.exec`
+    RegExpExec,
+    /// `String.prototype.replace`
+    StringReplace,
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 14;
+pub const BUILTIN_ID_COUNT: usize = 17;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

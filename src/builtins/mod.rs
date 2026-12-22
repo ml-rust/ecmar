@@ -25,6 +25,8 @@ pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
     alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index,
 };
+#[cfg(feature = "jit")]
+pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};
 pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
@@ -36,4 +38,6 @@ pub(crate) use proxy::{
     proxy_get_own_descriptor, proxy_get_with_handle, proxy_has, proxy_is_extensible,
     proxy_own_keys, proxy_prevent_extensions, proxy_set, proxy_set_with_handle,
 };
+#[cfg(feature = "jit")]
+pub(crate) use string::{lookup_symbol_replace, str_replace};
 pub(crate) use typed_array::{typed_array_get, typed_array_get_mut, typed_array_set_num};

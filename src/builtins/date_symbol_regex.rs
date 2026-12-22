@@ -146,6 +146,8 @@ fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let test_fn = vm.alloc_builtin(regexp_test)?;
     let exec_fn = vm.alloc_builtin(regexp_exec)?;
+    vm.tag_builtin(test_fn, crate::ic::BuiltinId::RegExpTest);
+    vm.tag_builtin(exec_fn, crate::ic::BuiltinId::RegExpExec);
     let _ = vm
         .heap
         .set_property(proto, "test", test_fn, &mut vm.shapes)?;
@@ -697,7 +699,7 @@ fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> CaptureGr
     (groups, last_paren)
 }
 
-fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
@@ -920,7 +922,7 @@ fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     }
 }
 
-fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };

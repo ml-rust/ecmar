@@ -671,6 +671,9 @@ struct HelperSigs {
     string_char_at: SigRef,
     string_char_code_at: SigRef,
     string_slice: SigRef,
+    regexp_test: SigRef,
+    regexp_exec: SigRef,
+    string_replace: SigRef,
     write_barrier: SigRef,
     set_prop_transition: SigRef,
 }
@@ -755,6 +758,14 @@ impl HelperSigs {
                 .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             string_slice: builder.import_signature(mk(
                 &[ptr_ty, types::I64, types::I32, types::I32],
+                types::I64,
+            )),
+            regexp_test: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            regexp_exec: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            string_replace: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I64],
                 types::I64,
             )),
             write_barrier: builder.import_signature(mk_void(&[ptr_ty, types::I32])),
@@ -6316,6 +6327,9 @@ fn emit_call(
                 | (crate::ic::BuiltinId::StringCharAt, 1)
                 | (crate::ic::BuiltinId::StringCharCodeAt, 1)
                 | (crate::ic::BuiltinId::StringSlice, 2)
+                | (crate::ic::BuiltinId::RegExpTest, 1)
+                | (crate::ic::BuiltinId::RegExpExec, 1)
+                | (crate::ic::BuiltinId::StringReplace, 2)
                 | (crate::ic::BuiltinId::MathFloor, 1)
                 | (crate::ic::BuiltinId::MathAbs, 1)
                 | (crate::ic::BuiltinId::MathSqrt, 1)
@@ -6507,6 +6521,80 @@ fn emit_call(
                         state.sigs.string_slice,
                         fn_ptr,
                         &[state.ctx_ptr, this_v, start_i32, end_i32],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    state.reload_fast_meta(builder);
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::RegExpTest, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let re_prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let want_re = builder.ins().iconst(types::I64, REGEXP_HANDLE_PREFIX);
+                    let is_re = builder.ins().icmp(IntCC::Equal, re_prefix, want_re);
+                    let arg_prefix = builder.ins().ushr_imm_u(arg0_v, 32);
+                    let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                    let is_str = builder.ins().icmp(IntCC::Equal, arg_prefix, want_str);
+                    let ok = builder.ins().band(is_re, is_str);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, regexp_test));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.regexp_test,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, arg0_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::RegExpExec, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let re_prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let want_re = builder.ins().iconst(types::I64, REGEXP_HANDLE_PREFIX);
+                    let is_re = builder.ins().icmp(IntCC::Equal, re_prefix, want_re);
+                    let arg_prefix = builder.ins().ushr_imm_u(arg0_v, 32);
+                    let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                    let is_str = builder.ins().icmp(IntCC::Equal, arg_prefix, want_str);
+                    let ok = builder.ins().band(is_re, is_str);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    state.emit_flush_regs(builder, state.live_mask(pc));
+                    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, regexp_exec));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.regexp_exec,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, arg0_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    state.reload_fast_meta(builder);
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::StringReplace, 2) => {
+                    let arg0_v = arg_vals[0];
+                    let arg1_v = arg_vals[1];
+                    let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                    let want_re = builder.ins().iconst(types::I64, REGEXP_HANDLE_PREFIX);
+                    let this_prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_this_str = builder.ins().icmp(IntCC::Equal, this_prefix, want_str);
+                    let repl_prefix = builder.ins().ushr_imm_u(arg1_v, 32);
+                    let is_repl_str = builder.ins().icmp(IntCC::Equal, repl_prefix, want_str);
+                    let search_prefix = builder.ins().ushr_imm_u(arg0_v, 32);
+                    let is_search_re = builder.ins().icmp(IntCC::Equal, search_prefix, want_re);
+                    let is_search_str = builder.ins().icmp(IntCC::Equal, search_prefix, want_str);
+                    let is_search_ok = builder.ins().bor(is_search_re, is_search_str);
+                    let recv_ok = builder.ins().band(is_this_str, is_repl_str);
+                    let ok = builder.ins().band(recv_ok, is_search_ok);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    state.emit_flush_regs(builder, state.live_mask(pc));
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, string_replace));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.string_replace,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, arg0_v, arg1_v],
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     state.reload_fast_meta(builder);

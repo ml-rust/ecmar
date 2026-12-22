@@ -45,6 +45,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "slice" => vm.tag_builtin(val, crate::ic::BuiltinId::StringSlice),
             "charAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharAt),
             "charCodeAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharCodeAt),
+            "replace" => vm.tag_builtin(val, crate::ic::BuiltinId::StringReplace),
             _ => {}
         }
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
@@ -701,7 +702,7 @@ fn replace_with_regex_fn(
     vm.heap.alloc_string(out)
 }
 
-fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
+pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
     let sh = search.as_handle()?;
     let kind = sh.kind();
     if !matches!(
@@ -732,7 +733,7 @@ fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
     if is_callable(val) { Some(val) } else { None }
 }
 
-fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let receiver_handle = this
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)

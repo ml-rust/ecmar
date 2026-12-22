@@ -208,6 +208,12 @@ pub struct JitHelpers {
     pub string_char_code_at: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Allocates and returns `s.slice(start, end)` for an ASCII string.
     pub string_slice: extern "C" fn(*mut JitContext, u64, i32, i32) -> u64,
+    /// Direct `RegExp.prototype.test(str)` fast path (never triggers GC).
+    pub regexp_test: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Direct `RegExp.prototype.exec(str)` fast path.
+    pub regexp_exec: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Direct `String.prototype.replace(search, repl)` fast path for string/RegExp without `Symbol.replace`.
+    pub string_replace: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Records an old-generation slot in `Heap::remembered_set` without allocating or throwing.
     pub write_barrier: extern "C" fn(*mut JitContext, u32),
     /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
@@ -249,6 +255,9 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     string_char_at: jit_string_char_at,
     string_char_code_at: jit_string_char_code_at,
     string_slice: jit_string_slice,
+    regexp_test: jit_regexp_test,
+    regexp_exec: jit_regexp_exec,
+    string_replace: jit_string_replace,
     write_barrier: jit_write_barrier,
     set_prop_transition: jit_set_prop_transition,
 };
@@ -1488,6 +1497,159 @@ pub extern "C" fn jit_string_slice(
         }
     }
     res.unwrap_or(fallback)
+}
+
+/// Direct `RegExp.prototype.test(str)` trampoline; returns `TAG_EMPTY` on guard miss or error.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: u64) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let re_val = JsValue::from_bits(re_bits);
+    let arg_val = JsValue::from_bits(arg_bits);
+    let (Some(re_h), Some(arg_h)) = (re_val.as_handle(), arg_val.as_handle()) else {
+        return fallback;
+    };
+    if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
+        return fallback;
+    }
+    match crate::builtins::regexp_test(vm, re_val, &[arg_val]) {
+        Ok(v) => v.to_bits(),
+        Err(_) => fallback,
+    }
+}
+
+/// Direct `RegExp.prototype.exec(str)` trampoline; returns `TAG_EMPTY` on guard miss or error.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: u64) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let re_val = JsValue::from_bits(re_bits);
+    let arg_val = JsValue::from_bits(arg_bits);
+    let (Some(re_h), Some(arg_h)) = (re_val.as_handle(), arg_val.as_handle()) else {
+        return fallback;
+    };
+    if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
+        return fallback;
+    }
+    let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+    let did_gc = vm.heap.should_collect();
+    let res = if did_gc {
+        vm.with_temp_roots(&[re_val, arg_val], |vm| {
+            vm.collect_garbage_auto();
+            crate::builtins::regexp_exec(vm, re_val, &[arg_val])
+        })
+    } else {
+        crate::builtins::regexp_exec(vm, re_val, &[arg_val])
+    };
+    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    if did_gc || fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+        let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
+        let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+        let rs_cap = vm.reg_stack.len();
+        unsafe {
+            (*ctx).fast_meta_ptr = fm_ptr;
+            (*ctx).fast_meta_len = fm_len;
+            (*ctx).inline_slots_ptr = inline_slots_ptr;
+            (*ctx).slot_gen_ptr = slot_gen_ptr;
+            (*ctx).reg_stack_base_ptr = rs_base;
+            (*ctx).reg_stack_cap = rs_cap;
+            let base = (*ctx).reg_base;
+            if base <= rs_cap {
+                (*ctx).regs_ptr = rs_base.add(base);
+            }
+        }
+    }
+    match res {
+        Ok(v) => v.to_bits(),
+        Err(_) => fallback,
+    }
+}
+
+/// Direct `String.prototype.replace(search, repl)` trampoline; returns `TAG_EMPTY` on guard miss,
+/// custom `Symbol.replace`, or error so the caller falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_string_replace(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    search_bits: u64,
+    repl_bits: u64,
+) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let str_val = JsValue::from_bits(str_bits);
+    let search_val = JsValue::from_bits(search_bits);
+    let repl_val = JsValue::from_bits(repl_bits);
+    let (Some(str_h), Some(search_h), Some(repl_h)) = (
+        str_val.as_handle(),
+        search_val.as_handle(),
+        repl_val.as_handle(),
+    ) else {
+        return fallback;
+    };
+    if str_h.kind() != HeapKind::String
+        || repl_h.kind() != HeapKind::String
+        || !matches!(search_h.kind(), HeapKind::RegExp | HeapKind::String)
+    {
+        return fallback;
+    }
+    if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
+        return fallback;
+    }
+    let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+    let did_gc = vm.heap.should_collect();
+    let res = if did_gc {
+        vm.with_temp_roots(&[str_val, search_val, repl_val], |vm| {
+            vm.collect_garbage_auto();
+            crate::builtins::str_replace(vm, str_val, &[search_val, repl_val])
+        })
+    } else {
+        crate::builtins::str_replace(vm, str_val, &[search_val, repl_val])
+    };
+    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+    if did_gc || fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+        let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
+        let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+        let rs_cap = vm.reg_stack.len();
+        unsafe {
+            (*ctx).fast_meta_ptr = fm_ptr;
+            (*ctx).fast_meta_len = fm_len;
+            (*ctx).inline_slots_ptr = inline_slots_ptr;
+            (*ctx).slot_gen_ptr = slot_gen_ptr;
+            (*ctx).reg_stack_base_ptr = rs_base;
+            (*ctx).reg_stack_cap = rs_cap;
+            let base = (*ctx).reg_base;
+            if base <= rs_cap {
+                (*ctx).regs_ptr = rs_base.add(base);
+            }
+        }
+    }
+    match res {
+        Ok(v) => v.to_bits(),
+        Err(_) => fallback,
+    }
 }
 
 /// Exact ECMAScript `ToInt32` conversion with wraparound modulo `2^32`.

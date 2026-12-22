@@ -4047,4 +4047,65 @@ mod jit_deopt_tests {
         assert_eq!(ok.as_int(), Some(15));
         Ok(())
     }
+
+    #[test]
+    fn jit_regexp_test_exec_and_string_replace_intrinsics_and_fallbacks() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            function run(re, s, repRe) {
+                let hits = 0;
+                let last = "";
+                for (let i = 0; i < 600; i++) {
+                    if (re.test(s)) hits++;
+                    const m = re.exec(s);
+                    if (m && m[1] === "foo") hits++;
+                    const r1 = s.replace("foo", "bar");
+                    if (r1 === "bar:123") hits++;
+                    last = s.replace(repRe, "$2:$1");
+                }
+                return last === "123:foo" ? hits : -1;
+            }
+            const re = /^([a-z]+):(\d+)$/;
+            const hits = run(re, "foo:123", re);
+
+            // Fallback: custom Symbol.replace on RegExp.prototype.
+            RegExp.prototype[Symbol.replace] = function(str, repl) {
+                return "custom:" + repl;
+            };
+            function doReplace(s, search, repl) {
+                let out = "";
+                for (let i = 0; i < 600; i++) {
+                    out = s.replace(search, repl);
+                }
+                return out;
+            }
+            const customOut = doReplace("foo", /foo/, "ok");
+            delete RegExp.prototype[Symbol.replace];
+
+            // Fallback: callable replacer function.
+            const fnOut = doReplace("foo:123", /^([a-z]+):(\d+)$/, function(_, a, b) {
+                return b + "-" + a;
+            });
+
+            (hits === 1800 ? 1 : 0)
+                | (customOut === "custom:ok" ? 2 : 0)
+                | (fnOut === "123-foo" ? 4 : 0)
+            "#,
+        )?;
+        assert_eq!(ok.as_int(), Some(7));
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts in hot regexp loop");
+        Ok(())
+    }
 }
