@@ -300,11 +300,13 @@ pub(crate) fn make_part(vm: &mut Vm, kind: &str, value: &str) -> EcmaResult<JsVa
 
 const SUPPORTED_NUMBERING_SYSTEMS: &[&str] = &[
     "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva",
-    "fullwide", "gong", "gonm", "gujr", "guru", "hanidec", "hmng", "hmnp", "java", "kali", "khmr",
-    "knda", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono",
-    "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mymr", "mymrshan", "mymrtlng", "newa",
-    "nkoo", "olck", "orya", "osma", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora",
-    "sund", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "vaii", "wara", "wcho",
+    "diak", "fullwide", "gara", "gong", "gonm", "gujr", "gukh", "guru", "hanidec", "hmng", "hmnp",
+    "java", "kali", "kawi", "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn", "lepc",
+    "limb", "mathbold", "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", "mong",
+    "mroo", "mtei", "mymr", "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa", "nkoo",
+    "olck", "onao", "orya", "osma", "outlined", "rohg", "saur", "segment", "shrd", "sind", "sinh",
+    "sora", "sund", "sunu", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "tnsa",
+    "tols", "vaii", "wara", "wcho",
 ];
 
 pub(crate) fn is_supported_numbering_system(nu: &str) -> bool {
@@ -583,9 +585,7 @@ fn intl_supported_values_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
             "AUD", "BRL", "CAD", "CHF", "CNY", "EUR", "GBP", "HKD", "IDR", "INR", "JPY", "KRW",
             "MXN", "MYR", "NZD", "RUB", "SEK", "SGD", "THB", "USD", "ZAR",
         ],
-        "numberingSystem" => &[
-            "arab", "beng", "deva", "fullwide", "hanidec", "latn", "thai",
-        ],
+        "numberingSystem" => SUPPORTED_NUMBERING_SYSTEMS,
         "timeZone" => &[
             "America/Los_Angeles",
             "America/New_York",

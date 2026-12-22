@@ -613,6 +613,9 @@ fn parse_tz_offset_ns_inner(tz: &str, allow_sub_minute: bool) -> EcmaResult<i128
         || t.eq_ignore_ascii_case("Z")
         || t.eq_ignore_ascii_case("Etc/UTC")
         || t.eq_ignore_ascii_case("GMT")
+        || t.eq_ignore_ascii_case("GMT+0")
+        || t.eq_ignore_ascii_case("GMT-0")
+        || t.eq_ignore_ascii_case("GMT0")
     {
         return Ok(0);
     }
@@ -783,6 +786,9 @@ fn parse_tz_offset_ns_simple(t: &str) -> EcmaResult<i128> {
         || t.eq_ignore_ascii_case("Z")
         || t.eq_ignore_ascii_case("Etc/UTC")
         || t.eq_ignore_ascii_case("GMT")
+        || t.eq_ignore_ascii_case("GMT+0")
+        || t.eq_ignore_ascii_case("GMT-0")
+        || t.eq_ignore_ascii_case("GMT0")
     {
         return Ok(0);
     }
@@ -5111,6 +5117,115 @@ fn has_utc_designator(core: &str) -> bool {
         .is_some_and(|i| core[i + 1..].ends_with(['Z', 'z']))
 }
 
+struct RawDateFields {
+    calendar: String,
+    year: i32,
+    month: Option<i32>,
+    month_code: Option<String>,
+    day: Option<i32>,
+}
+
+fn read_plain_date_fields(vm: &mut Vm, val: JsValue) -> EcmaResult<RawDateFields> {
+    let calendar = resolve_calendar_property(vm, val)?;
+    let dv = vm.get_property(val, "day")?;
+    let day = if dv.is_undefined() {
+        None
+    } else {
+        Some(req_i32(vm, dv)?)
+    };
+    let mv = vm.get_property(val, "month")?;
+    let month = if mv.is_undefined() {
+        None
+    } else {
+        Some(req_i32(vm, mv)?)
+    };
+    let month_code = opt_prop_month_code(vm, val)?;
+    let year = resolve_year_from_bag(vm, val, &calendar)?;
+    Ok(RawDateFields {
+        calendar,
+        year,
+        month,
+        month_code,
+        day,
+    })
+}
+
+fn finalize_plain_date_fields(
+    fields: RawDateFields,
+    overflow: &str,
+) -> EcmaResult<TemporalPlainDateData> {
+    let cal_year = fields.year;
+    let calendar = fields.calendar;
+    let max_m = cal_months_in_year(&calendar, cal_year);
+    let month_opt = match fields.month {
+        None => None,
+        Some(m) => {
+            if m < 1 {
+                return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+            }
+            if m > i32::from(max_m) {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+                }
+                Some(max_m)
+            } else {
+                Some(m as u8)
+            }
+        }
+    };
+    let cal_month = match (month_opt, fields.month_code) {
+        (None, None) => {
+            return Err(EcmaError::TypeError(
+                "Missing month or monthCode property".into(),
+            ));
+        }
+        (Some(m), None) => m,
+        (None, Some(mc)) => {
+            parse_month_code_for_calendar(&mc, &calendar, Some(cal_year), overflow)?
+        }
+        (Some(m), Some(mc)) => {
+            let mc_m = parse_month_code_for_calendar(&mc, &calendar, Some(cal_year), overflow)?;
+            if m != mc_m {
+                return Err(EcmaError::RangeError(format!(
+                    "month ({m}) and monthCode ({mc}) do not match"
+                )));
+            }
+            m
+        }
+    };
+    let raw_day = fields
+        .day
+        .ok_or_else(|| EcmaError::TypeError("Missing day property".into()))?;
+    if raw_day < 1 {
+        return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+    }
+    let max_d = if is_arithmetic_calendar(&calendar) {
+        cal_days_in_month(&calendar, cal_year, cal_month)
+    } else {
+        days_in_month(cal_year, cal_month)
+    };
+    let cal_day = if raw_day > i32::from(max_d) {
+        if overflow == "reject" {
+            return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+        }
+        max_d
+    } else {
+        raw_day as u8
+    };
+    let (year, month, day) = if is_arithmetic_calendar(&calendar) {
+        cal_to_iso_ymd(&calendar, cal_year, cal_month, cal_day)
+    } else {
+        (cal_year, cal_month, cal_day)
+    };
+    validate_iso_date(year, month, day)?;
+    Ok(TemporalPlainDateData {
+        year,
+        month,
+        day,
+        calendar,
+    })
+}
+
 /// Converts a JS value to `TemporalPlainDateData` with `overflow` handling.
 fn to_plain_date_data_with_overflow(
     vm: &mut Vm,
@@ -5143,48 +5258,8 @@ fn to_plain_date_data_with_overflow(
     if !is_js_object(val) {
         return Err(EcmaError::TypeError("Invalid PlainDate value".into()));
     }
-    let calendar = resolve_calendar_property(vm, val)?;
-    let pre_mc = opt_prop_month_code(vm, val)?;
-    let cal_year = resolve_year_from_bag(vm, val, &calendar)?;
-    let cal_month_res =
-        resolve_month_from_bag_for_calendar(vm, val, &calendar, Some(cal_year), overflow, pre_mc);
-    if let Err(e @ EcmaError::TypeError(_)) = cal_month_res {
-        return Err(e);
-    }
-    let dv = vm.get_property(val, "day")?;
-    if dv.is_undefined() {
-        return Err(EcmaError::TypeError("Missing day property".into()));
-    }
-    let cal_month = cal_month_res?;
-    let raw_day = req_i32(vm, dv)?;
-    if raw_day < 1 {
-        return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
-    }
-    let max_d = if is_arithmetic_calendar(&calendar) {
-        cal_days_in_month(&calendar, cal_year, cal_month)
-    } else {
-        days_in_month(cal_year, cal_month)
-    };
-    let cal_day = if raw_day > i32::from(max_d) {
-        if overflow == "reject" {
-            return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
-        }
-        max_d
-    } else {
-        raw_day as u8
-    };
-    let (year, month, day) = if is_arithmetic_calendar(&calendar) {
-        cal_to_iso_ymd(&calendar, cal_year, cal_month, cal_day)
-    } else {
-        (cal_year, cal_month, cal_day)
-    };
-    validate_iso_date(year, month, day)?;
-    Ok(TemporalPlainDateData {
-        year,
-        month,
-        day,
-        calendar,
-    })
+    let fields = read_plain_date_fields(vm, val)?;
+    finalize_plain_date_fields(fields, overflow)
 }
 
 /// Converts a JS value to `TemporalPlainDateData` (default `"constrain"` overflow).
@@ -5233,8 +5308,32 @@ fn validate_offset_matches_tz_annotation(s: &str) -> EcmaResult<()> {
 /// mismatched numeric UTC offsets against bracketed time zone annotations.
 fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDateData> {
     if let Some(s) = vm.heap.as_str(val) {
-        validate_offset_matches_tz_annotation(&s)?;
-        return to_plain_date_data(vm, val);
+        let (core, tz_ann, _) = strip_annotations(s.trim())?;
+        if tz_ann.is_some() {
+            validate_offset_matches_tz_annotation(&s)?;
+            let (date, time, offset_ns, raw_tz) = parse_iso_datetime_full(&s)?;
+            let raw_tz = raw_tz.ok_or_else(|| {
+                EcmaError::RangeError("Invalid time zone annotation in relativeTo".into())
+            })?;
+            let (_, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
+            let off = offset_ns.unwrap_or(tz_off);
+            let _epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+            let midnight = TemporalPlainTimeData::default();
+            let _start_of_day = ymd_time_to_epoch_ns(&date, &midnight, tz_off)?;
+            return Ok(date);
+        }
+        if has_utc_designator(core) {
+            return Err(EcmaError::RangeError(format!(
+                "UTC designator Z is invalid for PlainDate: {s}"
+            )));
+        }
+        let (date, time, _, _) = parse_iso_datetime_full(&s)?;
+        if core.contains(['T', 't', ' ']) {
+            validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
+        } else {
+            validate_iso_date(date.year, date.month, date.day)?;
+        }
+        return Ok(date);
     }
     let is_temporal_obj = val.as_handle().is_some_and(|h| {
         vm.host_data::<TemporalPlainDateData>(h).is_some()
@@ -5393,6 +5492,78 @@ fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTime
     Ok(t)
 }
 
+struct RawDateTimeFields {
+    date: RawDateFields,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    millisecond: u16,
+    microsecond: u16,
+    nanosecond: u16,
+}
+
+fn read_plain_date_time_fields(vm: &mut Vm, val: JsValue) -> EcmaResult<RawDateTimeFields> {
+    let calendar = resolve_calendar_property(vm, val)?;
+    let dv = vm.get_property(val, "day")?;
+    let day = if dv.is_undefined() {
+        None
+    } else {
+        Some(req_i32(vm, dv)?)
+    };
+    let hour = opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8;
+    let microsecond = opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16;
+    let millisecond = opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16;
+    let minute = opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8;
+    let mv = vm.get_property(val, "month")?;
+    let month = if mv.is_undefined() {
+        None
+    } else {
+        Some(req_i32(vm, mv)?)
+    };
+    let month_code = opt_prop_month_code(vm, val)?;
+    let nanosecond = opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16;
+    let second = opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8;
+    let year = resolve_year_from_bag(vm, val, &calendar)?;
+    Ok(RawDateTimeFields {
+        date: RawDateFields {
+            calendar,
+            year,
+            month,
+            month_code,
+            day,
+        },
+        hour,
+        minute,
+        second,
+        millisecond,
+        microsecond,
+        nanosecond,
+    })
+}
+
+fn finalize_plain_date_time_fields(
+    fields: RawDateTimeFields,
+    overflow: &str,
+) -> EcmaResult<TemporalPlainDateTimeData> {
+    let date = finalize_plain_date_fields(fields.date, overflow)?;
+    let second = if fields.second == 60 && overflow != "reject" {
+        59
+    } else {
+        fields.second
+    };
+    let time = TemporalPlainTimeData {
+        hour: fields.hour,
+        minute: fields.minute,
+        second,
+        millisecond: fields.millisecond,
+        microsecond: fields.microsecond,
+        nanosecond: fields.nanosecond,
+    };
+    validate_iso_time(&time)?;
+    validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
+    Ok(TemporalPlainDateTimeData { date, time })
+}
+
 /// Converts a JS value to `TemporalPlainDateTimeData` with `overflow` handling.
 fn to_plain_date_time_data_with_overflow(
     vm: &mut Vm,
@@ -5429,22 +5600,8 @@ fn to_plain_date_time_data_with_overflow(
     if !is_js_object(val) {
         return Err(EcmaError::TypeError("Invalid PlainDateTime value".into()));
     }
-    let date = to_plain_date_data_with_overflow(vm, val, overflow)?;
-    let mut second = opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8;
-    if second == 60 && overflow != "reject" {
-        second = 59;
-    }
-    let time = TemporalPlainTimeData {
-        hour: opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8,
-        minute: opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8,
-        second,
-        millisecond: opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16,
-        microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
-        nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
-    };
-    validate_iso_time(&time)?;
-    validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
-    Ok(TemporalPlainDateTimeData { date, time })
+    let fields = read_plain_date_time_fields(vm, val)?;
+    finalize_plain_date_time_fields(fields, overflow)
 }
 
 /// Converts a JS value to `TemporalPlainDateTimeData`.
@@ -6840,14 +6997,18 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         } else if !is_js_object(item) {
             return Err(EcmaError::TypeError("Invalid PlainDate value".into()));
         } else {
-            let is_slot = item
-                .as_handle()
-                .is_some_and(|h| vm.host_data::<TemporalPlainDateData>(h).is_some());
-            let overflow = parse_overflow(vm, opts)?;
+            let is_slot = item.as_handle().is_some_and(|h| {
+                vm.host_data::<TemporalPlainDateData>(h).is_some()
+                    || vm.host_data::<TemporalPlainDateTimeData>(h).is_some()
+                    || vm.host_data::<TemporalZonedDateTimeData>(h).is_some()
+            });
             if is_slot {
+                let _ = parse_overflow(vm, opts)?;
                 to_plain_date_data(vm, item)?
             } else {
-                to_plain_date_data_with_overflow(vm, item, overflow)?
+                let fields = read_plain_date_fields(vm, item)?;
+                let overflow = parse_overflow(vm, opts)?;
+                finalize_plain_date_fields(fields, overflow)?
             }
         };
         alloc_with_data(vm, "PlainDate", d)
@@ -7576,11 +7737,13 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                     || vm.host_data::<TemporalPlainDateData>(h).is_some()
                     || vm.host_data::<TemporalZonedDateTimeData>(h).is_some()
             });
-            let overflow = parse_overflow(vm, opts)?;
             if is_slot {
+                let _ = parse_overflow(vm, opts)?;
                 to_plain_date_time_data(vm, item)?
             } else {
-                to_plain_date_time_data_with_overflow(vm, item, overflow)?
+                let fields = read_plain_date_time_fields(vm, item)?;
+                let overflow = parse_overflow(vm, opts)?;
+                finalize_plain_date_time_fields(fields, overflow)?
             }
         };
         alloc_with_data(vm, "PlainDateTime", dt)
@@ -9313,7 +9476,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 az.calendar, bz.calendar
             )));
         }
-        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
         let mut diff = bz.epoch_ns - az.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
@@ -9339,7 +9502,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 az.calendar, bz.calendar
             )));
         }
-        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
         let mut diff = az.epoch_ns - bz.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns

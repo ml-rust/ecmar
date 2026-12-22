@@ -343,6 +343,7 @@ impl Compiler {
                 } else {
                     self.push_scope()?;
                     self.predeclare_bindings(stmts)?;
+                    self.preinit_block_functions(stmts)?;
                     for s in stmts {
                         self.compile_stmt(s)?;
                     }
@@ -762,6 +763,49 @@ impl Compiler {
 
     pub(super) fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
         if self.cur()?.is_script {
+            if self.cur()?.scope_depth > 0 && !self.is_module {
+                for stmt in stmts {
+                    match stmt {
+                        Stmt::VarDecl {
+                            kind,
+                            pattern: Pattern::Ident(name),
+                            ..
+                        } if matches!(
+                            *kind,
+                            VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                        ) =>
+                        {
+                            if self.lookup_local_in_scope(name).is_none() {
+                                let is_const = matches!(
+                                    *kind,
+                                    VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                                );
+                                let reg = self.declare_local(name, is_const)?;
+                                self.set_local_tdz(reg, true);
+                                if self.cur()?.closure_loop_depth > 0 {
+                                    self.emit_box_local(reg)?;
+                                }
+                                self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                            }
+                        }
+                        Stmt::VarDeclList(decls) => {
+                            self.predeclare_bindings(decls)?;
+                        }
+                        Stmt::Function(func) => {
+                            if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
+                                && self.lookup_local_in_scope(name).is_none()
+                            {
+                                let reg = self.declare_local(name, false)?;
+                                if self.cur()?.closure_loop_depth > 0 {
+                                    self.emit_box_local(reg)?;
+                                }
+                                self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             return Ok(());
         }
         for stmt in stmts {
@@ -796,35 +840,37 @@ impl Compiler {
                     }
                 }
                 Stmt::Function(func) => {
-                    if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
-                        if !self.is_module && self.cur()?.scope_depth > 0 {
-                            if self.resolve_local_at(self.funcs.len() - 1, name).is_none() {
-                                let state = self.cur_mut()?;
-                                let r = state.alloc_reg()?;
-                                state.locals.push(crate::compiler::scope::Local {
-                                    name: name.to_owned(),
-                                    depth: 0,
-                                    reg: r,
-                                    is_const: false,
-                                    is_captured: false,
-                                    is_boxed: false,
-                                    is_tdz: false,
-                                });
-                                state.emit(OpCode::LoadUndef { dst: r });
-                            }
-                        } else if self.lookup_local_in_scope(name).is_none() {
-                            let reg = self.declare_local(name, false)?;
-                            if self.cur()?.closure_loop_depth > 0 {
-                                self.emit_box_local(reg)?;
-                            }
-                            self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                    if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
+                        && self.lookup_local_in_scope(name).is_none()
+                    {
+                        let reg = self.declare_local(name, false)?;
+                        if self.cur()?.closure_loop_depth > 0 {
+                            self.emit_box_local(reg)?;
                         }
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
                 Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
                     self.predeclare_bindings(std::slice::from_ref(inner.as_ref()))?;
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes block-scoped `FunctionDeclaration` bindings at the start of a sloppy-mode block
+    /// so calls inside the block before the declaration line resolve to the block-local function.
+    pub(super) fn preinit_block_functions(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+        if self.is_module || self.cur()?.is_strict || self.cur()?.scope_depth == 0 {
+            return Ok(());
+        }
+        for stmt in stmts {
+            if let Stmt::Function(func) = stmt
+                && let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
+                && let Some((reg, _)) = self.lookup_local_in_scope(name)
+            {
+                self.compile_func_value(func, reg)?;
             }
         }
         Ok(())
@@ -915,7 +961,9 @@ impl Compiler {
         init: Option<&crate::ast::Expr>,
     ) -> EcmaResult<()> {
         if let Pattern::Ident(name) = pattern {
-            if self.cur()?.is_script {
+            let is_script_global =
+                self.cur()?.is_script && (kind == VarKind::Var || self.cur()?.scope_depth == 0);
+            if is_script_global {
                 if kind == VarKind::Var && init.is_none() {
                     return Ok(());
                 }
@@ -1012,6 +1060,26 @@ impl Compiler {
             self.compile_func_value(func, reg)?;
             return Ok(());
         }
+        if self.cur()?.is_script && self.cur()?.scope_depth > 0 && !self.cur()?.is_strict {
+            let func_ptr = func as *const FuncDecl as usize;
+            let is_annex_b = self.cur()?.annex_b_fn_ptrs.contains(&func_ptr);
+            let block_reg = match self.lookup_local_in_scope(&name) {
+                Some((existing, _)) => existing,
+                None => {
+                    let r = self.declare_local(&name, false)?;
+                    self.compile_func_value(func, r)?;
+                    r
+                }
+            };
+            if is_annex_b {
+                let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                self.cur_mut()?.emit(OpCode::SetGlobal {
+                    name_idx,
+                    src: block_reg,
+                });
+            }
+            return Ok(());
+        }
         if self.cur()?.is_script {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
@@ -1026,30 +1094,37 @@ impl Compiler {
                 }
                 Ok(())
             })
-        } else {
-            // Annex B sloppy-mode: hoist block-scoped function declarations to enclosing scope.
-            let reg = if !self.is_module && self.cur()?.scope_depth > 0 {
-                if let Some((existing, _)) = self.resolve_local_at(self.funcs.len() - 1, &name) {
-                    existing
-                } else {
-                    let state = self.cur_mut()?;
-                    let r = state.alloc_reg()?;
-                    state.locals.push(crate::compiler::scope::Local {
-                        name: name.clone(),
-                        depth: 0,
-                        reg: r,
-                        is_const: false,
-                        is_captured: false,
-                        is_boxed: false,
-                        is_tdz: false,
-                    });
+        } else if !self.is_module && !self.cur()?.is_strict && self.cur()?.scope_depth > 0 {
+            // Annex B.3.3: block-scoped function keeps its own block-local binding,
+            // and updates the hoisted depth-0 var binding only when eligible.
+            let func_ptr = func as *const FuncDecl as usize;
+            let is_annex_b = self.cur()?.annex_b_fn_ptrs.contains(&func_ptr);
+            let block_reg = match self.lookup_local_in_scope(&name) {
+                Some((existing, _)) => existing,
+                None => {
+                    let r = self.declare_local(&name, false)?;
+                    self.compile_func_value(func, r)?;
                     r
                 }
-            } else {
-                match self.lookup_local_in_scope(&name) {
-                    Some((existing, _)) => existing,
-                    None => self.declare_local(&name, false)?,
-                }
+            };
+            if is_annex_b
+                && let Some(outer_reg) = self.funcs.last().and_then(|s| {
+                    s.locals
+                        .iter()
+                        .find(|l| l.depth == 0 && l.name == name)
+                        .map(|l| l.reg)
+                })
+            {
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: outer_reg,
+                    src: block_reg,
+                });
+            }
+            Ok(())
+        } else {
+            let reg = match self.lookup_local_in_scope(&name) {
+                Some((existing, _)) => existing,
+                None => self.declare_local(&name, false)?,
             };
             self.compile_func_value(func, reg)?;
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
@@ -1468,8 +1543,32 @@ impl Compiler {
 
         let desugared_body = desugar_using_stmts(&func.body);
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&func.body);
+        if !is_strict && !self.is_module {
+            let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for p in &func.params {
+                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+            }
+            let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
+            if let Some(st) = self.funcs.last_mut() {
+                st.annex_b_fn_ptrs = ptrs;
+                st.annex_b_hoisted_names = names;
+            }
+        }
         self.predeclare_hoisted_vars(body_stmts)?;
         self.predeclare_bindings(body_stmts)?;
+        if !is_strict && !self.is_module {
+            let annex_b_names = self
+                .funcs
+                .last()
+                .map(|s| s.annex_b_hoisted_names.clone())
+                .unwrap_or_default();
+            for name in annex_b_names {
+                if self.lookup_local_in_scope(&name).is_none() {
+                    let reg = self.declare_local(&name, false)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                }
+            }
+        }
         for stmt in body_stmts {
             if let Stmt::Function(f) = stmt {
                 self.compile_func_stmt(f)?;

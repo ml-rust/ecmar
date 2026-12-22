@@ -186,10 +186,176 @@ fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     unwrap_async_gen_result(vm, gen_h, res)
 }
 
+fn is_callable(v: JsValue) -> bool {
+    v.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+        )
+    })
+}
+
+fn set_gen_state(vm: &mut Vm, gen_h: Handle, state: GeneratorState) {
+    if let Some(HeapObject::Generator(g)) = vm.heap.get_mut(gen_h) {
+        g.state = state;
+    }
+}
+
+fn get_method(vm: &mut Vm, target: JsValue, prop: &str) -> EcmaResult<Option<JsValue>> {
+    let func = vm.get_prop_ic(target, prop, u32::MAX, 0)?;
+    if func.is_nullish() {
+        return Ok(None);
+    }
+    if !is_callable(func) {
+        return Err(EcmaError::TypeError(format!("{prop} is not a function")));
+    }
+    Ok(Some(func))
+}
+
+fn throw_into_generator(vm: &mut Vm, gen_h: Handle, err: EcmaError) -> EcmaResult<JsValue> {
+    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+    let err_val = match vm.pending_exception.take() {
+        Some(v) => v,
+        None => vm.error_to_js_value(&err)?,
+    };
+    vm.resume_generator(gen_h, JsValue::undefined(), Some(err_val))
+}
+
+fn gen_return_yield_star(
+    vm: &mut Vm,
+    gen_h: Handle,
+    iter_v: JsValue,
+    arg: JsValue,
+) -> EcmaResult<JsValue> {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(gen_h));
+    vm.push_root(iter_v);
+    vm.push_root(arg);
+    set_gen_state(vm, gen_h, GeneratorState::Executing);
+    let res = (|| -> EcmaResult<JsValue> {
+        let ret_method = match get_method(vm, iter_v, "return") {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+                return vm.resume_generator_return(gen_h, arg);
+            }
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        let inner_res = match vm.call_value(ret_method, iter_v, &[arg]) {
+            Ok(v) => v,
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        if !Vm::is_js_object(inner_res) {
+            return throw_into_generator(
+                vm,
+                gen_h,
+                EcmaError::TypeError("Iterator result is not an object".into()),
+            );
+        }
+        vm.push_root(inner_res);
+        let done_val = match vm.get_property(inner_res, "done") {
+            Ok(v) => v,
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
+        if done {
+            let value = match vm.get_property(inner_res, "value") {
+                Ok(v) => v,
+                Err(e) => return throw_into_generator(vm, gen_h, e),
+            };
+            set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+            return vm.resume_generator_return(gen_h, value);
+        }
+        set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+        Ok(inner_res)
+    })();
+    vm.restore_roots(root_mark);
+    res
+}
+
+fn gen_throw_yield_star(
+    vm: &mut Vm,
+    gen_h: Handle,
+    iter_v: JsValue,
+    step_reg: u16,
+    done_pc: u32,
+    err_val: JsValue,
+) -> EcmaResult<JsValue> {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(gen_h));
+    vm.push_root(iter_v);
+    vm.push_root(err_val);
+    set_gen_state(vm, gen_h, GeneratorState::Executing);
+    let res = (|| -> EcmaResult<JsValue> {
+        let throw_method = match get_method(vm, iter_v, "throw") {
+            Ok(m) => m,
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        if let Some(throw_fn) = throw_method {
+            let inner_res = match vm.call_value(throw_fn, iter_v, &[err_val]) {
+                Ok(v) => v,
+                Err(e) => return throw_into_generator(vm, gen_h, e),
+            };
+            if !Vm::is_js_object(inner_res) {
+                return throw_into_generator(
+                    vm,
+                    gen_h,
+                    EcmaError::TypeError("Iterator result is not an object".into()),
+                );
+            }
+            vm.push_root(inner_res);
+            let done_val = match vm.get_property(inner_res, "done") {
+                Ok(v) => v,
+                Err(e) => return throw_into_generator(vm, gen_h, e),
+            };
+            let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
+            if done {
+                if let Some(HeapObject::Generator(g)) = vm.heap.get_mut(gen_h) {
+                    if let Some(slot) = g.regs.get_mut(step_reg as usize) {
+                        *slot = inner_res;
+                    }
+                    g.ip = done_pc as usize;
+                    g.state = GeneratorState::SuspendedYield;
+                }
+                return vm.resume_generator(gen_h, JsValue::undefined(), None);
+            }
+            set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+            return Ok(inner_res);
+        }
+        // ES2024 §15.5.5 step 7.b.iii: no `throw` method — close iterator then throw TypeError.
+        if let Err(e) = (|| -> EcmaResult<()> {
+            if let Some(ret_fn) = get_method(vm, iter_v, "return")? {
+                let close_res = vm.call_value(ret_fn, iter_v, &[])?;
+                if !Vm::is_js_object(close_res) {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })() {
+            return throw_into_generator(vm, gen_h, e);
+        }
+        throw_into_generator(
+            vm,
+            gen_h,
+            EcmaError::TypeError("The iterator does not provide a 'throw' method.".into()),
+        )
+    })();
+    vm.restore_roots(root_mark);
+    res
+}
+
 fn gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let gen_h = require_generator(this)?;
     let is_async = require_not_executing(vm, gen_h)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if !is_async
+        && let Some((site, iter_v)) = vm.detect_yield_star_suspended(gen_h)
+        && !site.is_async
+    {
+        return gen_return_yield_star(vm, gen_h, iter_v, arg);
+    }
     let res = vm.resume_generator_return(gen_h, arg)?;
     if !is_async {
         return Ok(res);
@@ -201,6 +367,12 @@ fn gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let gen_h = require_generator(this)?;
     let is_async = require_not_executing(vm, gen_h)?;
     let err_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if !is_async
+        && let Some((site, iter_v)) = vm.detect_yield_star_suspended(gen_h)
+        && !site.is_async
+    {
+        return gen_throw_yield_star(vm, gen_h, iter_v, site.step_reg, site.done_pc, err_val);
+    }
     let res = vm.resume_generator(gen_h, JsValue::undefined(), Some(err_val))?;
     if !is_async {
         return Ok(res);

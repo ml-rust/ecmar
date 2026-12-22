@@ -87,6 +87,11 @@ pub(super) struct FuncState {
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
     /// Top-level lexical names still in TDZ while compiling a script body.
     pub(super) script_tdz: HashSet<String>,
+    /// Pointers (`*const FuncDecl as usize`) to block-level `FunctionDeclaration` AST nodes
+    /// eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
+    pub(super) annex_b_fn_ptrs: HashSet<usize>,
+    /// Unique function names eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
+    pub(super) annex_b_hoisted_names: Vec<String>,
 }
 
 impl FuncState {
@@ -129,6 +134,8 @@ impl FuncState {
             is_derived_ctor: false,
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
+            annex_b_fn_ptrs: HashSet::new(),
+            annex_b_hoisted_names: Vec::new(),
         }
     }
 
@@ -343,6 +350,14 @@ impl Compiler {
             compiler.predeclare_bindings(prog_body)?;
         } else {
             compiler.predeclare_script_tdz(prog_body);
+            if !is_strict {
+                let empty_params = HashSet::new();
+                let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &empty_params);
+                if let Some(state) = compiler.funcs.last_mut() {
+                    state.annex_b_fn_ptrs = ptrs;
+                    state.annex_b_hoisted_names = names;
+                }
+            }
         }
 
         let len = prog_body.len();
@@ -355,6 +370,48 @@ impl Compiler {
                     }
                 }
                 _ => {}
+            }
+        }
+        if !program.is_module && !is_strict {
+            let annex_b_names = compiler
+                .funcs
+                .last()
+                .map(|s| s.annex_b_hoisted_names.clone())
+                .unwrap_or_default();
+            for name in annex_b_names {
+                compiler.with_saved_regs(|c| {
+                    let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                    let name_str_reg = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::LoadConst {
+                        dst: name_str_reg,
+                        idx: name_idx,
+                    });
+                    let gt_reg = c.alloc_temp()?;
+                    let gt_idx = c.cur_mut()?.add_string_const("globalThis")?;
+                    c.cur_mut()?.emit(OpCode::GetGlobal {
+                        dst: gt_reg,
+                        name_idx: gt_idx,
+                    });
+                    let has_reg = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::In {
+                        dst: has_reg,
+                        a: name_str_reg,
+                        b: gt_reg,
+                    });
+                    let j_skip = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: has_reg,
+                        target: 0,
+                    });
+                    let undef_reg = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+                    c.cur_mut()?.emit(OpCode::SetGlobal {
+                        name_idx,
+                        src: undef_reg,
+                    });
+                    let after = c.cur()?.code.len() as u32;
+                    c.cur_mut()?.patch_jump(j_skip, after);
+                    Ok(())
+                })?;
             }
         }
         for (i, stmt) in prog_body.iter().enumerate() {
@@ -407,6 +464,7 @@ impl Compiler {
                 } else {
                     self.push_scope()?;
                     self.predeclare_bindings(stmts)?;
+                    self.preinit_block_functions(stmts)?;
                     for s in stmts {
                         self.compile_script_stmt(s, result_reg)?;
                     }
@@ -1766,4 +1824,235 @@ fn stmt_has_empty_completion(stmt: &Stmt) -> bool {
         Stmt::Block(stmts) => stmts.iter().all(stmt_has_empty_completion),
         _ => false,
     }
+}
+
+fn is_lexical_var_kind(kind: crate::ast::VarKind) -> bool {
+    matches!(
+        kind,
+        crate::ast::VarKind::Let
+            | crate::ast::VarKind::Const
+            | crate::ast::VarKind::Using
+            | crate::ast::VarKind::AwaitUsing
+    )
+}
+
+/// Collects all identifier names bound by `pattern` into `out`.
+pub(super) fn collect_pattern_bound_names_ref<'a>(
+    pattern: &'a crate::ast::Pattern,
+    out: &mut HashSet<&'a str>,
+) {
+    match pattern {
+        crate::ast::Pattern::Ident(name) => {
+            out.insert(name.as_str());
+        }
+        crate::ast::Pattern::Array(elems) => {
+            for elem in elems {
+                if let Some(pat) = &elem.pattern {
+                    collect_pattern_bound_names_ref(pat, out);
+                }
+            }
+        }
+        crate::ast::Pattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                        collect_pattern_bound_names_ref(pattern, out);
+                    }
+                    crate::ast::ObjectPatProp::Rest(name) => {
+                        out.insert(name.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_stmt_lex_names<'a>(stmt: &'a Stmt, include_funcs: bool, out: &mut HashSet<&'a str>) {
+    match stmt {
+        Stmt::VarDecl { kind, pattern, .. } if is_lexical_var_kind(*kind) => {
+            collect_pattern_bound_names_ref(pattern, out);
+        }
+        Stmt::VarDeclList(decls) => {
+            for d in decls {
+                collect_stmt_lex_names(d, include_funcs, out);
+            }
+        }
+        Stmt::Class(class) => {
+            if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty()) {
+                out.insert(name);
+            }
+        }
+        Stmt::Function(func) if include_funcs => {
+            if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
+                out.insert(name);
+            }
+        }
+        Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
+            collect_stmt_lex_names(inner, include_funcs, out);
+        }
+        _ => {}
+    }
+}
+
+fn record_annex_b_fn(
+    func: &crate::ast::FuncDecl,
+    param_names: &HashSet<&str>,
+    outer_lex: &HashSet<&str>,
+    ptrs: &mut HashSet<usize>,
+    names: &mut Vec<String>,
+) {
+    if func.is_async || func.is_generator {
+        return;
+    }
+    let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) else {
+        return;
+    };
+    if param_names.contains(name) || outer_lex.contains(name) {
+        return;
+    }
+    ptrs.insert(func as *const crate::ast::FuncDecl as usize);
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_owned());
+    }
+}
+
+fn walk_annex_b_stmts<'a>(
+    stmts: &'a [Stmt],
+    is_block: bool,
+    param_names: &HashSet<&str>,
+    outer_lex: &HashSet<&'a str>,
+    ptrs: &mut HashSet<usize>,
+    names: &mut Vec<String>,
+) {
+    let mut inner_lex = outer_lex.clone();
+    for s in stmts {
+        collect_stmt_lex_names(s, is_block, &mut inner_lex);
+    }
+    for s in stmts {
+        if is_block && let Stmt::Function(func) = s {
+            record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+            continue;
+        }
+        walk_annex_b_stmt(s, param_names, &inner_lex, ptrs, names);
+    }
+}
+
+fn walk_annex_b_stmt<'a>(
+    stmt: &'a Stmt,
+    param_names: &HashSet<&str>,
+    outer_lex: &HashSet<&'a str>,
+    ptrs: &mut HashSet<usize>,
+    names: &mut Vec<String>,
+) {
+    match stmt {
+        Stmt::Block(stmts) => {
+            walk_annex_b_stmts(stmts, true, param_names, outer_lex, ptrs, names);
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            match then_branch.as_ref() {
+                Stmt::Function(func) => {
+                    record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                }
+                other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+            }
+            if let Some(els) = else_branch {
+                match els.as_ref() {
+                    Stmt::Function(func) => {
+                        record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                    }
+                    other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+                }
+            }
+        }
+        Stmt::Switch { cases, .. } => {
+            let mut switch_lex = outer_lex.clone();
+            for case in cases {
+                for s in &case.body {
+                    collect_stmt_lex_names(s, true, &mut switch_lex);
+                }
+            }
+            for case in cases {
+                for s in &case.body {
+                    if let Stmt::Function(func) = s {
+                        record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                    } else {
+                        walk_annex_b_stmt(s, param_names, &switch_lex, ptrs, names);
+                    }
+                }
+            }
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(crate::ast::ForInit::Vars(kind, decls)) = init
+                && is_lexical_var_kind(*kind)
+            {
+                let mut child_lex = outer_lex.clone();
+                for (pat, _) in decls {
+                    collect_pattern_bound_names_ref(pat, &mut child_lex);
+                }
+                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, names);
+            } else {
+                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+            }
+        }
+        Stmt::ForIn {
+            kind,
+            pattern,
+            body,
+            ..
+        }
+        | Stmt::ForOf {
+            kind,
+            pattern,
+            body,
+            ..
+        } => {
+            if kind.is_some_and(is_lexical_var_kind) {
+                let mut child_lex = outer_lex.clone();
+                collect_pattern_bound_names_ref(pattern, &mut child_lex);
+                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, names);
+            } else {
+                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::With { body, .. } => {
+            walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+        }
+        Stmt::Labeled { body, .. } => match body.as_ref() {
+            Stmt::Function(func) => {
+                record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+            }
+            other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+        },
+        Stmt::Try(try_stmt) => {
+            walk_annex_b_stmts(&try_stmt.block, true, param_names, outer_lex, ptrs, names);
+            if let Some(catch_body) = &try_stmt.catch_body {
+                // Annex B.3.5: simple `catch (f)` does NOT block hoisting of `function f() {}`
+                // inside the catch block. Destructured catch params are desugared by the parser
+                // into a leading `let` statement inside `catch_body`, so `walk_annex_b_stmts`
+                // automatically adds them to `inner_lex`.
+                walk_annex_b_stmts(catch_body, true, param_names, outer_lex, ptrs, names);
+            }
+            if let Some(finally_body) = &try_stmt.finally_body {
+                walk_annex_b_stmts(finally_body, true, param_names, outer_lex, ptrs, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes block-level `FunctionDeclaration` nodes eligible for Annex B.3.3 hoisting
+/// in a sloppy-mode script, eval, or function body.
+pub(super) fn collect_annex_b_hoisted_fns(
+    stmts: &[Stmt],
+    param_names: &HashSet<&str>,
+) -> (HashSet<usize>, Vec<String>) {
+    let outer_lex = HashSet::new();
+    let mut ptrs = HashSet::new();
+    let mut names = Vec::new();
+    walk_annex_b_stmts(stmts, false, param_names, &outer_lex, &mut ptrs, &mut names);
+    (ptrs, names)
 }

@@ -22,6 +22,7 @@ pub(super) struct ParserCtx {
     in_method: bool,
     in_derived_ctor: bool,
     in_function: bool,
+    in_new_target: bool,
     loop_depth: u32,
     switch_depth: u32,
     active_labels: Vec<(String, bool)>,
@@ -41,6 +42,7 @@ pub struct Parser {
     pub(super) in_method: bool,
     pub(super) in_derived_ctor: bool,
     pub(super) in_function: bool,
+    pub(super) in_new_target: bool,
     pub(super) loop_depth: u32,
     pub(super) switch_depth: u32,
     pub(super) active_labels: Vec<(String, bool)>,
@@ -62,6 +64,7 @@ impl Parser {
             in_method: false,
             in_derived_ctor: false,
             in_function: false,
+            in_new_target: false,
             loop_depth: 0,
             switch_depth: 0,
             active_labels: Vec::new(),
@@ -78,6 +81,7 @@ impl Parser {
             in_method: self.in_method,
             in_derived_ctor: self.in_derived_ctor,
             in_function: self.in_function,
+            in_new_target: self.in_new_target,
             loop_depth: self.loop_depth,
             switch_depth: self.switch_depth,
             active_labels: self.active_labels.clone(),
@@ -93,6 +97,7 @@ impl Parser {
         self.in_method = ctx.in_method;
         self.in_derived_ctor = ctx.in_derived_ctor;
         self.in_function = ctx.in_function;
+        self.in_new_target = ctx.in_new_target;
         self.loop_depth = ctx.loop_depth;
         self.switch_depth = ctx.switch_depth;
         self.active_labels = ctx.active_labels;
@@ -919,6 +924,7 @@ impl Parser {
         self.in_method = false;
         self.in_derived_ctor = false;
         self.in_function = true;
+        self.in_new_target = true;
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.active_labels.clear();
@@ -1004,6 +1010,7 @@ impl Parser {
                     self.in_method = true;
                     self.in_derived_ctor = false;
                     self.in_function = false;
+                    self.in_new_target = false;
                     self.loop_depth = 0;
                     self.switch_depth = 0;
                     self.active_labels.clear();
@@ -1152,6 +1159,7 @@ impl Parser {
                     self.in_method = true;
                     self.in_derived_ctor = is_derived_ctor;
                     self.in_function = true;
+                    self.in_new_target = true;
                     self.loop_depth = 0;
                     self.switch_depth = 0;
                     self.active_labels.clear();
@@ -1225,6 +1233,7 @@ impl Parser {
                         self.in_method = true;
                         self.in_derived_ctor = false;
                         self.in_function = false;
+                        self.in_new_target = false;
                         self.loop_depth = 0;
                         self.switch_depth = 0;
                         self.active_labels.clear();

@@ -1501,6 +1501,7 @@ pub struct Heap {
     free_list: Vec<u32>,
     free_array_vecs: Vec<Vec<JsValue>>,
     native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
+    sab_max_byte_lengths: FxHashMap<u32, usize>,
     upvalues: Vec<Option<JsValue>>,
     upvalue_marks: Vec<bool>,
     upvalue_free_list: Vec<u32>,
@@ -1537,6 +1538,7 @@ impl Heap {
             free_list: Vec::new(),
             free_array_vecs: Vec::new(),
             native_fn_roots: FxHashMap::default(),
+            sab_max_byte_lengths: FxHashMap::default(),
             upvalues: Vec::new(),
             upvalue_marks: Vec::new(),
             upvalue_free_list: Vec::new(),
@@ -1567,6 +1569,19 @@ impl Heap {
     #[inline]
     pub(crate) fn embedder_slots_raw(&mut self) -> (*mut u64, usize) {
         (self.embedder_slots.as_mut_ptr(), self.embedder_slots.len())
+    }
+
+    /// Sets the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`.
+    #[inline]
+    pub(crate) fn set_sab_max_byte_length(&mut self, handle: Handle, max_len: usize) {
+        self.sab_max_byte_lengths.insert(handle.index(), max_len);
+    }
+
+    /// Returns the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`,
+    /// or `None` if fixed-length.
+    #[inline]
+    pub(crate) fn sab_max_byte_length(&self, handle: Handle) -> Option<usize> {
+        self.sab_max_byte_lengths.get(&handle.index()).copied()
     }
 
     /// Computes the [`FastSlotMeta`] descriptor for `obj`.
@@ -3827,6 +3842,9 @@ impl Heap {
                     if !self.native_fn_roots.is_empty() {
                         self.native_fn_roots.remove(&i);
                     }
+                    if !self.sab_max_byte_lengths.is_empty() {
+                        self.sab_max_byte_lengths.remove(&i);
+                    }
                     self.free_list.push(i);
                 }
             }
@@ -4048,6 +4066,9 @@ impl Heap {
                 }
                 if !self.native_fn_roots.is_empty() {
                     self.native_fn_roots.remove(&idx_u32);
+                }
+                if !self.sab_max_byte_lengths.is_empty() {
+                    self.sab_max_byte_lengths.remove(&idx_u32);
                 }
                 self.free_list.push(idx_u32);
             }

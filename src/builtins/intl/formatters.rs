@@ -148,11 +148,82 @@ fn group_int_digits_region(digits: &str, sep: &str, region: Option<&str>) -> Str
 
 fn transliterate_digits(s: &str, numbering_system: &str) -> String {
     let base: Option<u32> = match numbering_system {
+        "adlm" => Some(0x1E950),
+        "ahom" => Some(0x11730),
         "arab" => Some(0x0660),
+        "arabext" => Some(0x06F0),
+        "bali" => Some(0x1B50),
         "beng" => Some(0x09E6),
+        "bhks" => Some(0x11C50),
+        "brah" => Some(0x11066),
+        "cakm" => Some(0x11136),
+        "cham" => Some(0xAA50),
         "deva" => Some(0x0966),
+        "diak" => Some(0x11950),
         "fullwide" => Some(0xFF10),
+        "gara" => Some(0x10D40),
+        "gong" => Some(0x11DA0),
+        "gonm" => Some(0x11D50),
+        "gujr" => Some(0x0AE6),
+        "gukh" => Some(0x16130),
+        "guru" => Some(0x0A66),
+        "hmng" => Some(0x16B50),
+        "hmnp" => Some(0x1E140),
+        "java" => Some(0xA9D0),
+        "kali" => Some(0xA900),
+        "kawi" => Some(0x11F50),
+        "khmr" => Some(0x17E0),
+        "knda" => Some(0x0CE6),
+        "krai" => Some(0x16D70),
+        "lana" => Some(0x1A80),
+        "lanatham" => Some(0x1A90),
+        "laoo" => Some(0x0ED0),
+        "lepc" => Some(0x1C40),
+        "limb" => Some(0x1946),
+        "mathbold" => Some(0x1D7CE),
+        "mathdbl" => Some(0x1D7D8),
+        "mathmono" => Some(0x1D7F6),
+        "mathsanb" => Some(0x1D7EC),
+        "mathsans" => Some(0x1D7E2),
+        "mlym" => Some(0x0D66),
+        "modi" => Some(0x11650),
+        "mong" => Some(0x1810),
+        "mroo" => Some(0x16A60),
+        "mtei" => Some(0xABF0),
+        "mymr" => Some(0x1040),
+        "mymrepka" => Some(0x116DA),
+        "mymrpao" => Some(0x116D0),
+        "mymrshan" => Some(0x1090),
+        "mymrtlng" => Some(0xA9F0),
+        "nagm" => Some(0x1E4F0),
+        "newa" => Some(0x11450),
+        "nkoo" => Some(0x07C0),
+        "olck" => Some(0x1C50),
+        "onao" => Some(0x1E5F1),
+        "orya" => Some(0x0B66),
+        "osma" => Some(0x104A0),
+        "outlined" => Some(0x1CCF0),
+        "rohg" => Some(0x10D30),
+        "saur" => Some(0xA8D0),
+        "segment" => Some(0x1FBF0),
+        "shrd" => Some(0x111D0),
+        "sind" => Some(0x112F0),
+        "sinh" => Some(0x0DE6),
+        "sora" => Some(0x110F0),
+        "sund" => Some(0x1BB0),
+        "sunu" => Some(0x11BF0),
+        "takr" => Some(0x116C0),
+        "talu" => Some(0x19D0),
+        "tamldec" => Some(0x0BE6),
+        "telu" => Some(0x0C66),
         "thai" => Some(0x0E50),
+        "tibt" => Some(0x0F20),
+        "tirh" => Some(0x114D0),
+        "tnsa" => Some(0x16AC0),
+        "tols" => Some(0x11DE0),
+        "vaii" => Some(0xA620),
+        "wara" => Some(0x118E0),
+        "wcho" => Some(0x1E2F0),
         "hanidec" => {
             const HANIDEC: [char; 10] = [
                 '\u{3007}', '\u{4e00}', '\u{4e8c}', '\u{4e09}', '\u{56db}', '\u{4e94}', '\u{516d}',
@@ -2255,7 +2326,177 @@ fn plain_to_ms(y: i32, m: u8, d: u8, h: u8, min: u8, s: u8, ms: u16) -> f64 {
     total as f64
 }
 
-fn calendar_year_and_era(calendar: &str, y: i64, era_style: &str) -> (i64, &'static str) {
+const LUNAR_EPOCH_NM: f64 = 2_451_550.097_66;
+const LUNAR_SYNODIC_MONTH: f64 = 29.530_588_861;
+
+fn new_moon_jde(k: i64) -> f64 {
+    let kf = k as f64;
+    let t = kf / 1236.85;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let t4 = t3 * t;
+    let mut jde = LUNAR_EPOCH_NM + LUNAR_SYNODIC_MONTH * kf + 0.000_154_37 * t2
+        - 0.000_000_150 * t3
+        + 0.000_000_000_73 * t4;
+    let m = (2.5534 + 29.105_356_70 * kf - 0.000_001_4 * t2 - 0.000_000_11 * t3).to_radians();
+    let mp = (201.5643 + 385.816_935_28 * kf + 0.010_758_2 * t2 + 0.000_012_38 * t3
+        - 0.000_000_058 * t4)
+        .to_radians();
+    let f = (160.7108 + 390.670_502_84 * kf - 0.001_611_8 * t2 - 0.000_002_27 * t3
+        + 0.000_000_011 * t4)
+        .to_radians();
+    let o = (124.7746 - 1.563_755_88 * kf + 0.002_067_2 * t2 + 0.000_002_15 * t3).to_radians();
+    let e = 1.0 - 0.002_516 * t - 0.000_007_4 * t2;
+    jde += -0.407_20 * mp.sin()
+        + 0.172_41 * e * m.sin()
+        + 0.016_08 * (2.0 * mp).sin()
+        + 0.010_39 * (2.0 * f).sin()
+        + 0.007_39 * e * (mp - m).sin()
+        - 0.005_14 * e * (mp + m).sin()
+        + 0.002_08 * e * e * (2.0 * m).sin()
+        - 0.001_11 * (mp - 2.0 * f).sin()
+        - 0.000_57 * (mp + 2.0 * f).sin()
+        + 0.000_56 * e * (2.0 * mp + m).sin()
+        - 0.000_42 * (3.0 * mp).sin()
+        + 0.000_42 * e * (m + 2.0 * f).sin()
+        + 0.000_38 * e * (m - 2.0 * f).sin()
+        - 0.000_24 * e * (2.0 * mp - m).sin()
+        - 0.000_17 * o.sin()
+        - 0.000_07 * (mp + 2.0 * m).sin()
+        + 0.000_04 * (2.0 * mp - 2.0 * f).sin()
+        + 0.000_04 * (3.0 * m).sin()
+        + 0.000_03 * (mp + m - 2.0 * f).sin()
+        + 0.000_03 * (2.0 * mp + 2.0 * f).sin()
+        - 0.000_03 * (mp + m + 2.0 * f).sin()
+        + 0.000_03 * (mp - m + 2.0 * f).sin()
+        - 0.000_02 * (mp - m - 2.0 * f).sin()
+        - 0.000_02 * (3.0 * mp + m).sin()
+        + 0.000_02 * (4.0 * mp).sin();
+    jde
+}
+
+fn sun_longitude_deg(jde: f64) -> f64 {
+    let t = (jde - 2_451_545.0) / 36_525.0;
+    let t2 = t * t;
+    let l0 = 280.466_46 + 36_000.769_83 * t + 0.000_303_2 * t2;
+    let m = (357.529_11 + 35_999.050_29 * t - 0.000_153_7 * t2).to_radians();
+    let c = (1.914_602 - 0.004_817 * t - 0.000_014 * t2) * m.sin()
+        + (0.019_993 - 0.000_101 * t) * (2.0 * m).sin()
+        + 0.000_289 * (3.0 * m).sin();
+    let omega = (125.04 - 1934.136 * t).to_radians();
+    let lam = l0 + c - 0.005_69 - 0.004_78 * omega.sin();
+    lam.rem_euclid(360.0)
+}
+
+fn jd_from_gregorian(mut y: i64, mut m: i64, d: i64) -> f64 {
+    if m <= 2 {
+        y -= 1;
+        m += 12;
+    }
+    let a = y.div_euclid(100);
+    let b = 2 - a + a.div_euclid(4);
+    (365.25 * (y + 4716) as f64).floor() + (30.6001 * (m + 1) as f64).floor() + d as f64 + b as f64
+        - 1524.5
+}
+
+fn new_moon_day(k: i64, tz_hours: f64) -> i64 {
+    (new_moon_jde(k) + 0.5 + tz_hours / 24.0).floor() as i64
+}
+
+fn sun_long_sector(jdn: i64, tz_hours: f64) -> i64 {
+    (sun_longitude_deg(jdn as f64 - 0.5 - tz_hours / 24.0) / 30.0).floor() as i64
+}
+
+fn lunar_month_11(year: i64, tz_hours: f64) -> i64 {
+    let dec31 = (jd_from_gregorian(year, 12, 31) + 0.5).floor() as i64;
+    let off = jd_from_gregorian(year, 12, 31) + 0.5 - LUNAR_EPOCH_NM;
+    let mut k = (off / LUNAR_SYNODIC_MONTH).floor() as i64;
+    let mut nm = new_moon_day(k, tz_hours);
+    while nm > dec31 {
+        k -= 1;
+        nm = new_moon_day(k, tz_hours);
+    }
+    if sun_long_sector(nm, tz_hours) >= 9 {
+        nm = new_moon_day(k - 1, tz_hours);
+    }
+    nm
+}
+
+fn leap_month_offset(a11: i64, tz_hours: f64) -> i64 {
+    let k = ((a11 as f64 - LUNAR_EPOCH_NM) / LUNAR_SYNODIC_MONTH + 0.5).floor() as i64;
+    let mut i = 1i64;
+    let mut arc = sun_long_sector(new_moon_day(k + i, tz_hours), tz_hours);
+    loop {
+        let last = arc;
+        i += 1;
+        arc = sun_long_sector(new_moon_day(k + i, tz_hours), tz_hours);
+        if arc == last || i >= 14 {
+            break;
+        }
+    }
+    i - 1
+}
+
+/// Converts a proleptic Gregorian date `(y, m, d)` (1-based `m`) to a
+/// Chinese (`tz_hours = 8.0`) or Dangi (`tz_hours = 9.0`) lunar date
+/// `(related_year, month, day, is_leap_month)`.
+fn gregorian_to_lunar(y: i64, m: i64, d: i64, tz_hours: f64) -> (i64, i64, i64, bool) {
+    let day_num = (jd_from_gregorian(y, m, d) + 0.5).floor() as i64;
+    let k = ((day_num as f64 - LUNAR_EPOCH_NM) / LUNAR_SYNODIC_MONTH).floor() as i64;
+    let mut month_start = new_moon_day(k + 1, tz_hours);
+    if month_start > day_num {
+        month_start = new_moon_day(k, tz_hours);
+    }
+    if month_start > day_num {
+        month_start = new_moon_day(k - 1, tz_hours);
+    }
+    let mut a11 = lunar_month_11(y, tz_hours);
+    let mut b11 = a11;
+    let mut lunar_year = if a11 >= month_start {
+        a11 = lunar_month_11(y - 1, tz_hours);
+        y
+    } else {
+        b11 = lunar_month_11(y + 1, tz_hours);
+        y + 1
+    };
+    let lunar_day = day_num - month_start + 1;
+    let diff = (month_start - a11) / 29;
+    let mut lunar_leap = false;
+    let mut lunar_month = diff + 11;
+    if b11 - a11 > 365 {
+        let leap_off = leap_month_offset(a11, tz_hours);
+        if diff >= leap_off {
+            lunar_month = diff + 10;
+            if diff == leap_off {
+                lunar_leap = true;
+            }
+        }
+    }
+    if lunar_month > 12 {
+        lunar_month -= 12;
+    }
+    if lunar_month >= 11 && diff < 4 {
+        lunar_year -= 1;
+    }
+    (lunar_year, lunar_month, lunar_day, lunar_leap)
+}
+
+fn sexagenary_year_name(related_year: i64) -> String {
+    const STEMS: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+    const BRANCHES: [&str; 12] = [
+        "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
+    ];
+    let idx = (related_year - 4).rem_euclid(60) as usize;
+    format!("{}{}", STEMS[idx % 10], BRANCHES[idx % 12])
+}
+
+fn calendar_year_and_era(
+    calendar: &str,
+    y: i64,
+    m0: i64,
+    d: i64,
+    era_style: &str,
+) -> (i64, &'static str) {
     match calendar {
         "buddhist" => {
             let label = if era_style == "long" {
@@ -2272,6 +2513,87 @@ fn calendar_year_and_era(calendar: &str, y: i64, era_style: &str) -> (i64, &'sta
                 (1912 - y, "Before R.O.C.")
             }
         }
+        "islamic" | "islamic-civil" | "islamic-tbla" | "islamic-umalqura" => {
+            if (y, m0, d) >= (622, 6, 16) {
+                let label = if era_style == "long" {
+                    "Anno Hegirae"
+                } else {
+                    "AH"
+                };
+                let hy = ((y - 622) as f64 * 365.2425 / 354.367_07).floor() as i64 + 1;
+                (hy.max(1), label)
+            } else {
+                let label = if era_style == "long" {
+                    "Before Hijri"
+                } else {
+                    "BH"
+                };
+                let hy = ((622 - y) as f64 * 365.2425 / 354.367_07).floor() as i64 + 1;
+                (hy.max(1), label)
+            }
+        }
+        "japanese" => {
+            let key = (y, m0, d);
+            if key >= (2019, 4, 1) {
+                (y - 2018, "Reiwa")
+            } else if key >= (1989, 0, 8) {
+                (y - 1988, "Heisei")
+            } else if key >= (1926, 11, 25) {
+                (y - 1925, "Showa")
+            } else if key >= (1912, 6, 30) {
+                (y - 1911, "Taisho")
+            } else if key >= (1868, 8, 8) {
+                (y - 1867, "Meiji")
+            } else if y >= 1 {
+                (
+                    y,
+                    if era_style == "long" {
+                        "Anno Domini"
+                    } else {
+                        "AD"
+                    },
+                )
+            } else {
+                (
+                    1 - y,
+                    if era_style == "long" {
+                        "Before Christ"
+                    } else {
+                        "BC"
+                    },
+                )
+            }
+        }
+        "ethiopic" => {
+            if (y, m0, d) >= (8, 8, 11) {
+                let label = if era_style == "long" {
+                    "Amete Mihret"
+                } else {
+                    "AM"
+                };
+                (y - 7, label)
+            } else {
+                let label = if era_style == "long" {
+                    "Amete Alem"
+                } else {
+                    "AA"
+                };
+                (y + 5492, label)
+            }
+        }
+        "ethioaa" => {
+            let label = if era_style == "long" {
+                "Amete Alem"
+            } else {
+                "AA"
+            };
+            (y + 5492, label)
+        }
+        "coptic" => (y - 283, "ERA0"),
+        "hebrew" => (y + 3760, "AM"),
+        "indian" => (y - 78, "Saka"),
+        "persian" => (y - 621, "AP"),
+        "chinese" | "dangi" => (y, ""),
         _ => {
             let (cal_y, is_ce) = if y >= 1 { (y, true) } else { (1 - y, false) };
             let label = match (is_ce, era_style) {
@@ -2439,93 +2761,180 @@ fn format_datetime_parts(
     }
 
     if has_date {
-        let (cal_y, era_label) =
-            calendar_year_and_era(&cfg.calendar, y, cfg.era.as_deref().unwrap_or("short"));
-        let display_y = if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc")
-        {
-            cal_y
-        } else {
-            y
-        };
-        let format_year = |ys: &str| {
-            if ys == "2-digit" {
-                format!("{:02}", display_y.rem_euclid(100))
-            } else if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
-                display_y.to_string()
-            } else {
-                format!("{display_y:04}")
-            }
-        };
-        if let Some(ws) = wd_style {
-            let label = match ws {
-                "long" => WEEKDAYS_LONG[wd as usize % 7],
-                "narrow" => &WEEKDAYS_SHORT[wd as usize % 7][..1],
-                _ => WEEKDAYS_SHORT[wd as usize % 7],
+        let is_lunisolar = matches!(cfg.calendar.as_str(), "chinese" | "dangi");
+        let is_zh = cfg.locale.split('-').next() == Some("zh");
+        if is_lunisolar {
+            let tz_hours = if cfg.calendar == "dangi" { 9.0 } else { 8.0 };
+            let (l_y, l_m, l_d, l_leap) = gregorian_to_lunar(y, m0 + 1, d, tz_hours);
+            let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
+            let format_lunar_month = |ms_style: &str| {
+                if matches!(ms_style, "long" | "short" | "narrow") {
+                    if l_leap {
+                        format!("bis-{l_m}")
+                    } else {
+                        MONTHS_LONG[(l_m - 1).rem_euclid(12) as usize].to_owned()
+                    }
+                } else if ms_style == "2-digit" {
+                    format!("{l_m:02}")
+                } else {
+                    l_m.to_string()
+                }
             };
-            parts.push(("weekday", label.to_owned()));
-            if m_style.is_some() || d_style.is_some() || y_style.is_some() {
-                parts.push(("literal", ", ".to_owned()));
-            }
-        }
-        let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
-        if long_month {
-            if let Some(ms_style) = m_style {
-                let mname = match ms_style {
-                    "long" => MONTHS_LONG[m0 as usize % 12],
-                    "narrow" => &MONTHS_SHORT[m0 as usize % 12][..1],
-                    _ => MONTHS_SHORT[m0 as usize % 12],
+            if let Some(ws) = wd_style {
+                let label = match ws {
+                    "long" => WEEKDAYS_LONG[wd as usize % 7],
+                    "narrow" => &WEEKDAYS_SHORT[wd as usize % 7][..1],
+                    _ => WEEKDAYS_SHORT[wd as usize % 7],
                 };
-                parts.push(("month", mname.to_owned()));
+                parts.push(("weekday", label.to_owned()));
+                if m_style.is_some() || d_style.is_some() || y_style.is_some() {
+                    parts.push(("literal", ", ".to_owned()));
+                }
             }
-            if let Some(ds) = d_style {
-                parts.push(("literal", " ".to_owned()));
-                let dv = if ds == "2-digit" {
-                    format!("{d:02}")
-                } else {
-                    d.to_string()
-                };
-                parts.push(("day", dv));
-            }
-            if let Some(ys) = y_style {
-                let sep = if d_style.is_some() { ", " } else { " " };
-                parts.push(("literal", sep.to_owned()));
-                parts.push(("year", format_year(ys)));
-                if cfg.era.is_some() {
+            if m_style.is_none() && d_style.is_none() && y_style.is_some() {
+                parts.push(("relatedYear", l_y.to_string()));
+                parts.push(("yearName", sexagenary_year_name(l_y)));
+                if is_zh {
+                    parts.push(("literal", "\u{5e74}".to_owned()));
+                }
+            } else if long_month {
+                if let Some(ms_style) = m_style {
+                    parts.push(("month", format_lunar_month(ms_style)));
+                }
+                if let Some(ds) = d_style {
                     parts.push(("literal", " ".to_owned()));
-                    parts.push(("era", era_label.to_owned()));
+                    let dv = if ds == "2-digit" {
+                        format!("{l_d:02}")
+                    } else {
+                        l_d.to_string()
+                    };
+                    parts.push(("day", dv));
+                }
+                if y_style.is_some() {
+                    let sep = if d_style.is_some() { ", " } else { " " };
+                    parts.push(("literal", sep.to_owned()));
+                    parts.push(("relatedYear", l_y.to_string()));
+                }
+            } else {
+                let mut need_sep = false;
+                if let Some(ms_style) = m_style {
+                    parts.push(("month", format_lunar_month(ms_style)));
+                    need_sep = true;
+                }
+                if let Some(ds) = d_style {
+                    if need_sep {
+                        parts.push(("literal", "/".to_owned()));
+                    }
+                    let dv = if ds == "2-digit" {
+                        format!("{l_d:02}")
+                    } else {
+                        l_d.to_string()
+                    };
+                    parts.push(("day", dv));
+                    need_sep = true;
+                }
+                if y_style.is_some() {
+                    if need_sep {
+                        parts.push(("literal", "/".to_owned()));
+                    }
+                    parts.push(("relatedYear", l_y.to_string()));
                 }
             }
         } else {
-            let mut need_sep = false;
-            if let Some(ms_style) = m_style {
-                let mv = if ms_style == "2-digit" {
-                    format!("{:02}", m0 + 1)
+            let (cal_y, era_label) = calendar_year_and_era(
+                &cfg.calendar,
+                y,
+                m0,
+                d,
+                cfg.era.as_deref().unwrap_or("short"),
+            );
+            let show_era = cfg.era.is_some() && !era_label.is_empty();
+            let display_y =
+                if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
+                    cal_y
                 } else {
-                    (m0 + 1).to_string()
+                    y
                 };
-                parts.push(("month", mv));
-                need_sep = true;
-            }
-            if let Some(ds) = d_style {
-                if need_sep {
-                    parts.push(("literal", "/".to_owned()));
-                }
-                let dv = if ds == "2-digit" {
-                    format!("{d:02}")
+            let format_year = |ys: &str| {
+                if ys == "2-digit" {
+                    format!("{:02}", display_y.rem_euclid(100))
+                } else if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
+                    display_y.to_string()
                 } else {
-                    d.to_string()
-                };
-                parts.push(("day", dv));
-                need_sep = true;
-            }
-            if let Some(ys) = y_style {
-                if need_sep {
-                    parts.push(("literal", "/".to_owned()));
+                    format!("{display_y:04}")
                 }
-                parts.push(("year", format_year(ys)));
-                if cfg.era.is_some() {
+            };
+            if let Some(ws) = wd_style {
+                let label = match ws {
+                    "long" => WEEKDAYS_LONG[wd as usize % 7],
+                    "narrow" => &WEEKDAYS_SHORT[wd as usize % 7][..1],
+                    _ => WEEKDAYS_SHORT[wd as usize % 7],
+                };
+                parts.push(("weekday", label.to_owned()));
+                if m_style.is_some() || d_style.is_some() || y_style.is_some() {
+                    parts.push(("literal", ", ".to_owned()));
+                }
+            }
+            let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
+            if long_month {
+                if let Some(ms_style) = m_style {
+                    let mname = match ms_style {
+                        "long" => MONTHS_LONG[m0 as usize % 12],
+                        "narrow" => &MONTHS_SHORT[m0 as usize % 12][..1],
+                        _ => MONTHS_SHORT[m0 as usize % 12],
+                    };
+                    parts.push(("month", mname.to_owned()));
+                }
+                if let Some(ds) = d_style {
                     parts.push(("literal", " ".to_owned()));
-                    parts.push(("era", era_label.to_owned()));
+                    let dv = if ds == "2-digit" {
+                        format!("{d:02}")
+                    } else {
+                        d.to_string()
+                    };
+                    parts.push(("day", dv));
+                }
+                if let Some(ys) = y_style {
+                    let sep = if d_style.is_some() { ", " } else { " " };
+                    parts.push(("literal", sep.to_owned()));
+                    parts.push(("year", format_year(ys)));
+                    if show_era {
+                        parts.push(("literal", " ".to_owned()));
+                        parts.push(("era", era_label.to_owned()));
+                    }
+                }
+            } else {
+                let mut need_sep = false;
+                if let Some(ms_style) = m_style {
+                    let mv = if ms_style == "2-digit" {
+                        format!("{:02}", m0 + 1)
+                    } else {
+                        (m0 + 1).to_string()
+                    };
+                    parts.push(("month", mv));
+                    need_sep = true;
+                }
+                if let Some(ds) = d_style {
+                    if need_sep {
+                        parts.push(("literal", "/".to_owned()));
+                    }
+                    let dv = if ds == "2-digit" {
+                        format!("{d:02}")
+                    } else {
+                        d.to_string()
+                    };
+                    parts.push(("day", dv));
+                    need_sep = true;
+                }
+                if let Some(ys) = y_style {
+                    if need_sep {
+                        parts.push(("literal", "/".to_owned()));
+                    }
+                    parts.push(("year", format_year(ys)));
+                    if show_era {
+                        parts.push(("literal", " ".to_owned()));
+                        parts.push(("era", era_label.to_owned()));
+                    }
                 }
             }
         }
@@ -2914,21 +3323,15 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "gregory".to_owned()
             }
         };
-        let is_supported_nu = |s: &str| {
-            matches!(
-                s,
-                "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
-            )
-        };
         let loc_nu_valid = loc
             .numbering_system
             .as_deref()
-            .filter(|nu| is_supported_nu(nu))
+            .filter(|nu| super::is_supported_numbering_system(nu))
             .map(str::to_owned);
         let opt_nu_valid = opt_nu
             .as_deref()
             .map(str::to_ascii_lowercase)
-            .filter(|nu| is_supported_nu(nu));
+            .filter(|nu| super::is_supported_numbering_system(nu));
         let numbering_system = match (opt_nu_valid, loc_nu_valid) {
             (Some(on), Some(ln)) if on == ln => on,
             (Some(on), _) => {
@@ -2948,10 +3351,11 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 .as_deref()
                 .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"))
                 .map(str::to_owned);
+            let default_h12 = if loc.language == "ja" { "h11" } else { "h12" };
             let hc = match opt_hour12 {
                 Some(true) => {
                     loc.hour_cycle = None;
-                    "h12".to_owned()
+                    default_h12.to_owned()
                 }
                 Some(false) => {
                     loc.hour_cycle = None;
@@ -2966,7 +3370,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                     (None, Some(lhc)) => lhc,
                     (None, None) => {
                         loc.hour_cycle = None;
-                        "h12".to_owned()
+                        default_h12.to_owned()
                     }
                 },
             };

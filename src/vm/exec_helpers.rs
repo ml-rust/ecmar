@@ -15,6 +15,17 @@ use crate::vm::state::{
     AsyncContinuation, CallFrame, FrameExit, Microtask, NativeCallable, TryHandler, Vm,
 };
 
+/// Bytecode metadata for a compiler-emitted `yield*` delegation loop.
+#[derive(Clone, Copy)]
+pub(crate) struct YieldStarSite {
+    pub(crate) iter_reg: u16,
+    pub(crate) step_reg: u16,
+    pub(crate) yield_val_reg: u16,
+    pub(crate) yield_pc: u32,
+    pub(crate) done_pc: u32,
+    pub(crate) is_async: bool,
+}
+
 /// Returns `true` if a constructor return value should override the newly allocated instance.
 #[inline]
 fn is_constructor_object_override(val: JsValue) -> bool {
@@ -1681,6 +1692,122 @@ impl Vm {
         body_res
     }
 
+    /// Returns `true` if `val` is an ECMAScript Object (any non-primitive heap object).
+    #[inline]
+    pub(crate) fn is_js_object(val: JsValue) -> bool {
+        val.as_handle().is_some_and(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        })
+    }
+
+    /// Detects a `yield*` loop emitted by the compiler starting at `ls`.
+    pub(crate) fn match_yield_star_at_loop_start(
+        code: &[crate::bytecode::OpCode],
+        ls: usize,
+    ) -> Option<YieldStarSite> {
+        use crate::bytecode::OpCode;
+        let OpCode::IteratorNext {
+            dst: step_reg,
+            iter: iter_reg,
+            val: sent_reg,
+        } = *code.get(ls)?
+        else {
+            return None;
+        };
+        let (is_async, off) = match code.get(ls + 1) {
+            Some(OpCode::Await { dst, src }) if *dst == step_reg && *src == step_reg => (true, 1),
+            _ => (false, 0),
+        };
+        let Some(OpCode::GetPropIc {
+            dst: done_reg,
+            obj: d_obj,
+            ..
+        }) = code.get(ls + off + 1)
+        else {
+            return None;
+        };
+        if *d_obj != step_reg {
+            return None;
+        }
+        let Some(OpCode::JumpIfTrue {
+            cond: j_cond,
+            target: done_pc,
+        }) = code.get(ls + off + 2)
+        else {
+            return None;
+        };
+        if *j_cond != *done_reg {
+            return None;
+        }
+        let Some(OpCode::GetPropIc {
+            dst: yield_val_reg,
+            obj: v_obj,
+            ..
+        }) = code.get(ls + off + 3)
+        else {
+            return None;
+        };
+        if *v_obj != step_reg {
+            return None;
+        }
+        let Some(OpCode::Yield {
+            dst: y_dst,
+            src: y_src,
+        }) = code.get(ls + off + 4)
+        else {
+            return None;
+        };
+        if *y_dst != sent_reg || *y_src != *yield_val_reg {
+            return None;
+        }
+        let Some(OpCode::LoopBack { target }) = code.get(ls + off + 5) else {
+            return None;
+        };
+        if *target as usize != ls {
+            return None;
+        }
+        Some(YieldStarSite {
+            iter_reg,
+            step_reg,
+            yield_val_reg: *yield_val_reg,
+            yield_pc: (ls + off + 4) as u32,
+            done_pc: *done_pc,
+            is_async,
+        })
+    }
+
+    /// If `gen_h` is suspended at a `yield*` delegation point, returns its bytecode site
+    /// and the delegated iterator object.
+    pub(crate) fn detect_yield_star_suspended(
+        &self,
+        gen_h: Handle,
+    ) -> Option<(YieldStarSite, JsValue)> {
+        let g = match self.heap.get(gen_h) {
+            Some(HeapObject::Generator(g)) => g,
+            _ => return None,
+        };
+        if g.state != GeneratorState::SuspendedYield {
+            return None;
+        }
+        let code = &self.protos.get(g.proto_id as usize)?.code;
+        let Some(crate::bytecode::OpCode::LoopBack { target }) = code.get(g.ip) else {
+            return None;
+        };
+        let site = Self::match_yield_star_at_loop_start(code, *target as usize)?;
+        if (site.yield_pc as usize) + 1 != g.ip {
+            return None;
+        }
+        let iter_val = g
+            .regs
+            .get(site.iter_reg as usize)
+            .copied()
+            .unwrap_or_else(JsValue::undefined);
+        Some((site, iter_val))
+    }
+
     /// Resumes a sync or async generator via `.next(val)` or `.throw(err)`.
     #[inline(never)]
     pub(crate) fn resume_generator(
@@ -1801,7 +1928,15 @@ impl Vm {
                     if let Some(f) = saved {
                         self.save_generator_frame(gen_h, f, saved_regs, dst);
                     }
-                    let step = crate::builtins::make_iter_result(self, value, false)?;
+                    let step = if async_promise.is_none()
+                        && self
+                            .detect_yield_star_suspended(gen_h)
+                            .is_some_and(|(site, _)| !site.is_async)
+                    {
+                        value
+                    } else {
+                        crate::builtins::make_iter_result(self, value, false)?
+                    };
                     if let Some(p) = async_promise {
                         self.fulfill_promise(p, step);
                         Ok(JsValue::from_handle(p))
@@ -2021,16 +2156,27 @@ impl Vm {
         let Some(ih) = iter_v.as_handle() else {
             return Err(EcmaError::TypeError("Invalid iterator".into()));
         };
+        let ys_site = {
+            let frame = &self.frames[frame_idx];
+            if frame.ip > 0 {
+                self.protos
+                    .get(frame.proto_id as usize)
+                    .and_then(|p| {
+                        Self::match_yield_star_at_loop_start(&p.code, frame.ip - 1)
+                    })
+                    .filter(|s| !s.is_async)
+            } else {
+                None
+            }
+        };
         if ih.kind() == HeapKind::Generator {
             let step = self.resume_generator(ih, input, None)?;
-            self.write_reg(frame_idx, dst, step);
-            return Ok(());
+            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         if ih.kind() == HeapKind::Iterator {
             let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
             let step = self.call_value(next_fn, iter_v, &[input])?;
-            self.write_reg(frame_idx, dst, step);
-            return Ok(());
+            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         if let Some(src_v) = self
             .heap
@@ -2093,6 +2239,37 @@ impl Vm {
             ));
         }
         let step = self.call_value(next_fn, iter_v, &[input])?;
+        self.finish_iterator_next(frame_idx, dst, step, ys_site)
+    }
+
+    fn finish_iterator_next(
+        &mut self,
+        frame_idx: usize,
+        dst: u16,
+        step: JsValue,
+        ys_site: Option<YieldStarSite>,
+    ) -> EcmaResult<()> {
+        if let Some(site) = ys_site {
+            if !Self::is_js_object(step) {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
+            let root_mark = self.save_roots();
+            self.push_root(step);
+            let done_res = self.get_property(step, "done");
+            self.restore_roots(root_mark);
+            let done_val = done_res?;
+            let done = self.is_truthy(done_val) && !self.is_html_dda_value(done_val);
+            self.write_reg(frame_idx, dst, step);
+            if done {
+                self.frames[frame_idx].ip = site.done_pc as usize;
+            } else {
+                self.write_reg(frame_idx, site.yield_val_reg, step);
+                self.frames[frame_idx].ip = site.yield_pc as usize;
+            }
+            return Ok(());
+        }
         self.write_reg(frame_idx, dst, step);
         Ok(())
     }

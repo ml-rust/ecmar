@@ -141,7 +141,22 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.set_native_prop(nid, "fromCodePoint", from_cp)?;
         vm.set_native_prop(nid, "raw", raw_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+        if let Some(&bag) = vm.native_props.get(&nid) {
+            let proto_desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(false, false, false),
+            );
+            let _ = vm.heap.define_property(
+                bag,
+                "prototype",
+                JsValue::from_handle(proto),
+                proto_desc,
+                &mut vm.shapes,
+            )?;
+        }
     }
+    let empty_str = vm.heap.alloc_string(String::new())?;
+    vm.heap
+        .set_host_data(proto, Box::new(StringData(empty_str)))?;
     vm.globals.insert("String".into(), ctor);
     Ok(())
 }

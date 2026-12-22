@@ -190,6 +190,7 @@ impl Vm {
             map.borrow_mut().remove(&(vm_id, url.to_owned()));
         });
         self.modules.remove(&format!("{url}\0defer"));
+        self.modules.remove(&format!("{url}\0ns"));
         self.modules.remove(url).is_some()
     }
 
@@ -201,9 +202,18 @@ impl Vm {
             map.borrow_mut()
                 .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
         });
-        let before = self.modules.len();
+        let before = self
+            .modules
+            .keys()
+            .filter(|url| !url.contains('\0'))
+            .count();
         self.modules.retain(|url, _| !url.starts_with(prefix));
-        before - self.modules.len()
+        let after = self
+            .modules
+            .keys()
+            .filter(|url| !url.contains('\0'))
+            .count();
+        before - after
     }
 
     /// Clears all cached ES module namespaces from this VM. Returns the number of evicted entries.
@@ -212,7 +222,11 @@ impl Vm {
         MODULE_EXPORT_META.with(|map| {
             map.borrow_mut().retain(|(id, _), _| *id != vm_id);
         });
-        let count = self.modules.len();
+        let count = self
+            .modules
+            .keys()
+            .filter(|url| !url.contains('\0'))
+            .count();
         self.modules.clear();
         count
     }
@@ -245,10 +259,293 @@ impl Vm {
         referrer: &str,
         import_type: Option<&str>,
     ) -> EcmaResult<Handle> {
-        let (_, handle) = self
+        let (resolved, raw_ns) = self
             .resolve_and_eval_module(specifier, referrer, import_type)
             .map_err(|(_, e)| e)?;
-        Ok(handle)
+        self.get_or_alloc_module_namespace(&resolved, raw_ns)
+    }
+
+    fn get_or_alloc_module_namespace(
+        &mut self,
+        resolved: &str,
+        raw_ns: Handle,
+    ) -> EcmaResult<Handle> {
+        let ns_key = format!("{resolved}\0ns");
+        if let Some(existing) = self.modules.get(&ns_key).copied() {
+            return Ok(existing);
+        }
+        let proxy_h = self.alloc_module_namespace(raw_ns)?;
+        self.modules.insert(ns_key, proxy_h);
+        Ok(proxy_h)
+    }
+
+    fn alloc_module_namespace(&mut self, raw_ns: Handle) -> EcmaResult<Handle> {
+        let target_h = self.heap.alloc_object(None)?;
+        let tag_sym = symbol_to_string_tag(self);
+        let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
+
+        let mut export_keys: Vec<String> = self
+            .own_keys(JsValue::from_handle(raw_ns))
+            .into_iter()
+            .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
+            .collect();
+        export_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let export_set: HashSet<String> = export_keys.iter().cloned().collect();
+
+        for key in &export_keys {
+            let val = self
+                .get_property(JsValue::from_handle(raw_ns), key)
+                .unwrap_or_else(|_| JsValue::undefined());
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, false));
+            let _ = self
+                .heap
+                .define_property(target_h, key, val, desc, &mut self.shapes)?;
+        }
+        if let Some(tk) = &tag_key {
+            let tag_val = self.heap.alloc_string("Module")?;
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = self
+                .heap
+                .define_property(target_h, tk, tag_val, desc, &mut self.shapes)?;
+        }
+        self.heap.prevent_extensions(target_h);
+
+        let handler_h = self.heap.alloc_object(self.object_proto)?;
+        let roots_ns = [JsValue::from_handle(target_h), JsValue::from_handle(raw_ns)];
+
+        // get trap
+        {
+            let tk = tag_key.clone();
+            let es = export_set.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    let is_sym = key
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    if is_sym {
+                        if tk.as_deref() == Some(key_str.as_str()) {
+                            return vm.heap.alloc_string("Module");
+                        }
+                        return Ok(JsValue::undefined());
+                    }
+                    if !es.contains(&key_str) {
+                        return Ok(JsValue::undefined());
+                    }
+                    vm.get_property(JsValue::from_handle(raw_ns), &key_str)
+                }),
+                &roots_ns,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "get", f, &mut self.shapes)?;
+        }
+
+        // has trap
+        {
+            let tk = tag_key.clone();
+            let es = export_set.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    let is_sym = key
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    if is_sym {
+                        return Ok(JsValue::from_bool(tk.as_deref() == Some(key_str.as_str())));
+                    }
+                    Ok(JsValue::from_bool(es.contains(&key_str)))
+                }),
+                &roots_ns,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "has", f, &mut self.shapes)?;
+        }
+
+        // getOwnPropertyDescriptor trap
+        {
+            let tk = tag_key.clone();
+            let es = export_set.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    let is_sym = key
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    if is_sym {
+                        if tk.as_deref() == Some(key_str.as_str()) {
+                            let val = vm.heap.alloc_string("Module")?;
+                            return make_data_desc_obj(vm, val, false, false, false);
+                        }
+                        return Ok(JsValue::undefined());
+                    }
+                    if !es.contains(&key_str) {
+                        return Ok(JsValue::undefined());
+                    }
+                    let val = vm.get_property(JsValue::from_handle(raw_ns), &key_str)?;
+                    make_data_desc_obj(vm, val, true, true, false)
+                }),
+                &roots_ns,
+            )?;
+            let _ = self.heap.set_property(
+                handler_h,
+                "getOwnPropertyDescriptor",
+                f,
+                &mut self.shapes,
+            )?;
+        }
+
+        // ownKeys trap
+        {
+            let ek = export_keys;
+            let roots: Vec<JsValue> = tag_sym.into_iter().collect();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, _args| {
+                    let mut vals = Vec::with_capacity(ek.len() + 1);
+                    for k in &ek {
+                        vals.push(vm.heap.alloc_string(k)?);
+                    }
+                    if let Some(sym) = tag_sym {
+                        vals.push(sym);
+                    }
+                    let arr = vm.heap.alloc_array(vals)?;
+                    Ok(JsValue::from_handle(arr))
+                }),
+                &roots,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "ownKeys", f, &mut self.shapes)?;
+        }
+
+        // set trap
+        {
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |_vm, _this, _args| Ok(JsValue::from_bool(false))),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "set", f, &mut self.shapes)?;
+        }
+
+        // defineProperty trap (ECMA-262 10.4.6.6)
+        {
+            let tk = tag_key.clone();
+            let es = export_set.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    let is_sym = key
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    let is_tag = is_sym && tk.as_deref() == Some(key_str.as_str());
+                    let is_export = !is_sym && es.contains(&key_str);
+                    if !is_tag && !is_export {
+                        return Ok(JsValue::from_bool(false));
+                    }
+                    if desc_prop_if_present(vm, desc, "get")?.is_some()
+                        || desc_prop_if_present(vm, desc, "set")?.is_some()
+                    {
+                        return Ok(JsValue::from_bool(false));
+                    }
+                    if let Some(cfg) = desc_prop_if_present(vm, desc, "configurable")?
+                        && vm.is_truthy(cfg)
+                    {
+                        return Ok(JsValue::from_bool(false));
+                    }
+                    if is_tag {
+                        if let Some(en) = desc_prop_if_present(vm, desc, "enumerable")?
+                            && vm.is_truthy(en)
+                        {
+                            return Ok(JsValue::from_bool(false));
+                        }
+                        if let Some(wr) = desc_prop_if_present(vm, desc, "writable")?
+                            && vm.is_truthy(wr)
+                        {
+                            return Ok(JsValue::from_bool(false));
+                        }
+                        if let Some(val) = desc_prop_if_present(vm, desc, "value")? {
+                            let cur = vm.heap.alloc_string("Module")?;
+                            if !ns_same_value(vm, val, cur) {
+                                return Ok(JsValue::from_bool(false));
+                            }
+                        }
+                        return Ok(JsValue::from_bool(true));
+                    }
+                    if let Some(en) = desc_prop_if_present(vm, desc, "enumerable")?
+                        && !vm.is_truthy(en)
+                    {
+                        return Ok(JsValue::from_bool(false));
+                    }
+                    if let Some(wr) = desc_prop_if_present(vm, desc, "writable")?
+                        && !vm.is_truthy(wr)
+                    {
+                        return Ok(JsValue::from_bool(false));
+                    }
+                    if let Some(val) = desc_prop_if_present(vm, desc, "value")? {
+                        let cur = vm.get_property(JsValue::from_handle(raw_ns), &key_str)?;
+                        if !ns_same_value(vm, val, cur) {
+                            return Ok(JsValue::from_bool(false));
+                        }
+                    }
+                    Ok(JsValue::from_bool(true))
+                }),
+                &roots_ns,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "defineProperty", f, &mut self.shapes)?;
+        }
+
+        // deleteProperty trap
+        {
+            let tk = tag_key;
+            let es = export_set;
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    let is_sym = key
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::Symbol);
+                    if is_sym {
+                        return Ok(JsValue::from_bool(tk.as_deref() != Some(key_str.as_str())));
+                    }
+                    Ok(JsValue::from_bool(!es.contains(&key_str)))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "deleteProperty", f, &mut self.shapes)?;
+        }
+
+        // setPrototypeOf trap
+        {
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |_vm, _this, args| {
+                    let proto = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    Ok(JsValue::from_bool(proto.is_null()))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "setPrototypeOf", f, &mut self.shapes)?;
+        }
+
+        self.heap.alloc(HeapObject::Proxy(JsProxy {
+            target: JsValue::from_handle(target_h),
+            handler: JsValue::from_handle(handler_h),
+            revoked: false,
+        }))
     }
 
     fn resolve_and_eval_module(
@@ -771,8 +1068,11 @@ impl Vm {
                             .insert(def_name.clone(), (dep_global.clone(), "default".into()));
                     }
                     if let Some(ns_name) = &imp.namespace_binding {
+                        let dep_ns_obj = self
+                            .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
+                            .map_err(|e| (EvalPhase::Resolution, e))?;
                         self.globals
-                            .insert(ns_name.clone(), JsValue::from_handle(dep_ns));
+                            .insert(ns_name.clone(), JsValue::from_handle(dep_ns_obj));
                         self.bump_global_epoch();
                     }
                     for spec in &imp.named {
@@ -817,15 +1117,18 @@ impl Vm {
                         source,
                         import_type,
                     } => {
-                        let (_, dep_ns) =
+                        let (dep_resolved, dep_ns) =
                             self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
                         if let Some(alias) = namespace {
+                            let dep_ns_obj = self
+                                .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
+                                .map_err(|e| (EvalPhase::Resolution, e))?;
                             let _ = self
                                 .heap
                                 .set_property(
                                     ns_handle,
                                     alias,
-                                    JsValue::from_handle(dep_ns),
+                                    JsValue::from_handle(dep_ns_obj),
                                     &mut self.shapes,
                                 )
                                 .map_err(|e| (EvalPhase::Resolution, e))?;
@@ -924,6 +1227,24 @@ fn symbol_to_string_tag(vm: &mut Vm) -> Option<JsValue> {
         Some(tag_sym)
     } else {
         None
+    }
+}
+
+fn ns_same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
+    if let (Some(af), Some(bf)) = (a.as_number(), b.as_number()) {
+        if af.is_nan() && bf.is_nan() {
+            return true;
+        }
+        return af.to_bits() == bf.to_bits();
+    }
+    vm.strict_eq(a, b)
+}
+
+fn desc_prop_if_present(vm: &mut Vm, desc: JsValue, name: &str) -> EcmaResult<Option<JsValue>> {
+    if desc.as_handle().is_some() && vm.has_property_str(desc, name) {
+        Ok(Some(vm.get_property(desc, name)?))
+    } else {
+        Ok(None)
     }
 }
 

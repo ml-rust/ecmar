@@ -216,7 +216,9 @@ fn sab_get_max_byte_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
         ));
     };
     match vm.heap.get(h) {
-        Some(HeapObject::SharedArrayBuffer(b)) => Ok(JsValue::from_f64(b.len() as f64)),
+        Some(HeapObject::SharedArrayBuffer(b)) => Ok(JsValue::from_f64(
+            vm.heap.sab_max_byte_length(h).unwrap_or(b.len()) as f64,
+        )),
         _ => Err(EcmaError::TypeError(
             "Expected SharedArrayBuffer receiver".into(),
         )),
@@ -230,7 +232,9 @@ fn sab_get_growable(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         ));
     };
     match vm.heap.get(h) {
-        Some(HeapObject::SharedArrayBuffer(_)) => Ok(JsValue::from_bool(false)),
+        Some(HeapObject::SharedArrayBuffer(_)) => {
+            Ok(JsValue::from_bool(vm.heap.sab_max_byte_length(h).is_some()))
+        }
         _ => Err(EcmaError::TypeError(
             "Expected SharedArrayBuffer receiver".into(),
         )),
@@ -350,6 +354,18 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         transfer_immutable_fn,
         &mut vm.shapes,
     )?;
+    let proto_fn_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let slice_immutable_fn = vm.alloc_builtin(ab_slice_to_immutable)?;
+    set_fn_meta(vm, slice_immutable_fn, "sliceToImmutable", 2)?;
+    let _ = vm.heap.define_property(
+        ab_proto,
+        "sliceToImmutable",
+        slice_immutable_fn,
+        proto_fn_desc,
+        &mut vm.shapes,
+    )?;
     install_getter(vm, ab_proto, "byteLength", ab_get_byte_length)?;
     install_getter(vm, ab_proto, "maxByteLength", ab_get_max_byte_length)?;
     install_getter(vm, ab_proto, "resizable", ab_get_resizable)?;
@@ -378,6 +394,15 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     vm.globals.insert("ArrayBuffer".into(), ctor);
 
     let sab_proto = vm.heap.alloc_object(vm.object_proto)?;
+    let sab_grow_fn = vm.alloc_builtin(sab_grow)?;
+    set_fn_meta(vm, sab_grow_fn, "grow", 1)?;
+    let _ = vm.heap.define_property(
+        sab_proto,
+        "grow",
+        sab_grow_fn,
+        proto_fn_desc,
+        &mut vm.shapes,
+    )?;
     let sab_slice_fn = vm.alloc_builtin(ab_slice)?;
     set_fn_meta(vm, sab_slice_fn, "slice", 2)?;
     let _ = vm
@@ -1053,6 +1078,112 @@ fn ab_transfer_to_immutable(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     ab_transfer_impl(vm, this, args, false, true)
 }
 
+fn ab_slice_to_immutable(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
+    };
+    let len = match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => {
+            if b.detached {
+                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            b.data.len()
+        }
+        _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
+    };
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let rel_start = to_integer_or_infinity(vm, start_arg)?;
+    let from = resolve_rel_idx(rel_start, len);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let rel_end = if end_arg.is_undefined() {
+        len as f64
+    } else {
+        to_integer_or_infinity(vm, end_arg)?
+    };
+    let to = resolve_rel_idx(rel_end, len);
+    let new_len = to.saturating_sub(from);
+    // Re-check detachment before final bounds check (steps 11 and 14).
+    let current_len = match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => {
+            if b.detached {
+                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            b.data.len()
+        }
+        _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
+    };
+    if current_len < to {
+        return Err(EcmaError::RangeError(
+            "ArrayBuffer shrunk below slice end".into(),
+        ));
+    }
+    vm.heap
+        .check_budget(new_len.saturating_add(32))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(new_len)
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    if let Some(src) = vm.heap.buffer_bytes_synced(h)
+        && let Some(slice) = src.get(from..from + new_len)
+    {
+        data.extend_from_slice(slice);
+    } else {
+        data.resize(new_len, 0);
+    }
+    let out = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data,
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+            detached: false,
+            immutable: true,
+        })))?;
+    Ok(JsValue::from_handle(out))
+}
+
+fn sab_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected SharedArrayBuffer receiver".into(),
+        ));
+    };
+    if !matches!(vm.heap.get(h), Some(HeapObject::SharedArrayBuffer(_))) {
+        return Err(EcmaError::TypeError(
+            "Expected SharedArrayBuffer receiver".into(),
+        ));
+    }
+    let Some(max_len) = vm.heap.sab_max_byte_length(h) else {
+        return Err(EcmaError::TypeError(
+            "Cannot grow a fixed-length SharedArrayBuffer".into(),
+        ));
+    };
+    let new_len = parse_byte_length(vm, args.first().copied())?;
+    let old_len = match vm.heap.get(h) {
+        Some(HeapObject::SharedArrayBuffer(b)) => b.len(),
+        _ => {
+            return Err(EcmaError::TypeError(
+                "Expected SharedArrayBuffer receiver".into(),
+            ));
+        }
+    };
+    if new_len < old_len || new_len > max_len {
+        return Err(EcmaError::RangeError(
+            "Invalid SharedArrayBuffer grow length".into(),
+        ));
+    }
+    if new_len > old_len {
+        vm.heap
+            .grow_accounting(new_len - old_len)
+            .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+        if let Some(HeapObject::SharedArrayBuffer(b)) = vm.heap.get_mut(h) {
+            b.resize(new_len, 0);
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
 fn typed_array_get_to_string_tag(
     vm: &mut Vm,
     this: JsValue,
@@ -1198,7 +1329,8 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 
 fn shared_array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let byte_len = parse_byte_length(vm, args.first().copied())?;
-    if let Some(max_len) = get_max_byte_length_option(vm, args.get(1).copied())?
+    let max_byte_length = get_max_byte_length_option(vm, args.get(1).copied())?;
+    if let Some(max_len) = max_byte_length
         && max_len < byte_len
     {
         return Err(EcmaError::RangeError(
@@ -1213,6 +1345,9 @@ fn shared_array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
     data.resize(byte_len, 0);
     let h = vm.heap.alloc(HeapObject::SharedArrayBuffer(data))?;
+    if let Some(max_len) = max_byte_length {
+        vm.heap.set_sab_max_byte_length(h, max_len);
+    }
     Ok(JsValue::from_handle(h))
 }
 

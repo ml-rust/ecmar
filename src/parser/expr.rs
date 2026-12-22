@@ -622,12 +622,16 @@ impl Parser {
         if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
                 let prop = self.expect_ident()?;
-                if prop != "target" {
+                let prop_has_escape = self
+                    .tokens
+                    .get(self.pos.saturating_sub(1))
+                    .is_some_and(|t| t.has_escape);
+                if prop != "target" || prop_has_escape {
                     return Err(EcmaError::SyntaxError(format!(
                         "Expected 'target' after 'new.', got '{prop}'"
                     )));
                 }
-                if !self.in_function && !self.in_method {
+                if !self.in_new_target {
                     return Err(EcmaError::SyntaxError(
                         "'new.target' expression is not allowed here".into(),
                     ));
@@ -1188,6 +1192,7 @@ impl Parser {
             self.in_method = true;
             self.in_derived_ctor = false;
             self.in_function = true;
+            self.in_new_target = true;
             self.loop_depth = 0;
             self.switch_depth = 0;
             self.active_labels.clear();
@@ -1232,6 +1237,7 @@ impl Parser {
             self.in_method = true;
             self.in_derived_ctor = false;
             self.in_function = true;
+            self.in_new_target = true;
             self.loop_depth = 0;
             self.switch_depth = 0;
             self.active_labels.clear();
