@@ -2,9 +2,9 @@
 
 use crate::bytecode::{Constant, OpCode};
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
+use crate::heap::{GeneratorState, HeapObject};
 use crate::tier1::optimize_proto;
-use crate::value::{HeapKind, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{CallFrame, FrameExit, NativeCallable, TryHandler, Vm};
 
 fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
@@ -1756,6 +1756,196 @@ impl Vm {
         }
     }
 
+    const GEN_RETURN_SENTINEL: &'static str = "\0__ecmar_gen_return__";
+
+    /// Resumes a sync or async generator for `.return(val)`, unwinding active `finally` blocks.
+    #[inline(never)]
+    pub(crate) fn resume_generator_return(
+        &mut self,
+        gen_h: Handle,
+        return_val: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(gen_h));
+        self.push_root(return_val);
+        let body_res = (|| -> EcmaResult<JsValue> {
+            let snapshot = match self.heap.get_mut(gen_h) {
+                Some(HeapObject::Generator(g)) => match g.state {
+                    GeneratorState::Executing => {
+                        return Err(EcmaError::TypeError("Generator is already running".into()));
+                    }
+                    GeneratorState::SuspendedYield
+                        if g.try_stack.iter().any(|&(_, _, ft)| ft != u32::MAX) =>
+                    {
+                        g.state = GeneratorState::Executing;
+                        g.clone()
+                    }
+                    _ => {
+                        let is_async = g.is_async;
+                        g.state = GeneratorState::Completed;
+                        g.regs.clear();
+                        g.boxed.clear();
+                        g.has_boxed = false;
+                        g.try_stack.clear();
+                        let res = crate::builtins::make_iter_result(self, return_val, true)?;
+                        if is_async {
+                            let p = self.heap.alloc_promise()?;
+                            self.fulfill_promise(p, res);
+                            return Ok(JsValue::from_handle(p));
+                        }
+                        return Ok(res);
+                    }
+                },
+                _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
+            };
+
+            let mut frame = CallFrame::new(
+                snapshot.proto_id,
+                0,
+                snapshot.regs.len(),
+                snapshot.upvalues,
+                snapshot.this_val,
+            );
+            frame.ip = snapshot.ip;
+            frame.boxed = snapshot.boxed;
+            frame.has_boxed = snapshot.has_boxed;
+            frame.try_stack = snapshot
+                .try_stack
+                .into_iter()
+                .map(|(catch_target, catch_reg, finally_target)| TryHandler {
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                    with_depth: 0,
+                })
+                .collect();
+            let async_promise = if snapshot.is_async {
+                let p = self.heap.alloc_promise()?;
+                frame.async_promise = Some(p);
+                Some(p)
+            } else {
+                None
+            };
+            frame.generator = Some(gen_h);
+
+            let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
+            self.pending_exception = Some(return_val);
+            let sentinel = EcmaError::Thrown(Self::GEN_RETURN_SENTINEL.to_owned());
+            let handled = match self.handle_exception(frame_idx, &sentinel) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.pending_exception = None;
+                    self.pop_frame();
+                    return Err(e);
+                }
+            };
+            if !handled {
+                let val = self.pending_exception.take().unwrap_or(return_val);
+                self.pop_frame();
+                if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                    g.state = GeneratorState::Completed;
+                    g.regs.clear();
+                    g.boxed.clear();
+                    g.has_boxed = false;
+                    g.try_stack.clear();
+                }
+                let step = crate::builtins::make_iter_result(self, val, true)?;
+                if let Some(p) = async_promise {
+                    self.fulfill_promise(p, step);
+                    return Ok(JsValue::from_handle(p));
+                }
+                return Ok(step);
+            }
+
+            let res = self.run_frame_loop(frame_idx);
+            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
+                self.frame_regs(frame_idx).to_vec()
+            } else {
+                Vec::new()
+            };
+            let saved = self.pop_frame();
+            match res {
+                Ok(FrameExit::SuspendedYield { value, dst }) => {
+                    if let Some(f) = saved
+                        && let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h)
+                    {
+                        g.ip = f.ip;
+                        g.regs = saved_regs;
+                        g.boxed = f.boxed;
+                        g.has_boxed = f.has_boxed;
+                        g.try_stack = f
+                            .try_stack
+                            .into_iter()
+                            .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
+                            .collect();
+                        g.yield_dst = dst;
+                        g.state = GeneratorState::SuspendedYield;
+                    }
+                    let step = crate::builtins::make_iter_result(self, value, false)?;
+                    if let Some(p) = async_promise {
+                        self.fulfill_promise(p, step);
+                        Ok(JsValue::from_handle(p))
+                    } else {
+                        Ok(step)
+                    }
+                }
+                Ok(FrameExit::Return(val)) => {
+                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                        g.state = GeneratorState::Completed;
+                        g.regs.clear();
+                        g.boxed.clear();
+                        g.has_boxed = false;
+                        g.try_stack.clear();
+                    }
+                    let step = crate::builtins::make_iter_result(self, val, true)?;
+                    if let Some(p) = async_promise {
+                        self.fulfill_promise(p, step);
+                        Ok(JsValue::from_handle(p))
+                    } else {
+                        Ok(step)
+                    }
+                }
+                Ok(FrameExit::SuspendedAsync(p)) => {
+                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                        g.state = GeneratorState::SuspendedYield;
+                    }
+                    Ok(JsValue::from_handle(p))
+                }
+                Err(err) => {
+                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                        g.state = GeneratorState::Completed;
+                        g.regs.clear();
+                        g.boxed.clear();
+                        g.has_boxed = false;
+                        g.try_stack.clear();
+                    }
+                    if matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
+                        let val = self.pending_exception.take().unwrap_or(return_val);
+                        let step = crate::builtins::make_iter_result(self, val, true)?;
+                        if let Some(p) = async_promise {
+                            self.fulfill_promise(p, step);
+                            Ok(JsValue::from_handle(p))
+                        } else {
+                            Ok(step)
+                        }
+                    } else if let Some(p) = async_promise {
+                        let reason = if let Some(exc) = self.pending_exception.take() {
+                            exc
+                        } else {
+                            self.error_to_js_value(&err)?
+                        };
+                        self.reject_promise(p, reason);
+                        Ok(JsValue::from_handle(p))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        })();
+        self.restore_roots(root_mark);
+        body_res
+    }
+
     pub(crate) fn handle_exception(
         &mut self,
         frame_idx: usize,
@@ -1766,6 +1956,30 @@ impl Vm {
             EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
         ) {
             return Ok(false);
+        }
+        if matches!(err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
+            let saved_exc = self.pending_exception.take();
+            loop {
+                let handler = self
+                    .frames
+                    .get_mut(frame_idx)
+                    .and_then(|f| f.try_stack.pop());
+                let Some(h) = handler else {
+                    self.pending_exception = saved_exc;
+                    return Ok(false);
+                };
+                if let Some(f) = self.frames.get_mut(frame_idx) {
+                    f.with_stack.truncate(h.with_depth);
+                }
+                if h.finally_target != u32::MAX {
+                    if let Some(f) = self.frames.get_mut(frame_idx) {
+                        f.pending_throws
+                            .push((h.finally_target, err.clone(), saved_exc));
+                        f.ip = h.finally_target as usize;
+                    }
+                    return Ok(true);
+                }
+            }
         }
         let handler = self
             .frames

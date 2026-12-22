@@ -434,7 +434,7 @@ impl Parser {
             }
             TokenKind::LBrace => {
                 let stmts = self.parse_block()?;
-                validate_block_redeclarations(&stmts, self.is_module)?;
+                validate_block_redeclarations(&stmts, self.is_strict)?;
                 Ok(Stmt::Block(stmts))
             }
             TokenKind::Let => self.parse_var_stmt(VarKind::Let),
@@ -1015,7 +1015,7 @@ impl Parser {
         })();
         self.switch_depth -= 1;
         switch_res?;
-        validate_switch_redeclarations(&cases, self.is_module)?;
+        validate_switch_redeclarations(&cases, self.is_strict)?;
         Ok(Stmt::Switch { discr, cases })
     }
 
@@ -1278,7 +1278,7 @@ impl Parser {
     fn parse_try(&mut self) -> EcmaResult<Stmt> {
         self.advance();
         let block = self.parse_block()?;
-        validate_block_redeclarations(&block, self.is_module)?;
+        validate_block_redeclarations(&block, self.is_strict)?;
         let (catch_param, catch_body) = if self.eat(&TokenKind::Catch) {
             let param_pat = if self.eat(&TokenKind::LParen) {
                 let p = self.parse_pattern()?;
@@ -1291,7 +1291,7 @@ impl Parser {
             let mut body = self.parse_block()?;
             let param = match param_pat {
                 Some(Pattern::Ident(name)) => {
-                    validate_block_redeclarations(&body, self.is_module)?;
+                    validate_block_redeclarations(&body, self.is_strict)?;
                     Some(name)
                 }
                 Some(pat) => {
@@ -1317,11 +1317,11 @@ impl Parser {
                             init: Some(Expr::Ident(temp_name.clone())),
                         },
                     );
-                    validate_block_redeclarations(&body, self.is_module)?;
+                    validate_block_redeclarations(&body, self.is_strict)?;
                     Some(temp_name)
                 }
                 None => {
-                    validate_block_redeclarations(&body, self.is_module)?;
+                    validate_block_redeclarations(&body, self.is_strict)?;
                     None
                 }
             };
@@ -1331,7 +1331,7 @@ impl Parser {
         };
         let finally_body = if self.eat(&TokenKind::Finally) {
             let body = self.parse_block()?;
-            validate_block_redeclarations(&body, self.is_module)?;
+            validate_block_redeclarations(&body, self.is_strict)?;
             Some(body)
         } else {
             None

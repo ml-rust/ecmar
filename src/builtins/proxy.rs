@@ -421,7 +421,7 @@ pub(crate) fn proxy_construct(
             }
             return Ok(out);
         }
-        vm.exec_new(target, args)
+        vm.exec_new_with_target(target, args, Some(new_target))
     })
 }
 

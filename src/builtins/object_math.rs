@@ -1445,7 +1445,23 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     let target_h = resolve_define_target(vm, target, "Object.defineProperty")?;
     if let Some(target_h) = target_h {
-        apply_define_property(vm, target_h, &key, desc)?;
+        let arr_idx = unwrap_proxy_target(vm, target)
+            .filter(|h| h.kind() == HeapKind::Array)
+            .and_then(|arr_h| parse_array_index_str(&key).map(|idx| (arr_h, idx)));
+        if let Some((arr_h, idx)) = arr_idx {
+            let (old_len, writable) = get_array_length_and_writable(vm, arr_h);
+            if idx >= old_len && !writable {
+                return Err(EcmaError::TypeError(
+                    "Cannot define property on array with non-writable length".into(),
+                ));
+            }
+            apply_define_property(vm, target_h, &key, desc)?;
+            if idx >= old_len {
+                set_array_backing_length(vm, arr_h, idx as usize + 1)?;
+            }
+        } else {
+            apply_define_property(vm, target_h, &key, desc)?;
+        }
     }
     Ok(target)
 }
@@ -2004,6 +2020,19 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
                 && key == "length"
             {
                 apply_array_set_length(vm, ah, desc_val)?;
+            } else if let Some(ah) = array_h
+                && let Some(idx) = parse_array_index_str(&key)
+            {
+                let (old_len, writable) = get_array_length_and_writable(vm, ah);
+                if idx >= old_len && !writable {
+                    return Err(EcmaError::TypeError(
+                        "Cannot define property on array with non-writable length".into(),
+                    ));
+                }
+                apply_define_property(vm, target_h, &key, desc_val)?;
+                if idx >= old_len {
+                    set_array_backing_length(vm, ah, idx as usize + 1)?;
+                }
             } else {
                 apply_define_property(vm, target_h, &key, desc_val)?;
             }

@@ -118,18 +118,56 @@ pub(crate) fn decompose_utc(ms: f64) -> Option<UtcParts> {
     Some((year, month, day, weekday, hour, min, sec, millis))
 }
 
+/// Truncates a finite number toward zero and normalizes `-0.0` to `+0.0`.
+fn to_int_trunc(n: f64) -> f64 {
+    let t = n.trunc();
+    if t == 0.0 { 0.0 } else { t }
+}
+
+/// Implements ES2024 `MakeTime(hour, min, sec, ms)` using IEEE 754 arithmetic.
+fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+    if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
+        return f64::NAN;
+    }
+    let h = to_int_trunc(hour);
+    let m = to_int_trunc(min);
+    let s = to_int_trunc(sec);
+    let milli = to_int_trunc(ms);
+    ((h * MS_PER_HOUR as f64 + m * MS_PER_MINUTE as f64) + s * MS_PER_SECOND as f64) + milli
+}
+
+/// Implements ES2024 `MakeDay(year, month, date)` using IEEE 754 arithmetic.
+fn make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !year.is_finite() || !month.is_finite() || !date.is_finite() {
+        return f64::NAN;
+    }
+    let y = to_int_trunc(year);
+    let m = to_int_trunc(month);
+    let dt = to_int_trunc(date);
+    let ym = y + (m / 12.0).floor();
+    if !ym.is_finite() || ym.abs() > 1e12 {
+        return f64::NAN;
+    }
+    let mn = m.rem_euclid(12.0);
+    let days_month = days_from_civil(ym as i64, mn as i64 + 1, 1) as f64;
+    days_month + dt - 1.0
+}
+
+/// Implements ES2024 `MakeDate(day, time)` using IEEE 754 arithmetic.
+fn make_date(day: f64, time: f64) -> f64 {
+    if !day.is_finite() || !time.is_finite() {
+        return f64::NAN;
+    }
+    let tv = day * MS_PER_DAY as f64 + time;
+    if !tv.is_finite() { f64::NAN } else { tv }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_utc_ms(y: i64, m0: i64, d: i64, h: i64, min: i64, s: i64, ms: i64) -> f64 {
-    let adj_year = y + m0.div_euclid(12);
-    let adj_month = m0.rem_euclid(12) + 1;
-    let days = days_from_civil(adj_year, adj_month, 1) + (d - 1);
-    let total = days
-        .saturating_mul(MS_PER_DAY)
-        .saturating_add(h.saturating_mul(MS_PER_HOUR))
-        .saturating_add(min.saturating_mul(MS_PER_MINUTE))
-        .saturating_add(s.saturating_mul(MS_PER_SECOND))
-        .saturating_add(ms);
-    time_clip(total as f64)
+    time_clip(make_date(
+        make_day(y as f64, m0 as f64, d as f64),
+        make_time(h as f64, min as f64, s as f64, ms as f64),
+    ))
 }
 
 fn format_iso(ms: f64) -> Option<String> {
@@ -156,7 +194,127 @@ fn format_iso(ms: f64) -> Option<String> {
     }
 }
 
-/// Parses an ISO-8601 date/time string into UTC epoch milliseconds (or `NaN` on invalid input).
+/// Parses a 3-letter English month abbreviation (case-insensitive) to `1..=12`.
+fn parse_month_name(s: &str) -> Option<i64> {
+    MONTH_NAMES
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(s))
+        .map(|i| i as i64 + 1)
+}
+
+/// Parses a clock string `HH[:MM[:SS[.fff]]]` into `(hour, min, sec, ms)`.
+fn parse_clock(clock: &str) -> Option<(i64, i64, i64, i64)> {
+    let mut parts = clock.split(':');
+    let hour = parts.next()?.parse::<i64>().ok()?;
+    let min = match parts.next() {
+        Some(m) => m.parse::<i64>().ok()?,
+        None => 0,
+    };
+    let mut sec = 0i64;
+    let mut ms = 0i64;
+    if let Some(sec_str) = parts.next() {
+        let mut sp = sec_str.split('.');
+        sec = sp.next()?.parse::<i64>().ok()?;
+        if let Some(frac) = sp.next() {
+            let digits: String = frac.chars().take(3).collect();
+            let padded = format!("{digits:0<3}");
+            ms = padded.parse::<i64>().ok().unwrap_or(0);
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((hour, min, sec, ms))
+}
+
+/// Parses a timezone offset suffix like `+05:30`, `-0400`, `GMT+0000`, `GMT`, `UTC`, or `Z`.
+fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
+    let t = tz.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("Z")
+        || t.eq_ignore_ascii_case("GMT")
+        || t.eq_ignore_ascii_case("UTC")
+    {
+        return Some(0);
+    }
+    let body = t
+        .strip_prefix("GMT")
+        .or_else(|| t.strip_prefix("UTC"))
+        .unwrap_or(t);
+    let (sign, rest) = if let Some(r) = body.strip_prefix('-') {
+        (-1i64, r)
+    } else {
+        let r = body.strip_prefix('+')?;
+        (1i64, r)
+    };
+    let (th, tm) = if let Some((h, m)) = rest.split_once(':') {
+        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (
+            rest[..2].parse::<i64>().ok()?,
+            rest[2..4].parse::<i64>().ok()?,
+        )
+    } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest.parse::<i64>().ok()?, 0)
+    } else {
+        return None;
+    };
+    Some(sign * (th * MS_PER_HOUR + tm * MS_PER_MINUTE))
+}
+
+/// Parses `Date.prototype.toString()` / `toUTCString()` / `toDateString()` formats.
+fn parse_named_date_str(s: &str) -> f64 {
+    let stripped = match s.find('(') {
+        Some(idx) => s[..idx].trim(),
+        None => s,
+    };
+    let tokens: Vec<&str> = stripped
+        .split_whitespace()
+        .map(|tok| tok.trim_end_matches(','))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return f64::NAN;
+    }
+    let start = usize::from(DAY_NAMES.iter().any(|d| d.eq_ignore_ascii_case(tokens[0])));
+    let rest = &tokens[start..];
+    if rest.len() < 3 {
+        return f64::NAN;
+    }
+    let (month1, day, year) = if let Some(m) = parse_month_name(rest[0]) {
+        let (Ok(d), Ok(y)) = (rest[1].parse::<i64>(), rest[2].parse::<i64>()) else {
+            return f64::NAN;
+        };
+        (m, d, y)
+    } else if let Some(m) = parse_month_name(rest[1]) {
+        let (Ok(d), Ok(y)) = (rest[0].parse::<i64>(), rest[2].parse::<i64>()) else {
+            return f64::NAN;
+        };
+        (m, d, y)
+    } else {
+        return f64::NAN;
+    };
+    if !(1..=31).contains(&day) {
+        return f64::NAN;
+    }
+    let (hour, min, sec, ms) = match rest.get(3) {
+        Some(clock) => match parse_clock(clock) {
+            Some(c) => c,
+            None => return f64::NAN,
+        },
+        None => (0, 0, 0, 0),
+    };
+    let offset_ms = match rest.get(4) {
+        Some(tz) => match parse_tz_offset_ms(tz) {
+            Some(o) => o,
+            None => return f64::NAN,
+        },
+        None => 0,
+    };
+    time_clip(make_utc_ms(year, month1 - 1, day, hour, min, sec, ms) - offset_ms as f64)
+}
+
+/// Parses an ISO-8601 or `toString`/`toUTCString` date string into UTC epoch milliseconds (or `NaN`).
 pub(crate) fn parse_date_str(raw: &str) -> f64 {
     let s = raw.trim();
     if s.is_empty() {
@@ -166,10 +324,21 @@ pub(crate) fn parse_date_str(raw: &str) -> f64 {
         Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
         None => (s, None),
     };
-    let date_fields: Vec<&str> = date_part.split('-').collect();
-    let Ok(year) = date_fields[0].parse::<i64>() else {
-        return f64::NAN;
+    let (year_sign, rest_date) = if let Some(r) = date_part.strip_prefix('-') {
+        (-1i64, r)
+    } else if let Some(r) = date_part.strip_prefix('+') {
+        (1i64, r)
+    } else {
+        (1i64, date_part)
     };
+    let date_fields: Vec<&str> = rest_date.split('-').collect();
+    let Ok(year_abs) = date_fields[0].parse::<i64>() else {
+        return parse_named_date_str(s);
+    };
+    if year_sign < 0 && year_abs == 0 {
+        return f64::NAN;
+    }
+    let year = year_sign * year_abs;
     let month1 = match date_fields.get(1) {
         Some(m) => match m.parse::<i64>() {
             Ok(v) if (1..=12).contains(&v) => v,
@@ -200,50 +369,23 @@ pub(crate) fn parse_date_str(raw: &str) -> f64 {
             } else {
                 (tp, None)
             };
-        let parts: Vec<&str> = clock.split(':').collect();
-        if let Some(h) = parts.first() {
-            match h.parse::<i64>() {
-                Ok(v) => hour = v,
-                Err(_) => return f64::NAN,
+        match parse_clock(clock) {
+            Some((h, m, sc, ml)) => {
+                hour = h;
+                min = m;
+                sec = sc;
+                ms = ml;
             }
-        }
-        if let Some(m) = parts.get(1) {
-            match m.parse::<i64>() {
-                Ok(v) => min = v,
-                Err(_) => return f64::NAN,
-            }
-        }
-        if let Some(sec_str) = parts.get(2) {
-            let mut sp = sec_str.split('.');
-            if let Some(si) = sp.next() {
-                match si.parse::<i64>() {
-                    Ok(v) => sec = v,
-                    Err(_) => return f64::NAN,
-                }
-            }
-            if let Some(frac) = sp.next() {
-                let padded = format!("{frac:0<3}");
-                if let Ok(v) = padded[..3].parse::<i64>() {
-                    ms = v;
-                }
-            }
+            None => return parse_named_date_str(s),
         }
         if let Some(tz_s) = tz {
-            let sign = if tz_s.starts_with('-') { -1i64 } else { 1i64 };
-            let body = &tz_s[1..];
-            let tp_parts: Vec<&str> = body.split(':').collect();
-            let th = tp_parts
-                .first()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            let tm = tp_parts
-                .get(1)
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            offset_ms = sign * (th * MS_PER_HOUR + tm * MS_PER_MINUTE);
+            match parse_tz_offset_ms(tz_s) {
+                Some(o) => offset_ms = o,
+                None => return f64::NAN,
+            }
         }
     }
-    make_utc_ms(year, month1 - 1, day, hour, min, sec, ms) - offset_ms as f64
+    time_clip(make_utc_ms(year, month1 - 1, day, hour, min, sec, ms) - offset_ms as f64)
 }
 
 pub(crate) fn now_ms() -> f64 {
@@ -370,7 +512,17 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         }
         vm.set_native_prop(id.0, name, fn_val)?;
     }
-    vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    let fixed_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, false),
+    );
+    let ctor_bag = vm.resolve_prop_target(ctor_handle)?;
+    let _ = vm.heap.define_property(
+        ctor_bag,
+        "prototype",
+        JsValue::from_handle(proto),
+        fixed_desc,
+        &mut vm.shapes,
+    )?;
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
@@ -499,6 +651,14 @@ fn to_primitive_checked(vm: &mut Vm, val: JsValue, hint: &str) -> EcmaResult<JsV
 }
 
 fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle().filter(|_| !is_primitive_val(this)) else {
+        let now = now_ms();
+        let text = match (format_date_part(now), format_time_part(now)) {
+            (Some(dp), Some(tp)) => format!("{dp} {tp}"),
+            _ => "Invalid Date".to_string(),
+        };
+        return vm.heap.alloc_string(text);
+    };
     let ms = match args.len() {
         0 => now_ms(),
         1 => {
@@ -517,11 +677,6 @@ fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             }
         }
         _ => compute_utc_from_args(vm, args)?,
-    };
-    let h = if let Some(th) = this.as_handle() {
-        th
-    } else {
-        vm.heap.alloc_object(vm.date_proto)?
     };
     vm.heap.set_host_data(h, Box::new(DateData(ms)))?;
     Ok(JsValue::from_handle(h))
@@ -569,15 +724,16 @@ fn compute_utc_from_args(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<f64> {
     {
         return Ok(f64::NAN);
     }
-    let yi = y.trunc();
+    let yi = to_int_trunc(y);
     let yr = if (0.0..=99.0).contains(&yi) {
         yi + 1900.0
     } else {
         yi
     };
-    Ok(make_utc_ms(
-        yr as i64, m0 as i64, d as i64, h as i64, min as i64, s as i64, ms as i64,
-    ))
+    Ok(time_clip(make_date(
+        make_day(yr, m0, d),
+        make_time(h, min, s, ms),
+    )))
 }
 
 fn date_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -630,7 +786,11 @@ fn date_set_time(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     Ok(JsValue::from_f64(ms))
 }
 
-fn date_get_tz_offset(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn date_get_tz_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    if ms.is_nan() {
+        return Ok(JsValue::from_f64(f64::NAN));
+    }
     Ok(JsValue::from_int(0))
 }
 

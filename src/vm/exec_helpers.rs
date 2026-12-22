@@ -990,7 +990,28 @@ impl Vm {
                     Ok(inst_val)
                 };
             }
-            return self.call_value(ctor, JsValue::undefined(), args);
+            let out = self.call_value(ctor, JsValue::undefined(), args)?;
+            if let Some(nt) = new_target
+                && nt != ctor
+            {
+                let root_mark = self.save_roots();
+                self.push_root(out);
+                let custom_proto = self.get_property(nt, "prototype");
+                self.restore_roots(root_mark);
+                let custom_proto = custom_proto?;
+                if let Some(ph) = custom_proto
+                    .as_handle()
+                    .filter(|h| h.kind() == HeapKind::Object)
+                    && let Some(oh) = out.as_handle().filter(|h| h.kind() == HeapKind::Object)
+                {
+                    self.heap.mark_as_prototype(ph);
+                    if let Some(HeapObject::Object(o)) = self.heap.get_mut(oh) {
+                        o.proto = Some(ph);
+                    }
+                    self.bump_proto_epoch();
+                }
+            }
+            return Ok(out);
         }
         if !matches!(self.heap.get(ch), Some(HeapObject::Function(_))) {
             return Err(EcmaError::TypeError(format!(

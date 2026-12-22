@@ -5,31 +5,67 @@ use crate::heap::HeapObject;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
+fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = fn_val.as_handle() else {
+        return Ok(());
+    };
+    let bag = vm.resolve_prop_target(h)?;
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        false, false, true,
+    ));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
 /// Installs the global `BigInt` function and `BigInt.prototype`.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let to_str = vm.alloc_builtin(bigint_to_string)?;
+    let to_locale_str = vm.alloc_builtin(bigint_to_locale_string)?;
     let val_of = vm.alloc_builtin(bigint_value_of)?;
+    set_fn_meta(vm, to_str, "toString", 0)?;
+    set_fn_meta(vm, to_locale_str, "toLocaleString", 0)?;
+    set_fn_meta(vm, val_of, "valueOf", 0)?;
     let _ = vm
         .heap
-        .set_property(proto, "toString", to_str, &mut vm.shapes)?;
+        .define_property(proto, "toString", to_str, non_enum, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        proto,
+        "toLocaleString",
+        to_locale_str,
+        non_enum,
+        &mut vm.shapes,
+    )?;
     let _ = vm
         .heap
-        .set_property(proto, "valueOf", val_of, &mut vm.shapes)?;
+        .define_property(proto, "valueOf", val_of, non_enum, &mut vm.shapes)?;
 
     let ctor = vm.alloc_builtin(bigint_ctor)?;
+    set_fn_meta(vm, ctor, "BigInt", 1)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
         let as_int_n = vm.alloc_builtin(bigint_as_int_n)?;
         let as_uint_n = vm.alloc_builtin(bigint_as_uint_n)?;
+        set_fn_meta(vm, as_int_n, "asIntN", 2)?;
+        set_fn_meta(vm, as_uint_n, "asUintN", 2)?;
         vm.set_native_prop(nid, "asIntN", as_int_n)?;
         vm.set_native_prop(nid, "asUintN", as_uint_n)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
-    let non_enum = crate::property::PropertyDescriptor::data(
-        crate::property::PropertyAttributes::new(true, false, true),
-    );
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
@@ -112,7 +148,8 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<i128> {
 
 fn bigint_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let n = to_bigint_value(vm, val)?;
+    let prim = vm.to_primitive_hint(val, "number")?;
+    let n = to_bigint_value(vm, prim)?;
     vm.heap.alloc_bigint(n)
 }
 
@@ -122,6 +159,14 @@ fn bigint_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     } else {
         Err(EcmaError::TypeError("Expected BigInt receiver".into()))
     }
+}
+
+fn bigint_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = vm
+        .heap
+        .as_bigint(this)
+        .ok_or_else(|| EcmaError::TypeError("Expected BigInt receiver".into()))?;
+    vm.heap.alloc_string(format_i128_radix(n, 10))
 }
 
 fn bigint_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -1,7 +1,7 @@
 //! Generator and async generator prototype methods (`.next`, `.return`, `.throw`).
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{GeneratorState, HeapObject, PromiseState};
+use crate::heap::{HeapObject, PromiseState};
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -137,24 +137,15 @@ fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 fn gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let gen_h = require_generator(this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let is_async = match vm.heap.get_mut(gen_h) {
-        Some(HeapObject::Generator(g)) => {
-            if g.state == GeneratorState::Executing {
-                return Err(EcmaError::TypeError("Generator is already running".into()));
-            }
-            g.state = GeneratorState::Completed;
-            g.is_async
-        }
-        _ => false,
-    };
-    let res = make_iter_result(vm, arg, true)?;
-    if is_async {
-        let p = vm.heap.alloc_promise()?;
-        vm.fulfill_promise(p, res);
-        Ok(JsValue::from_handle(p))
-    } else {
-        Ok(res)
+    let is_async = matches!(
+        vm.heap.get(gen_h),
+        Some(HeapObject::Generator(g)) if g.is_async
+    );
+    let res = vm.resume_generator_return(gen_h, arg)?;
+    if !is_async {
+        return Ok(res);
     }
+    unwrap_async_gen_result(vm, gen_h, res)
 }
 
 fn gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

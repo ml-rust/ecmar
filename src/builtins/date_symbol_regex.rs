@@ -150,20 +150,21 @@ fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 /// Installs the global `RegExp` constructor and prototype methods.
 pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let test_fn = vm.alloc_builtin(regexp_test)?;
     let exec_fn = vm.alloc_builtin(regexp_exec)?;
     vm.tag_builtin(test_fn, crate::ic::BuiltinId::RegExpTest);
     vm.tag_builtin(exec_fn, crate::ic::BuiltinId::RegExpExec);
+    set_fn_meta(vm, test_fn, "test", 1)?;
+    set_fn_meta(vm, exec_fn, "exec", 1)?;
     let _ = vm
         .heap
-        .set_property(proto, "test", test_fn, &mut vm.shapes)?;
+        .define_property(proto, "test", test_fn, method_desc, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .set_property(proto, "exec", exec_fn, &mut vm.shapes)?;
-
-    let method_desc = crate::property::PropertyDescriptor::data(
-        crate::property::PropertyAttributes::new(true, false, true),
-    );
+        .define_property(proto, "exec", exec_fn, method_desc, &mut vm.shapes)?;
     let compile_fn = vm.alloc_builtin(regexp_compile)?;
     set_fn_meta(vm, compile_fn, "compile", 2)?;
     let _ = vm
