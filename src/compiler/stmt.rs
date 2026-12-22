@@ -17,6 +17,174 @@ fn next_using_name() -> String {
     format!("__ecmar_using_{id}")
 }
 
+pub(super) fn next_home_name() -> String {
+    static NEXT_HOME_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_HOME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("__ecmar_home_{id}")
+}
+
+pub(super) fn func_has_super(func: &FuncDecl) -> bool {
+    func.params
+        .iter()
+        .any(|p| pattern_has_super(&p.pattern) || p.default.as_ref().is_some_and(expr_has_super))
+        || func.body.iter().any(stmt_has_super)
+}
+
+fn pattern_has_super(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern.as_ref().is_some_and(pattern_has_super)
+                || e.default.as_ref().is_some_and(expr_has_super)
+        }),
+        Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_has_super(key))
+                    || pattern_has_super(pattern)
+                    || default.as_ref().is_some_and(expr_has_super)
+            }
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
+fn stmt_has_super(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_super(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_super),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_super),
+        Stmt::VarDecl { pattern, init, .. } => {
+            pattern_has_super(pattern) || init.as_ref().is_some_and(expr_has_super)
+        }
+        Stmt::Labeled { body, .. } => stmt_has_super(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_super(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_super) || c.body.iter().any(stmt_has_super)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_super(cond)
+                || stmt_has_super(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_super)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_super(cond) || stmt_has_super(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(ForInit::Vars(_, decls)) => decls.iter().any(|(pat, e)| {
+                    pattern_has_super(pat) || e.as_ref().is_some_and(expr_has_super)
+                }),
+                Some(ForInit::Expr(e)) => expr_has_super(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_super)
+                || update.as_ref().is_some_and(expr_has_super)
+                || stmt_has_super(body)
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => pattern_has_super(pattern) || expr_has_super(iterable) || stmt_has_super(body),
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => pattern_has_super(pattern) || expr_has_super(object) || stmt_has_super(body),
+        Stmt::Try(t) => {
+            t.block.iter().any(stmt_has_super)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|ss| ss.iter().any(stmt_has_super))
+                || t.finally_body
+                    .as_deref()
+                    .is_some_and(|ss| ss.iter().any(stmt_has_super))
+        }
+        Stmt::With { object, body } => expr_has_super(object) || stmt_has_super(body),
+        Stmt::Export(ex) => match ex {
+            crate::ast::ExportDecl::Default(e) => expr_has_super(e),
+            crate::ast::ExportDecl::Decl(s) => stmt_has_super(s),
+            crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
+        },
+    }
+}
+
+pub(super) fn expr_has_super(expr: &Expr) -> bool {
+    match expr {
+        Expr::Super => true,
+        Expr::Function(f) => f.is_arrow && func_has_super(f),
+        Expr::Class(_) => false,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_super(x),
+            crate::ast::ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::KeyValue {
+                key,
+                computed,
+                value,
+            } => (*computed && expr_has_super(key)) || expr_has_super(value),
+            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
+                *computed && expr_has_super(key)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_super(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_super),
+        Expr::Unary { arg, .. } => expr_has_super(arg),
+        Expr::Update { target, .. } => expr_has_super(target),
+        Expr::Binary { left, right, .. } => expr_has_super(left) || expr_has_super(right),
+        Expr::HasPrivate { object, .. } => expr_has_super(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_has_super(cond) || expr_has_super(then_expr) || expr_has_super(else_expr),
+        Expr::Assign { target, value, .. } => expr_has_super(target) || expr_has_super(value),
+        Expr::Member { object, .. } => expr_has_super(object),
+        Expr::Index { object, index, .. } => expr_has_super(object) || expr_has_super(index),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_has_super(callee)
+                || args.iter().any(|a| match a {
+                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_super),
+        Expr::Await(e) | Expr::DynamicImport(e) => expr_has_super(e),
+    }
+}
+
 fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut bool) {
     match stmt {
         Stmt::VarDecl {
@@ -868,7 +1036,7 @@ impl Compiler {
         self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, None)
     }
 
-    fn compile_func_value_with_super(
+    pub(super) fn compile_func_value_with_super(
         &mut self,
         func: &FuncDecl,
         dst: u16,
@@ -1366,10 +1534,78 @@ impl Compiler {
             } else {
                 None
             };
-        let inst_super_ctx = super_binding
-            .as_ref()
-            .map(|(name, _)| (name.clone(), false));
-        let static_super_ctx = super_binding.as_ref().map(|(name, _)| (name.clone(), true));
+        type HomeBinding = Option<(String, Option<u16>)>;
+        let (inst_home_binding, static_home_binding): (HomeBinding, HomeBinding) =
+            if class.super_class.is_none() {
+                let needs_inst_home = class
+                    .methods
+                    .iter()
+                    .any(|m| !m.is_static && func_has_super(&m.func))
+                    || class
+                        .fields
+                        .iter()
+                        .any(|f| !f.is_static && f.init.as_ref().is_some_and(expr_has_super));
+                let needs_static_home = class
+                    .methods
+                    .iter()
+                    .any(|m| m.is_static && func_has_super(&m.func))
+                    || class
+                        .fields
+                        .iter()
+                        .any(|f| f.is_static && f.init.as_ref().is_some_and(expr_has_super))
+                    || class
+                        .static_blocks
+                        .iter()
+                        .any(|b| b.iter().any(stmt_has_super));
+
+                let inst_b = if needs_inst_home {
+                    let name = next_home_name();
+                    if self.cur()?.is_script {
+                        Some((name, None))
+                    } else {
+                        if !pushed_super_scope {
+                            self.push_scope()?;
+                            pushed_super_scope = true;
+                        }
+                        let hreg = self.declare_local(&name, true)?;
+                        Some((name, Some(hreg)))
+                    }
+                } else {
+                    None
+                };
+                let static_b = if needs_static_home {
+                    let name = next_home_name();
+                    if self.cur()?.is_script {
+                        Some((name, None))
+                    } else {
+                        if !pushed_super_scope {
+                            self.push_scope()?;
+                            pushed_super_scope = true;
+                        }
+                        let hreg = self.declare_local(&name, true)?;
+                        Some((name, Some(hreg)))
+                    }
+                } else {
+                    None
+                };
+                (inst_b, static_b)
+            } else {
+                (None, None)
+            };
+        let inst_super_ctx = if let Some((name, _)) = &super_binding {
+            Some((name.clone(), false))
+        } else {
+            inst_home_binding
+                .as_ref()
+                .map(|(name, _)| (name.clone(), true))
+        };
+        let static_super_ctx = if let Some((name, _)) = &super_binding {
+            Some((name.clone(), true))
+        } else {
+            static_home_binding
+                .as_ref()
+                .map(|(name, _)| (name.clone(), true))
+        };
 
         let mut ctor_decl = class
             .methods
@@ -1452,6 +1688,47 @@ impl Compiler {
                     });
                     Ok(())
                 })?;
+            }
+        }
+
+        if let Some((home_name, local_reg)) = &inst_home_binding {
+            self.with_saved_regs(|c| {
+                let proto_reg = c.alloc_temp()?;
+                let name_idx = c.cur_mut()?.add_string_const("prototype")?;
+                let ic_idx = c.cur_mut()?.add_ic()?;
+                c.cur_mut()?.emit(OpCode::GetPropIc {
+                    dst: proto_reg,
+                    obj: dst,
+                    name_idx,
+                    ic_idx,
+                });
+                if let Some(hreg) = local_reg {
+                    c.cur_mut()?.emit(OpCode::Move {
+                        dst: *hreg,
+                        src: proto_reg,
+                    });
+                } else {
+                    let g_idx = c.cur_mut()?.add_string_const(home_name)?;
+                    c.cur_mut()?.emit(OpCode::SetGlobal {
+                        name_idx: g_idx,
+                        src: proto_reg,
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        if let Some((home_name, local_reg)) = &static_home_binding {
+            if let Some(hreg) = local_reg {
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: *hreg,
+                    src: dst,
+                });
+            } else {
+                let g_idx = self.cur_mut()?.add_string_const(home_name)?;
+                self.cur_mut()?.emit(OpCode::SetGlobal {
+                    name_idx: g_idx,
+                    src: dst,
+                });
             }
         }
 

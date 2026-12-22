@@ -146,6 +146,23 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static ACTIVE_ITER_HELPERS: std::cell::RefCell<Vec<Handle>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static STARTED_ITER_HELPERS: std::cell::RefCell<Vec<Handle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn mark_iter_helper_started(h: Handle) {
+    STARTED_ITER_HELPERS.with(|s| {
+        let mut v = s.borrow_mut();
+        if !v.contains(&h) {
+            v.push(h);
+        }
+    });
+}
+
+fn clear_iter_helper_started(h: Handle) {
+    STARTED_ITER_HELPERS.with(|s| {
+        s.borrow_mut().retain(|&x| x != h);
+    });
 }
 
 struct ActiveMakeIterGuard;
@@ -562,6 +579,7 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
         },
         IteratorSource::TakeOp { source, remaining } => {
             if remaining == 0 {
+                iterator_close_value(vm, JsValue::from_handle(source))?;
                 return Ok(None);
             }
             let Some(v) = next_iterator_value(vm, source)? else {
@@ -580,7 +598,35 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
             mut remaining,
         } => {
             while remaining > 0 {
-                if next_iterator_value(vm, source)?.is_none() {
+                let wrapped_non_gen = match vm.heap.get(source) {
+                    Some(HeapObject::Iterator(it)) => match it.source {
+                        IteratorSource::Wrapped(val) => val
+                            .as_handle()
+                            .filter(|wh| wh.kind() != HeapKind::Generator)
+                            .map(|_| val),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let has_more = if let Some(val) = wrapped_non_gen {
+                    let next_fn = vm.get_prop_ic(val, "next", u32::MAX, 0)?;
+                    if next_fn.is_undefined() {
+                        return Err(EcmaError::TypeError(
+                            "Iterator missing next() method".into(),
+                        ));
+                    }
+                    let step = vm.call_value(next_fn, val, &[])?;
+                    if !is_js_object(step) {
+                        return Err(EcmaError::TypeError(
+                            "Iterator result is not an object".into(),
+                        ));
+                    }
+                    let done_val = vm.get_prop_ic(step, "done", u32::MAX, 0)?;
+                    !vm.is_truthy(done_val)
+                } else {
+                    next_iterator_value(vm, source)?.is_some()
+                };
+                if !has_more {
                     if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
                         it.source = IteratorSource::DropOp {
                             source,
@@ -647,6 +693,13 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                 Ok(m) => m,
                 Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
             };
+            if !is_js_object(mapped) {
+                return iterator_close_abrupt(
+                    vm,
+                    JsValue::from_handle(source),
+                    EcmaError::TypeError("Iterator.flatMap mapper must return an object".into()),
+                );
+            }
             let in_h = match make_iterator_handle(vm, mapped) {
                 Ok(h) => h,
                 Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
@@ -1144,16 +1197,27 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         None
     };
     match next_iterator_value(vm, h) {
-        Ok(Some(v)) => make_iter_result(vm, v, false),
+        Ok(Some(v)) => {
+            if is_helper {
+                mark_iter_helper_started(h);
+            }
+            make_iter_result(vm, v, false)
+        }
         Ok(None) => {
-            if is_helper && let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
-                it.source = IteratorSource::Wrapped(JsValue::undefined());
+            if is_helper {
+                clear_iter_helper_started(h);
+                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
+                    it.source = IteratorSource::Wrapped(JsValue::undefined());
+                }
             }
             make_iter_result(vm, JsValue::undefined(), true)
         }
         Err(e) => {
-            if is_helper && let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
-                it.source = IteratorSource::Wrapped(JsValue::undefined());
+            if is_helper {
+                clear_iter_helper_started(h);
+                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
+                    it.source = IteratorSource::Wrapped(JsValue::undefined());
+                }
             }
             Err(e)
         }
@@ -1175,11 +1239,15 @@ fn iter_return_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
         vm.heap.get(h),
         Some(HeapObject::Iterator(it)) if is_iter_helper(&it.source)
     );
-    let _exec_guard = if is_helper {
+    let was_started = is_helper && STARTED_ITER_HELPERS.with(|s| s.borrow().contains(&h));
+    let _exec_guard = if was_started {
         Some(ActiveIterHelperGuard::enter(h)?)
     } else {
         None
     };
+    if is_helper {
+        clear_iter_helper_started(h);
+    }
     iterator_close_value(vm, JsValue::from_handle(h))?;
     make_iter_result(vm, JsValue::undefined(), true)
 }
@@ -1194,6 +1262,7 @@ fn iter_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             index: 0,
         },
     }))?;
+    clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
@@ -1207,6 +1276,7 @@ fn iter_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             index: 0,
         },
     }))?;
+    clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
@@ -1268,6 +1338,7 @@ fn iter_take(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::TakeOp { source, remaining },
     }))?;
+    clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
@@ -1276,6 +1347,7 @@ fn iter_drop(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::DropOp { source, remaining },
     }))?;
+    clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
@@ -1325,6 +1397,7 @@ fn iter_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             inner: None,
         },
     }))?;
+    clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
@@ -1543,14 +1616,19 @@ fn iter_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                 EcmaError::TypeError("skippedElements must be a number".into()),
             );
         };
-        if n.is_nan() {
+        if n.is_nan() || (n.is_finite() && n.fract() != 0.0) {
             return iterator_close_abrupt(
                 vm,
                 this,
-                EcmaError::TypeError("skippedElements cannot be NaN".into()),
+                EcmaError::TypeError("skippedElements must be an integral number".into()),
             );
         }
-        if n.is_infinite() || n < 0.0 || n > MAX_SAFE_INTEGER || n.fract() != 0.0 {
+        if n == f64::INFINITY {
+            let next_method = get_direct_next_method(vm, this)?;
+            while step_direct_iterator(vm, this, next_method)?.is_some() {}
+            return Ok(JsValue::from_bool(false));
+        }
+        if n.is_infinite() || n < 0.0 || n > MAX_SAFE_INTEGER {
             return iterator_close_abrupt(
                 vm,
                 this,
@@ -1586,7 +1664,14 @@ fn validate_chunk_or_window_size(
             EcmaError::TypeError(format!("{label} must be a number")),
         );
     };
-    if n.is_nan() || n.is_infinite() || n.fract() != 0.0 || n < 1.0 || n > MAX_CHUNK_WINDOW_SIZE {
+    if n.is_nan() || n.is_infinite() || n.fract() != 0.0 {
+        return iterator_close_abrupt(
+            vm,
+            this,
+            EcmaError::TypeError(format!("{label} must be an integral number")),
+        );
+    }
+    if n < 1.0 || n > MAX_CHUNK_WINDOW_SIZE {
         return iterator_close_abrupt(
             vm,
             this,
@@ -1723,6 +1808,7 @@ fn iterator_chunks_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             "next method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_CHUNK_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))
@@ -1795,6 +1881,7 @@ fn iterator_windows_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
             "next method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_CHUNK_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))
@@ -1890,6 +1977,7 @@ fn iterator_chunk_window_return(
             "return method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_CHUNK_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))

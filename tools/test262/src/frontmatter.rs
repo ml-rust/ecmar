@@ -100,8 +100,9 @@ struct RawFrontmatter {
 
 /// Parses Test262 `/*--- ... ---*/` YAML frontmatter from `source`.
 ///
-/// Returns the parsed [`Frontmatter`] and the test body slice. If no
-/// frontmatter block is present, returns [`Frontmatter::default`] and `source`.
+/// Returns the parsed [`Frontmatter`] and the full verbatim `source` (since
+/// `/*--- ... ---*/` is a valid JS block comment and slicing it off would strip
+/// leading `#!` / `#\u0021` hashbang lines).
 pub fn parse_frontmatter(source: &str) -> Result<(Frontmatter, &str), String> {
     let Some(start_idx) = source.find("/*---") else {
         return Ok((Frontmatter::default(), source));
@@ -111,11 +112,9 @@ pub fn parse_frontmatter(source: &str) -> Result<(Frontmatter, &str), String> {
         return Err("unterminated Test262 frontmatter block (missing '---*/')".to_string());
     };
     let yaml_str = &source[yaml_start..yaml_start + end_rel];
-    let body_start = yaml_start + end_rel + "---*/".len();
-    let body = &source[body_start..];
 
     if yaml_str.trim().is_empty() {
-        return Ok((Frontmatter::default(), body));
+        return Ok((Frontmatter::default(), source));
     }
 
     let raw: RawFrontmatter = serde_yaml_ng::from_str(yaml_str)
@@ -131,7 +130,7 @@ pub fn parse_frontmatter(source: &str) -> Result<(Frontmatter, &str), String> {
         features: raw.features,
     };
 
-    Ok((frontmatter, body))
+    Ok((frontmatter, source))
 }
 
 #[cfg(test)]

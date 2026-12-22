@@ -502,9 +502,14 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     let readonly_non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(false, false, false),
     );
-    let ta_ctor = vm.alloc_builtin(typed_array_abstract_ctor)?;
+    let ta_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: typed_array_abstract_ctor,
+        prototype: proto,
+    });
+    let ta_ctor_h = Some(vm.heap.alloc(HeapObject::NativeFn(ta_id))?);
+    let ta_ctor = ta_ctor_h.map_or(JsValue::undefined(), JsValue::from_handle);
     set_fn_meta(vm, ta_ctor, "TypedArray", 0)?;
-    let ta_ctor_h = ta_ctor.as_handle();
     if let Some(h) = ta_ctor_h {
         let bag = vm.resolve_prop_target(h)?;
         let _ = vm.heap.define_property(

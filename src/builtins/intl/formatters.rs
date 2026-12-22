@@ -49,6 +49,11 @@ struct NumberFormatData {
     min_int: usize,
     min_frac: usize,
     max_frac: usize,
+    min_sig: Option<usize>,
+    max_sig: Option<usize>,
+    rounding_increment: usize,
+    rounding_priority: String,
+    trailing_zero_display: String,
     use_grouping: bool,
     notation: String,
     compact_display: Option<String>,
@@ -119,33 +124,584 @@ fn group_int_digits(digits: &str, sep: &str) -> String {
     out
 }
 
+fn transliterate_digits(s: &str, numbering_system: &str) -> String {
+    let base: Option<u32> = match numbering_system {
+        "arab" => Some(0x0660),
+        "beng" => Some(0x09E6),
+        "deva" => Some(0x0966),
+        "fullwide" => Some(0xFF10),
+        "thai" => Some(0x0E50),
+        "hanidec" => {
+            const HANIDEC: [char; 10] = [
+                '\u{3007}', '\u{4e00}', '\u{4e8c}', '\u{4e09}', '\u{56db}', '\u{4e94}', '\u{516d}',
+                '\u{4e03}', '\u{516b}', '\u{4e5d}',
+            ];
+            let mut out = String::with_capacity(s.len() * 3);
+            for c in s.chars() {
+                if let Some(d) = c.to_digit(10) {
+                    out.push(HANIDEC[d as usize]);
+                } else {
+                    out.push(c);
+                }
+            }
+            return out;
+        }
+        _ => return s.to_owned(),
+    };
+    let Some(base) = base else {
+        return s.to_owned();
+    };
+    let mut out = String::with_capacity(s.len() * 3);
+    for c in s.chars() {
+        if let Some(d) = c.to_digit(10) {
+            if let Some(mapped) = char::from_u32(base + d) {
+                out.push(mapped);
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_sanctioned_simple_unit(u: &str) -> bool {
+    matches!(
+        u,
+        "acre"
+            | "bit"
+            | "byte"
+            | "celsius"
+            | "centimeter"
+            | "day"
+            | "degree"
+            | "fahrenheit"
+            | "fluid-ounce"
+            | "foot"
+            | "gallon"
+            | "gigabit"
+            | "gigabyte"
+            | "gram"
+            | "hectare"
+            | "hour"
+            | "inch"
+            | "kilobit"
+            | "kilobyte"
+            | "kilogram"
+            | "kilometer"
+            | "liter"
+            | "megabit"
+            | "megabyte"
+            | "meter"
+            | "microsecond"
+            | "mile"
+            | "mile-scandinavian"
+            | "milliliter"
+            | "millimeter"
+            | "millisecond"
+            | "minute"
+            | "month"
+            | "nanosecond"
+            | "ounce"
+            | "percent"
+            | "petabyte"
+            | "pound"
+            | "second"
+            | "stone"
+            | "terabit"
+            | "terabyte"
+            | "week"
+            | "yard"
+            | "year"
+    )
+}
+
+fn is_well_formed_unit_identifier(u: &str) -> bool {
+    if is_sanctioned_simple_unit(u) {
+        return true;
+    }
+    if let Some((num, den)) = u.split_once("-per-") {
+        return is_sanctioned_simple_unit(num) && is_sanctioned_simple_unit(den);
+    }
+    false
+}
+
+/// Exact decimal representation: value = sum(digits[i] * 10^(exp - i)).
+/// Invariant: if `digits` is non-empty, `digits[0] != 0`.
+struct DecimalInput {
+    negative: bool,
+    digits: Vec<u8>,
+    exp: i32,
+    is_nan: bool,
+    is_inf: bool,
+}
+
+impl DecimalInput {
+    fn nan() -> Self {
+        Self {
+            negative: false,
+            digits: Vec::new(),
+            exp: 0,
+            is_nan: true,
+            is_inf: false,
+        }
+    }
+
+    fn zero(negative: bool) -> Self {
+        Self {
+            negative,
+            digits: Vec::new(),
+            exp: 0,
+            is_nan: false,
+            is_inf: false,
+        }
+    }
+
+    fn inf(negative: bool) -> Self {
+        Self {
+            negative,
+            digits: Vec::new(),
+            exp: 0,
+            is_nan: false,
+            is_inf: true,
+        }
+    }
+
+    fn from_parts(negative: bool, mut digits: Vec<u8>, mut exp: i32) -> Self {
+        let mut start = 0;
+        while start < digits.len() && digits[start] == 0 {
+            start += 1;
+            exp -= 1;
+        }
+        if start == digits.len() {
+            return Self::zero(negative);
+        }
+        digits.drain(0..start);
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Self {
+            negative,
+            digits,
+            exp,
+            is_nan: false,
+            is_inf: false,
+        }
+    }
+
+    fn from_f64(raw: f64) -> Self {
+        if raw.is_nan() {
+            return Self::nan();
+        }
+        let negative = raw.is_sign_negative();
+        let abs = raw.abs();
+        if abs.is_infinite() {
+            return Self::inf(negative);
+        }
+        if abs == 0.0 {
+            return Self::zero(negative);
+        }
+        let s = abs.to_string();
+        let mut dec = parse_decimal_unsigned(&s).unwrap_or_else(|| Self::zero(false));
+        dec.negative = negative;
+        dec
+    }
+
+    fn from_js_str(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Some(Self::zero(false));
+        }
+        let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        if rest == "Infinity" {
+            return Some(Self::inf(negative));
+        }
+        if rest.starts_with("0x")
+            || rest.starts_with("0X")
+            || rest.starts_with("0o")
+            || rest.starts_with("0O")
+            || rest.starts_with("0b")
+            || rest.starts_with("0B")
+        {
+            return None;
+        }
+        let mut dec = parse_decimal_unsigned(rest)?;
+        dec.negative = negative;
+        Some(dec)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.digits.is_empty() && !self.is_nan && !self.is_inf
+    }
+
+    fn is_one(&self) -> bool {
+        self.digits == [1] && self.exp == 0
+    }
+}
+
+fn parse_decimal_unsigned(s: &str) -> Option<DecimalInput> {
+    if s.is_empty() {
+        return None;
+    }
+    let (mant, exp_offset) = match s.find(['e', 'E']) {
+        Some(idx) => {
+            let e_str = &s[idx + 1..];
+            let e = e_str.parse::<i32>().ok()?;
+            (&s[..idx], e)
+        }
+        None => (s, 0),
+    };
+    let (int_s, frac_s) = match mant.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (mant, ""),
+    };
+    if int_s.is_empty() && frac_s.is_empty() {
+        return None;
+    }
+    if !int_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(int_s.len() + frac_s.len());
+    for b in int_s.bytes() {
+        digits.push(b - b'0');
+    }
+    for b in frac_s.bytes() {
+        digits.push(b - b'0');
+    }
+    let exp = (int_s.len() as i32) - 1 + exp_offset;
+    Some(DecimalInput::from_parts(false, digits, exp))
+}
+
+fn should_round_up(
+    mode: &str,
+    negative: bool,
+    last_kept_odd: bool,
+    has_rem: bool,
+    cmp_half: Ordering,
+) -> bool {
+    if !has_rem {
+        return false;
+    }
+    match mode {
+        "trunc" => false,
+        "expand" => true,
+        "ceil" => !negative,
+        "floor" => negative,
+        "halfTrunc" => cmp_half == Ordering::Greater,
+        "halfCeil" => cmp_half == Ordering::Greater || (cmp_half == Ordering::Equal && !negative),
+        "halfFloor" => cmp_half == Ordering::Greater || (cmp_half == Ordering::Equal && negative),
+        "halfEven" => {
+            cmp_half == Ordering::Greater || (cmp_half == Ordering::Equal && last_kept_odd)
+        }
+        // "halfExpand" (ECMA-402 default)
+        _ => cmp_half != Ordering::Less,
+    }
+}
+
+fn add_one_digits(digits: &mut Vec<u8>) -> bool {
+    let mut carry = true;
+    for d in digits.iter_mut().rev() {
+        if *d == 9 {
+            *d = 0;
+        } else {
+            *d += 1;
+            carry = false;
+            break;
+        }
+    }
+    if carry {
+        digits.insert(0, 1);
+    }
+    carry
+}
+
+fn cmp_slice_to_half(rem: &[u8]) -> Ordering {
+    if rem.is_empty() {
+        return Ordering::Less;
+    }
+    match rem[0].cmp(&5) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            if rem[1..].iter().any(|&d| d != 0) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+fn digits_to_string(digits: &[u8]) -> String {
+    let mut s = String::with_capacity(digits.len());
+    for &d in digits {
+        s.push((b'0' + d) as char);
+    }
+    s
+}
+
+/// Rounds `dec` to fixed fractional digits with optional `rounding_increment` (>= 1).
+/// Returns `(int_part, frac_part, rounding_magnitude)`.
+fn round_fixed_dec(
+    dec: &DecimalInput,
+    min_int: usize,
+    min_frac: usize,
+    max_frac: usize,
+    increment: usize,
+    mode: &str,
+    strip_if_integer: bool,
+) -> (String, String, i32) {
+    let r_mag = -(max_frac as i32);
+    let mut scaled: Vec<u8> = if dec.is_zero() {
+        vec![0]
+    } else if increment <= 1 {
+        let keep_len = dec.exp - r_mag + 1;
+        if keep_len <= 0 {
+            let cmp_half = if keep_len == 0 {
+                cmp_slice_to_half(&dec.digits)
+            } else {
+                Ordering::Less
+            };
+            if should_round_up(mode, dec.negative, false, true, cmp_half) {
+                vec![1]
+            } else {
+                vec![0]
+            }
+        } else if (keep_len as usize) >= dec.digits.len() {
+            let mut v = dec.digits.clone();
+            v.resize(keep_len as usize, 0);
+            v
+        } else {
+            let kl = keep_len as usize;
+            let mut kept = dec.digits[..kl].to_vec();
+            let rem = &dec.digits[kl..];
+            let has_rem = rem.iter().any(|&d| d != 0);
+            let cmp_half = cmp_slice_to_half(rem);
+            let last_odd = kept.last().copied().unwrap_or(0) % 2 == 1;
+            if should_round_up(mode, dec.negative, last_odd, has_rem, cmp_half) {
+                add_one_digits(&mut kept);
+            }
+            kept
+        }
+    } else {
+        // Exact integer scaling by 10^max_frac, then divide by `increment`.
+        let inc = increment as u64;
+        let int_len = dec.exp - r_mag + 1;
+        let (int_digits, rem_digits): (Vec<u8>, &[u8]) = if int_len <= 0 {
+            (vec![0], &dec.digits[..])
+        } else if (int_len as usize) >= dec.digits.len() {
+            let mut v = dec.digits.clone();
+            v.resize(int_len as usize, 0);
+            (v, &[])
+        } else {
+            let il = int_len as usize;
+            (dec.digits[..il].to_vec(), &dec.digits[il..])
+        };
+        let has_sub_frac = rem_digits.iter().any(|&d| d != 0);
+        let mut q = Vec::with_capacity(int_digits.len());
+        let mut rem: u64 = 0;
+        for d in int_digits {
+            let cur = rem * 10 + u64::from(d);
+            q.push((cur / inc) as u8);
+            rem = cur % inc;
+        }
+        let first_nz = q.iter().position(|&d| d != 0).unwrap_or(q.len());
+        if first_nz == q.len() {
+            q.clear();
+            q.push(0);
+        } else if first_nz > 0 {
+            q.drain(0..first_nz);
+        }
+        let has_rem = rem > 0 || has_sub_frac;
+        let cmp_half = match (2 * rem).cmp(&inc) {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            Ordering::Equal => {
+                if has_sub_frac {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        };
+        let last_odd = q.last().copied().unwrap_or(0) % 2 == 1;
+        if should_round_up(mode, dec.negative, last_odd, has_rem, cmp_half) {
+            add_one_digits(&mut q);
+        }
+        // Multiply q back by `inc`.
+        let mut out = Vec::with_capacity(q.len() + 4);
+        let mut carry: u64 = 0;
+        for &d in q.iter().rev() {
+            let prod = u64::from(d) * inc + carry;
+            out.push((prod % 10) as u8);
+            carry = prod / 10;
+        }
+        while carry > 0 {
+            out.push((carry % 10) as u8);
+            carry /= 10;
+        }
+        out.reverse();
+        out
+    };
+
+    // Strip leading zeros.
+    let first_nz = scaled.iter().position(|&d| d != 0).unwrap_or(scaled.len());
+    if first_nz == scaled.len() {
+        scaled.clear();
+    } else if first_nz > 0 {
+        scaled.drain(0..first_nz);
+    }
+
+    let (mut int_part, mut frac_part) = if scaled.len() <= max_frac {
+        let mut f = String::with_capacity(max_frac);
+        for _ in 0..(max_frac - scaled.len()) {
+            f.push('0');
+        }
+        f.push_str(&digits_to_string(&scaled));
+        ("0".to_owned(), f)
+    } else {
+        let split = scaled.len() - max_frac;
+        (
+            digits_to_string(&scaled[..split]),
+            digits_to_string(&scaled[split..]),
+        )
+    };
+
+    if strip_if_integer && frac_part.bytes().all(|b| b == b'0') {
+        frac_part.clear();
+    } else {
+        while frac_part.len() > min_frac && frac_part.ends_with('0') {
+            frac_part.pop();
+        }
+    }
+    while int_part.len() < min_int {
+        int_part.insert(0, '0');
+    }
+    (int_part, frac_part, r_mag)
+}
+
+/// Rounds `dec` to `min_sig..=max_sig` significant digits.
+/// Returns `(int_part, frac_part, rounding_magnitude)`.
+fn round_significant_dec(
+    dec: &DecimalInput,
+    min_int: usize,
+    min_sig: usize,
+    max_sig: usize,
+    mode: &str,
+    strip_if_integer: bool,
+) -> (String, String, i32) {
+    if dec.is_zero() {
+        let mut int_part = "0".to_owned();
+        while int_part.len() < min_int {
+            int_part.insert(0, '0');
+        }
+        let frac_part = if strip_if_integer || min_sig <= 1 {
+            String::new()
+        } else {
+            "0".repeat(min_sig - 1)
+        };
+        return (int_part, frac_part, -(min_sig as i32) + 1);
+    }
+
+    let mut exp = dec.exp;
+    let mut kept = if dec.digits.len() <= max_sig {
+        dec.digits.clone()
+    } else {
+        let mut k = dec.digits[..max_sig].to_vec();
+        let rem = &dec.digits[max_sig..];
+        let has_rem = rem.iter().any(|&d| d != 0);
+        let cmp_half = cmp_slice_to_half(rem);
+        let last_odd = k.last().copied().unwrap_or(0) % 2 == 1;
+        if should_round_up(mode, dec.negative, last_odd, has_rem, cmp_half)
+            && add_one_digits(&mut k)
+        {
+            exp += 1;
+            k.truncate(max_sig);
+        }
+        k
+    };
+    while kept.len() > min_sig && kept.last() == Some(&0) {
+        kept.pop();
+    }
+    while kept.len() < min_sig {
+        kept.push(0);
+    }
+    let r_mag = exp - (max_sig as i32) + 1;
+
+    let (mut int_part, mut frac_part) = if exp < 0 {
+        let mut f = "0".repeat((-exp - 1) as usize);
+        f.push_str(&digits_to_string(&kept));
+        ("0".to_owned(), f)
+    } else {
+        let int_len = (exp + 1) as usize;
+        if int_len >= kept.len() {
+            let mut i = digits_to_string(&kept);
+            i.push_str(&"0".repeat(int_len - kept.len()));
+            (i, String::new())
+        } else {
+            (
+                digits_to_string(&kept[..int_len]),
+                digits_to_string(&kept[int_len..]),
+            )
+        }
+    };
+
+    if strip_if_integer && frac_part.bytes().all(|b| b == b'0') {
+        frac_part.clear();
+    }
+    while int_part.len() < min_int {
+        int_part.insert(0, '0');
+    }
+    (int_part, frac_part, r_mag)
+}
+
 fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, String)> {
+    format_number_parts_dec(cfg, DecimalInput::from_f64(raw))
+}
+
+fn format_number_parts_dec(
+    cfg: &NumberFormatData,
+    mut dec: DecimalInput,
+) -> Vec<(&'static str, String)> {
     let mut parts = Vec::new();
-    if raw.is_nan() {
+    if dec.is_nan {
         if cfg.sign_display == "always" {
             parts.push(("plusSign", "+".to_owned()));
         }
         parts.push(("nan", "NaN".to_owned()));
         return parts;
     }
-    let negative = raw.is_sign_negative();
-    let abs = raw.abs();
+    let negative = dec.negative;
+    let is_input_zero = dec.is_zero();
+    let is_input_one = dec.is_one();
 
     let show_plus = match cfg.sign_display.as_str() {
         "always" => !negative,
-        "exceptZero" => !negative && abs != 0.0,
+        "exceptZero" => !negative && !is_input_zero,
         _ => false,
     };
     let show_minus = match cfg.sign_display.as_str() {
         "never" => false,
-        "negative" => negative && abs != 0.0,
-        "exceptZero" => negative && abs != 0.0,
+        "negative" => negative && !is_input_zero,
+        "exceptZero" => negative && !is_input_zero,
         _ => negative,
     };
     let accounting_wrap =
         show_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
 
-    if abs.is_infinite() {
+    if dec.is_inf {
         if accounting_wrap {
             parts.push(("literal", "(".to_owned()));
         } else if show_minus {
@@ -161,50 +717,46 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     }
 
     let (group_sep, dec_sep) = number_separators(&cfg.lang, cfg.region.as_deref());
-    let mut scaled = if cfg.style == "percent" {
-        abs * 100.0
-    } else {
-        abs
-    };
+    if cfg.style == "percent" && !dec.is_zero() {
+        dec.exp += 2;
+    }
 
     let mut suffix_unit: Option<&'static str> = None;
     let mut exp_val: Option<i32> = None;
 
     match cfg.notation.as_str() {
-        "scientific" if scaled != 0.0 => {
-            let e = scaled.log10().floor() as i32;
-            scaled /= 10f64.powi(e);
+        "scientific" if !dec.is_zero() => {
+            exp_val = Some(dec.exp);
+            dec.exp = 0;
+        }
+        "engineering" if !dec.is_zero() => {
+            let e = dec.exp.div_euclid(3) * 3;
+            dec.exp -= e;
             exp_val = Some(e);
         }
-        "engineering" if scaled != 0.0 => {
-            let raw_e = scaled.log10().floor() as i32;
-            let e = raw_e.div_euclid(3) * 3;
-            scaled /= 10f64.powi(e);
-            exp_val = Some(e);
-        }
-        "compact" => {
+        "compact" if !dec.is_zero() => {
             if cfg.lang == "ja" {
-                if scaled >= 1_000_000_000_000.0 {
-                    scaled /= 1_000_000_000_000.0;
+                if dec.exp >= 12 {
+                    dec.exp -= 12;
                     suffix_unit = Some("\u{5146}");
-                } else if scaled >= 100_000_000.0 {
-                    scaled /= 100_000_000.0;
+                } else if dec.exp >= 8 {
+                    dec.exp -= 8;
                     suffix_unit = Some("\u{5104}");
-                } else if scaled >= 10_000.0 {
-                    scaled /= 10_000.0;
+                } else if dec.exp >= 4 {
+                    dec.exp -= 4;
                     suffix_unit = Some("\u{4e07}");
                 }
-            } else if scaled >= 1_000_000_000_000.0 {
-                scaled /= 1_000_000_000_000.0;
+            } else if dec.exp >= 12 {
+                dec.exp -= 12;
                 suffix_unit = Some("T");
-            } else if scaled >= 1_000_000_000.0 {
-                scaled /= 1_000_000_000.0;
+            } else if dec.exp >= 9 {
+                dec.exp -= 9;
                 suffix_unit = Some("B");
-            } else if scaled >= 1_000_000.0 {
-                scaled /= 1_000_000.0;
+            } else if dec.exp >= 6 {
+                dec.exp -= 6;
                 suffix_unit = Some("M");
-            } else if scaled >= 1_000.0 {
-                scaled /= 1_000.0;
+            } else if dec.exp >= 3 {
+                dec.exp -= 3;
                 suffix_unit = Some("K");
             }
         }
@@ -246,30 +798,92 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         }
     }
 
-    // Format mantissa with rounding to max_frac (or 2 sig-digits for ja compact default).
-    let eff_max_frac = if cfg.notation == "compact" && cfg.lang == "ja" && cfg.min_frac == 0 {
-        if scaled >= 10.0 {
-            0
-        } else if scaled >= 1.0 || scaled == 0.0 {
-            1
-        } else {
-            let lead = (-scaled.log10().floor()) as usize;
-            (lead + 1).min(15)
+    let strip_if_integer = cfg.trailing_zero_display == "stripIfInteger";
+    let (int_part, frac_part) = match (cfg.min_sig, cfg.max_sig, cfg.rounding_priority.as_str()) {
+        (Some(mn_s), Some(mx_s), "morePrecision") => {
+            let r1 = round_significant_dec(
+                &dec,
+                cfg.min_int,
+                mn_s,
+                mx_s,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            let r2 = round_fixed_dec(
+                &dec,
+                cfg.min_int,
+                cfg.min_frac,
+                cfg.max_frac,
+                1,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            if r1.2 <= r2.2 {
+                (r1.0, r1.1)
+            } else {
+                (r2.0, r2.1)
+            }
         }
-    } else {
-        cfg.max_frac
+        (Some(mn_s), Some(mx_s), "lessPrecision") => {
+            let r1 = round_significant_dec(
+                &dec,
+                cfg.min_int,
+                mn_s,
+                mx_s,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            let r2 = round_fixed_dec(
+                &dec,
+                cfg.min_int,
+                cfg.min_frac,
+                cfg.max_frac,
+                1,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            if r1.2 >= r2.2 {
+                (r1.0, r1.1)
+            } else {
+                (r2.0, r2.1)
+            }
+        }
+        (Some(mn_s), Some(mx_s), _) => {
+            let r = round_significant_dec(
+                &dec,
+                cfg.min_int,
+                mn_s,
+                mx_s,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            (r.0, r.1)
+        }
+        _ => {
+            let eff_max_frac = if cfg.notation == "compact" && cfg.lang == "ja" && cfg.min_frac == 0
+            {
+                if dec.exp >= 1 {
+                    0
+                } else if dec.exp >= 0 || dec.is_zero() {
+                    1
+                } else {
+                    ((-dec.exp) as usize + 1).min(15)
+                }
+            } else {
+                cfg.max_frac
+            };
+            let r = round_fixed_dec(
+                &dec,
+                cfg.min_int,
+                cfg.min_frac,
+                eff_max_frac,
+                cfg.rounding_increment,
+                &cfg.rounding_mode,
+                strip_if_integer,
+            );
+            (r.0, r.1)
+        }
     };
-    let fixed = format!("{scaled:.*}", eff_max_frac);
-    let (mut int_part, mut frac_part) = match fixed.split_once('.') {
-        Some((i, f)) => (i.to_owned(), f.to_owned()),
-        None => (fixed, String::new()),
-    };
-    while frac_part.len() > cfg.min_frac && frac_part.ends_with('0') {
-        frac_part.pop();
-    }
-    while int_part.len() < cfg.min_int {
-        int_part.insert(0, '0');
-    }
 
     let is_rounded_zero =
         int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0');
@@ -298,15 +912,24 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
             if idx > 0 {
                 parts.push(("group", group_sep.to_owned()));
             }
-            parts.push(("integer", (*chunk).to_owned()));
+            parts.push((
+                "integer",
+                transliterate_digits(chunk, &cfg.numbering_system),
+            ));
         }
     } else {
-        parts.push(("integer", int_part));
+        parts.push((
+            "integer",
+            transliterate_digits(&int_part, &cfg.numbering_system),
+        ));
     }
 
     if !frac_part.is_empty() {
         parts.push(("decimal", dec_sep.to_owned()));
-        parts.push(("fraction", frac_part));
+        parts.push((
+            "fraction",
+            transliterate_digits(&frac_part, &cfg.numbering_system),
+        ));
     }
 
     if let Some(u) = suffix_unit {
@@ -316,9 +939,15 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         parts.push(("exponentSeparator", "E".to_owned()));
         if e < 0 {
             parts.push(("exponentMinusSign", "-".to_owned()));
-            parts.push(("exponentInteger", e.unsigned_abs().to_string()));
+            parts.push((
+                "exponentInteger",
+                transliterate_digits(&e.unsigned_abs().to_string(), &cfg.numbering_system),
+            ));
         } else {
-            parts.push(("exponentInteger", e.to_string()));
+            parts.push((
+                "exponentInteger",
+                transliterate_digits(&e.to_string(), &cfg.numbering_system),
+            ));
         }
     }
     if cfg.style == "percent" {
@@ -331,7 +960,7 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         }
         parts.push((
             "unit",
-            unit_label(unit, &cfg.unit_display, &cfg.lang, abs == 1.0).to_owned(),
+            unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one).to_owned(),
         ));
     }
     if let Some(sfx) = currency_suffix {
@@ -450,7 +1079,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         }
         let unit = get_opt_str(vm, opts, "unit")?;
         if let Some(u) = &unit
-            && u.is_empty()
+            && !is_well_formed_unit_identifier(u)
         {
             return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
         }
@@ -495,31 +1124,6 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid signDisplay value '{sign_display}'"
             )));
         }
-        let rounding_mode =
-            get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
-        if !matches!(
-            rounding_mode.as_str(),
-            "ceil"
-                | "floor"
-                | "expand"
-                | "trunc"
-                | "halfCeil"
-                | "halfFloor"
-                | "halfExpand"
-                | "halfTrunc"
-                | "halfEven"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid roundingMode value '{rounding_mode}'"
-            )));
-        }
-        if let Some(rp) = get_opt_str(vm, opts, "roundingPriority")?
-            && !matches!(rp.as_str(), "auto" | "morePrecision" | "lessPrecision")
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid roundingPriority value '{rp}'"
-            )));
-        }
         let nu_opt = get_opt_str(vm, opts, "numberingSystem")?;
         if let Some(nu) = &nu_opt
             && !super::locale::is_valid_unicode_type(nu)
@@ -552,27 +1156,129 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         } else {
             None
         };
-        if let Some(tzd) = get_opt_str(vm, opts, "trailingZeroDisplay")?
-            && !matches!(tzd.as_str(), "auto" | "stripIfInteger")
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid trailingZeroDisplay value '{tzd}'"
-            )));
-        }
-        if let Some(ri) = get_opt_usize(vm, opts, "roundingIncrement")?
-            && !matches!(
-                ri,
-                1 | 2 | 5 | 10 | 20 | 25 | 50 | 100 | 200 | 250 | 500 | 1000 | 2000 | 2500 | 5000
-            )
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid roundingIncrement value '{ri}'"
-            )));
-        }
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
         if !(1..=21).contains(&min_int) {
             return Err(EcmaError::RangeError(
                 "minimumIntegerDigits is out of range".into(),
+            ));
+        }
+
+        let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
+        let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
+        let min_sig_opt = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
+        let max_sig_opt = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
+
+        let rounding_increment = if super::check_options_arg(opts)? {
+            let val = vm.get_prop_ic(opts, "roundingIncrement", u32::MAX, 0)?;
+            if val.is_undefined() {
+                1usize
+            } else {
+                let n = vm.to_number(val);
+                if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > 5000.0 {
+                    return Err(EcmaError::RangeError(
+                        "Invalid roundingIncrement value".into(),
+                    ));
+                }
+                let ri = n as usize;
+                if !matches!(
+                    ri,
+                    1 | 2
+                        | 5
+                        | 10
+                        | 20
+                        | 25
+                        | 50
+                        | 100
+                        | 200
+                        | 250
+                        | 500
+                        | 1000
+                        | 2000
+                        | 2500
+                        | 5000
+                ) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid roundingIncrement value '{ri}'"
+                    )));
+                }
+                ri
+            }
+        } else {
+            1usize
+        };
+        let rounding_mode =
+            get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
+        if !matches!(
+            rounding_mode.as_str(),
+            "ceil"
+                | "floor"
+                | "expand"
+                | "trunc"
+                | "halfCeil"
+                | "halfFloor"
+                | "halfExpand"
+                | "halfTrunc"
+                | "halfEven"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingMode value '{rounding_mode}'"
+            )));
+        }
+        let rounding_priority =
+            get_opt_str(vm, opts, "roundingPriority")?.unwrap_or_else(|| "auto".to_owned());
+        if !matches!(
+            rounding_priority.as_str(),
+            "auto" | "morePrecision" | "lessPrecision"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingPriority value '{rounding_priority}'"
+            )));
+        }
+        let trailing_zero_display =
+            get_opt_str(vm, opts, "trailingZeroDisplay")?.unwrap_or_else(|| "auto".to_owned());
+        if !matches!(trailing_zero_display.as_str(), "auto" | "stripIfInteger") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid trailingZeroDisplay value '{trailing_zero_display}'"
+            )));
+        }
+
+        if let Some(mn) = min_frac_opt
+            && mn > 100
+        {
+            return Err(EcmaError::RangeError(
+                "minimumFractionDigits is out of range".into(),
+            ));
+        }
+        if let Some(mx) = max_frac_opt
+            && mx > 100
+        {
+            return Err(EcmaError::RangeError(
+                "maximumFractionDigits is out of range".into(),
+            ));
+        }
+        if let Some(mn_s) = min_sig_opt
+            && !(1..=21).contains(&mn_s)
+        {
+            return Err(EcmaError::RangeError(
+                "minimumSignificantDigits is out of range".into(),
+            ));
+        }
+        if let Some(mx_s) = max_sig_opt
+            && !(1..=21).contains(&mx_s)
+        {
+            return Err(EcmaError::RangeError(
+                "maximumSignificantDigits is out of range".into(),
+            ));
+        }
+
+        let has_sd = min_sig_opt.is_some() || max_sig_opt.is_some();
+        let has_fd = min_frac_opt.is_some() || max_frac_opt.is_some();
+        let is_sig_mode = has_sd || rounding_priority != "auto";
+
+        if rounding_increment != 1 && (rounding_priority != "auto" || has_sd) {
+            return Err(EcmaError::TypeError(
+                "roundingIncrement cannot be used with significant digits or roundingPriority"
+                    .into(),
             ));
         }
 
@@ -588,33 +1294,44 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         } else {
             3
         };
-        let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
-        let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
-        if let Some(mn) = min_frac_opt
-            && mn > 100
-        {
-            return Err(EcmaError::RangeError(
-                "minimumFractionDigits is out of range".into(),
-            ));
-        }
-        if let Some(mx) = max_frac_opt
-            && mx > 100
-        {
-            return Err(EcmaError::RangeError(
-                "maximumFractionDigits is out of range".into(),
-            ));
-        }
         let min_frac = match (min_frac_opt, max_frac_opt) {
             (Some(mn), _) => mn,
             (None, Some(mx)) => default_frac.min(mx),
             (None, None) => default_frac,
         };
-        let max_frac = max_frac_opt.unwrap_or_else(|| default_max.max(min_frac));
+        let max_frac = max_frac_opt.unwrap_or_else(|| {
+            if rounding_increment != 1 {
+                min_frac
+            } else {
+                default_max.max(min_frac)
+            }
+        });
         if min_frac > max_frac {
             return Err(EcmaError::RangeError(
                 "minimumFractionDigits is out of range".into(),
             ));
         }
+        if rounding_increment != 1 && min_frac != max_frac {
+            return Err(EcmaError::RangeError(
+                "maximumFractionDigits must equal minimumFractionDigits when roundingIncrement is not 1"
+                    .into(),
+            ));
+        }
+        let _ = has_fd;
+
+        let (min_sig, max_sig) = if is_sig_mode {
+            let mn = min_sig_opt.unwrap_or(1);
+            let mx = max_sig_opt.unwrap_or(21);
+            if mn > mx {
+                return Err(EcmaError::RangeError(
+                    "minimumSignificantDigits is out of range".into(),
+                ));
+            }
+            (Some(mn), Some(mx))
+        } else {
+            (None, None)
+        };
+
         let use_grouping = match get_opt_bool(vm, opts, "useGrouping")? {
             Some(b) => b,
             None => notation == "standard",
@@ -645,6 +1362,11 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 min_int,
                 min_frac,
                 max_frac,
+                min_sig,
+                max_sig,
+                rounding_increment,
+                rounding_priority,
+                trailing_zero_display,
                 use_grouping,
                 notation,
                 compact_display,
@@ -803,10 +1525,20 @@ fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
         .ok_or_else(|| EcmaError::TypeError("Expected Intl.NumberFormat receiver".into()))
 }
 
+fn to_intl_decimal_input(vm: &mut Vm, arg: JsValue) -> DecimalInput {
+    if let Some(s) = vm.heap.as_str(arg)
+        && let Some(dec) = DecimalInput::from_js_str(&s)
+    {
+        return dec;
+    }
+    DecimalInput::from_f64(vm.to_number(arg))
+}
+
 fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = nf_data(vm, this)?;
-    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let parts = format_number_parts(nf_data(vm, this)?, n);
+    let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let dec = to_intl_decimal_input(vm, arg);
+    let parts = format_number_parts_dec(nf_data(vm, this)?, dec);
     let mut out = String::new();
     for (_, v) in parts {
         out.push_str(&v);
@@ -816,8 +1548,9 @@ fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = nf_data(vm, this)?;
-    let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let parts = format_number_parts(nf_data(vm, this)?, n);
+    let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let dec = to_intl_decimal_input(vm, arg);
+    let parts = format_number_parts_dec(nf_data(vm, this)?, dec);
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
         arr.push(make_part(vm, k, &v)?);
@@ -840,6 +1573,11 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         min_int,
         min_frac,
         max_frac,
+        min_sig,
+        max_sig,
+        rounding_increment,
+        rounding_priority,
+        trailing_zero_display,
         use_grouping,
         notation,
         compact_display,
@@ -857,6 +1595,11 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         d.min_int,
         d.min_frac,
         d.max_frac,
+        d.min_sig,
+        d.max_sig,
+        d.rounding_increment,
+        d.rounding_priority.clone(),
+        d.trailing_zero_display.clone(),
         d.use_grouping,
         d.notation.clone(),
         d.compact_display.clone(),
@@ -910,6 +1653,22 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         JsValue::from_int(max_frac as i32),
         &mut vm.shapes,
     )?;
+    if let Some(mn_s) = min_sig {
+        let _ = vm.heap.set_property(
+            obj,
+            "minimumSignificantDigits",
+            JsValue::from_int(mn_s as i32),
+            &mut vm.shapes,
+        )?;
+    }
+    if let Some(mx_s) = max_sig {
+        let _ = vm.heap.set_property(
+            obj,
+            "maximumSignificantDigits",
+            JsValue::from_int(mx_s as i32),
+            &mut vm.shapes,
+        )?;
+    }
     let ug_val = if use_grouping {
         vm.heap.alloc_string("auto")?
     } else {
@@ -934,6 +1693,20 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let _ = vm
         .heap
         .set_property(obj, "roundingMode", rm_s, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "roundingIncrement",
+        JsValue::from_int(rounding_increment as i32),
+        &mut vm.shapes,
+    )?;
+    let rp_s = vm.heap.alloc_string(rounding_priority)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "roundingPriority", rp_s, &mut vm.shapes)?;
+    let tzd_s = vm.heap.alloc_string(trailing_zero_display)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "trailingZeroDisplay", tzd_s, &mut vm.shapes)?;
     Ok(JsValue::from_handle(obj))
 }
 

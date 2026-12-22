@@ -2886,6 +2886,11 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
+        if items.len() != del_count && is_array_length_non_writable(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         if items.len() > del_count && is_array_non_extensible_or_frozen(vm, h) {
             return Err(EcmaError::TypeError(
                 "Cannot modify a non-extensible or frozen array".into(),
@@ -2938,6 +2943,14 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     }
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     let removed: Vec<JsValue> = if let Some(h) = opt_h {
+        if (items.len() != del_count && is_array_length_non_writable(vm, h))
+            || ((del_count > 0 || !items.is_empty()) && is_array_frozen(vm, h))
+            || (items.len() > del_count && is_array_non_extensible_or_frozen(vm, h))
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         let mut elems = match vm.heap.get(h) {
             Some(HeapObject::Array(a)) => a.clone(),
             _ => Vec::new(),
@@ -3241,9 +3254,20 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
         vm.restore_roots(mark);
         res?;
     } else {
-        let mut keyed: Vec<(String, JsValue)> =
-            defined.iter().map(|&v| (vm.format_value(v), v)).collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let mark = vm.save_roots();
+        for &v in &defined {
+            vm.push_root(v);
+        }
+        let mut keyed: Vec<(String, JsValue)> = Vec::with_capacity(defined.len());
+        let res = (|| -> EcmaResult<()> {
+            for &v in &defined {
+                keyed.push((vm.to_js_string(v)?, v));
+            }
+            Ok(())
+        })();
+        vm.restore_roots(mark);
+        res?;
+        keyed.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
         for (slot, (_, v)) in defined.iter_mut().zip(keyed) {
             *slot = v;
         }
@@ -3346,20 +3370,17 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
-        let len = match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => a.len(),
-            _ => 0,
+    if let Some(h) = dense_array_handle(vm, this) {
+        let (len, has_holes) = match vm.heap.get(h) {
+            Some(HeapObject::Array(a)) => (a.len(), a.iter().any(|v| v.is_empty())),
+            _ => (0, false),
         };
-        if len > 1 && is_array_frozen(vm, h) {
-            return Err(EcmaError::TypeError(
-                "Cannot modify a non-extensible or frozen array".into(),
-            ));
+        if !has_holes || !array_proto_has_index_in_range(vm, 0, len) {
+            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+                a.reverse();
+            }
+            return Ok(this);
         }
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-            a.reverse();
-        }
-        return Ok(this);
     }
     require_object_like(this)?;
     let len = to_length(vm, this)?;
@@ -3404,8 +3425,36 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
-    elems.reverse();
+    if let Some(h) = dense_array_handle(vm, this)
+        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
+        && !elems.iter().any(|v| v.is_empty())
+    {
+        let mut rev = elems.clone();
+        rev.reverse();
+        let out = vm.heap.alloc_array(rev)?;
+        return Ok(JsValue::from_handle(out));
+    }
+    require_object_like(this)?;
+    let raw_len = to_length(vm, this)?;
+    if raw_len > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let len = raw_len.min(65_535);
+    let mut elems = Vec::with_capacity(len.min(1024));
+    let mark = vm.save_roots();
+    vm.push_root(this);
+    let res = (|| -> EcmaResult<()> {
+        for k in 0..len {
+            let from = len - k - 1;
+            let key = Vm::number_to_value(from as f64);
+            let val = vm.get_index(this, key)?;
+            vm.push_root(val);
+            elems.push(val);
+        }
+        Ok(())
+    })();
+    vm.restore_roots(mark);
+    res?;
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
 }

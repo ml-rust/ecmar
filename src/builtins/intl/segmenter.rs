@@ -644,6 +644,7 @@ struct DisplayNamesData {
     kind: String,
     style: String,
     fallback: String,
+    language_display: Option<String>,
 }
 
 impl HostData for DisplayNamesData {
@@ -767,6 +768,13 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid type value '{kind}' for DisplayNames"
             )));
         }
+        let ld = get_opt_str(vm, opts, "languageDisplay")?.unwrap_or_else(|| "dialect".to_owned());
+        if !matches!(ld.as_str(), "dialect" | "standard") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid languageDisplay value '{ld}' for DisplayNames"
+            )));
+        }
+        let language_display = if kind == "language" { Some(ld) } else { None };
         vm.heap.set_host_data(
             obj,
             Box::new(DisplayNamesData {
@@ -774,6 +782,7 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 kind,
                 style,
                 fallback,
+                language_display,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -857,11 +866,12 @@ fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.DisplayNames receiver".into(),
         ));
     };
-    let (locale, kind, style, fallback) = (
+    let (locale, kind, style, fallback, language_display) = (
         d.locale.clone(),
         d.kind.clone(),
         d.style.clone(),
         d.fallback.clone(),
+        d.language_display.clone(),
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     for (k, v) in [
@@ -872,6 +882,12 @@ fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     ] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
+    }
+    if let Some(ld) = language_display {
+        let s = vm.heap.alloc_string(ld)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "languageDisplay", s, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(obj))
 }

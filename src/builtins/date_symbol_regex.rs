@@ -364,16 +364,53 @@ fn regexp_get_flags(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     vm.heap.alloc_string(&out)
 }
 
+fn escape_regexp_pattern(source: &str) -> String {
+    if source.is_empty() {
+        return "(?:)".to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    match next {
+                        '\n' => out.push('n'),
+                        '\r' => out.push('r'),
+                        '\u{2028}' => out.push_str("u2028"),
+                        '\u{2029}' => out.push_str("u2029"),
+                        other => out.push(other),
+                    }
+                }
+            }
+            '/' if !in_class => {
+                out.push('\\');
+                out.push('/');
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '[' if !in_class => {
+                in_class = true;
+                out.push(ch);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn regexp_get_source(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_object_this(this, "source")?;
     let src = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => {
-            if re.source.is_empty() {
-                "(?:)".to_owned()
-            } else {
-                re.source.clone()
-            }
-        }
+        Some(HeapObject::RegExp(re)) => escape_regexp_pattern(&re.source),
         _ if is_regexp_proto(vm, h) => "(?:)".to_owned(),
         _ => {
             return Err(EcmaError::TypeError(
@@ -496,6 +533,7 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
     validate_inline_modifiers(source)?;
     validate_duplicate_named_groups(source)?;
+    validate_consecutive_quantifiers(source)?;
     if parsed.unicode_sets {
         validate_unicode_sets_char_classes(source)?;
     }
@@ -703,6 +741,13 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             "RegExp.prototype.compile called on incompatible receiver".into(),
         ));
     };
+    if let Some(&proto) = vm.instance_protos.get(&h)
+        && proto != vm.regexp_proto
+    {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.compile cannot be called on a RegExp subclass".into(),
+        ));
+    }
     let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
     let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (source, raw_flags) = if let Some(ph) = pattern.as_handle()
@@ -4288,6 +4333,55 @@ fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
                     }
                 }
                 i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn validate_consecutive_quantifiers(pattern: &str) -> EcmaResult<()> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += if i + 1 < chars.len() { 2 } else { 1 };
+            }
+            '[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            ']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            '*' | '+' | '?' if !in_class => {
+                i += 1;
+                if chars.get(i) == Some(&'?') {
+                    i += 1;
+                }
+                if is_quantifier_start(&chars, i) {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: nothing to repeat".into(),
+                    ));
+                }
+            }
+            '{' if !in_class => {
+                if let Some(end) = quantifier_brace_end(&chars, i) {
+                    i = end + 1;
+                    if chars.get(i) == Some(&'?') {
+                        i += 1;
+                    }
+                    if is_quantifier_start(&chars, i) {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: nothing to repeat".into(),
+                        ));
+                    }
+                } else {
+                    i += 1;
+                }
             }
             _ => i += 1,
         }

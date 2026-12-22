@@ -254,22 +254,6 @@ fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let obj = vm.heap.alloc_object(vm.object_proto)?;
         return Ok(JsValue::from_handle(obj));
     }
-    if val.is_number()
-        && let Some(proto) = vm.number_proto
-        && let Some(num_ctor) = vm.globals.get("Number").copied()
-    {
-        let obj = vm.heap.alloc_object(Some(proto))?;
-        return vm.call_value(num_ctor, JsValue::from_handle(obj), &[val]);
-    }
-    if val
-        .as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::String)
-        && let Some(proto) = vm.string_proto
-        && let Some(str_ctor) = vm.globals.get("String").copied()
-    {
-        let obj = vm.heap.alloc_object(Some(proto))?;
-        return vm.call_value(str_ctor, JsValue::from_handle(obj), &[val]);
-    }
     to_object_for_assign(vm, val)
 }
 
@@ -1521,20 +1505,24 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     {
         return Ok(val);
     }
-    let proto = if val.as_bool().is_some() {
-        vm.bool_proto.or(vm.object_proto)
-    } else if val.is_number() {
-        vm.globals
-            .get("Number")
-            .copied()
-            .and_then(|c| vm.get_property(c, "prototype").ok())
-            .and_then(|p| p.as_handle())
-            .or(vm.object_proto)
-    } else if val
+    if val.is_number()
+        && let Some(proto) = vm.number_proto
+        && let Some(num_ctor) = vm.globals.get("Number").copied()
+    {
+        let obj = vm.heap.alloc_object(Some(proto))?;
+        return vm.call_value(num_ctor, JsValue::from_handle(obj), &[val]);
+    }
+    if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::String)
+        && let Some(proto) = vm.string_proto
+        && let Some(str_ctor) = vm.globals.get("String").copied()
     {
-        vm.string_proto.or(vm.object_proto)
+        let obj = vm.heap.alloc_object(Some(proto))?;
+        return vm.call_value(str_ctor, JsValue::from_handle(obj), &[val]);
+    }
+    let proto = if val.as_bool().is_some() {
+        vm.bool_proto.or(vm.object_proto)
     } else if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
@@ -1554,25 +1542,6 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     } else if let Some(bi) = vm.heap.as_bigint(val) {
         vm.heap
             .set_host_data(obj, Box::new(crate::builtins::bigint::BigIntData(bi)))?;
-    } else if let Some(s) = vm.heap.as_str(val).map(std::borrow::Cow::into_owned) {
-        let units: Vec<u16> = s.encode_utf16().collect();
-        let len = units.len();
-        let ro_enum = PropertyDescriptor::data(PropertyAttributes::new(false, true, false));
-        for (i, unit) in units.into_iter().enumerate() {
-            let ch = String::from_utf16_lossy(&[unit]);
-            let ch_val = vm.heap.alloc_string(ch)?;
-            let _ =
-                vm.heap
-                    .define_property(obj, &i.to_string(), ch_val, ro_enum, &mut vm.shapes)?;
-        }
-        let ro_hidden = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
-        let _ = vm.heap.define_property(
-            obj,
-            "length",
-            Vm::number_to_value(len as f64),
-            ro_hidden,
-            &mut vm.shapes,
-        )?;
     }
     Ok(JsValue::from_handle(obj))
 }

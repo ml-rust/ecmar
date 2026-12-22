@@ -2091,12 +2091,13 @@ fn parse_to_string_options(vm: &mut Vm, opt: JsValue) -> EcmaResult<ToStringOpti
     let fsd_val = vm.get_property(opt, "fractionalSecondDigits")?;
     if !fsd_val.is_undefined() {
         if let Some(n) = fsd_val.as_number() {
-            if !n.is_finite() || !(0.0..=9.0).contains(&n) {
+            let floored = n.floor();
+            if !floored.is_finite() || !(0.0..=9.0).contains(&floored) {
                 return Err(EcmaError::RangeError(
                     "fractionalSecondDigits must be between 0 and 9".into(),
                 ));
             }
-            precision = ToStringPrecision::Digits(n.floor() as u8);
+            precision = ToStringPrecision::Digits(floored as u8);
         } else if fsd_val
             .as_handle()
             .is_some_and(|h| h.kind() == HeapKind::Symbol)
@@ -2974,15 +2975,21 @@ fn add_date_duration(
     {
         let (mut cy, mut cm, cd) = iso_to_cal_ymd(&date.calendar, date.year, date.month, date.day);
         if d.years != 0.0 {
-            cy += d.years as i32;
-            let max_m = cal_months_in_year(&date.calendar, cy);
-            if cm > max_m {
-                if overflow == "reject" {
-                    return Err(EcmaError::RangeError(format!(
-                        "Month {cm} out of range for {cy} (max {max_m})"
-                    )));
+            if date.calendar == "hebrew" {
+                let mc = cal_month_code(&date.calendar, cy, cm);
+                cy += d.years as i32;
+                cm = parse_month_code_for_calendar(&mc, &date.calendar, Some(cy), overflow)?;
+            } else {
+                cy += d.years as i32;
+                let max_m = cal_months_in_year(&date.calendar, cy);
+                if cm > max_m {
+                    if overflow == "reject" {
+                        return Err(EcmaError::RangeError(format!(
+                            "Month {cm} out of range for {cy} (max {max_m})"
+                        )));
+                    }
+                    cm = max_m;
                 }
-                cm = max_m;
             }
         }
         let mut m_delta = d.months as i64;
@@ -4181,17 +4188,21 @@ fn opt_num(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<f64>> {
     Ok(Some(vm.to_number_checked(val)?))
 }
 
+fn to_integer_with_truncation_i32(vm: &mut Vm, val: JsValue) -> EcmaResult<i32> {
+    let n = vm.to_number_checked(val)?;
+    if !n.is_finite() {
+        return Err(EcmaError::RangeError("Expected finite integer".into()));
+    }
+    Ok(n.trunc() as i32)
+}
+
 fn req_i32(vm: &mut Vm, val: JsValue) -> EcmaResult<i32> {
     if val.is_undefined() {
         return Err(EcmaError::TypeError(
             "Missing required numeric field".into(),
         ));
     }
-    let n = vm.to_number_checked(val)?;
-    if !n.is_finite() {
-        return Err(EcmaError::RangeError("Expected finite integer".into()));
-    }
-    Ok(n.trunc() as i32)
+    to_integer_with_truncation_i32(vm, val)
 }
 
 fn opt_i32(vm: &mut Vm, val: JsValue, default: i32) -> EcmaResult<i32> {
@@ -5863,19 +5874,23 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "total", 1, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let opt = arg(args, 0);
-        let (unit, rel_date) = if let Some(s) = vm.heap.as_str(opt) {
-            (s.into_owned(), None)
+        let (unit, rel_date, rel_zdt_ns) = if let Some(s) = vm.heap.as_str(opt) {
+            (s.into_owned(), None, None)
         } else {
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
-            let rel = if !rel_v.is_undefined() {
-                Some(to_relative_to_date_data(vm, rel_v)?)
+            let (rel, zdt_ns) = if !rel_v.is_undefined() {
+                let zdt_ns = rel_v.as_handle().and_then(|h| {
+                    vm.host_data::<TemporalZonedDateTimeData>(h)
+                        .map(|z| z.epoch_ns)
+                });
+                (Some(to_relative_to_date_data(vm, rel_v)?), zdt_ns)
             } else {
-                None
+                (None, None)
             };
             let u = opt_prop_str(vm, opt, "unit")?
                 .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?;
-            (u, rel)
+            (u, rel, zdt_ns)
         };
         let (canon_unit, rank) = unit_rank(&unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
@@ -5889,8 +5904,14 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             let zero_time = TemporalPlainTimeData::default();
             let start_ns = ymd_time_to_epoch_ns(&start_date, &zero_time, 0)?;
             let end_date = add_date_duration(&start_date, &d, "constrain")?;
-            let end_ns =
-                ymd_time_to_epoch_ns(&end_date, &zero_time, 0)? + duration_time_ns(&d, false);
+            let end_ns = ymd_time_to_epoch_ns(&end_date, &zero_time, 0)?
+                .checked_add(duration_time_ns(&d, false))
+                .ok_or_else(|| EcmaError::RangeError("Resulting date-time out of range".into()))?;
+            if end_ns.abs() > MAX_INSTANT_NS {
+                return Err(EcmaError::RangeError(
+                    "Resulting date-time is outside the representable range".into(),
+                ));
+            }
             let total_ns = end_ns - start_ns;
             if let Some(div) = unit_to_ns(canon_unit) {
                 return Ok(Vm::number_to_value((total_ns as f64) / (div as f64)));
@@ -5951,6 +5972,16 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let div = unit_to_ns(canon_unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
         let total = duration_time_ns(&d, true);
+        if let Some(start_ns) = rel_zdt_ns {
+            let target_ns = start_ns
+                .checked_add(total)
+                .ok_or_else(|| EcmaError::RangeError("Resulting instant out of range".into()))?;
+            if target_ns.abs() > MAX_INSTANT_NS {
+                return Err(EcmaError::RangeError(
+                    "Resulting instant is outside the representable range".into(),
+                ));
+            }
+        }
         Ok(Vm::number_to_value((total as f64) / (div as f64)))
     })?;
     define_method(vm, proto, "toString", 0, |vm, this, args| {
@@ -5976,9 +6007,9 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
 // ---------------------------------------------------------------------------
 
 fn plain_date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let year = req_i32(vm, arg(args, 0))?;
-    let month = req_i32(vm, arg(args, 1))? as u8;
-    let day = req_i32(vm, arg(args, 2))? as u8;
+    let year = to_integer_with_truncation_i32(vm, arg(args, 0))?;
+    let month = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
+    let day = to_integer_with_truncation_i32(vm, arg(args, 2))? as u8;
     let calendar = to_calendar_arg(vm, arg(args, 3))?;
     validate_iso_date(year, month, day)?;
     let h = ctor_target(vm, this, "PlainDate")?;
@@ -6627,9 +6658,9 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
 // ---------------------------------------------------------------------------
 
 fn plain_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let year = req_i32(vm, arg(args, 0))?;
-    let month = req_i32(vm, arg(args, 1))? as u8;
-    let day = req_i32(vm, arg(args, 2))? as u8;
+    let year = to_integer_with_truncation_i32(vm, arg(args, 0))?;
+    let month = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
+    let day = to_integer_with_truncation_i32(vm, arg(args, 2))? as u8;
     let time = TemporalPlainTimeData {
         hour: opt_i32(vm, arg(args, 3), 0)? as u8,
         minute: opt_i32(vm, arg(args, 4), 0)? as u8,
@@ -7232,8 +7263,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
 // ---------------------------------------------------------------------------
 
 fn plain_year_month_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let year = req_i32(vm, arg(args, 0))?;
-    let month = req_i32(vm, arg(args, 1))? as u8;
+    let year = to_integer_with_truncation_i32(vm, arg(args, 0))?;
+    let month = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
     let calendar = to_calendar_arg(vm, arg(args, 2))?;
     let ref_day = opt_i32(vm, arg(args, 3), 1)? as u8;
     validate_iso_year_month(year, month, ref_day)?;
@@ -7637,8 +7668,8 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
 // ---------------------------------------------------------------------------
 
 fn plain_month_day_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let month = req_i32(vm, arg(args, 0))? as u8;
-    let day = req_i32(vm, arg(args, 1))? as u8;
+    let month = to_integer_with_truncation_i32(vm, arg(args, 0))? as u8;
+    let day = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
     let calendar = to_calendar_arg(vm, arg(args, 2))?;
     let ref_year = opt_i32(vm, arg(args, 3), 1972)?;
     validate_iso_date(ref_year, month, day)?;
