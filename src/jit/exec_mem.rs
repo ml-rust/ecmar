@@ -947,7 +947,7 @@ mod tests {
             return Ok(());
         }
         let page_size = os_page_size()?;
-        let max_bytes = MIN_SLAB_BYTES.max(page_size) * 2;
+        let max_bytes = MIN_SLAB_BYTES.max(page_size) * 3;
         let mut arena = CodeArena::new(max_bytes);
         let stub = const_ret_stub(1);
         let oversized = vec![0xC3u8; OVERSIZED_FN_THRESHOLD + 64];
