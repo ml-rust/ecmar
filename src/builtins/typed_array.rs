@@ -776,7 +776,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     vm.globals.insert("DataView".into(), dv_ctor);
 
     let atomics = vm.heap.alloc_object(Some(object_proto))?;
-    let a_methods: [(&str, crate::vm::BuiltinFn, i32); 13] = [
+    let a_methods: [(&str, crate::vm::BuiltinFn, i32); 14] = [
         ("load", atomics_load, 2),
         ("store", atomics_store, 3),
         ("add", |vm, _, a| atomics_rmw(vm, a, 0), 3),
@@ -788,6 +788,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         ("compareExchange", atomics_compare_exchange, 4),
         ("isLockFree", atomics_is_lock_free, 1),
         ("notify", atomics_notify, 3),
+        ("pause", atomics_pause, 0),
         ("wait", atomics_wait, 4),
         ("waitAsync", atomics_wait_async, 4),
     ];
@@ -797,6 +798,21 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         let _ = vm
             .heap
             .define_property(atomics, name, val, non_enum, &mut vm.shapes)?;
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+        && tag_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let tag_key = vm.to_property_key(tag_sym).into_owned();
+        let tag_val = vm.heap.alloc_string("Atomics")?;
+        let tag_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm
+            .heap
+            .define_property(atomics, &tag_key, tag_val, tag_desc, &mut vm.shapes)?;
     }
     vm.globals
         .insert("Atomics".into(), JsValue::from_handle(atomics));
@@ -3323,8 +3339,16 @@ fn dv_set(
     Ok(JsValue::undefined())
 }
 
-fn require_atomics_ta(vm: &Vm, val: JsValue) -> EcmaResult<(Handle, JsTypedArray)> {
-    let (h, ta) = require_ta(vm, val)?;
+fn validate_atomics_ta_access(
+    vm: &mut Vm,
+    ta_val: JsValue,
+    idx_val: Option<JsValue>,
+    write: bool,
+) -> EcmaResult<(Handle, JsTypedArray, usize)> {
+    let (h, ta) = require_ta(vm, ta_val)?;
+    if write {
+        ensure_ta_writable(vm, ta)?;
+    }
     if matches!(
         ta.kind,
         TypedArrayKind::Float16
@@ -3336,45 +3360,90 @@ fn require_atomics_ta(vm: &Vm, val: JsValue) -> EcmaResult<(Handle, JsTypedArray
             "Atomics requires an integer TypedArray".into(),
         ));
     }
-    Ok((h, ta))
+    let len = typed_array_current_length(&vm.heap, ta).ok_or_else(|| {
+        EcmaError::TypeError("TypedArray buffer is detached or out of bounds".into())
+    })?;
+    let idx = parse_byte_length(vm, idx_val)?;
+    if idx >= len {
+        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
+    }
+    Ok((h, ta, idx))
+}
+
+fn revalidate_atomics_slot(heap: &Heap, ta: JsTypedArray, idx: usize) -> EcmaResult<usize> {
+    let cur_len = typed_array_current_length(heap, ta).ok_or_else(|| {
+        EcmaError::TypeError("TypedArray buffer is detached or out of bounds".into())
+    })?;
+    if idx >= cur_len {
+        return Err(EcmaError::TypeError("Atomics index out of bounds".into()));
+    }
+    let width = ta.kind.byte_width();
+    idx.checked_mul(width)
+        .and_then(|off| ta.byte_offset.checked_add(off))
+        .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))
+}
+
+fn write_atomics_raw(heap: &mut Heap, ta: JsTypedArray, start: usize, num: f64, bi: i128) {
+    let width = ta.kind.byte_width();
+    if let Some(bytes) = heap.buffer_bytes_mut(ta.buffer)
+        && let Some(end) = start.checked_add(width)
+        && let Some(slice) = bytes.get_mut(start..end)
+    {
+        write_bytes_typed(slice, ta.kind, num, bi, true);
+    }
+}
+
+fn atomics_values_equal_num(kind: TypedArrayKind, a: f64, b: f64) -> bool {
+    match kind {
+        TypedArrayKind::Int8 => to_int32(a) as i8 == to_int32(b) as i8,
+        TypedArrayKind::Uint8 => to_uint8(a) == to_uint8(b),
+        TypedArrayKind::Int16 => to_int32(a) as i16 == to_int32(b) as i16,
+        TypedArrayKind::Uint16 => to_uint32(a) as u16 == to_uint32(b) as u16,
+        TypedArrayKind::Int32 => to_int32(a) == to_int32(b),
+        TypedArrayKind::Uint32 => to_uint32(a) == to_uint32(b),
+        _ => false,
+    }
+}
+
+fn atomics_pause(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(JsValue::undefined())
 }
 
 fn atomics_load(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let (h, ta) = require_atomics_ta(vm, ta_val)?;
-    let idx = parse_byte_length(vm, args.get(1).copied())?;
-    if idx >= ta.length {
-        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
-    }
+    let (h, ta, idx) = validate_atomics_ta_access(vm, ta_val, args.get(1).copied(), false)?;
+    let _start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
     typed_array_get_mut(&mut vm.heap, h, idx)
-        .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))
+        .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))
 }
 
 fn atomics_store(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let (h, ta) = require_atomics_ta(vm, ta_val)?;
-    let idx = parse_byte_length(vm, args.get(1).copied())?;
-    if idx >= ta.length {
-        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
-    }
+    let (_h, ta, idx) = validate_atomics_ta_access(vm, ta_val, args.get(1).copied(), true)?;
     let val = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-    write_element_value(vm, h, idx, val)?;
-    Ok(val)
+    if ta.kind.is_bigint() {
+        let bi = to_bigint_strict(vm, val)?;
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        write_atomics_raw(&mut vm.heap, ta, start, 0.0, bi);
+        vm.heap.alloc_bigint(bi)
+    } else {
+        let num = to_integer_or_infinity(vm, val)?;
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        write_atomics_raw(&mut vm.heap, ta, start, num, 0);
+        Ok(JsValue::from_f64(num))
+    }
 }
 
 fn atomics_rmw(vm: &mut Vm, args: &[JsValue], op: u8) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let (h, ta) = require_atomics_ta(vm, ta_val)?;
-    let idx = parse_byte_length(vm, args.get(1).copied())?;
-    if idx >= ta.length {
-        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
-    }
-    let old = typed_array_get_mut(&mut vm.heap, h, idx)
-        .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))?;
+    let (h, ta, idx) = validate_atomics_ta_access(vm, ta_val, args.get(1).copied(), true)?;
     let rhs_v = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     if ta.kind.is_bigint() {
-        let a = to_bigint_value(vm, old)?;
         let b = to_bigint_strict(vm, rhs_v)?;
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        let old = typed_array_get_mut(&mut vm.heap, h, idx)
+            .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
+        let a = to_bigint_value(vm, old)?;
         let next = match op {
             0 => a.wrapping_add(b),
             1 => a.wrapping_sub(b),
@@ -3383,12 +3452,14 @@ fn atomics_rmw(vm: &mut Vm, args: &[JsValue], op: u8) -> EcmaResult<JsValue> {
             4 => a ^ b,
             _ => b,
         };
-        let next_v = vm.heap.alloc_bigint(next)?;
-        write_element_value(vm, h, idx, next_v)?;
+        write_atomics_raw(&mut vm.heap, ta, start, 0.0, next);
         Ok(old)
     } else {
+        let b = to_int32(to_number_checked(vm, rhs_v)?);
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        let old = typed_array_get_mut(&mut vm.heap, h, idx)
+            .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
         let a = to_int32(vm.to_number(old));
-        let b = to_int32(vm.to_number(rhs_v));
         let next = match op {
             0 => a.wrapping_add(b),
             1 => a.wrapping_sub(b),
@@ -3397,35 +3468,49 @@ fn atomics_rmw(vm: &mut Vm, args: &[JsValue], op: u8) -> EcmaResult<JsValue> {
             4 => a ^ b,
             _ => b,
         };
-        typed_array_set_num(&mut vm.heap, h, idx, f64::from(next));
+        write_atomics_raw(&mut vm.heap, ta, start, f64::from(next), 0);
         Ok(old)
     }
 }
 
 fn atomics_compare_exchange(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let (h, ta) = require_atomics_ta(vm, ta_val)?;
-    let idx = parse_byte_length(vm, args.get(1).copied())?;
-    if idx >= ta.length {
-        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
-    }
-    let old = typed_array_get_mut(&mut vm.heap, h, idx)
-        .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))?;
-    let expected = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-    let replacement = args.get(3).copied().unwrap_or_else(JsValue::undefined);
-    let matches = if ta.kind.is_bigint() {
-        to_bigint_value(vm, old)? == to_bigint_strict(vm, expected)?
+    let (h, ta, idx) = validate_atomics_ta_access(vm, ta_val, args.get(1).copied(), true)?;
+    let expected_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    let replacement_arg = args.get(3).copied().unwrap_or_else(JsValue::undefined);
+    if ta.kind.is_bigint() {
+        let expected = to_bigint_strict(vm, expected_arg)?;
+        let replacement = to_bigint_strict(vm, replacement_arg)?;
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        let old = typed_array_get_mut(&mut vm.heap, h, idx)
+            .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
+        let old_bi = to_bigint_value(vm, old)?;
+        let matches = match ta.kind {
+            TypedArrayKind::BigUint64 => (old_bi as u64) == (expected as u64),
+            _ => (old_bi as i64) == (expected as i64),
+        };
+        if matches {
+            write_atomics_raw(&mut vm.heap, ta, start, 0.0, replacement);
+        }
+        Ok(old)
     } else {
-        to_int32(vm.to_number(old)) == to_int32(vm.to_number(expected))
-    };
-    if matches {
-        write_element_value(vm, h, idx, replacement)?;
+        let expected = to_integer_or_infinity(vm, expected_arg)?;
+        let replacement = to_integer_or_infinity(vm, replacement_arg)?;
+        let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
+        let old = typed_array_get_mut(&mut vm.heap, h, idx)
+            .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
+        if atomics_values_equal_num(ta.kind, vm.to_number(old), expected) {
+            write_atomics_raw(&mut vm.heap, ta, start, replacement, 0);
+        }
+        Ok(old)
     }
-    Ok(old)
 }
 
 fn atomics_is_lock_free(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = to_int32(vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined)));
+    let n = to_int32(to_number_checked(
+        vm,
+        args.first().copied().unwrap_or_else(JsValue::undefined),
+    )?);
     Ok(JsValue::from_bool(matches!(n, 1 | 2 | 4 | 8)))
 }
 

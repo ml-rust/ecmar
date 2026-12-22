@@ -65,6 +65,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ];
         for (prop, desc) in well_known {
             let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+            vm.symbol_descriptions.insert(id, Some(desc.into()));
             let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
                 id,
                 description: Some(desc.into()),
@@ -131,6 +132,7 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .filter(|v| !v.is_undefined())
         .map(|v| vm.format_value(v));
     let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+    vm.symbol_descriptions.insert(id, description.clone());
     let h = vm
         .heap
         .alloc(HeapObject::Symbol(JsSymbol { id, description }))?;
@@ -378,7 +380,7 @@ fn regexp_get_flags(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     vm.heap.alloc_string(&out)
 }
 
-fn escape_regexp_pattern(source: &str) -> String {
+pub(crate) fn escape_regexp_pattern(source: &str) -> String {
     if source.is_empty() {
         return "(?:)".to_owned();
     }
@@ -1198,13 +1200,13 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let global_val = vm.get_property(this, "global")?;
-    if !vm.is_truthy(global_val) {
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = to_string_checked(vm, flags_val)?;
+    if !flags.contains('g') {
         return regexp_exec_abstract(vm, this, s_val);
     }
 
-    let unicode_val = vm.get_property(this, "unicode")?;
-    let full_unicode = vm.is_truthy(unicode_val);
+    let full_unicode = flags.contains('u') || flags.contains('v');
     set_last_index_strict(vm, this, JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
@@ -1392,11 +1394,11 @@ pub(super) fn regexp_symbol_replace(
         Some(to_string_checked(vm, replace_arg)?)
     };
 
-    let global_val = vm.get_property(this, "global")?;
-    let global = vm.is_truthy(global_val);
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = to_string_checked(vm, flags_val)?;
+    let global = flags.contains('g');
     let full_unicode = if global {
-        let unicode_val = vm.get_property(this, "unicode")?;
-        let full_unicode = vm.is_truthy(unicode_val);
+        let full_unicode = flags.contains('u') || flags.contains('v');
         set_last_index_strict(vm, this, JsValue::from_int(0))?;
         full_unicode
     } else {

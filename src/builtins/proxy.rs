@@ -1042,6 +1042,31 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                 }
                 cur = o.proto;
             }
+            Some(HeapObject::TypedArray(ta)) => {
+                if vm.array_props_len > 0
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                    && let Some((val, desc_opt)) =
+                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
+                {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                let ta_proto = vm
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(vm.typed_array_proto);
+                cur = vm.effective_builtin_proto(h, ta_proto);
+            }
             _ => break,
         }
     }
@@ -1122,6 +1147,15 @@ fn set_data_on_receiver(
             .is_ok();
         return Ok(JsValue::from_bool(ok));
     }
+    if recv_h.kind() == HeapKind::TypedArray
+        && let Some((n, valid)) = vm.typed_array_numeric_index(recv_h, name)
+    {
+        if vm.is_typed_array_immutable(recv_h) || !valid {
+            return Ok(JsValue::from_bool(false));
+        }
+        let ok = vm.typed_array_element_set(recv_h, n, value)?;
+        return Ok(JsValue::from_bool(ok));
+    }
     let ok = vm.set_index(receiver, key, value).is_ok();
     Ok(JsValue::from_bool(ok))
 }
@@ -1161,6 +1195,21 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             return Ok(JsValue::from_bool(ok));
         }
         let name = vm.to_property_key(key).into_owned();
+        if h.kind() == HeapKind::TypedArray
+            && let Some((n, valid)) = vm.typed_array_numeric_index(h, &name)
+        {
+            if vm.is_typed_array_immutable(h) {
+                return Ok(JsValue::from_bool(false));
+            }
+            if vm.strict_eq(target, receiver) {
+                let ok = vm.typed_array_element_set(h, n, value)?;
+                return Ok(JsValue::from_bool(ok));
+            }
+            if !valid {
+                return Ok(JsValue::from_bool(true));
+            }
+            return set_data_on_receiver(vm, &name, key, value, receiver);
+        }
         match find_ordinary_property(vm, h, &name) {
             PropLookup::Accessor {
                 setter: Some(s), ..

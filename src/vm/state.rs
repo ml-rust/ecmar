@@ -667,6 +667,8 @@ pub struct Vm {
     pub(crate) symbol_registry: FxHashMap<String, Handle>,
     /// Reverse map from `Symbol.id` to registry key for `Symbol.keyFor`.
     pub(crate) symbol_reverse_registry: FxHashMap<u64, String>,
+    /// Recorded `Symbol` descriptions keyed by `Symbol.id`.
+    pub(crate) symbol_descriptions: FxHashMap<u64, Option<String>>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
     pub(crate) error_protos: FxHashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
@@ -959,6 +961,7 @@ impl Vm {
             date_proto: None,
             symbol_registry: FxHashMap::default(),
             symbol_reverse_registry: FxHashMap::default(),
+            symbol_descriptions: FxHashMap::default(),
             error_protos: FxHashMap::default(),
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
@@ -3072,6 +3075,25 @@ impl Vm {
     #[inline]
     pub(crate) fn is_symbol_key(key: &str) -> bool {
         key.starts_with(SYMBOL_KEY_PREFIX)
+    }
+
+    /// Records the description of a `Symbol` value by its unique id.
+    pub(crate) fn record_symbol_description(&mut self, val: JsValue) {
+        if let Some(h) = val.as_handle()
+            && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
+        {
+            self.symbol_descriptions
+                .entry(sym.id)
+                .or_insert_with(|| sym.description.clone());
+        }
+    }
+
+    /// Looks up the recorded description for a `Symbol` id.
+    pub(crate) fn symbol_description(&self, id: u64) -> Option<String> {
+        if let Some(desc) = self.symbol_descriptions.get(&id) {
+            return desc.clone();
+        }
+        self.symbol_reverse_registry.get(&id).cloned()
     }
 
     /// Formats a [`JsValue`] into its human-readable ECMAScript string representation.

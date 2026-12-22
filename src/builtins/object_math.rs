@@ -611,14 +611,17 @@ fn obj_proto_property_is_enumerable(
             .ok()
             .zip(vm.heap.get_string(h).map(|s| s.chars().count()))
             .is_some_and(|(idx, len)| idx < len),
-        HeapKind::TypedArray => key
-            .parse::<usize>()
-            .ok()
-            .zip(match vm.heap.get(h) {
-                Some(HeapObject::TypedArray(ta)) => Some(ta.length),
-                _ => None,
-            })
-            .is_some_and(|(idx, len)| idx < len),
+        HeapKind::TypedArray => {
+            if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
+                is_valid_integer_index(vm, h, num_idx).is_some()
+            } else {
+                existing_prop_bag(vm, h).is_some_and(|bag| {
+                    vm.heap
+                        .get_property_descriptor(bag, &key, &vm.shapes)
+                        .is_some_and(|(_, desc)| desc.attrs.enumerable)
+                })
+            }
+        }
         _ => false,
     };
     Ok(JsValue::from_bool(enumerable))
@@ -1426,10 +1429,23 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let keys = if let Some(h) = target.as_handle()
-        && h.kind() == HeapKind::Proxy
-    {
-        crate::builtins::proxy_enumerable_own_keys(vm, h)?
+    let keys = if let Some(h) = target.as_handle() {
+        match h.kind() {
+            HeapKind::Proxy => crate::builtins::proxy_enumerable_own_keys(vm, h)?,
+            HeapKind::TypedArray => {
+                let len = typed_array_current_length(vm, h).unwrap_or(0);
+                let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+                if let Some(bag) = existing_prop_bag(vm, h) {
+                    for k in vm.own_keys(JsValue::from_handle(bag)) {
+                        if !Vm::is_symbol_key(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                keys
+            }
+            _ => vm.own_keys(target),
+        }
     } else {
         vm.own_keys(target)
     };
@@ -1928,50 +1944,38 @@ fn apply_define_property_with_array(
     let req_writable = own_writable.map(|v| vm.is_truthy(v));
     let (target, existing) = if target.kind() == HeapKind::TypedArray {
         if let Some(num_idx) = canonical_numeric_index_string(vm, key) {
-            if !num_idx.is_finite()
-                || num_idx.fract() != 0.0
-                || num_idx < 0.0
-                || (num_idx == 0.0 && num_idx.is_sign_negative())
-            {
+            let Some(idx) = is_valid_integer_index(vm, target, num_idx) else {
                 return Err(EcmaError::TypeError(format!(
                     "Cannot define property: {key}"
                 )));
-            }
-            let cur_len = match vm.heap.get(target) {
-                Some(HeapObject::TypedArray(ta)) => {
-                    let ta = *ta;
-                    let detached = matches!(
-                        vm.heap.get(ta.buffer),
-                        Some(HeapObject::ArrayBuffer(b)) if b.detached
-                    );
-                    if detached {
-                        None
-                    } else if let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) {
-                        let width = ta.kind.byte_width();
-                        if ta.auto_length {
-                            (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
-                        } else {
-                            ta.length
-                                .checked_mul(width)
-                                .and_then(|n| ta.byte_offset.checked_add(n))
-                                .filter(|&end| end <= buf_len)
-                                .map(|_| ta.length)
-                        }
-                    } else {
-                        None
+            };
+            let immutable = match vm.heap.get(target) {
+                Some(HeapObject::TypedArray(ta)) => matches!(
+                    vm.heap.get(ta.buffer),
+                    Some(HeapObject::ArrayBuffer(b)) if b.immutable
+                ),
+                _ => false,
+            };
+            if immutable {
+                if is_accessor
+                    || req_configurable == Some(true)
+                    || req_enumerable == Some(false)
+                    || req_writable == Some(true)
+                {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot define property: {key}"
+                    )));
+                }
+                if let Some(val) = own_value {
+                    let cur = crate::builtins::typed_array::typed_array_get(&vm.heap, target, idx)
+                        .unwrap_or_else(JsValue::undefined);
+                    if !same_value(vm, val, cur) {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot define property: {key}"
+                        )));
                     }
                 }
-                _ => None,
-            };
-            let Some(cur_len) = cur_len else {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot define property: {key}"
-                )));
-            };
-            if num_idx >= cur_len as f64 {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot define property: {key}"
-                )));
+                return Ok(());
             }
             if is_accessor
                 || req_configurable == Some(false)
@@ -1983,12 +1987,7 @@ fn apply_define_property_with_array(
                 )));
             }
             if let Some(val) = own_value {
-                crate::builtins::typed_array::write_element_value(
-                    vm,
-                    target,
-                    num_idx as usize,
-                    val,
-                )?;
+                crate::builtins::typed_array::write_element_value(vm, target, idx, val)?;
             }
             return Ok(());
         }
@@ -2226,6 +2225,43 @@ fn canonical_numeric_index_string(vm: &Vm, key: &str) -> Option<f64> {
     }
     let formatted = vm.format_value(Vm::number_to_value(n));
     (formatted == key).then_some(n)
+}
+
+fn typed_array_current_length(vm: &Vm, h: Handle) -> Option<usize> {
+    let HeapObject::TypedArray(ta) = vm.heap.get(h)? else {
+        return None;
+    };
+    let ta = *ta;
+    let detached = matches!(
+        vm.heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.detached
+    );
+    if detached {
+        return None;
+    }
+    let buf_len = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len)?;
+    let width = ta.kind.byte_width();
+    if ta.auto_length {
+        (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
+    } else {
+        ta.length
+            .checked_mul(width)
+            .and_then(|n| ta.byte_offset.checked_add(n))
+            .filter(|&end| end <= buf_len)
+            .map(|_| ta.length)
+    }
+}
+
+fn is_valid_integer_index(vm: &Vm, h: Handle, num_idx: f64) -> Option<usize> {
+    if !num_idx.is_finite()
+        || num_idx.fract() != 0.0
+        || num_idx < 0.0
+        || (num_idx == 0.0 && num_idx.is_sign_negative())
+    {
+        return None;
+    }
+    let cur_len = typed_array_current_length(vm, h)?;
+    (num_idx < cur_len as f64).then_some(num_idx as usize)
 }
 
 fn parse_array_index_str(name: &str) -> Option<u32> {
@@ -2624,7 +2660,28 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             keys.push("length".into());
             keys
         }
-        Some(HeapObject::TypedArray(ta)) => (0..ta.length).map(|i| i.to_string()).collect(),
+        Some(HeapObject::TypedArray(_)) => {
+            let len = typed_array_current_length(vm, h).unwrap_or(0);
+            let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+            if let Some(bag) = existing_prop_bag(vm, h)
+                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+            {
+                if let Some(dict) = o.dict.as_ref() {
+                    for (k, _, _) in &dict.entries {
+                        if !Vm::is_symbol_key(k) && !k.starts_with('\0') {
+                            keys.push(k.clone());
+                        }
+                    }
+                } else {
+                    for k in vm.shapes.keys(o.shape) {
+                        if !Vm::is_symbol_key(k) && !k.starts_with('\0') {
+                            keys.push(k.to_string());
+                        }
+                    }
+                }
+            }
+            keys
+        }
         Some(HeapObject::RegExp(_)) => vec!["lastIndex".into()],
         Some(HeapObject::Function(f)) => {
             let mut keys = f
@@ -2830,9 +2887,39 @@ fn get_own_descriptor_for(
             }
             Ok(None)
         }
+        HeapKind::TypedArray => {
+            if let Some(num_idx) = canonical_numeric_index_string(vm, key) {
+                let Some(idx) = is_valid_integer_index(vm, target_h, num_idx) else {
+                    return Ok(None);
+                };
+                let Some(val) =
+                    crate::builtins::typed_array::typed_array_get(&vm.heap, target_h, idx)
+                else {
+                    return Ok(None);
+                };
+                let immutable = match vm.heap.get(target_h) {
+                    Some(HeapObject::TypedArray(ta)) => matches!(
+                        vm.heap.get(ta.buffer),
+                        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+                    ),
+                    _ => false,
+                };
+                let attrs = if immutable {
+                    PropertyAttributes::new(false, true, false)
+                } else {
+                    PropertyAttributes::new(true, true, true)
+                };
+                return Ok(Some((val, PropertyDescriptor::data(attrs))));
+            }
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
+            {
+                return Ok(vm.heap.get_property_descriptor(bag, key, &vm.shapes));
+            }
+            Ok(None)
+        }
         HeapKind::RegExp
         | HeapKind::Promise
-        | HeapKind::TypedArray
         | HeapKind::Map
         | HeapKind::Set
         | HeapKind::WeakMap
@@ -3436,6 +3523,7 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
             "Cannot convert object to primitive value".into(),
         ));
     }
+    vm.record_symbol_description(val);
     Ok(primitive_to_property_key(vm, val))
 }
 
@@ -3545,6 +3633,7 @@ fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::Array
         | HeapKind::Promise
         | HeapKind::RegExp
+        | HeapKind::TypedArray
         | HeapKind::Map
         | HeapKind::Set
         | HeapKind::WeakMap
@@ -3591,10 +3680,11 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
         | HeapKind::WeakRef
         | HeapKind::FinalizationRegistry
         | HeapKind::DataView
-        | HeapKind::SharedArrayBuffer => {
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::TypedArray => {
             Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
         }
-        HeapKind::TypedArray | HeapKind::Generator | HeapKind::Iterator => Ok(true),
+        HeapKind::Generator | HeapKind::Iterator => Ok(true),
     }
 }
 
@@ -3602,11 +3692,12 @@ fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
     if let Some(id_str) = key.strip_prefix("\u{0001}__sym_")
         && let Ok(id) = id_str.parse::<u64>()
     {
+        let description = vm.symbol_description(id);
         return vm
             .heap
             .alloc(HeapObject::Symbol(crate::heap::JsSymbol {
                 id,
-                description: None,
+                description,
             }))
             .map(JsValue::from_handle);
     }
@@ -3720,6 +3811,7 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             HeapKind::Object
             | HeapKind::Array
             | HeapKind::RegExp
+            | HeapKind::TypedArray
             | HeapKind::Function
             | HeapKind::NativeFn => {
                 let bag = vm.resolve_prop_target(th)?;
@@ -4205,10 +4297,8 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
                 );
             if in_bag || key == "length" || key == "byteLength" || key == "buffer" {
                 true
-            } else if let Ok(idx) = key.parse::<usize>()
-                && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
-            {
-                idx < ta.length
+            } else if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
+                is_valid_integer_index(vm, h, num_idx).is_some()
             } else {
                 false
             }

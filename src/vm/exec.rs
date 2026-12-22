@@ -1261,7 +1261,15 @@ impl Vm {
                         Ok(None)
                     } else {
                         self.frames[frame_idx].ip = ip;
-                        let r = self.set_index(o, k, v);
+                        let r = if self
+                            .protos
+                            .get(proto_id as usize)
+                            .is_some_and(|p| p.is_strict)
+                        {
+                            self.set_index_strict(o, k, v)
+                        } else {
+                            self.set_index(o, k, v)
+                        };
                         ip = self.frames[frame_idx].ip;
                         r.map(|()| None)
                     }
@@ -3127,7 +3135,7 @@ impl Vm {
                 {
                     crate::builtins::proxy_has(self, h, key)?
                 } else {
-                    self.exec_in(frame_idx, dst, a, b)
+                    self.exec_in(frame_idx, dst, a, b)?
                 };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }

@@ -631,12 +631,200 @@ impl Vm {
         Ok(())
     }
 
-    /// Executes `OpCode::In`, walking the prototype chain with a cycle guard.
-    pub(super) fn exec_in(&self, frame_idx: usize, dst: u16, a: u16, b: u16) -> bool {
-        let key = self.to_property_key(self.read_reg(frame_idx, a));
+    /// Executes `OpCode::In`, walking the prototype chain with a cycle guard
+    /// and invoking `Proxy` `has` traps on prototype objects.
+    pub(super) fn exec_in(
+        &mut self,
+        frame_idx: usize,
+        dst: u16,
+        a: u16,
+        b: u16,
+    ) -> EcmaResult<bool> {
+        let raw_key = self.read_reg(frame_idx, a);
         let obj = self.read_reg(frame_idx, b);
         let _ = dst;
-        self.has_property_str(obj, &key)
+        let Some(handle) = obj.as_handle() else {
+            return Ok(false);
+        };
+        let key_str = self.to_property_key(raw_key).into_owned();
+        if let Some(proxy_h) = self.find_proto_proxy_for_has(handle, &key_str) {
+            let key_val = if raw_key
+                .as_handle()
+                .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::Symbol))
+            {
+                raw_key
+            } else {
+                self.heap.alloc_string(&key_str)?
+            };
+            return crate::builtins::proxy_has(self, proxy_h, key_val);
+        }
+        Ok(self.has_property_str(obj, &key_str))
+    }
+
+    /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `key`.
+    fn find_proto_proxy_for_has(&self, start: Handle, key: &str) -> Option<Handle> {
+        let mut cur = match start.kind() {
+            HeapKind::Proxy => return Some(start),
+            HeapKind::Object => {
+                if self
+                    .heap
+                    .get_own_property(start, key, &self.shapes)
+                    .is_some()
+                {
+                    return None;
+                }
+                if Some(start) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                    return None;
+                }
+                match self.heap.get(start) {
+                    Some(HeapObject::Object(o)) => o.proto.or(self.object_proto),
+                    _ => None,
+                }
+            }
+            HeapKind::Array => {
+                if key == "length" {
+                    return None;
+                }
+                if let Ok(idx) = key.parse::<usize>()
+                    && let Some(HeapObject::Array(arr)) = self.heap.get(start)
+                    && idx < arr.len()
+                    && !arr[idx].is_empty()
+                {
+                    return None;
+                }
+                if self.array_props_len > 0
+                    && let Some(super::state::ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
+                    && self
+                        .heap
+                        .get_own_property(*bag, key, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                self.effective_builtin_proto(start, self.array_proto)
+            }
+            HeapKind::TypedArray => {
+                if super::ops::canonical_numeric_index_string(key).is_some() {
+                    return None;
+                }
+                if self.array_props_len > 0
+                    && let Some(super::state::ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
+                    && self
+                        .heap
+                        .get_own_property(*bag, key, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                match self.heap.get(start) {
+                    Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
+                        start,
+                        self.typed_array_protos
+                            .get(ta.kind as usize)
+                            .copied()
+                            .flatten()
+                            .or(self.typed_array_proto),
+                    ),
+                    _ => self.effective_builtin_proto(start, self.typed_array_proto),
+                }
+            }
+            HeapKind::Function => {
+                if key == "prototype" || key == "name" {
+                    return None;
+                }
+                if let Some(HeapObject::Function(f)) = self.heap.get(start)
+                    && let Some(props) = f.props
+                    && self
+                        .heap
+                        .get_own_property(props, key, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                match self.heap.get(start) {
+                    Some(HeapObject::Function(f)) => {
+                        f.proto.or(self.function_proto).or(self.object_proto)
+                    }
+                    _ => self.function_proto.or(self.object_proto),
+                }
+            }
+            _ => return None,
+        };
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > MAX_PROTO_DEPTH {
+                break;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::Proxy(_)) => return Some(h),
+                Some(HeapObject::Object(o)) => {
+                    if self.heap.get_own_property(h, key, &self.shapes).is_some() {
+                        return None;
+                    }
+                    cur = o.proto;
+                }
+                Some(HeapObject::Array(arr)) => {
+                    if key == "length" {
+                        return None;
+                    }
+                    if let Ok(idx) = key.parse::<usize>()
+                        && idx < arr.len()
+                        && !arr[idx].is_empty()
+                    {
+                        return None;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(super::state::ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(*bag, key, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur = self.effective_builtin_proto(h, self.array_proto);
+                }
+                Some(HeapObject::TypedArray(ta)) => {
+                    if super::ops::canonical_numeric_index_string(key).is_some() {
+                        return None;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(super::state::ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(*bag, key, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur = self.effective_builtin_proto(
+                        h,
+                        self.typed_array_protos
+                            .get(ta.kind as usize)
+                            .copied()
+                            .flatten()
+                            .or(self.typed_array_proto),
+                    );
+                }
+                Some(HeapObject::Function(f)) => {
+                    if key == "prototype" || key == "name" {
+                        return None;
+                    }
+                    if let Some(props) = f.props
+                        && self
+                            .heap
+                            .get_own_property(props, key, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                _ => break,
+            }
+        }
+        None
     }
 
     /// Returns `true` if `key` exists as an own or inherited property on `obj`.
@@ -692,7 +880,7 @@ impl Vm {
                         }
                     }
                 }
-                self.array_proto
+                self.effective_builtin_proto(handle, self.array_proto)
             }
             HeapKind::Function => {
                 if key == "prototype" || key == "name" {
@@ -750,23 +938,29 @@ impl Vm {
             HeapKind::BigInt => self.bigint_proto,
             HeapKind::Iterator => self.iterator_proto,
             HeapKind::TypedArray => {
-                if key == "length" || key == "byteLength" || key == "buffer" {
-                    return true;
+                if let Some(n) = super::ops::canonical_numeric_index_string(key) {
+                    return super::ops::typed_array_valid_index(&self.heap, handle, n).is_some();
                 }
-                if let Ok(idx) = key.parse::<usize>()
-                    && let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle)
-                    && idx < ta.length
+                if self.array_props_len > 0
+                    && let Some(super::state::ArrayPropBag::Obj(bag)) =
+                        self.array_props.get(&handle)
+                    && self
+                        .heap
+                        .get_own_property(*bag, key, &self.shapes)
+                        .is_some()
                 {
                     return true;
                 }
                 match self.heap.get(handle) {
-                    Some(HeapObject::TypedArray(ta)) => self
-                        .typed_array_protos
-                        .get(ta.kind as usize)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto),
-                    _ => self.typed_array_proto,
+                    Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
+                        handle,
+                        self.typed_array_protos
+                            .get(ta.kind as usize)
+                            .copied()
+                            .flatten()
+                            .or(self.typed_array_proto),
+                    ),
+                    _ => self.effective_builtin_proto(handle, self.typed_array_proto),
                 }
             }
             HeapKind::RegExp => {
@@ -3006,16 +3200,16 @@ impl Vm {
                         let mut osr_boxed =
                             boxed_key.as_ref().map_or_else(Vec::new, |b| b.to_vec());
                         osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                            self.enqueue_bg_compile(
-                                crate::jit::bg::BgJobKind::Osr {
-                                    proto_id,
-                                    entry_pc: target,
-                                    boxed_key,
-                                },
-                                2,
-                                true,
-                                osr_boxed,
-                            );
+                        self.enqueue_bg_compile(
+                            crate::jit::bg::BgJobKind::Osr {
+                                proto_id,
+                                entry_pc: target,
+                                boxed_key,
+                            },
+                            2,
+                            true,
+                            osr_boxed,
+                        );
                     }
                 }
                 OsrOutcome::Return(JsValue::from_bits(bits))
@@ -3256,15 +3450,13 @@ impl Vm {
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
         }
-        let Some((proto_ic_epoch, is_large_fn, has_loop)) =
-            self.protos.get(idx).map(|p| {
-                (
-                    p.ic_epoch,
-                    p.code.len() > 512 || p.reg_count > 64,
-                    p.has_loop,
-                )
-            })
-        else {
+        let Some((proto_ic_epoch, is_large_fn, has_loop)) = self.protos.get(idx).map(|p| {
+            (
+                p.ic_epoch,
+                p.code.len() > 512 || p.reg_count > 64,
+                p.has_loop,
+            )
+        }) else {
             return;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
@@ -3284,8 +3476,7 @@ impl Vm {
                 };
                 !entry.optimized && fast_execs >= tier_up_threshold
             } else {
-                !entry.optimized
-                    && fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
+                !entry.optimized && fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
             };
             let needs_recompile = !entry.disabled
                 && (self.sync_jit || !entry.bg_pending)

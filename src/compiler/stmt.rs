@@ -1053,6 +1053,67 @@ impl Compiler {
         self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx)
     }
 
+    /// Throws `TypeError` when a static computed class field key resolves to `"prototype"`
+    /// (ES2024 `MakeConstructor` defines `F.prototype` as non-writable and non-configurable).
+    fn emit_check_not_prototype_key(&mut self, key_reg: u16) -> EcmaResult<()> {
+        let typeof_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::Typeof {
+            dst: typeof_reg,
+            src: key_reg,
+        });
+        let sym_str_idx = self.cur_mut()?.add_string_const("symbol")?;
+        let sym_str_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: sym_str_reg,
+            idx: sym_str_idx,
+        });
+        let is_sym_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_sym_reg,
+            a: typeof_reg,
+            b: sym_str_reg,
+        });
+        let j_sym = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: is_sym_reg,
+            target: 0,
+        });
+        let empty_idx = self.cur_mut()?.add_string_const("")?;
+        let empty_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: empty_reg,
+            idx: empty_idx,
+        });
+        self.cur_mut()?.emit(OpCode::Add {
+            dst: key_reg,
+            a: key_reg,
+            b: empty_reg,
+        });
+        let proto_idx = self.cur_mut()?.add_string_const("prototype")?;
+        let proto_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: proto_reg,
+            idx: proto_idx,
+        });
+        let is_proto_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: is_proto_reg,
+            a: key_reg,
+            b: proto_reg,
+        });
+        let j_ok = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: is_proto_reg,
+            target: 0,
+        });
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Classes may not have a static property named 'prototype'")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let ok_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_sym, ok_pc);
+        self.cur_mut()?.patch_jump(j_ok, ok_pc);
+        Ok(())
+    }
+
     pub(super) fn emit_instance_inits(
         &mut self,
         fields: &[ClassField],
@@ -1089,6 +1150,9 @@ impl Compiler {
                 if let Some(key_expr) = &field.computed_key {
                     let key_reg = c.alloc_temp()?;
                     c.compile_expr(key_expr, key_reg)?;
+                    if field.is_static {
+                        c.emit_check_not_prototype_key(key_reg)?;
+                    }
                     c.cur_mut()?.emit(OpCode::SetIndex {
                         obj: this_reg,
                         key: key_reg,

@@ -42,12 +42,45 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
         .heap
         .define_property(intl, "supportedValuesOf", sv, fn_desc, &mut vm.shapes)?;
 
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+        let desc = vm.heap.alloc_string("IntlLegacyConstructedSymbol")?;
+        if let Ok(sym_val) = vm.call_value(sym_ctor, JsValue::undefined(), &[desc])
+            && sym_val
+                .as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            vm.heap
+                .set_host_data(intl, Box::new(IntlFallbackSymbol(sym_val)))?;
+        }
+    }
+
     locale::install(vm, intl, object_proto)?;
     formatters::install(vm, intl, object_proto)?;
     segmenter::install(vm, intl, object_proto)?;
 
     vm.globals.insert("Intl".into(), JsValue::from_handle(intl));
     Ok(())
+}
+
+struct IntlFallbackSymbol(JsValue);
+
+impl crate::property::HostData for IntlFallbackSymbol {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.0);
+    }
+}
+
+/// Returns the property key for `%Intl%.[[FallbackSymbol]]` (`IntlLegacyConstructedSymbol`).
+pub(crate) fn fallback_symbol_key(vm: &mut Vm) -> Option<String> {
+    let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
+    let sym_val = vm.heap.host_data::<IntlFallbackSymbol>(intl_h)?.0;
+    Some(vm.to_property_key(sym_val).into_owned())
 }
 
 /// Defines `[Symbol.toStringTag]` on `target` with `{ writable: false, enumerable: false, configurable: true }`.

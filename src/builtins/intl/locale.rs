@@ -605,7 +605,9 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
             let mut in_t_lang_variants = false;
             if sb == b't'
                 && let Some(&first) = parts.get(idx)
-                && first.len() != 2
+                && !(first.len() == 2
+                    && first.as_bytes()[0].is_ascii_alphabetic()
+                    && first.as_bytes()[1].is_ascii_digit())
             {
                 let t_lang = first.to_ascii_lowercase();
                 if t_lang == "root" || !is_valid_language_subtag(&t_lang) {

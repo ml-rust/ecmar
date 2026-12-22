@@ -618,8 +618,8 @@ impl Parser {
         Ok(expr)
     }
 
-    pub(super) fn parse_left_hand_expr(&mut self) -> EcmaResult<Expr> {
-        let mut expr = if self.eat(&TokenKind::New) {
+    fn parse_new_expr(&mut self) -> EcmaResult<Expr> {
+        if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
                 let prop = self.expect_ident()?;
                 if prop != "target" {
@@ -632,28 +632,35 @@ impl Parser {
                         "'new.target' expression is not allowed here".into(),
                     ));
                 }
-                Expr::NewTarget
-            } else {
-                if matches!(self.peek(), TokenKind::Import)
-                    && (matches!(self.peek_at(1), TokenKind::LParen)
-                        || (matches!(self.peek_at(1), TokenKind::Dot)
-                            && self.is_unescaped_ident(2, "source")))
-                {
-                    return Err(EcmaError::SyntaxError(
-                        "Cannot use new with import()".into(),
-                    ));
-                }
-                let callee = self.parse_member_base()?;
-                let args = if matches!(self.peek(), TokenKind::LParen) {
-                    self.parse_arg_list()?
-                } else {
-                    Vec::new()
-                };
-                Expr::New {
-                    callee: Box::new(callee),
-                    args,
-                }
+                return Ok(Expr::NewTarget);
             }
+            if matches!(self.peek(), TokenKind::Import)
+                && (matches!(self.peek_at(1), TokenKind::LParen)
+                    || (matches!(self.peek_at(1), TokenKind::Dot)
+                        && self.is_unescaped_ident(2, "source")))
+            {
+                return Err(EcmaError::SyntaxError(
+                    "Cannot use new with import()".into(),
+                ));
+            }
+            let callee = self.parse_new_expr()?;
+            let args = if matches!(self.peek(), TokenKind::LParen) {
+                self.parse_arg_list()?
+            } else {
+                Vec::new()
+            };
+            Ok(Expr::New {
+                callee: Box::new(callee),
+                args,
+            })
+        } else {
+            self.parse_member_base()
+        }
+    }
+
+    pub(super) fn parse_left_hand_expr(&mut self) -> EcmaResult<Expr> {
+        let mut expr = if matches!(self.peek(), TokenKind::New) {
+            self.parse_new_expr()?
         } else {
             self.parse_primary()?
         };

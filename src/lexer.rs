@@ -286,6 +286,20 @@ pub struct Lexer<'a> {
     col: u32,
     /// Nesting stack tracking `{` depth inside template `${ ... }` expressions.
     template_braces: Vec<usize>,
+    /// Nesting stack tracking whether each open `{` is a statement/decl block or expression.
+    brace_stack: Vec<BraceKind>,
+    /// Nesting stack tracking whether each open `(` is a statement/decl header.
+    paren_stack: Vec<ParenKind>,
+    /// Whether the next token is at a statement/declaration start position.
+    stmt_start: bool,
+    /// Whether the next `{` opens a statement/declaration block regardless of `stmt_start`.
+    next_brace_is_block: bool,
+    /// Whether we are inside a `function` declaration header awaiting its `(` param list.
+    pending_fn_decl: bool,
+    /// Whether we are inside a `class` declaration header awaiting its `{` body.
+    pending_class_decl: bool,
+    /// Pending statement header paren kind (`if`/`for`/`while`/`with`/`switch`/`catch`).
+    pending_stmt_header: Option<ParenKind>,
     /// Whether `/` starts a regex literal in the current lexer position.
     regex_allowed: bool,
     /// Whether the lexer is currently at the start of a line (for Annex B `-->`).
@@ -297,6 +311,20 @@ pub struct Lexer<'a> {
     _src: &'a str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Block,
+    Expr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    StmtHeader,
+    ForHeader,
+    FnDeclParams,
+    Other,
+}
+
 impl<'a> Lexer<'a> {
     /// Creates a new lexer over `src`.
     pub fn new(src: &'a str) -> Self {
@@ -306,6 +334,13 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             template_braces: Vec::new(),
+            brace_stack: Vec::new(),
+            paren_stack: Vec::new(),
+            stmt_start: true,
+            next_brace_is_block: false,
+            pending_fn_decl: false,
+            pending_class_decl: false,
+            pending_stmt_header: None,
             regex_allowed: true,
             line_start: true,
             is_module: false,
@@ -488,8 +523,7 @@ impl<'a> Lexer<'a> {
             if *depth == 0 {
                 self.advance();
                 let kind = self.read_template_chunk(false)?;
-                self.regex_allowed = token_allows_regex(&kind);
-                self.after_dot = false;
+                self.update_token_state(&kind);
                 return Ok(Token {
                     kind,
                     span,
@@ -500,8 +534,7 @@ impl<'a> Lexer<'a> {
             *depth -= 1;
             self.advance();
             let kind = TokenKind::RBrace;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -516,8 +549,7 @@ impl<'a> Lexer<'a> {
             }
             self.advance();
             let kind = TokenKind::LBrace;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -529,8 +561,7 @@ impl<'a> Lexer<'a> {
         if ch == '`' {
             self.advance();
             let kind = self.read_template_chunk(true)?;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -542,8 +573,7 @@ impl<'a> Lexer<'a> {
         if ch == '\'' || ch == '"' {
             let (s, has_escape, has_legacy_octal) = self.read_string(ch)?;
             let kind = TokenKind::String(s);
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -554,8 +584,7 @@ impl<'a> Lexer<'a> {
 
         if ch == '/' && self.regex_allowed && !matches!(self.peek_at(1), Some('/' | '*')) {
             let kind = self.read_regexp()?;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -596,8 +625,7 @@ impl<'a> Lexer<'a> {
                 first = false;
             }
             let kind = TokenKind::PrivateIdent(s);
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -609,8 +637,7 @@ impl<'a> Lexer<'a> {
         if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
         {
             let (kind, has_legacy_octal) = self.read_number_or_bigint()?;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -621,8 +648,7 @@ impl<'a> Lexer<'a> {
 
         if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
             let (kind, has_escape) = self.read_ident_or_keyword()?;
-            self.regex_allowed = token_allows_regex(&kind);
-            self.after_dot = false;
+            self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
@@ -632,14 +658,149 @@ impl<'a> Lexer<'a> {
         }
 
         let kind = self.read_punct_or_op()?;
-        self.regex_allowed = token_allows_regex(&kind);
-        self.after_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
+        self.update_token_state(&kind);
         Ok(Token {
             kind,
             span,
             has_escape: false,
             has_legacy_octal: false,
         })
+    }
+
+    fn update_token_state(&mut self, kind: &TokenKind) {
+        let was_after_dot = self.after_dot;
+        self.after_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
+        match kind {
+            TokenKind::LBrace => {
+                let is_block =
+                    self.next_brace_is_block || self.stmt_start || self.pending_class_decl;
+                self.brace_stack.push(if is_block {
+                    BraceKind::Block
+                } else {
+                    BraceKind::Expr
+                });
+                self.stmt_start = is_block;
+                self.next_brace_is_block = false;
+                self.pending_fn_decl = false;
+                self.pending_class_decl = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = true;
+            }
+            TokenKind::RBrace => {
+                let is_block = matches!(self.brace_stack.pop(), Some(BraceKind::Block) | None);
+                self.stmt_start = is_block;
+                self.next_brace_is_block = false;
+                self.pending_fn_decl = false;
+                self.pending_class_decl = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = is_block;
+            }
+            TokenKind::LParen => {
+                let pk = if let Some(h) = self.pending_stmt_header.take() {
+                    h
+                } else if self.pending_fn_decl {
+                    self.pending_fn_decl = false;
+                    ParenKind::FnDeclParams
+                } else {
+                    ParenKind::Other
+                };
+                self.paren_stack.push(pk);
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.regex_allowed = true;
+            }
+            TokenKind::RParen => {
+                let is_header = matches!(
+                    self.paren_stack.pop(),
+                    Some(ParenKind::StmtHeader | ParenKind::ForHeader | ParenKind::FnDeclParams)
+                );
+                self.next_brace_is_block = is_header;
+                self.stmt_start = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = is_header;
+            }
+            TokenKind::Semi => {
+                self.stmt_start = true;
+                self.next_brace_is_block = false;
+                self.pending_fn_decl = false;
+                self.pending_class_decl = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = true;
+            }
+            TokenKind::Else | TokenKind::Do | TokenKind::Try | TokenKind::Finally
+                if !was_after_dot =>
+            {
+                self.stmt_start = true;
+                self.next_brace_is_block = true;
+                self.pending_stmt_header = None;
+                self.regex_allowed = true;
+            }
+            TokenKind::If
+            | TokenKind::While
+            | TokenKind::With
+            | TokenKind::Switch
+            | TokenKind::Catch
+                if !was_after_dot =>
+            {
+                self.pending_stmt_header = Some(ParenKind::StmtHeader);
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.regex_allowed = false;
+            }
+            TokenKind::For if !was_after_dot => {
+                self.pending_stmt_header = Some(ParenKind::ForHeader);
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.regex_allowed = false;
+            }
+            TokenKind::Await if !was_after_dot => {
+                // Keep `pending_stmt_header` for `for await (...)`.
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.regex_allowed = true;
+            }
+            TokenKind::Function if !was_after_dot => {
+                if self.stmt_start {
+                    self.pending_fn_decl = true;
+                }
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = false;
+            }
+            TokenKind::Class if !was_after_dot => {
+                if self.stmt_start {
+                    self.pending_class_decl = true;
+                }
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = false;
+            }
+            TokenKind::Async if !was_after_dot => {
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = false;
+            }
+            TokenKind::Export | TokenKind::Default if !was_after_dot => {
+                self.stmt_start = true;
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = false;
+            }
+            TokenKind::Of if !was_after_dot => {
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = self.paren_stack.last() == Some(&ParenKind::ForHeader);
+            }
+            _ => {
+                self.stmt_start = false;
+                self.next_brace_is_block = false;
+                self.pending_stmt_header = None;
+                self.regex_allowed = token_allows_regex(kind);
+            }
+        }
     }
 
     fn read_regexp(&mut self) -> EcmaResult<TokenKind> {
@@ -1442,7 +1603,6 @@ fn token_allows_regex(kind: &TokenKind) -> bool {
             | TokenKind::Throw
             | TokenKind::Case
             | TokenKind::In
-            | TokenKind::Of
             | TokenKind::Instanceof
             | TokenKind::Typeof
             | TokenKind::Void

@@ -553,6 +553,17 @@ impl Compiler {
         self.emit_assign_ident_lexical(name, src)
     }
 
+    fn is_upvalue_const(&self, frame_idx: usize, name: &str) -> bool {
+        let mut idx = frame_idx;
+        while idx > 0 {
+            idx -= 1;
+            if let Some((_, is_const)) = self.resolve_local_at(idx, name) {
+                return is_const;
+            }
+        }
+        false
+    }
+
     fn emit_assign_ident_lexical(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, is_const)) = self.resolve_local_at(frame_idx, name) {
@@ -578,6 +589,13 @@ impl Compiler {
             return self.emit_throw_tdz(name);
         }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
+            if self.is_upvalue_const(frame_idx, name) {
+                let msg_idx = self
+                    .cur_mut()?
+                    .add_string_const(&format!("Assignment to constant variable '{name}'"))?;
+                self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+                return Ok(());
+            }
             self.cur_mut()?
                 .emit(OpCode::SetUpvalue { idx: uv_idx, src });
             self.sync_module_export_if_needed(name, src)?;

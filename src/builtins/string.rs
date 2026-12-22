@@ -1732,7 +1732,8 @@ fn replace_with_regex_fn(
         };
         call_args.push(JsValue::from_int(char_idx as i32));
         let res = vm.call_value(rep_arg, JsValue::undefined(), &call_args)?;
-        out.push_str(&vm.format_value(res));
+        let rep_str = to_string_checked(vm, res)?;
+        out.push_str(&rep_str);
         replaced_any = true;
         if abs_start == abs_end {
             if abs_end >= s.len() {
@@ -2066,9 +2067,10 @@ pub(crate) fn str_replace_plain(
                 JsValue::undefined(),
                 &[m_val, JsValue::from_int(char_idx), src_val],
             )?;
+            let rep_str = to_string_checked(vm, res)?;
             let mut out = String::with_capacity(s.len());
             out.push_str(&s[..pos]);
-            out.push_str(&vm.format_value(res));
+            out.push_str(&rep_str);
             out.push_str(&s[pos + needle_len..]);
             return vm.heap.alloc_string(out);
         }
@@ -2098,7 +2100,11 @@ pub(crate) fn str_replace_plain(
             Some(crate::heap::HeapObject::String(js_s)),
             Some(crate::heap::HeapObject::String(js_needle)),
             Some(crate::heap::HeapObject::String(js_rep)),
-        ) = (vm.heap.get(receiver_handle), vm.heap.get(sh), vm.heap.get(rh))
+        ) = (
+            vm.heap.get(receiver_handle),
+            vm.heap.get(sh),
+            vm.heap.get(rh),
+        )
         && let (Some(s), Some(needle), Some(rep)) = (
             js_s.as_flat_str(),
             js_needle.as_flat_str(),
@@ -3078,7 +3084,8 @@ fn str_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let this = require_string_this(vm, this)?;
     let mut out = receiver_str(vm, this)?;
     for &v in args {
-        out.push_str(&vm.format_value(v));
+        let s = to_string_checked(vm, v)?;
+        out.push_str(&s);
     }
     vm.heap.alloc_string(out)
 }

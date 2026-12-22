@@ -12,7 +12,7 @@ use crate::builtins::temporal::{
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, NativeFnId};
-use crate::property::{HostData, PropertyAttributes};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
 
@@ -1197,6 +1197,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Currency code is required with currency style".into(),
             ));
         }
+        let currency = if style == "currency" { currency } else { None };
         let unit = get_opt_str(vm, opts, "unit")?;
         if let Some(u) = &unit
             && !is_well_formed_unit_identifier(u)
@@ -1535,7 +1536,14 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             )));
         }
 
-        let obj = ctor_instance(vm, this, proto)?;
+        let is_already_initialized = this
+            .as_handle()
+            .is_some_and(|h| vm.heap.host_data::<NumberFormatData>(h).is_some());
+        let obj = if is_already_initialized {
+            vm.heap.alloc_object(Some(proto))?
+        } else {
+            ctor_instance(vm, this, proto)?
+        };
         vm.heap.set_host_data(
             obj,
             Box::new(NumberFormatData {
@@ -1565,6 +1573,20 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 bound_format: None,
             }),
         )?;
+        if is_already_initialized
+            && let Some(th) = this.as_handle()
+            && let Some(sym_key) = super::fallback_symbol_key(vm)
+        {
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = vm.heap.define_property(
+                th,
+                &sym_key,
+                JsValue::from_handle(obj),
+                desc,
+                &mut vm.shapes,
+            )?;
+            return Ok(this);
+        }
         Ok(JsValue::from_handle(obj))
     })?;
 
@@ -1587,11 +1609,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
 }
 
 fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError(
-            "Expected Intl.NumberFormat receiver".into(),
-        ));
-    };
+    let h = unwrap_nf(vm, this)?;
     let cached = vm
         .heap
         .host_data::<NumberFormatData>(h)
@@ -1625,7 +1643,7 @@ fn to_intl_numeric_f64(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
 }
 
 fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = nf_data(vm, this)?;
+    let h = unwrap_nf(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -1640,7 +1658,7 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Invalid number in formatRange".into(),
         ));
     }
-    let cfg = nf_data(vm, this)?;
+    let cfg = nf_data(vm, JsValue::from_handle(h))?;
     let p1 = format_number_parts(cfg, start);
     let p2 = format_number_parts(cfg, end);
     let mut s1 = String::new();
@@ -1659,7 +1677,7 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = nf_data(vm, this)?;
+    let h = unwrap_nf(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -1674,7 +1692,7 @@ fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             "Invalid number in formatRangeToParts".into(),
         ));
     }
-    let cfg = nf_data(vm, this)?;
+    let cfg = nf_data(vm, JsValue::from_handle(h))?;
     let p1 = format_number_parts(cfg, start);
     let p2 = format_number_parts(cfg, end);
     let mut arr = Vec::new();
@@ -1704,6 +1722,28 @@ fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     Ok(JsValue::from_handle(h))
 }
 
+fn unwrap_nf(vm: &mut Vm, this: JsValue) -> EcmaResult<Handle> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.NumberFormat receiver".into(),
+        ));
+    };
+    if vm.heap.host_data::<NumberFormatData>(h).is_some() {
+        return Ok(h);
+    }
+    if let Some(key) = super::fallback_symbol_key(vm) {
+        let inner = vm.get_property(this, &key)?;
+        if let Some(ih) = inner.as_handle()
+            && vm.heap.host_data::<NumberFormatData>(ih).is_some()
+        {
+            return Ok(ih);
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Expected Intl.NumberFormat receiver".into(),
+    ))
+}
+
 fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -1725,10 +1765,10 @@ fn to_intl_decimal_input(vm: &mut Vm, arg: JsValue) -> DecimalInput {
 }
 
 fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = nf_data(vm, this)?;
+    let h = unwrap_nf(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let dec = to_intl_decimal_input(vm, arg);
-    let parts = format_number_parts_dec(nf_data(vm, this)?, dec);
+    let parts = format_number_parts_dec(nf_data(vm, JsValue::from_handle(h))?, dec);
     let mut out = String::new();
     for (_, v) in parts {
         out.push_str(&v);
@@ -1737,10 +1777,10 @@ fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = nf_data(vm, this)?;
+    let h = unwrap_nf(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let dec = to_intl_decimal_input(vm, arg);
-    let parts = format_number_parts_dec(nf_data(vm, this)?, dec);
+    let parts = format_number_parts_dec(nf_data(vm, JsValue::from_handle(h))?, dec);
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
         arr.push(make_part(vm, k, &v)?);
@@ -1750,7 +1790,8 @@ fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let d = nf_data(vm, this)?;
+    let h = unwrap_nf(vm, this)?;
+    let d = nf_data(vm, JsValue::from_handle(h))?;
     let (
         locale,
         numbering_system,
@@ -2720,14 +2761,22 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         let hour = get_opt_str(vm, opts, "hour")?;
         let minute = get_opt_str(vm, opts, "minute")?;
         let second = get_opt_str(vm, opts, "second")?;
-        let fractional_second_digits = get_opt_usize(vm, opts, "fractionalSecondDigits")?;
-        if let Some(fsd) = fractional_second_digits
-            && !(1..=3).contains(&fsd)
-        {
-            return Err(EcmaError::RangeError(
-                "fractionalSecondDigits must be between 1 and 3".into(),
-            ));
-        }
+        let fractional_second_digits = if check_options_arg(opts)? {
+            let val = vm.get_prop_ic(opts, "fractionalSecondDigits", u32::MAX, 0)?;
+            if val.is_undefined() {
+                None
+            } else {
+                let n = vm.to_number_checked(val)?;
+                if !n.is_finite() || !(1.0..=3.0).contains(&n) {
+                    return Err(EcmaError::RangeError(
+                        "fractionalSecondDigits must be between 1 and 3".into(),
+                    ));
+                }
+                Some(n.floor() as usize)
+            }
+        } else {
+            None
+        };
         let time_zone_name = get_opt_str(vm, opts, "timeZoneName")?;
         if let Some(tzn) = &time_zone_name
             && !matches!(
@@ -2921,8 +2970,29 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             hour12,
             bound_format: None,
         };
-        let obj = ctor_instance(vm, this, proto)?;
+        let is_already_initialized = this
+            .as_handle()
+            .is_some_and(|h| vm.heap.host_data::<DateTimeFormatData>(h).is_some());
+        let obj = if is_already_initialized {
+            vm.heap.alloc_object(Some(proto))?
+        } else {
+            ctor_instance(vm, this, proto)?
+        };
         vm.heap.set_host_data(obj, Box::new(data))?;
+        if is_already_initialized
+            && let Some(th) = this.as_handle()
+            && let Some(sym_key) = super::fallback_symbol_key(vm)
+        {
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = vm.heap.define_property(
+                th,
+                &sym_key,
+                JsValue::from_handle(obj),
+                desc,
+                &mut vm.shapes,
+            )?;
+            return Ok(this);
+        }
         Ok(JsValue::from_handle(obj))
     })?;
 
@@ -2945,11 +3015,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
 }
 
 fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError(
-            "Expected Intl.DateTimeFormat receiver".into(),
-        ));
-    };
+    let h = unwrap_dtf(vm, this)?;
     let cached = vm
         .heap
         .host_data::<DateTimeFormatData>(h)
@@ -2974,8 +3040,25 @@ fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     Ok(bound)
 }
 
+fn extract_temporal_calendar(vm: &Vm, val: JsValue) -> Option<String> {
+    let h = val.as_handle()?;
+    if let Some(pdt) = vm.heap.host_data::<TemporalPlainDateTimeData>(h) {
+        return Some(pdt.date.calendar.clone());
+    }
+    if let Some(pd) = vm.heap.host_data::<TemporalPlainDateData>(h) {
+        return Some(pd.calendar.clone());
+    }
+    if let Some(pym) = vm.heap.host_data::<TemporalPlainYearMonthData>(h) {
+        return Some(pym.calendar.clone());
+    }
+    if let Some(pmd) = vm.heap.host_data::<TemporalPlainMonthDayData>(h) {
+        return Some(pmd.calendar.clone());
+    }
+    None
+}
+
 fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = dtf_data(vm, this)?;
+    let h = unwrap_dtf(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -2990,7 +3073,16 @@ fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             "formatRange arguments must have the same type".into(),
         ));
     }
-    let cfg = dtf_data(vm, this)?;
+    if let (Some(c1), Some(c2)) = (
+        extract_temporal_calendar(vm, start_arg),
+        extract_temporal_calendar(vm, end_arg),
+    ) && c1 != c2
+    {
+        return Err(EcmaError::RangeError(
+            "formatRange arguments must have the same calendar".into(),
+        ));
+    }
+    let cfg = dtf_data(vm, JsValue::from_handle(h))?;
     let p1 = format_datetime_parts(cfg, &in1)?;
     let p2 = format_datetime_parts(cfg, &in2)?;
     let mut s1 = String::new();
@@ -3009,7 +3101,7 @@ fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = dtf_data(vm, this)?;
+    let h = unwrap_dtf(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -3024,7 +3116,16 @@ fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
             "formatRangeToParts arguments must have the same type".into(),
         ));
     }
-    let cfg = dtf_data(vm, this)?;
+    if let (Some(c1), Some(c2)) = (
+        extract_temporal_calendar(vm, start_arg),
+        extract_temporal_calendar(vm, end_arg),
+    ) && c1 != c2
+    {
+        return Err(EcmaError::RangeError(
+            "formatRangeToParts arguments must have the same calendar".into(),
+        ));
+    }
+    let cfg = dtf_data(vm, JsValue::from_handle(h))?;
     let p1 = format_datetime_parts(cfg, &in1)?;
     let p2 = format_datetime_parts(cfg, &in2)?;
     let mut arr = Vec::new();
@@ -3065,6 +3166,28 @@ fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     Ok(JsValue::from_handle(h))
 }
 
+fn unwrap_dtf(vm: &mut Vm, this: JsValue) -> EcmaResult<Handle> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.DateTimeFormat receiver".into(),
+        ));
+    };
+    if vm.heap.host_data::<DateTimeFormatData>(h).is_some() {
+        return Ok(h);
+    }
+    if let Some(key) = super::fallback_symbol_key(vm) {
+        let inner = vm.get_property(this, &key)?;
+        if let Some(ih) = inner.as_handle()
+            && vm.heap.host_data::<DateTimeFormatData>(ih).is_some()
+        {
+            return Ok(ih);
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Expected Intl.DateTimeFormat receiver".into(),
+    ))
+}
+
 fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -3077,10 +3200,10 @@ fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
 }
 
 fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = dtf_data(vm, this)?;
+    let h = unwrap_dtf(vm, this)?;
     let input =
         extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
+    let parts = format_datetime_parts(dtf_data(vm, JsValue::from_handle(h))?, &input)?;
     let mut out = String::new();
     for (_, v) in parts {
         out.push_str(&v);
@@ -3089,10 +3212,10 @@ fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = dtf_data(vm, this)?;
+    let h = unwrap_dtf(vm, this)?;
     let input =
         extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
+    let parts = format_datetime_parts(dtf_data(vm, JsValue::from_handle(h))?, &input)?;
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
         arr.push(make_part(vm, k, &v)?);
@@ -3102,7 +3225,8 @@ fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let d = dtf_data(vm, this)?;
+    let h = unwrap_dtf(vm, this)?;
+    let d = dtf_data(vm, JsValue::from_handle(h))?;
     let (
         locale,
         calendar,
@@ -3617,6 +3741,7 @@ struct PluralRulesData {
     lang: String,
     kind: String,
     notation: String,
+    compact_display: Option<String>,
     min_int: usize,
     min_frac: Option<usize>,
     max_frac: Option<usize>,
@@ -3727,14 +3852,17 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
             )));
         }
         let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
-        if notation == "compact" {
+        let compact_display = if notation == "compact" {
             let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
             if !matches!(cd.as_str(), "short" | "long") {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid compactDisplay value '{cd}'"
                 )));
             }
-        }
+            Some(cd)
+        } else {
+            None
+        };
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
         let min_sig = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
         let max_sig = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
@@ -3757,6 +3885,7 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
                 lang: loc.language,
                 kind,
                 notation,
+                compact_display,
                 min_int,
                 min_frac,
                 max_frac,
@@ -3867,11 +3996,23 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let (locale, lang, kind, notation, min_int, min_frac, max_frac, min_sig, max_sig) = (
+    let (
+        locale,
+        lang,
+        kind,
+        notation,
+        compact_display,
+        min_int,
+        min_frac,
+        max_frac,
+        min_sig,
+        max_sig,
+    ) = (
         d.locale.clone(),
         d.lang.clone(),
         d.kind.clone(),
         d.notation.clone(),
+        d.compact_display.clone(),
         d.min_int,
         d.min_frac,
         d.max_frac,
@@ -3885,6 +4026,12 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
     let _ = vm.heap.set_property(obj, "type", ts, &mut vm.shapes)?;
     let _ = vm.heap.set_property(obj, "notation", ns, &mut vm.shapes)?;
+    if let Some(cd) = compact_display {
+        let cds = vm.heap.alloc_string(cd)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "compactDisplay", cds, &mut vm.shapes)?;
+    }
     let _ = vm.heap.set_property(
         obj,
         "minimumIntegerDigits",

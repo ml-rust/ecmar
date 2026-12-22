@@ -986,7 +986,15 @@ impl Parser {
                     continue;
                 }
                 let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
-                let is_static = !cur_has_escape && self.eat(&TokenKind::Static);
+                let is_static = !cur_has_escape
+                    && matches!(self.peek(), TokenKind::Static)
+                    && !matches!(
+                        self.peek_at(1),
+                        TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                    );
+                if is_static {
+                    self.advance();
+                }
                 if is_static && matches!(self.peek(), TokenKind::LBrace) {
                     let saved = self.save_ctx();
                     self.in_async = false;
@@ -1036,6 +1044,7 @@ impl Parser {
                                         | TokenKind::Eq
                                         | TokenKind::Semi
                                         | TokenKind::RBrace
+                                        | TokenKind::Star
                                 ) =>
                         {
                             self.advance();
@@ -1049,6 +1058,7 @@ impl Parser {
                                         | TokenKind::Eq
                                         | TokenKind::Semi
                                         | TokenKind::RBrace
+                                        | TokenKind::Star
                                 ) =>
                         {
                             self.advance();
@@ -1417,7 +1427,15 @@ impl Parser {
         if let Some(var_kind) = kind {
             self.advance();
             let pattern = self.parse_pattern()?;
-            if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+            if matches!(var_kind, VarKind::Let | VarKind::Const) {
+                let mut bound = Vec::new();
+                collect_pattern_bound_names(&pattern, &mut bound);
+                if bound.iter().any(|n| n == "let") {
+                    return Err(EcmaError::SyntaxError(
+                        "'let' is disallowed as a lexically bound name".into(),
+                    ));
+                }
+            } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
                 match &pattern {
                     Pattern::Ident(name) if name == "let" => {
                         return Err(EcmaError::SyntaxError(
@@ -1481,7 +1499,15 @@ impl Parser {
             decls.push((pattern, first_init));
             while self.eat(&TokenKind::Comma) {
                 let next_pat = self.parse_pattern()?;
-                if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                if matches!(var_kind, VarKind::Let | VarKind::Const) {
+                    let mut bound = Vec::new();
+                    collect_pattern_bound_names(&next_pat, &mut bound);
+                    if bound.iter().any(|n| n == "let") {
+                        return Err(EcmaError::SyntaxError(
+                            "'let' is disallowed as a lexically bound name".into(),
+                        ));
+                    }
+                } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
                     match &next_pat {
                         Pattern::Ident(name) if name == "let" => {
                             return Err(EcmaError::SyntaxError(

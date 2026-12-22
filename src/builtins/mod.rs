@@ -23,9 +23,10 @@ mod uri;
 mod weak;
 
 pub(crate) use array::unwrap_array_handle;
+pub(crate) use bigint::to_bigint_value;
 pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
-    alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index,
+    alloc_regexp, ceil_char_boundary, escape_regexp_pattern, extract_regexp, set_regexp_last_index,
     validate_regexp_literal,
 };
 #[cfg(feature = "jit")]

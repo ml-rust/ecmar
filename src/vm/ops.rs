@@ -95,7 +95,7 @@ fn format_js_number(f: f64) -> String {
 }
 
 /// ES2024 §7.1.21 `CanonicalNumericIndexString`.
-fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+pub(crate) fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     if s == "-0" {
         return Some(-0.0);
     }
@@ -121,7 +121,7 @@ fn canonical_numeric_index_string(s: &str) -> Option<f64> {
 
 /// Computes the current valid element length of a `TypedArray`, handling
 /// `auto_length`, detached buffers, and shrunk out-of-bounds views.
-fn typed_array_current_length(
+pub(crate) fn typed_array_current_length(
     heap: &crate::heap::Heap,
     ta: crate::heap::JsTypedArray,
 ) -> Option<usize> {
@@ -147,10 +147,25 @@ fn typed_array_current_length(
     Some(ta.length)
 }
 
+/// Returns `true` if a `TypedArray`'s backing `ArrayBuffer` is immutable.
+pub(crate) fn typed_array_is_immutable(heap: &crate::heap::Heap, handle: Handle) -> bool {
+    let Some(HeapObject::TypedArray(ta)) = heap.get(handle) else {
+        return false;
+    };
+    matches!(
+        heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    )
+}
+
 /// ES2024 §10.4.5.9 `IsValidIntegerIndex` for a `TypedArray`.
 /// Returns `Some(idx)` iff `n` is a non-negative integer (not `-0.0`) strictly less than
 /// the typed array's current valid length (returns `None` for detached or out-of-bounds views).
-fn typed_array_valid_index(heap: &crate::heap::Heap, handle: Handle, n: f64) -> Option<usize> {
+pub(crate) fn typed_array_valid_index(
+    heap: &crate::heap::Heap,
+    handle: Handle,
+    n: f64,
+) -> Option<usize> {
     if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n.is_sign_negative() {
         return None;
     }
@@ -166,23 +181,182 @@ fn typed_array_valid_index(heap: &crate::heap::Heap, handle: Handle, n: f64) -> 
 }
 
 impl Vm {
-    /// ES2024 §10.4.5.10 `IntegerIndexedElementSet(O, index, value)`.
-    fn typed_array_element_set(&mut self, handle: Handle, n: f64, val: JsValue) -> EcmaResult<()> {
+    /// If `name` is a `CanonicalNumericIndexString`, returns `(numeric_value, is_valid_index)`.
+    pub(crate) fn typed_array_numeric_index(
+        &self,
+        handle: Handle,
+        name: &str,
+    ) -> Option<(f64, bool)> {
+        let n = canonical_numeric_index_string(name)?;
+        let valid = typed_array_valid_index(&self.heap, handle, n).is_some();
+        Some((n, valid))
+    }
+
+    /// Returns `true` if a `TypedArray`'s backing `ArrayBuffer` is immutable.
+    pub(crate) fn is_typed_array_immutable(&self, handle: Handle) -> bool {
+        typed_array_is_immutable(&self.heap, handle)
+    }
+
+    /// ES2024 §10.4.5.10 `IntegerIndexedElementSet(O, index, value)` /
+    /// immutable-buffer check for `[[Set]]`.
+    /// Returns `Ok(false)` when the backing buffer is immutable (without coercing `val`).
+    pub(crate) fn typed_array_element_set(
+        &mut self,
+        handle: Handle,
+        n: f64,
+        val: JsValue,
+    ) -> EcmaResult<bool> {
+        if typed_array_is_immutable(&self.heap, handle) {
+            return Ok(false);
+        }
         let is_bi = matches!(
             self.heap.get(handle),
             Some(HeapObject::TypedArray(ta)) if ta.kind.is_bigint()
         );
         if is_bi {
             if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
-                return crate::builtins::write_element_value(self, handle, idx, val);
+                crate::builtins::write_element_value(self, handle, idx, val)?;
+            } else {
+                let prim = self.to_primitive_hint(val, "number")?;
+                if prim.is_undefined()
+                    || prim.is_null()
+                    || prim.as_int().is_some()
+                    || prim.as_f64().is_some()
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert value to a BigInt".into(),
+                    ));
+                }
+                if prim
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a BigInt".into(),
+                    ));
+                }
+                let _ = crate::builtins::to_bigint_value(self, prim)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let num = self.to_number_checked(val)?;
         if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
             crate::builtins::typed_array_set_num(&mut self.heap, handle, idx, num);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `name`.
+    fn find_proto_proxy_for_set(&self, start: Handle, name: &str) -> Option<Handle> {
+        let mut cur = match self.heap.get(start) {
+            Some(HeapObject::Object(o)) => {
+                if self
+                    .heap
+                    .get_own_property(start, name, &self.shapes)
+                    .is_some()
+                {
+                    return None;
+                }
+                o.proto
+            }
+            Some(HeapObject::Array(a)) => {
+                if name == "length" {
+                    return None;
+                }
+                if let Some(i) = parse_array_index(name)
+                    && let Some(slot) = a.get(i as usize)
+                    && !slot.is_empty()
+                {
+                    return None;
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
+                    && self
+                        .heap
+                        .get_own_property(bag, name, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                self.effective_builtin_proto(start, self.array_proto)
+            }
+            Some(HeapObject::TypedArray(ta)) => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
+                    && self
+                        .heap
+                        .get_own_property(bag, name, &self.shapes)
+                        .is_some()
+                {
+                    return None;
+                }
+                let ta_proto = self
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(self.typed_array_proto);
+                self.effective_builtin_proto(start, ta_proto)
+            }
+            _ => return None,
+        };
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::Proxy(_)) => return Some(h),
+                Some(HeapObject::Object(o)) => {
+                    if self.heap.get_own_property(h, name, &self.shapes).is_some() {
+                        return None;
+                    }
+                    cur = o.proto;
+                }
+                Some(HeapObject::Array(a)) => {
+                    if name == "length" {
+                        return None;
+                    }
+                    if let Some(i) = parse_array_index(name)
+                        && let Some(slot) = a.get(i as usize)
+                        && !slot.is_empty()
+                    {
+                        return None;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(bag, name, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    cur = self.effective_builtin_proto(h, self.array_proto);
+                }
+                Some(HeapObject::TypedArray(ta)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(bag, name, &self.shapes)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    let ta_proto = self
+                        .typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto);
+                    cur = self.effective_builtin_proto(h, ta_proto);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
     pub(crate) fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
@@ -190,6 +364,14 @@ impl Vm {
             sa == sb
         } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(a), self.heap.as_bigint(b)) {
             ba == bb
+        } else if let (Some(ha), Some(hb)) = (a.as_handle(), b.as_handle())
+            && ha.kind() == HeapKind::Symbol
+            && hb.kind() == HeapKind::Symbol
+        {
+            matches!(
+                (self.heap.get(ha), self.heap.get(hb)),
+                (Some(HeapObject::Symbol(sa)), Some(HeapObject::Symbol(sb))) if sa.id == sb.id
+            )
         } else {
             a.strict_eq_non_string(b)
         }
@@ -1124,7 +1306,7 @@ impl Vm {
                 if let Some(HeapObject::RegExp(re)) = self.heap.get(handle) {
                     match name {
                         "source" => {
-                            let s = re.source.clone();
+                            let s = crate::builtins::escape_regexp_pattern(&re.source);
                             return self.heap.alloc_string(s);
                         }
                         "flags" => {
@@ -1515,7 +1697,22 @@ impl Vm {
                     {
                         return found;
                     }
-                    handle = self.array_proto;
+                    handle = self.effective_builtin_proto(h, self.array_proto);
+                }
+                Some(HeapObject::TypedArray(ta)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && let Some(found) = self.find_own_accessor_setter(bag, name)
+                    {
+                        return found;
+                    }
+                    let ta_proto = self
+                        .typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto);
+                    handle = self.effective_builtin_proto(h, ta_proto);
                 }
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;
@@ -1630,6 +1827,33 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
+                    let key = self.heap.alloc_string(name)?;
+                    let ok = if let Some(kh) = key.as_handle() {
+                        crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
+                    } else {
+                        crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
+                    };
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "'set' on proxy: trap returned falsish for property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if self.is_current_frame_strict()
+                    && matches!(self.heap.get(handle), Some(HeapObject::Object(o)) if !o.extensible)
+                    && self
+                        .heap
+                        .get_own_property(handle, name, &self.shapes)
+                        .is_none()
+                {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot add property {name}, object is not extensible{}",
+                        self.format_stack_suffix()
+                    )));
+                }
                 let slot = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
@@ -1713,7 +1937,40 @@ impl Vm {
             }
             HeapKind::TypedArray => {
                 if let Some(n) = canonical_numeric_index_string(name) {
-                    return self.typed_array_element_set(handle, n, val);
+                    let ok = self.typed_array_element_set(handle, n, val)?;
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot write to immutable ArrayBuffer{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
+                    let key = self.heap.alloc_string(name)?;
+                    let ok = if let Some(kh) = key.as_handle() {
+                        crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
+                    } else {
+                        crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
+                    };
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "'set' on proxy: trap returned falsish for property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 let bag = self.ensure_promise_prop_bag(handle)?;
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
@@ -2362,11 +2619,46 @@ impl Vm {
             HeapKind::TypedArray => {
                 if let Some(num) = key.as_number() {
                     let num = if num == 0.0 { 0.0 } else { num };
-                    return self.typed_array_element_set(handle, num, val);
+                    let ok = self.typed_array_element_set(handle, num, val)?;
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot write to immutable ArrayBuffer{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 let name = self.to_property_key(key).into_owned();
                 if let Some(n) = canonical_numeric_index_string(&name) {
-                    return self.typed_array_element_set(handle, n, val);
+                    let ok = self.typed_array_element_set(handle, n, val)?;
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot write to immutable ArrayBuffer{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, &name) {
+                    let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "'set' on proxy: trap returned falsish for property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 let bag = self.ensure_promise_prop_bag(handle)?;
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
@@ -2402,13 +2694,35 @@ impl Vm {
                                 && o.descriptors.is_none()
                                 && o.dict.is_none()
                     );
-                if !skip_setter
-                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), name)
-                {
-                    if let Some(setter) = setter_opt {
-                        let _ = self.call_value(setter, obj, &[val])?;
+                if !skip_setter {
+                    if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
+                        if let Some(setter) = setter_opt {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
+                        let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                        if !ok && self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
+                if self.is_current_frame_strict()
+                    && matches!(self.heap.get(handle), Some(HeapObject::Object(o)) if !o.extensible)
+                    && self
+                        .heap
+                        .get_own_property(handle, name, &self.shapes)
+                        .is_none()
+                {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot add property {name}, object is not extensible{}",
+                        self.format_stack_suffix()
+                    )));
                 }
                 let _ = self
                     .heap
