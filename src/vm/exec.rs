@@ -373,6 +373,8 @@ impl Vm {
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         if !is_generator {
+            #[cfg(feature = "jit")]
+            self.poll_bg_compilations();
             self.maybe_promote_tier1(proto_id);
             #[cfg(feature = "jit")]
             if !is_async
@@ -501,21 +503,47 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let (jit_crossed, is_hot) = {
+        let (baseline_crossed, jit_crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
             proto.hotness = proto.hotness.saturating_add(1);
             let crossed = proto.hotness == self.hot_threshold;
-            if crossed && optimize_proto(proto, &captured_locals) {
-                self.stats.tier1_compilations += 1;
+            if crossed {
+                if optimize_proto(proto, &captured_locals) {
+                    self.stats.tier1_compilations += 1;
+                }
+                proto.has_loop = proto
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
             #[cfg(feature = "jit")]
-            let jit_crossed = proto.hotness == self.jit_threshold;
+            let baseline_crossed = self.baseline_threshold > 0
+                && self.baseline_threshold < u32::MAX
+                && proto.hotness == self.baseline_threshold;
+            #[cfg(not(feature = "jit"))]
+            let baseline_crossed = false;
+            #[cfg(feature = "jit")]
+            let target_jit_threshold = if proto.has_loop {
+                self.jit_threshold
+            } else {
+                self.jit_loop_free_threshold
+            };
+            #[cfg(feature = "jit")]
+            let jit_crossed = proto.hotness == target_jit_threshold;
             #[cfg(not(feature = "jit"))]
             let jit_crossed = false;
-            (jit_crossed, proto.hotness >= self.hot_threshold)
+            (
+                baseline_crossed,
+                jit_crossed,
+                proto.hotness >= self.hot_threshold,
+            )
         };
+        #[cfg(feature = "jit")]
+        if baseline_crossed {
+            self.maybe_compile_baseline_jit(proto_id);
+        }
         #[cfg(feature = "jit")]
         if jit_crossed {
             self.maybe_compile_native_jit(proto_id);
@@ -530,7 +558,7 @@ impl Vm {
             return false;
         }
         #[cfg(not(feature = "jit"))]
-        let _ = jit_crossed;
+        let _ = (baseline_crossed, jit_crossed);
         is_hot
     }
 
@@ -1437,6 +1465,8 @@ impl Vm {
                 }
                 OpCode::LoopBack { target } => {
                     self.consume_fuel()?;
+                    #[cfg(feature = "jit")]
+                    self.poll_bg_compilations();
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     #[cfg(feature = "jit")]
                     if is_hot {
@@ -1593,7 +1623,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn handle_exception(
+    pub(crate) fn handle_exception(
         &mut self,
         frame_idx: usize,
         err: &EcmaError,
@@ -2628,6 +2658,8 @@ impl Vm {
             }
             OpCode::LoopBack { target } => {
                 self.consume_fuel()?;
+                #[cfg(feature = "jit")]
+                self.poll_bg_compilations();
                 let is_hot = self.maybe_promote_tier1(proto_id);
                 #[cfg(feature = "jit")]
                 if is_hot {

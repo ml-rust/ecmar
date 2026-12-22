@@ -210,6 +210,10 @@ impl FuncState {
     }
 
     pub(super) fn finish(self) -> FunctionProto {
+        let has_loop = self
+            .code
+            .iter()
+            .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
         FunctionProto {
             name: self.name,
             param_count: self.param_count,
@@ -235,6 +239,7 @@ impl FuncState {
             hotness: 0,
             ic_epoch: 0,
             index_feedback: Vec::new(),
+            has_loop,
         }
     }
 }

@@ -97,6 +97,45 @@ pub enum JitOutcome {
     },
 }
 
+/// Read-only view of a [`FunctionProto`] paired with its target VM's `live_proto_ics` base address.
+///
+/// The background worker never dereferences `live_proto_ics_base`; it only emits
+/// `live_proto_ics_base + ic_idx * size_of::<LiveProtoIc>()` as an `iconst`.
+#[derive(Clone, Copy)]
+pub struct ProtoView<'a> {
+    /// Function prototype metadata and bytecode.
+    pub proto: &'a FunctionProto,
+    /// Target VM's `proto.live_proto_ics.as_ptr() as usize` (`0` when empty).
+    pub live_proto_ics_base: usize,
+}
+
+impl<'a> ProtoView<'a> {
+    /// Creates a view referencing `proto`'s own `live_proto_ics` backing slice.
+    #[inline]
+    pub fn from_live(proto: &'a FunctionProto) -> Self {
+        let live_proto_ics_base = if proto.live_proto_ics.is_empty() {
+            0
+        } else {
+            proto.live_proto_ics.as_ptr() as usize
+        };
+        Self {
+            proto,
+            live_proto_ics_base,
+        }
+    }
+
+    /// Computes the target-VM address of `live_proto_ics[ic_idx]` without dereferencing it.
+    #[inline]
+    fn live_proto_ic_addr(&self, ic_idx: u16) -> Option<usize> {
+        let idx = ic_idx as usize;
+        if self.live_proto_ics_base == 0 || idx >= self.proto.live_proto_ics.len() {
+            return None;
+        }
+        let off = idx.checked_mul(std::mem::size_of::<crate::ic::LiveProtoIc>())?;
+        self.live_proto_ics_base.checked_add(off)
+    }
+}
+
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
 pub struct CompiledNativeFn {
@@ -106,6 +145,24 @@ pub struct CompiledNativeFn {
 }
 
 impl CompiledNativeFn {
+    /// Installs precompiled machine-code bytes into `arena` (or a standalone [`ExecMem`]).
+    pub fn from_bytes(
+        code_bytes: &[u8],
+        slot_count: usize,
+        boxed_regs: Vec<u16>,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> Option<Self> {
+        let code_size = code_bytes.len();
+        let mem = match arena {
+            Some(arena) => arena.alloc(code_bytes, slot_count).ok()?,
+            None => ExecMem::from_code(code_bytes, slot_count).ok()?,
+        };
+        Some(Self {
+            mem,
+            code_size,
+            boxed_regs,
+        })
+    }
     /// Executes the compiled native function against `ctx`.
     pub fn execute(&self, ctx: &mut JitContext) -> JitOutcome {
         let status = self.mem.call(ctx);
@@ -207,103 +264,6 @@ fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>
     })
 }
 
-/// Key identifying an in-flight background Tier-2 JIT compilation job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum BgJobKey {
-    Func(u32),
-    Osr {
-        proto_id: u32,
-        target: u32,
-        boxed: bool,
-    },
-}
-
-/// Snapshot payload sent to the global background Tier-2 Cranelift worker thread.
-pub(crate) struct BgCompileJob {
-    pub(crate) key: BgJobKey,
-    pub(crate) proto_id: u32,
-    pub(crate) proto: FunctionProto,
-    pub(crate) osr_entry: Option<usize>,
-    pub(crate) boxed_regs: Vec<u16>,
-    pub(crate) cache_boxed_regs: Box<[u16]>,
-    pub(crate) protos: Vec<FunctionProto>,
-    pub(crate) live_ic_bases: Vec<usize>,
-    pub(crate) cur_proto_epoch: u64,
-    pub(crate) compiled_ic_epoch: u32,
-    pub(crate) object_proto_clean: bool,
-    pub(crate) has_fuel_limit: bool,
-    pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) generation: u64,
-    pub(crate) reply: std::sync::mpsc::Sender<BgCompileResult>,
-}
-
-/// Result returned from the global background Tier-2 Cranelift worker thread.
-pub(crate) struct BgCompileResult {
-    pub(crate) key: BgJobKey,
-    pub(crate) cache_boxed_regs: Box<[u16]>,
-    pub(crate) compiled_ic_epoch: u32,
-    pub(crate) generation: u64,
-    pub(crate) compiled: Option<CompiledNativeFn>,
-    pub(crate) elapsed_ns: u64,
-}
-
-static BG_QUEUE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const BG_QUEUE_SPECULATIVE_LIMIT: usize = 32;
-const BG_QUEUE_HARD_LIMIT: usize = 64;
-
-/// Enqueues a Tier-2 background compilation job on the process-wide daemon worker thread.
-///
-/// Returns `false` if the global queue budget is full or the worker thread is unavailable.
-pub(crate) fn enqueue_bg_compile(job: BgCompileJob, speculative: bool) -> bool {
-    let limit = if speculative {
-        BG_QUEUE_SPECULATIVE_LIMIT
-    } else {
-        BG_QUEUE_HARD_LIMIT
-    };
-    if BG_QUEUE_DEPTH.load(std::sync::atomic::Ordering::Relaxed) >= limit {
-        return false;
-    }
-    static BG_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BgCompileJob>>> =
-        std::sync::OnceLock::new();
-    let Some(tx) = BG_WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<BgCompileJob>();
-        let spawn = std::thread::Builder::new()
-            .name("ecmar-jit-bg".into())
-            .spawn(move || {
-                let Ok(mut compiler) = JitCompiler::new() else {
-                    return;
-                };
-                while let Ok(job) = rx.recv() {
-                    BG_QUEUE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    if job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                        continue;
-                    }
-                    let t0 = std::time::Instant::now();
-                    let compiled = compiler.compile_bg_job(&job);
-                    let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    let result = BgCompileResult {
-                        key: job.key,
-                        cache_boxed_regs: job.cache_boxed_regs,
-                        compiled_ic_epoch: job.compiled_ic_epoch,
-                        generation: job.generation,
-                        compiled,
-                        elapsed_ns,
-                    };
-                    let _ = job.reply.send(result);
-                }
-            });
-        spawn.ok().map(|_| tx)
-    }) else {
-        return false;
-    };
-    BG_QUEUE_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if tx.send(job).is_err() {
-        BG_QUEUE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        return false;
-    }
-    true
-}
-
 impl JitCompiler {
     /// Creates a Cranelift compiler configured for the host target triple.
     pub fn new() -> Result<Self, String> {
@@ -338,48 +298,12 @@ impl JitCompiler {
         })
     }
 
-    /// Compiles a background Tier-2 job using pointer-stable `live_ic_bases`.
-    pub(crate) fn compile_bg_job(&mut self, job: &BgCompileJob) -> Option<CompiledNativeFn> {
-        if !is_eligible(&job.proto) {
-            return None;
-        }
-        if let Some(entry_pc) = job.osr_entry
-            && entry_pc >= job.proto.code.len()
-        {
-            return None;
-        }
-        let code_bytes = self.emit_machine_code(
-            &job.proto,
-            job.osr_entry,
-            &job.boxed_regs,
-            &job.protos,
-            Some(&job.live_ic_bases),
-            job.proto_id,
-            job.cur_proto_epoch,
-            job.object_proto_clean,
-            job.has_fuel_limit,
-            true,
-        )?;
-        let code_size = code_bytes.len();
-        let reg_slots = if job.osr_entry.is_some() {
-            job.proto.reg_count as usize
-        } else {
-            job.proto.param_count as usize
-        };
-        let mem = ExecMem::from_code(&code_bytes, reg_slots).ok()?;
-        Some(CompiledNativeFn {
-            mem,
-            code_size,
-            boxed_regs: job.boxed_regs.clone(),
-        })
-    }
-
     /// Compiles `proto` into native machine code if every opcode is eligible.
     pub fn compile(&mut self, proto: &FunctionProto) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[], 0, true, true, true)
+        self.compile_with_boxed(proto, &[], &[], 0, true, true, true, None)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -394,30 +318,23 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
         }
-        let boxed_regs = collect_boxed_regs(proto, extra_boxed);
-        let code_bytes = self.emit_machine_code(
-            proto,
+        let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
+        let (code_bytes, boxed_regs) = self.compile_bytes_with_view(
+            ProtoView::from_live(proto),
             None,
-            &boxed_regs,
-            protos,
-            None,
-            0,
+            extra_boxed,
+            &lookup,
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
             optimize,
         )?;
-        let code_size = code_bytes.len();
-        let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
-        Some(CompiledNativeFn {
-            mem,
-            code_size,
-            boxed_regs,
-        })
+        CompiledNativeFn::from_bytes(&code_bytes, proto.param_count as usize, boxed_regs, arena)
     }
 
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
@@ -434,41 +351,72 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
-        if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
-            return None;
-        }
-        let boxed_regs = collect_boxed_regs(proto, initial_boxed);
-        let code_bytes = self.emit_machine_code(
-            proto,
-            Some(entry_pc as usize),
-            &boxed_regs,
-            protos,
-            None,
-            0,
+        let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
+        let (code_bytes, boxed_regs) = self.compile_bytes_with_view(
+            ProtoView::from_live(proto),
+            Some(entry_pc),
+            initial_boxed,
+            &lookup,
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
             optimize,
         )?;
-        let code_size = code_bytes.len();
-        let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
-        Some(CompiledNativeFn {
-            mem,
-            code_size,
-            boxed_regs,
-        })
+        CompiledNativeFn::from_bytes(&code_bytes, proto.reg_count as usize, boxed_regs, arena)
+    }
+
+    /// Compiles `main` to raw machine-code bytes and boxed-register metadata without touching any `CodeArena`.
+    ///
+    /// Safe to run on a background worker thread using cloned snapshots whose `live_proto_ics_base`
+    /// fields carry the target VM's slice pointers (never dereferenced by the worker).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_bytes_with_view<'a>(
+        &mut self,
+        main: ProtoView<'a>,
+        entry_pc: Option<u32>,
+        extra_boxed: &[u16],
+        lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
+        has_fuel_limit: bool,
+        optimize: bool,
+    ) -> Option<(Vec<u8>, Vec<u16>)> {
+        if !is_eligible(main.proto) {
+            return None;
+        }
+        let osr_entry = match entry_pc {
+            Some(pc) => {
+                let pc_usize = pc as usize;
+                if pc_usize >= main.proto.code.len() {
+                    return None;
+                }
+                Some(pc_usize)
+            }
+            None => None,
+        };
+        let boxed_regs = collect_boxed_regs(main.proto, extra_boxed);
+        let code_bytes = self.emit_machine_code(
+            main,
+            osr_entry,
+            &boxed_regs,
+            lookup_callee,
+            cur_proto_epoch,
+            object_proto_clean,
+            has_fuel_limit,
+            optimize,
+        )?;
+        Some((code_bytes, boxed_regs))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_machine_code(
+    fn emit_machine_code<'a>(
         &mut self,
-        proto: &FunctionProto,
+        main: ProtoView<'a>,
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
-        protos: &[FunctionProto],
-        live_ic_bases: Option<&[usize]>,
-        live_ic_proto_id: u32,
+        lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
         cur_proto_epoch: u64,
         object_proto_clean: bool,
         has_fuel_limit: bool,
@@ -491,12 +439,10 @@ impl JitCompiler {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
             let built = build_ir(
                 &mut builder,
-                proto,
+                main,
                 osr_entry,
                 boxed_regs,
-                protos,
-                live_ic_bases,
-                live_ic_proto_id,
+                lookup_callee,
                 ptr_ty,
                 call_conv,
                 self.has_native_floor,
@@ -770,7 +716,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
     }
 }
 
-fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
+pub(crate) fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
     let mut set: HashSet<u16> = initial_boxed.iter().copied().collect();
     for op in &proto.code {
         if let OpCode::BoxLocal { reg } = *op {
@@ -966,9 +912,8 @@ struct LocalTaEntry {
 
 struct IrState<'a> {
     proto: &'a FunctionProto,
-    protos: &'a [FunctionProto],
-    live_ic_bases: Option<&'a [usize]>,
-    live_ic_proto_id: u32,
+    live_proto_ics_base: usize,
+    lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
     object_proto_clean: bool,
     ptr_ty: types::Type,
     ctx_ptr: Value,
@@ -2116,12 +2061,10 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
 #[allow(clippy::too_many_arguments)]
 fn build_ir<'a>(
     builder: &mut FunctionBuilder<'_>,
-    proto: &'a FunctionProto,
+    main: ProtoView<'a>,
     osr_entry: Option<usize>,
     boxed_regs: &[u16],
-    protos: &'a [FunctionProto],
-    live_ic_bases: Option<&'a [usize]>,
-    live_ic_proto_id: u32,
+    lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_native_floor: bool,
@@ -2130,6 +2073,7 @@ fn build_ir<'a>(
     has_fuel_limit: bool,
     optimize: bool,
 ) -> Option<()> {
+    let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
 
@@ -2290,9 +2234,9 @@ fn build_ir<'a>(
         None
     };
     let has_direct_call_site = proto.call_ics.iter().any(|ic| match ic.target {
-        crate::ic::CallTarget::JsProto { proto_id } => !protos
-            .get(proto_id as usize)
-            .is_some_and(is_pure_inline_callee),
+        crate::ic::CallTarget::JsProto { proto_id } => {
+            !lookup_callee(proto_id).is_some_and(|v| is_pure_inline_callee(v.proto))
+        }
         _ => false,
     });
     let child_ctx_slot = if has_direct_call_site {
@@ -2497,9 +2441,8 @@ fn build_ir<'a>(
 
     let state = IrState {
         proto,
-        protos,
-        live_ic_bases,
-        live_ic_proto_id,
+        live_proto_ics_base: main.live_proto_ics_base,
+        lookup_callee,
         object_proto_clean,
         ptr_ty,
         ctx_ptr,
@@ -4148,13 +4091,13 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
 fn emit_inlined_pure_callee(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
-    callee: &FunctionProto,
-    callee_proto_id: Option<u32>,
+    callee_view: ProtoView<'_>,
     this_v: Value,
     arg_vals: &[Value],
     slow_blk: Block,
     done_blk: Block,
 ) {
+    let callee = callee_view.proto;
     let reg_count = callee.reg_count as usize;
     let mut vars = Vec::with_capacity(reg_count);
     for _ in 0..reg_count {
@@ -5084,25 +5027,7 @@ fn emit_inlined_pure_callee(
                             builder.switch_to_block(pb);
                         }
                         let live_ic_ptr = (entry.receiver_kind == crate::value::HeapKind::Object)
-                            .then(|| {
-                                if let Some(bases) = state.live_ic_bases {
-                                    let pid = callee_proto_id?;
-                                    let base =
-                                        bases.get(pid as usize).copied().filter(|&b| b != 0)?;
-                                    if (ic_idx as usize) >= callee.live_proto_ics.len() {
-                                        return None;
-                                    }
-                                    Some(
-                                        base + (ic_idx as usize)
-                                            * std::mem::size_of::<crate::ic::LiveProtoIc>(),
-                                    )
-                                } else {
-                                    callee
-                                        .live_proto_ics
-                                        .get(ic_idx as usize)
-                                        .map(|live| std::ptr::from_ref(live) as usize)
-                                }
-                            })
+                            .then(|| callee_view.live_proto_ic_addr(ic_idx))
                             .flatten()
                             .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
                         let epoch_ptr = builder.ins().load(
@@ -5542,8 +5467,8 @@ fn emit_get_prop(
         } else {
             !(state.is_large_fn && !state.optimize)
                 && e.getter_proto_id
-                    .and_then(|pid| state.protos.get(pid as usize))
-                    .is_some_and(is_pure_inline_callee)
+                    .and_then(|pid| (state.lookup_callee)(pid))
+                    .is_some_and(|v| is_pure_inline_callee(v.proto))
         }
     });
 
@@ -5716,22 +5641,11 @@ fn emit_get_prop(
         }
         let live_ic_ptr = (entry.receiver_kind == crate::value::HeapKind::Object)
             .then(|| {
-                if let Some(bases) = state.live_ic_bases {
-                    let base = bases
-                        .get(state.live_ic_proto_id as usize)
-                        .copied()
-                        .filter(|&b| b != 0)?;
-                    if (ic_idx as usize) >= state.proto.live_proto_ics.len() {
-                        return None;
-                    }
-                    Some(base + (ic_idx as usize) * std::mem::size_of::<crate::ic::LiveProtoIc>())
-                } else {
-                    state
-                        .proto
-                        .live_proto_ics
-                        .get(ic_idx as usize)
-                        .map(|live| std::ptr::from_ref(live) as usize)
+                ProtoView {
+                    proto: state.proto,
+                    live_proto_ics_base: state.live_proto_ics_base,
                 }
+                .live_proto_ic_addr(ic_idx)
             })
             .flatten()
             .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
@@ -5868,8 +5782,8 @@ fn emit_get_prop(
         if entry.getter.is_some()
             && !(state.is_large_fn && !state.optimize)
             && let Some(g_pid) = entry.getter_proto_id
-            && let Some(getter_proto) = state.protos.get(g_pid as usize)
-            && is_pure_inline_callee(getter_proto)
+            && let Some(getter_view) = (state.lookup_callee)(g_pid)
+            && is_pure_inline_callee(getter_view.proto)
         {
             if let Some(lp) = live_ic_ptr {
                 let live_gpid = builder.ins().load(
@@ -5893,8 +5807,7 @@ fn emit_get_prop(
             emit_inlined_pure_callee(
                 builder,
                 state,
-                getter_proto,
-                Some(g_pid),
+                getter_view,
                 obj_v,
                 &[],
                 slow_block,
@@ -8620,8 +8533,8 @@ fn emit_call(
 
     if !(state.is_large_fn && !state.optimize)
         && let Some(target_proto_id) = expected_proto_id
-        && let Some(callee_proto) = state.protos.get(target_proto_id as usize)
-        && is_pure_inline_callee(callee_proto)
+        && let Some(callee_view) = (state.lookup_callee)(target_proto_id)
+        && is_pure_inline_callee(callee_view.proto)
     {
         let slow_blk = builder.create_block();
         let done_blk = builder.create_block();
@@ -8642,7 +8555,7 @@ fn emit_call(
         builder.ins().brif(fn_ok, body_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(body_blk);
-        let effective_this = if callee_proto.is_strict {
+        let effective_this = if callee_view.proto.is_strict {
             this_v
         } else {
             let is_undef = builder
@@ -8666,8 +8579,7 @@ fn emit_call(
         emit_inlined_pure_callee(
             builder,
             state,
-            callee_proto,
-            Some(target_proto_id),
+            callee_view,
             effective_this,
             &arg_vals,
             slow_blk,
@@ -10662,6 +10574,7 @@ mod tests {
             hotness: 0,
             ic_epoch: 0,
             index_feedback: Vec::new(),
+            has_loop: false,
         }
     }
 

@@ -10,16 +10,55 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Hard upper bound (16 MiB) for a single compiled native function buffer.
 pub const MAX_JIT_CODE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Hard upper bound (64 MiB) for cumulative executable JIT memory across all live mappings.
-pub const MAX_TOTAL_JIT_CODE_BYTES: usize = 64 * 1024 * 1024;
+/// Hard upper bound (256 MiB) for cumulative executable JIT memory across all live mappings.
+pub const MAX_TOTAL_JIT_CODE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum slab allocation size (64 KiB) for [`CodeArena`].
+pub const MIN_SLAB_BYTES: usize = 64 * 1024;
+
+/// Maximum slab allocation size (256 KiB) for [`CodeArena`].
+pub const MAX_SLAB_BYTES: usize = 256 * 1024;
+
+/// Functions larger than this threshold (128 KiB) bypass slabs and use dedicated mappings.
+pub const OVERSIZED_FN_THRESHOLD: usize = 128 * 1024;
+
+/// Alignment for compiled function entry points inside a [`CodeSlab`].
+const CODE_ALIGN: usize = 16;
 
 static TOTAL_JIT_CODE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn align_up(value: usize, align: usize) -> Result<usize, String> {
+    let rem = value % align;
+    if rem == 0 {
+        Ok(value)
+    } else {
+        value
+            .checked_add(align - rem)
+            .ok_or_else(|| "JIT allocation size overflow".to_owned())
+    }
+}
+
+#[cfg(unix)]
+fn os_page_size() -> Result<usize, String> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw_page <= 0 {
+        return Err("failed to query OS page size via sysconf".into());
+    }
+    Ok(raw_page as usize)
+}
+
+#[cfg(not(unix))]
+fn os_page_size() -> Result<usize, String> {
+    Err("executable memory mapping is only supported on Unix platforms".into())
+}
 
 /// Probes once per process whether strict W^X executable memory (`mmap` RW -> `mprotect` RX)
 /// is permitted by the OS and any active seccomp sandbox.
@@ -103,16 +142,95 @@ fn release_total_jit_bytes(bytes: usize) {
 /// Returns a `JIT_STATUS_*` status code.
 pub type JitEntryFn = unsafe extern "C" fn(ctx: *mut crate::jit::JitContext) -> i32;
 
+/// Shared page-aligned slab backing multiple functions inside a [`CodeArena`].
+#[derive(Debug)]
+struct CodeSlab {
+    base: *mut u8,
+    cap: usize,
+}
+
+// SAFETY: Every slice handed out via `ExecMem` is sealed `PROT_READ | PROT_EXEC` before
+// returning, and unsealed pages are only touched by the owning `CodeArena` (`&mut self`).
+unsafe impl Send for CodeSlab {}
+// SAFETY: Concurrent reads/calls into sealed executable pages are safe.
+unsafe impl Sync for CodeSlab {}
+
+impl CodeSlab {
+    #[cfg(unix)]
+    fn new(cap: usize) -> Result<(Self, usize), String> {
+        let page_size = os_page_size()?;
+        let alloc_cap = align_up(cap, page_size)?;
+        if alloc_cap == 0 {
+            return Err("cannot allocate empty code slab".into());
+        }
+        reserve_total_jit_bytes(alloc_cap)?;
+
+        // SAFETY: `alloc_cap` is non-zero and page-aligned. `PROT_READ | PROT_WRITE`
+        // satisfies strict W^X (never combined with `PROT_EXEC`).
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED || mapped.is_null() {
+            release_total_jit_bytes(alloc_cap);
+            return Err("mmap failed to allocate writable JIT code slab".into());
+        }
+        Ok((
+            Self {
+                base: mapped.cast::<u8>(),
+                cap: alloc_cap,
+            },
+            page_size,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn new(_cap: usize) -> Result<(Self, usize), String> {
+        Err("executable memory mapping is only supported on Unix platforms".into())
+    }
+}
+
+impl Drop for CodeSlab {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.base.is_null() && self.cap > 0 {
+            // SAFETY: `self.base` and `self.cap` came directly from `mmap` and are released once.
+            unsafe {
+                let _ = libc::munmap(self.base.cast::<libc::c_void>(), self.cap);
+            }
+            release_total_jit_bytes(self.cap);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ExecMemBacking {
+    Dedicated {
+        ptr: *mut u8,
+        len: usize,
+    },
+    Slab {
+        slab: Arc<CodeSlab>,
+        offset: usize,
+        len: usize,
+    },
+}
+
 /// Page-aligned executable memory mapping owning compiled machine code.
 #[derive(Debug)]
 pub struct ExecMem {
-    ptr: *mut u8,
-    len: usize,
+    backing: ExecMemBacking,
     param_count: usize,
 }
 
-// SAFETY: After `ExecMem::from_code` finishes, the mapping is immutable
-// (`PROT_READ | PROT_EXEC`) and uniquely owned by this `ExecMem` instance.
+// SAFETY: After construction finishes, the executable region referenced by `backing` is
+// immutable (`PROT_READ | PROT_EXEC`).
 unsafe impl Send for ExecMem {}
 // SAFETY: Concurrent reads/calls into immutable executable machine code are safe
 // as long as the caller supplies disjoint per-invocation `params`/`fuel`/`out` pointers.
@@ -139,21 +257,8 @@ impl ExecMem {
 
     #[cfg(unix)]
     fn from_code_platform(bytes: &[u8], param_count: usize) -> Result<Self, String> {
-        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size.
-        let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if raw_page <= 0 {
-            return Err("failed to query OS page size via sysconf".into());
-        }
-        let page_size = raw_page as usize;
-        let rem = bytes.len() % page_size;
-        let alloc_len = if rem == 0 {
-            bytes.len()
-        } else {
-            bytes
-                .len()
-                .checked_add(page_size - rem)
-                .ok_or_else(|| "JIT allocation size overflow".to_owned())?
-        };
+        let page_size = os_page_size()?;
+        let alloc_len = align_up(bytes.len(), page_size)?;
         if alloc_len > MAX_JIT_CODE_BYTES {
             return Err(format!(
                 "page-aligned JIT code size {alloc_len} exceeds MAX_JIT_CODE_BYTES ({MAX_JIT_CODE_BYTES})"
@@ -199,8 +304,10 @@ impl ExecMem {
 
         flush_icache(ptr, bytes.len());
         Ok(Self {
-            ptr,
-            len: alloc_len,
+            backing: ExecMemBacking::Dedicated {
+                ptr,
+                len: alloc_len,
+            },
             param_count,
         })
     }
@@ -213,13 +320,21 @@ impl ExecMem {
     /// Returns the base address of the executable mapping.
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
+        match &self.backing {
+            ExecMemBacking::Dedicated { ptr, .. } => *ptr,
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                // SAFETY: `offset < slab.cap` is enforced by `CodeArena::alloc` / `alloc_batch`.
+                unsafe { slab.base.add(*offset) }
+            }
+        }
     }
 
-    /// Returns the page-aligned length of the executable mapping in bytes.
+    /// Returns the length of the executable mapping in bytes.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        match &self.backing {
+            ExecMemBacking::Dedicated { len, .. } | ExecMemBacking::Slab { len, .. } => *len,
+        }
     }
 
     /// Returns the number of `i64` parameters expected by the compiled function.
@@ -231,14 +346,15 @@ impl ExecMem {
     /// Returns `true` when the mapping has zero length.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Invokes the compiled entry point with the supplied [`JitContext`](crate::jit::JitContext).
     pub fn call(&self, ctx: &mut crate::jit::JitContext) -> i32 {
         // SAFETY: `self` can only be constructed by the trusted Cranelift compiler with a
         // valid native `JitEntryFn` at offset 0.
-        let entry: JitEntryFn = unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.ptr) };
+        let entry: JitEntryFn =
+            unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.as_ptr()) };
         // SAFETY: `ctx` is valid, aligned, and exclusively borrowed for the call duration;
         // `ctx.vm`, `ctx.regs_ptr`, and `ctx.helpers` remain valid throughout execution.
         unsafe { entry(ptr::from_mut(ctx)) }
@@ -248,13 +364,278 @@ impl ExecMem {
 impl Drop for ExecMem {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if !self.ptr.is_null() && self.len > 0 {
-            // SAFETY: `self.ptr` and `self.len` came directly from `mmap` and are released once.
+        if let ExecMemBacking::Dedicated { ptr, len } = self.backing
+            && !ptr.is_null()
+            && len > 0
+        {
+            // SAFETY: `ptr` and `len` came directly from `mmap` and are released once.
             unsafe {
-                let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+                let _ = libc::munmap(ptr.cast::<libc::c_void>(), len);
             }
-            release_total_jit_bytes(self.len);
+            release_total_jit_bytes(len);
         }
+    }
+}
+
+/// One-way sealed W^X executable code arena packing compiled functions into shared slabs.
+///
+/// Each slab page transitions `PROT_READ | PROT_WRITE` -> `PROT_READ | PROT_EXEC` at most once
+/// and is never flipped back to writable. On every seal, both `sealed_end` and `cursor`
+/// advance to `new_sealed_end`.
+#[derive(Debug)]
+pub struct CodeArena {
+    current_slab: Option<Arc<CodeSlab>>,
+    cursor: usize,
+    sealed_end: usize,
+    page_size: usize,
+    next_slab_cap: usize,
+    allocated_bytes: usize,
+    max_bytes: usize,
+}
+
+impl CodeArena {
+    /// Creates a new empty [`CodeArena`] capped at `max_bytes` of backed executable memory.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            current_slab: None,
+            cursor: 0,
+            sealed_end: 0,
+            page_size: 0,
+            next_slab_cap: MIN_SLAB_BYTES,
+            allocated_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Returns total bytes currently charged to this arena (slabs plus dedicated mappings).
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    fn ensure_slab_for(&mut self, len: usize) -> Result<usize, String> {
+        if let Some(slab) = &self.current_slab {
+            let aligned = align_up(self.cursor, CODE_ALIGN)?;
+            if aligned.checked_add(len).is_some_and(|end| end <= slab.cap) {
+                return Ok(aligned);
+            }
+        }
+
+        let next_cap = self.next_slab_cap.max(len);
+        let next_total = self
+            .allocated_bytes
+            .checked_add(next_cap)
+            .filter(|&n| n <= self.max_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "arena JIT code size {} + {next_cap} exceeds max_jit_code_bytes ({})",
+                    self.allocated_bytes, self.max_bytes
+                )
+            })?;
+        let (slab, page_size) = CodeSlab::new(next_cap)?;
+        let actual_cap = slab.cap;
+        if actual_cap < len {
+            drop(slab);
+            return Err(format!(
+                "allocated JIT code slab capacity {actual_cap} is smaller than requested {len}"
+            ));
+        }
+        if actual_cap > next_cap {
+            let checked = self
+                .allocated_bytes
+                .checked_add(actual_cap)
+                .filter(|&n| n <= self.max_bytes);
+            if checked.is_none() {
+                drop(slab);
+                return Err(format!(
+                    "arena JIT code size {} + {actual_cap} exceeds max_jit_code_bytes ({})",
+                    self.allocated_bytes, self.max_bytes
+                ));
+            }
+        }
+        self.page_size = page_size;
+        self.allocated_bytes = if actual_cap > next_cap {
+            self.allocated_bytes + actual_cap
+        } else {
+            next_total
+        };
+        self.next_slab_cap = (self.next_slab_cap.saturating_mul(2))
+            .max(actual_cap)
+            .min(MAX_SLAB_BYTES);
+        self.current_slab = Some(Arc::new(slab));
+        self.cursor = 0;
+        self.sealed_end = 0;
+        Ok(0)
+    }
+
+    #[cfg(unix)]
+    fn seal_pending(&mut self) -> Result<(), String> {
+        let Some(slab) = &self.current_slab else {
+            return Ok(());
+        };
+        if self.cursor <= self.sealed_end {
+            return Ok(());
+        }
+        let new_sealed_end = align_up(self.cursor, self.page_size)?;
+        let seal_len = new_sealed_end - self.sealed_end;
+        // SAFETY: `self.sealed_end` is within `0..=slab.cap` and page-aligned.
+        let seal_ptr = unsafe { slab.base.add(self.sealed_end) };
+        // SAFETY: `seal_ptr..seal_ptr+seal_len` is a live page-aligned subrange of `slab`
+        // (`0..=slab.cap`). Each page transitions `PROT_READ | PROT_WRITE` ->
+        // `PROT_READ | PROT_EXEC` at most once.
+        let rc = unsafe {
+            libc::mprotect(
+                seal_ptr.cast::<libc::c_void>(),
+                seal_len,
+                libc::PROT_READ | libc::PROT_EXEC,
+            )
+        };
+        if rc != 0 {
+            self.current_slab = None;
+            self.cursor = 0;
+            self.sealed_end = 0;
+            return Err("mprotect failed to seal JIT code slab pages".into());
+        }
+        flush_icache(seal_ptr, seal_len);
+        self.sealed_end = new_sealed_end;
+        self.cursor = new_sealed_end;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn seal_pending(&mut self) -> Result<(), String> {
+        Err("executable memory mapping is only supported on Unix platforms".into())
+    }
+
+    fn alloc_dedicated(&mut self, bytes: &[u8], param_count: usize) -> Result<ExecMem, String> {
+        let page_size = if self.page_size > 0 {
+            self.page_size
+        } else {
+            let ps = os_page_size()?;
+            self.page_size = ps;
+            ps
+        };
+        let aligned_len = align_up(bytes.len(), page_size)?;
+        let next_total = self
+            .allocated_bytes
+            .checked_add(aligned_len)
+            .filter(|&n| n <= self.max_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "arena JIT code size {} + {aligned_len} exceeds max_jit_code_bytes ({})",
+                    self.allocated_bytes, self.max_bytes
+                )
+            })?;
+        let mem = ExecMem::from_code(bytes, param_count)?;
+        self.allocated_bytes = next_total;
+        Ok(mem)
+    }
+
+    /// Allocates a single compiled function inside the arena (or a dedicated mapping if oversized).
+    pub(crate) fn alloc(&mut self, bytes: &[u8], param_count: usize) -> Result<ExecMem, String> {
+        if bytes.is_empty() {
+            return Err("cannot map empty JIT code buffer".into());
+        }
+        if bytes.len() > MAX_JIT_CODE_BYTES {
+            return Err(format!(
+                "JIT code size {} exceeds MAX_JIT_CODE_BYTES ({MAX_JIT_CODE_BYTES})",
+                bytes.len()
+            ));
+        }
+        if bytes.len() > OVERSIZED_FN_THRESHOLD {
+            return self.alloc_dedicated(bytes, param_count);
+        }
+
+        let aligned = self.ensure_slab_for(bytes.len())?;
+        let slab = self
+            .current_slab
+            .as_ref()
+            .ok_or_else(|| "missing current JIT code slab".to_owned())?;
+        // SAFETY: `aligned + bytes.len() <= slab.cap` is guaranteed by `ensure_slab_for`,
+        // and `aligned >= self.sealed_end` so the target range is still RW.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), slab.base.add(aligned), bytes.len());
+        }
+        self.cursor = aligned + bytes.len();
+        let slab_clone = Arc::clone(slab);
+        self.seal_pending()?;
+        Ok(ExecMem {
+            backing: ExecMemBacking::Slab {
+                slab: slab_clone,
+                offset: aligned,
+                len: bytes.len(),
+            },
+            param_count,
+        })
+    }
+
+    /// Packs multiple compiled functions into shared slab pages and seals each slab span once.
+    pub fn alloc_batch(&mut self, items: &[(&[u8], usize)]) -> Result<Vec<ExecMem>, String> {
+        for (bytes, _) in items {
+            if bytes.is_empty() {
+                return Err("cannot map empty JIT code buffer".into());
+            }
+            if bytes.len() > MAX_JIT_CODE_BYTES {
+                return Err(format!(
+                    "JIT code size {} exceeds MAX_JIT_CODE_BYTES ({MAX_JIT_CODE_BYTES})",
+                    bytes.len()
+                ));
+            }
+        }
+
+        let mut out: Vec<ExecMem> = Vec::with_capacity(items.len());
+        let mut dedicated_charged: usize = 0;
+        let result = (|| -> Result<(), String> {
+            for &(bytes, param_count) in items {
+                if bytes.len() > OVERSIZED_FN_THRESHOLD {
+                    let mem = self.alloc_dedicated(bytes, param_count)?;
+                    dedicated_charged = dedicated_charged.saturating_add(mem.len());
+                    out.push(mem);
+                    continue;
+                }
+                let needs_new_slab = match &self.current_slab {
+                    None => true,
+                    Some(slab) => {
+                        let aligned = align_up(self.cursor, CODE_ALIGN)?;
+                        aligned
+                            .checked_add(bytes.len())
+                            .is_none_or(|end| end > slab.cap)
+                    }
+                };
+                if needs_new_slab && self.cursor > self.sealed_end {
+                    self.seal_pending()?;
+                }
+                let aligned = self.ensure_slab_for(bytes.len())?;
+                let slab = self
+                    .current_slab
+                    .as_ref()
+                    .ok_or_else(|| "missing current JIT code slab".to_owned())?;
+                // SAFETY: `aligned + bytes.len() <= slab.cap` is guaranteed by `ensure_slab_for`,
+                // and `aligned >= self.sealed_end` so the target range is still RW.
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), slab.base.add(aligned), bytes.len());
+                }
+                self.cursor = aligned + bytes.len();
+                out.push(ExecMem {
+                    backing: ExecMemBacking::Slab {
+                        slab: Arc::clone(slab),
+                        offset: aligned,
+                        len: bytes.len(),
+                    },
+                    param_count,
+                });
+            }
+
+            if self.cursor > self.sealed_end {
+                self.seal_pending()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(dedicated_charged);
+            return Err(err);
+        }
+        Ok(out)
     }
 }
 
@@ -285,3 +666,225 @@ fn flush_icache(ptr: *mut u8, len: usize) {
 
 #[cfg(not(target_arch = "aarch64"))]
 fn flush_icache(_ptr: *mut u8, _len: usize) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Returns a tiny native `extern "C" fn() -> i32` stub returning `val`.
+    #[cfg(target_arch = "x86_64")]
+    fn const_ret_stub(val: i32) -> Vec<u8> {
+        let mut code = Vec::with_capacity(6);
+        code.push(0xB8); // mov eax, imm32
+        code.extend_from_slice(&val.to_le_bytes());
+        code.push(0xC3); // ret
+        code
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn const_ret_stub(val: i32) -> Vec<u8> {
+        let mut code = Vec::with_capacity(8);
+        // movz w0, #(val & 0xffff)
+        let imm16 = (val as u32) & 0xffff;
+        code.extend_from_slice(&(0x5280_0000u32 | (imm16 << 5)).to_le_bytes());
+        code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        code
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn arena_multi_page_one_way_sealing() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let stub_a = const_ret_stub(11);
+        let stub_b = const_ret_stub(22);
+
+        let fn_a = arena.alloc(&stub_a, 0)?;
+        let page_size = arena.page_size;
+        let first_slab_ptr = match &fn_a.backing {
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                assert_eq!(*offset, 0);
+                slab.base
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing for fn_a".into());
+            }
+        };
+
+        let fn_b = arena.alloc(&stub_b, 0)?;
+        match &fn_b.backing {
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                assert_eq!(slab.base, first_slab_ptr);
+                assert_eq!(*offset, page_size);
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing for fn_b".into());
+            }
+        }
+
+        // SAFETY: `stub_a` and `stub_b` are valid `extern "C" fn() -> i32` machine code stubs.
+        let call_a: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(fn_a.as_ptr()) };
+        let call_b: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(fn_b.as_ptr()) };
+        assert_eq!(unsafe { call_a() }, 11);
+        assert_eq!(unsafe { call_b() }, 22);
+        Ok(())
+    }
+
+    #[test]
+    fn arena_drop_reclaims_after_last_exec_mem() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let fn_a = arena.alloc(&[0xC3; 16], 0)?;
+        let weak = match &fn_a.backing {
+            ExecMemBacking::Slab { slab, .. } => Arc::downgrade(slab),
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing".into());
+            }
+        };
+        assert_eq!(weak.strong_count(), 2);
+
+        drop(arena);
+        assert_eq!(weak.strong_count(), 1);
+
+        drop(fn_a);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn arena_oversized_uses_dedicated_and_preserves_slab() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let small = arena.alloc(&[0xC3; 32], 0)?;
+        let slab_base = match &small.backing {
+            ExecMemBacking::Slab { slab, .. } => slab.base,
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing".into());
+            }
+        };
+
+        let big_buf = vec![0x90u8; OVERSIZED_FN_THRESHOLD + 64];
+        let big = arena.alloc(&big_buf, 0)?;
+        assert!(matches!(big.backing, ExecMemBacking::Dedicated { .. }));
+
+        let small2 = arena.alloc(&[0xC3; 32], 0)?;
+        match &small2.backing {
+            ExecMemBacking::Slab { slab, .. } => assert_eq!(slab.base, slab_base),
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected original slab to be preserved".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arena_progressive_slab_sizing() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let buf = vec![0x90u8; 64 * 1024];
+
+        let m1 = arena.alloc(&buf, 0)?;
+        let m2 = arena.alloc(&buf, 0)?;
+        let buf_fill = vec![0x90u8; 128 * 1024];
+        let m3 = arena.alloc(&buf_fill, 0)?;
+
+        let cap = |m: &ExecMem| match &m.backing {
+            ExecMemBacking::Slab { slab, .. } => slab.cap,
+            ExecMemBacking::Dedicated { .. } => 0,
+        };
+        assert_eq!(cap(&m1), MIN_SLAB_BYTES);
+        assert_eq!(cap(&m2), MIN_SLAB_BYTES * 2);
+        assert_eq!(cap(&m3), MAX_SLAB_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn arena_first_alloc_between_min_slab_and_oversized() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let buf = vec![0x90u8; 96 * 1024];
+        let mem = arena.alloc(&buf, 0)?;
+        match &mem.backing {
+            ExecMemBacking::Slab { slab, offset, len } => {
+                assert_eq!(*offset, 0);
+                assert_eq!(*len, buf.len());
+                assert!(slab.cap >= buf.len());
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing for 96 KiB allocation".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arena_budget_exhaustion_does_not_leak() {
+        if !probe_wx_support() {
+            return;
+        }
+        let baseline = TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire);
+        let mut arena = CodeArena::new(MIN_SLAB_BYTES);
+        let _ok = arena.alloc(&[0xC3; 16], 0);
+        let err = arena.alloc(&vec![0x90u8; MIN_SLAB_BYTES], 0);
+        assert!(err.is_err());
+        assert_eq!(arena.allocated_bytes(), MIN_SLAB_BYTES);
+        drop(_ok);
+        drop(arena);
+        assert!(TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire) <= baseline);
+    }
+
+    #[test]
+    fn arena_alloc_batch_packs_into_single_page() -> Result<(), String> {
+        if !probe_wx_support() {
+            return Ok(());
+        }
+        let mut arena = CodeArena::new(4 * 1024 * 1024);
+        let a = [0xC3u8; 12];
+        let b = [0xC3u8; 20];
+        let c = [0xC3u8; 8];
+        let items: &[(&[u8], usize)] = &[(&a, 0), (&b, 1), (&c, 2)];
+        let mems = arena.alloc_batch(items)?;
+        assert_eq!(mems.len(), 3);
+        let page_size = arena.page_size;
+        let base = match &mems[0].backing {
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                assert_eq!(*offset, 0);
+                slab.base
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing".into());
+            }
+        };
+        match &mems[1].backing {
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                assert_eq!(slab.base, base);
+                assert_eq!(*offset, 16);
+                assert!(*offset < page_size);
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing".into());
+            }
+        }
+        match &mems[2].backing {
+            ExecMemBacking::Slab { slab, offset, .. } => {
+                assert_eq!(slab.base, base);
+                assert_eq!(*offset, 48);
+                assert!(*offset < page_size);
+            }
+            ExecMemBacking::Dedicated { .. } => {
+                return Err("expected slab backing".into());
+            }
+        }
+        Ok(())
+    }
+}

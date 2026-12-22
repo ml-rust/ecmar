@@ -124,6 +124,8 @@ pub struct VmStats {
     pub jit_tier1_compiles: u64,
     /// Number of successful Tier-2 (optimized) JIT compilations.
     pub jit_tier2_compiles: u64,
+    /// Number of successful Sparkplug-style baseline JIT compilations.
+    pub jit_baseline_compiles: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
 }
@@ -136,8 +138,18 @@ pub struct VmConfig {
     pub fuel: u64,
     /// Hotness count required to promote a function to Tier-1.
     pub hot_threshold: u32,
+    /// Hotness count required to compile a function with the baseline JIT (`0` or `u32::MAX` disables).
+    pub baseline_threshold: u32,
+    /// Hotness count required to JIT-compile a loop-free function (default: `DEFAULT_HOT_THRESHOLD * 16`).
+    pub jit_loop_free_threshold: u32,
+    /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
+    pub sync_tier2_budget_ns_per_sec: u64,
+    /// Whether JIT compilation runs synchronously on the main thread (default `false`: uses background worker pool).
+    pub sync_jit: bool,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
+    /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
+    pub max_jit_code_bytes: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
     pub watchdog: Option<Box<dyn Fn() -> bool>>,
 }
@@ -148,7 +160,15 @@ impl std::fmt::Debug for VmConfig {
             .field("max_heap_bytes", &self.max_heap_bytes)
             .field("fuel", &self.fuel)
             .field("hot_threshold", &self.hot_threshold)
+            .field("baseline_threshold", &self.baseline_threshold)
+            .field("jit_loop_free_threshold", &self.jit_loop_free_threshold)
+            .field(
+                "sync_tier2_budget_ns_per_sec",
+                &self.sync_tier2_budget_ns_per_sec,
+            )
+            .field("sync_jit", &self.sync_jit)
             .field("max_call_depth", &self.max_call_depth)
+            .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .field("has_watchdog", &self.watchdog.is_some())
             .finish()
     }
@@ -160,7 +180,16 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
+            baseline_threshold: if cfg!(all(feature = "jit", target_arch = "x86_64")) {
+                8
+            } else {
+                u32::MAX
+            },
+            jit_loop_free_threshold: DEFAULT_HOT_THRESHOLD * 16,
+            sync_tier2_budget_ns_per_sec: 20_000_000,
+            sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_jit_code_bytes: 64 * 1024 * 1024,
             watchdog: None,
         }
     }
@@ -440,9 +469,24 @@ pub struct Vm {
     pub fuel: u64,
     /// Tier-1 promotion threshold.
     pub hot_threshold: u32,
-    /// Native Cranelift JIT compilation threshold.
+    /// Baseline JIT compilation threshold (`0` or `u32::MAX` disables).
+    #[cfg(feature = "jit")]
+    pub(crate) baseline_threshold: u32,
+    /// Native Cranelift JIT compilation threshold for loop-bearing functions.
     #[cfg(feature = "jit")]
     pub(crate) jit_threshold: u32,
+    /// Native Cranelift JIT compilation threshold for loop-free functions.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_loop_free_threshold: u32,
+    /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
+    #[cfg(feature = "jit")]
+    pub(crate) sync_tier2_budget_ns_per_sec: u64,
+    /// Start of the current 1-second reset window for sync Tier-2 compilation budget.
+    #[cfg(feature = "jit")]
+    pub(crate) tier2_window_start: Option<std::time::Instant>,
+    /// Nanoseconds spent on speculative non-OSR Tier-2 compiles in the current window.
+    #[cfg(feature = "jit")]
+    pub(crate) tier2_window_spent_ns: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
@@ -564,6 +608,9 @@ pub struct Vm {
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
+    /// Per-VM one-way sealed W^X executable code arena backing JIT-compiled functions.
+    #[cfg(feature = "jit")]
+    pub(crate) code_arena: crate::jit::CodeArena,
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
@@ -585,31 +632,32 @@ pub struct Vm {
     /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to OSR entries with boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_boxed_cache: FxHashMap<(u32, u32, Box<[u16]>), OsrCacheEntry>,
-    /// Sender cloned into background Tier-2 JIT jobs for this VM.
+    /// Whether JIT compilation runs synchronously on the main thread.
     #[cfg(feature = "jit")]
-    pub(crate) jit_bg_tx: Option<std::sync::mpsc::Sender<crate::jit::cranelift::BgCompileResult>>,
-    /// Receiver polled by this VM to install completed background Tier-2 JIT results.
+    pub(crate) sync_jit: bool,
+    /// Monotonic realm identifier used to cancel queued background JIT jobs on drop.
     #[cfg(feature = "jit")]
-    pub(crate) jit_bg_rx: Option<std::sync::mpsc::Receiver<crate::jit::cranelift::BgCompileResult>>,
-    /// Number of background Tier-2 JIT jobs currently in flight for this VM.
+    pub(crate) realm_id: u64,
+    /// Cooperative cancellation flag shared with background JIT workers.
     #[cfg(feature = "jit")]
-    pub(crate) jit_bg_pending: u32,
-    /// Set of keys for background Tier-2 JIT jobs currently in flight for this VM.
+    pub(crate) bg_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Fast-path flag set by workers when `bg_completed` becomes non-empty.
     #[cfg(feature = "jit")]
-    pub(crate) jit_bg_in_flight: crate::fxhash::FxHashSet<crate::jit::cranelift::BgJobKey>,
-    /// Shared flag set on `Vm::drop` so queued background Tier-2 jobs are skipped.
+    pub(crate) bg_has_completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Completed background JIT results awaiting main-thread installation.
     #[cfg(feature = "jit")]
-    pub(crate) jit_bg_cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Monotonic generation bumped when JIT is disabled to discard stale background results.
+    pub(crate) bg_completed: std::sync::Arc<std::sync::Mutex<Vec<crate::jit::bg::BgCompileResult>>>,
+    /// Set of in-flight background JIT job keys for deduplication.
     #[cfg(feature = "jit")]
-    pub(crate) jit_generation: u64,
+    pub(crate) pending_bg_jobs: crate::fxhash::FxHashSet<crate::jit::bg::BgJobKey>,
 }
 
+#[cfg(feature = "jit")]
 impl Drop for Vm {
     fn drop(&mut self) {
-        #[cfg(feature = "jit")]
-        self.jit_bg_cancelled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.bg_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::jit::bg::cancel_realm(self.realm_id);
     }
 }
 
@@ -625,11 +673,25 @@ pub(crate) const MAX_JIT_RECOMPILES: u8 = 2;
 #[cfg(feature = "jit")]
 pub(crate) const MAX_OSR_CACHE_ENTRIES: usize = 512;
 
+/// Compilation tier stored in a [`JitTableEntry`].
+#[cfg(feature = "jit")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JitCodeTier {
+    /// Sparkplug-style single-pass baseline emitter.
+    Baseline,
+    /// Cranelift `opt_level = "none"` (fast compile).
+    CraneliftFast,
+    /// Cranelift `opt_level = "speed"` (optimizing compile).
+    CraneliftSpeed,
+}
+
 /// Entry in `Vm::jit_table` tracking compiled native code and deoptimization state.
 #[cfg(feature = "jit")]
 pub(crate) struct JitTableEntry {
     /// Compiled native function, or `None` if ineligible or compilation failed.
     pub(crate) compiled: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Compilation tier that produced `compiled`.
+    pub(crate) tier: JitCodeTier,
     /// Number of bailouts recorded for this function.
     pub(crate) deopt_count: u8,
     /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
@@ -640,7 +702,7 @@ pub(crate) struct JitTableEntry {
     pub(crate) recompile_count: u8,
     /// `true` once compiled with Tier-2 (`opt_level = "speed"`).
     pub(crate) optimized: bool,
-    /// Execution count under Tier-1 (`opt_level = "none"`).
+    /// Execution count under Baseline or Tier-1 (`opt_level = "none"`).
     pub(crate) fast_execs: u32,
 }
 
@@ -697,7 +759,17 @@ impl Vm {
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
             #[cfg(feature = "jit")]
+            baseline_threshold: config.baseline_threshold,
+            #[cfg(feature = "jit")]
             jit_threshold: config.hot_threshold.saturating_mul(4),
+            #[cfg(feature = "jit")]
+            jit_loop_free_threshold: config.jit_loop_free_threshold.max(config.hot_threshold),
+            #[cfg(feature = "jit")]
+            sync_tier2_budget_ns_per_sec: config.sync_tier2_budget_ns_per_sec,
+            #[cfg(feature = "jit")]
+            tier2_window_start: None,
+            #[cfg(feature = "jit")]
+            tier2_window_spent_ns: 0,
             max_call_depth: config.max_call_depth,
             proxy_depth: 0,
             watchdog: config.watchdog,
@@ -764,6 +836,8 @@ impl Vm {
                 None
             },
             #[cfg(feature = "jit")]
+            code_arena: crate::jit::CodeArena::new(config.max_jit_code_bytes),
+            #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
             jit_direct_targets: Vec::new(),
@@ -778,17 +852,21 @@ impl Vm {
             #[cfg(feature = "jit")]
             osr_boxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
-            jit_bg_tx: None,
+            sync_jit: config.sync_jit,
             #[cfg(feature = "jit")]
-            jit_bg_rx: None,
+            realm_id: {
+                static NEXT_REALM_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                NEXT_REALM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             #[cfg(feature = "jit")]
-            jit_bg_pending: 0,
+            bg_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "jit")]
-            jit_bg_in_flight: crate::fxhash::FxHashSet::default(),
+            bg_has_completed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "jit")]
-            jit_bg_cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_completed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(feature = "jit")]
-            jit_generation: 0,
+            pending_bg_jobs: crate::fxhash::FxHashSet::default(),
         }
     }
 
@@ -800,16 +878,22 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             if enabled {
+                self.bg_cancel
+                    .store(false, std::sync::atomic::Ordering::Release);
                 if self.jit_compiler.is_none() && crate::jit::probe_wx_support() {
                     self.jit_compiler = crate::jit::JitCompiler::new().ok();
                 }
             } else {
                 self.jit_compiler = None;
-                self.jit_generation = self.jit_generation.wrapping_add(1);
-                self.jit_bg_in_flight.clear();
-                self.jit_bg_tx = None;
-                self.jit_bg_rx = None;
-                self.jit_bg_pending = 0;
+                self.bg_cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+                crate::jit::bg::cancel_realm(self.realm_id);
+                self.pending_bg_jobs.clear();
+                self.bg_has_completed
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if let Ok(mut guard) = self.bg_completed.lock() {
+                    guard.clear();
+                }
                 if self.jit_frames_len > 0 {
                     for entry in self.jit_table.drain(..).flatten() {
                         if let Some(compiled) = entry.compiled {
@@ -1494,6 +1578,9 @@ impl Vm {
                         | OpCode::CloseLocal { .. }
                         | OpCode::MakeClosure { .. }
                         | OpCode::LoadNewTarget { .. }
+                        | OpCode::PushTry { .. }
+                        | OpCode::PopTry
+                        | OpCode::EndFinally { .. }
                 )
             });
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
@@ -1501,7 +1588,9 @@ impl Vm {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
-                .filter(|e| !e.disabled && (e.optimized || !is_large_fn))
+                .filter(|e| {
+                    !e.disabled && e.tier != JitCodeTier::Baseline && (e.optimized || !is_large_fn)
+                })
                 .and_then(|e| e.compiled.as_ref())
                 .map_or(std::ptr::null(), |c| c.entry_ptr())
         } else {
