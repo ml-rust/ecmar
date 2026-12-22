@@ -157,6 +157,45 @@ impl Parser {
         Ok(())
     }
 
+    pub(super) fn check_params_body_lex_duplicates(
+        params: &[Param],
+        body: &[Stmt],
+    ) -> EcmaResult<()> {
+        if params.is_empty() || body.is_empty() {
+            return Ok(());
+        }
+        let mut lex_names = Vec::new();
+        for stmt in body {
+            collect_top_level_lex_names(stmt, &mut lex_names);
+        }
+        if lex_names.is_empty() {
+            return Ok(());
+        }
+        let mut param_names = Vec::new();
+        for p in params {
+            collect_pattern_bound_names(&p.pattern, &mut param_names);
+        }
+        if param_names.len() <= 16 {
+            for name in &lex_names {
+                if param_names.iter().any(|p| p == name) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+        } else {
+            let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
+            for name in &lex_names {
+                if param_set.contains(name.as_str()) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_binding_name(&self, name: &str) -> EcmaResult<()> {
         validate_binding_name(
             name,
@@ -202,9 +241,8 @@ impl Parser {
                     "'await' expression is not allowed in formal parameters".into(),
                 ));
             }
-            if in_generator
-                && (pat_contains(&p.pattern, InitCheck::YieldExpr)
-                    || p.default.as_ref().is_some_and(expr_contains_yield))
+            if pat_contains(&p.pattern, InitCheck::YieldExpr)
+                || p.default.as_ref().is_some_and(expr_contains_yield)
             {
                 return Err(EcmaError::SyntaxError(
                     "'yield' expression is not allowed in formal parameters".into(),
@@ -749,6 +787,7 @@ impl Parser {
             self.in_async_params = false;
             let body = self.parse_function_body()?;
             Self::check_use_strict_params(&params, &body)?;
+            Self::check_params_body_lex_duplicates(&params, &body)?;
             let strict = self.is_strict || Self::body_has_use_strict(&body);
             if strict
                 && !self.is_strict
@@ -955,6 +994,7 @@ impl Parser {
                         self.in_async_params = false;
                         let body = self.parse_block()?;
                         Self::check_use_strict_params(&params, &body)?;
+                        Self::check_params_body_lex_duplicates(&params, &body)?;
                         self.validate_params(&params, is_async, is_generator, false, true, true)?;
                         Ok((params, body))
                     })();
@@ -1769,6 +1809,27 @@ fn collect_stmt_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
         Stmt::VarDeclList(stmts) => {
             for s in stmts {
                 collect_stmt_bound_names(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_top_level_lex_names(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Let | VarKind::Const,
+            pattern,
+            ..
+        } => collect_pattern_bound_names(pattern, out),
+        Stmt::VarDeclList(decls) => {
+            for decl in decls {
+                collect_top_level_lex_names(decl, out);
+            }
+        }
+        Stmt::Class(c) => {
+            if let Some(name) = &c.name {
+                out.push(name.clone());
             }
         }
         _ => {}

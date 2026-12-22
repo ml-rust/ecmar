@@ -1147,6 +1147,35 @@ impl Vm {
         self.get_function_proto_property(proto, receiver, name)
     }
 
+    /// Finds an own accessor setter on an object handle without walking its prototype.
+    fn find_own_accessor_setter(
+        &self,
+        handle: Handle,
+        name: &str,
+    ) -> Option<Option<Option<JsValue>>> {
+        let Some(HeapObject::Object(o)) = self.heap.get(handle) else {
+            return None;
+        };
+        if let Some(dict) = o.dict.as_ref() {
+            if let Some((_, desc_opt)) = dict.get(name) {
+                if let Some(desc) = desc_opt
+                    && let PropertyKind::Accessor { setter, .. } = desc.kind
+                {
+                    return Some(Some(setter));
+                }
+                return Some(None);
+            }
+        } else if let Some(slot) = self.shapes.lookup(o.shape, name) {
+            if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                && let PropertyKind::Accessor { setter, .. } = desc.kind
+            {
+                return Some(Some(setter));
+            }
+            return Some(None);
+        }
+        None
+    }
+
     /// Finds an accessor setter on `handle` or its prototype chain.
     ///
     /// Returns `Some(setter_opt)` if an accessor descriptor exists (where `None`
@@ -1164,24 +1193,32 @@ impl Vm {
             guard += 1;
             match self.heap.get(h) {
                 Some(HeapObject::Object(o)) => {
-                    if let Some(dict) = o.dict.as_ref() {
-                        if let Some((_, desc_opt)) = dict.get(name) {
-                            if let Some(desc) = desc_opt
-                                && let PropertyKind::Accessor { setter, .. } = desc.kind
-                            {
-                                return Some(setter);
-                            }
-                            return None;
-                        }
-                    } else if let Some(slot) = self.shapes.lookup(o.shape, name) {
-                        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
-                            && let PropertyKind::Accessor { setter, .. } = desc.kind
-                        {
-                            return Some(setter);
-                        }
-                        return None;
+                    if let Some(found) = self.find_own_accessor_setter(h, name) {
+                        return found;
                     }
                     handle = o.proto;
+                }
+                Some(HeapObject::Function(f)) => {
+                    if let Some(props) = f.props
+                        && let Some(found) = self.find_own_accessor_setter(props, name)
+                    {
+                        return found;
+                    }
+                    handle = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::NativeFn(id)) => {
+                    let nid = id.0;
+                    if let Some(bag) = self.native_props.get(&nid).copied()
+                        && let Some(found) = self.find_own_accessor_setter(bag, name)
+                    {
+                        return found;
+                    }
+                    handle = self
+                        .native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(self.function_proto)
+                        .or(self.object_proto);
                 }
                 _ => return None,
             }
@@ -1400,10 +1437,23 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                let props = match self.heap.get(handle) {
-                    Some(HeapObject::Function(f)) => f.props,
+                let (props, fn_proto) = match self.heap.get(handle) {
+                    Some(HeapObject::Function(f)) => (f.props, f.proto),
                     _ => return Ok(()),
                 };
+                let setter_opt = match props.and_then(|p| self.find_own_accessor_setter(p, name)) {
+                    Some(found) => found,
+                    None => self.find_accessor_setter(
+                        fn_proto.or(self.function_proto).or(self.object_proto),
+                        name,
+                    ),
+                };
+                if let Some(setter_opt) = setter_opt {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    }
+                    return Ok(());
+                }
                 let props_handle = match props {
                     Some(p) => p,
                     None => {
@@ -1433,7 +1483,25 @@ impl Vm {
                         self.heap.mark_as_prototype(ph);
                         return Ok(());
                     }
-                    let bag = match self.native_props.get(&nid).copied() {
+                    let bag_opt = self.native_props.get(&nid).copied();
+                    let native_proto = self
+                        .native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(self.function_proto)
+                        .or(self.object_proto);
+                    let setter_opt =
+                        match bag_opt.and_then(|b| self.find_own_accessor_setter(b, name)) {
+                            Some(found) => found,
+                            None => self.find_accessor_setter(native_proto, name),
+                        };
+                    if let Some(setter_opt) = setter_opt {
+                        if let Some(setter) = setter_opt {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                        }
+                        return Ok(());
+                    }
+                    let bag = match bag_opt {
                         Some(h) => h,
                         None => {
                             let h = self.heap.alloc_object(self.object_proto)?;

@@ -1158,7 +1158,7 @@ fn construct_typed_array(
                 }
                 return Ok(JsValue::from_handle(ta_handle));
             }
-            HeapKind::Object | HeapKind::Proxy => {
+            HeapKind::Object | HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => {
                 let items = if let Some(iter_items) = try_collect_iterable(vm, first)? {
                     iter_items
                 } else {
@@ -1484,7 +1484,7 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
         | HeapKind::Set
         | HeapKind::Iterator
         | HeapKind::Generator => Ok(Some(collect_iterable(vm, val)?)),
-        HeapKind::Object | HeapKind::Proxy => {
+        HeapKind::Object | HeapKind::Proxy | HeapKind::Function | HeapKind::NativeFn => {
             if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
                 let Some(ih) = iter.as_handle() else {
                     return Err(EcmaError::TypeError(
@@ -2115,8 +2115,9 @@ fn typed_array_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let mut kept = Vec::new();
-    for i in 0..ta.length {
+    for i in 0..len {
         let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
             typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined)
         } else {

@@ -1193,13 +1193,21 @@ fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
             vm.heap.get(ta.buffer),
             Some(HeapObject::ArrayBuffer(b)) if b.detached
         );
-        if detached || idx >= ta.length {
+        if detached || (!ta.auto_length && idx >= ta.length) {
             return false;
         }
         let width = ta.kind.byte_width();
         let Some(bytes) = vm.heap.buffer_bytes(ta.buffer) else {
             return false;
         };
+        if !ta.auto_length {
+            let Some(ta_end) = ta.byte_offset.checked_add(ta.length.saturating_mul(width)) else {
+                return false;
+            };
+            if ta_end > bytes.len() {
+                return false;
+            }
+        }
         let Some(end) = ta
             .byte_offset
             .checked_add(idx.saturating_mul(width))

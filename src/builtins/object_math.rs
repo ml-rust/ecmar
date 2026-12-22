@@ -2963,6 +2963,41 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(target)
 }
 
+fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
+    let mut cur = proxy_h;
+    while let Some(HeapObject::Proxy(p)) = vm.heap.get(cur) {
+        let (target, handler) = (p.target, p.handler);
+        let has_trap = handler.as_handle().is_some_and(|hh| {
+            vm.heap
+                .get_own_property(hh, "ownKeys", &vm.shapes)
+                .is_some()
+        });
+        if has_trap {
+            return crate::builtins::proxy_own_keys(vm, cur);
+        }
+        let Some(th) = target.as_handle() else {
+            return Ok(Vec::new());
+        };
+        match vm.heap.get(th) {
+            Some(HeapObject::Proxy(_)) => cur = th,
+            Some(HeapObject::Object(o)) => {
+                let keys = if let Some(dict) = o.dict.as_ref() {
+                    dict.entries.iter().map(|(k, _, _)| k.clone()).collect()
+                } else {
+                    vm.shapes
+                        .keys(o.shape)
+                        .iter()
+                        .map(|k| k.to_string())
+                        .collect()
+                };
+                return Ok(keys);
+            }
+            _ => return crate::builtins::proxy_own_keys(vm, cur),
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some(th) = target.as_handle() {
@@ -2972,7 +3007,7 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 if !ok {
                     return Err(EcmaError::TypeError("Cannot freeze proxy".into()));
                 }
-                let keys = crate::builtins::proxy_own_keys(vm, th)?;
+                let keys = proxy_own_keys_all(vm, th)?;
                 for k in keys {
                     let key_val = key_string_to_js_value(vm, &k)?;
                     let current_desc = crate::builtins::proxy_get_own_descriptor(vm, th, key_val)?;

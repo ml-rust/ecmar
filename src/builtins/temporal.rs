@@ -1307,7 +1307,7 @@ fn cal_is_leap_year(calendar: &str, cal_y: i32) -> bool {
     } else if let Some(tz) = lunisolar_tz_hours(calendar) {
         lunisolar_year_info(cal_y, tz).1 == 13
     } else {
-        is_leap_year(cal_y)
+        is_leap_year(iso_year_from_calendar_year(calendar, cal_y))
     }
 }
 
@@ -1352,7 +1352,7 @@ fn cal_days_in_month(calendar: &str, cal_y: i32, cal_m: u8) -> u8 {
             29
         }
     } else {
-        days_in_month(cal_y, cal_m)
+        days_in_month(iso_year_from_calendar_year(calendar, cal_y), cal_m)
     }
 }
 
@@ -1378,7 +1378,7 @@ fn cal_days_in_year(calendar: &str, cal_y: i32) -> u16 {
             .map(|&l| u16::from(l))
             .sum()
     } else {
-        days_in_year(cal_y)
+        days_in_year(iso_year_from_calendar_year(calendar, cal_y))
     }
 }
 
@@ -3750,6 +3750,52 @@ fn to_plain_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDate
     to_plain_date_data_with_overflow(vm, val, "constrain")
 }
 
+/// Validates that a numeric UTC offset in an ISO string matches a bracketed
+/// time zone annotation when `offset` is `"reject"` (default).
+fn validate_offset_matches_tz_annotation(s: &str) -> EcmaResult<()> {
+    let (core, tz_ann, _) = strip_annotations(s.trim())?;
+    let Some(ann) = tz_ann else {
+        return Ok(());
+    };
+    let Some(idx) = core.find(['T', 't', ' ']) else {
+        return Ok(());
+    };
+    let to = &core[idx + 1..];
+    // `Z` / `z` has offsetBehaviour = "exact" and is not checked against [TimeZone].
+    if to.ends_with(['Z', 'z']) {
+        return Ok(());
+    }
+    let Some(off_idx) = to.rfind(['+', '-']) else {
+        return Ok(());
+    };
+    let off_ns = parse_tz_offset_ns(&to[off_idx..])?;
+    let expected = if ann.eq_ignore_ascii_case("UTC")
+        || ann.eq_ignore_ascii_case("Etc/UTC")
+        || ann.eq_ignore_ascii_case("GMT")
+        || ann.eq_ignore_ascii_case("Z")
+        || ann.starts_with(['+', '-'])
+    {
+        parse_tz_offset_ns_simple(&ann)?
+    } else {
+        return Ok(());
+    };
+    if off_ns != expected {
+        return Err(EcmaError::RangeError(format!(
+            "Offset does not match time zone annotation: {s}"
+        )));
+    }
+    Ok(())
+}
+
+/// Converts a `relativeTo` JS value to `TemporalPlainDateData`, rejecting
+/// mismatched numeric UTC offsets against bracketed time zone annotations.
+fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDateData> {
+    if let Some(s) = vm.heap.as_str(val) {
+        validate_offset_matches_tz_annotation(&s)?;
+    }
+    to_plain_date_data(vm, val)
+}
+
 /// Converts a JS value to `TemporalPlainTimeData`.
 fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTimeData> {
     if let Some(h) = val.as_handle() {
@@ -4448,7 +4494,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             let nb = duration_time_ns(&b, true);
             return Ok(JsValue::from_int(na.cmp(&nb) as i32));
         }
-        let base = to_plain_date_data(vm, rel_val)?;
+        let base = to_relative_to_date_data(vm, rel_val)?;
         let base_days = epoch_days_from_ymd(base.year, base.month, base.day);
         let end_a = add_date_duration(&base, &a, "constrain")?;
         let end_b = add_date_duration(&base, &b, "constrain")?;
@@ -4649,7 +4695,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
             if !rel_v.is_undefined() {
-                rel_date = Some(to_plain_date_data(vm, rel_v)?);
+                rel_date = Some(to_relative_to_date_data(vm, rel_v)?);
             }
         }
         let (smallest, largest, r_inc, r_mode) = parse_round_options(vm, opt)?;
@@ -4786,7 +4832,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
             if !rel_v.is_undefined() {
-                let _ = to_plain_date_data(vm, rel_v)?;
+                let _ = to_relative_to_date_data(vm, rel_v)?;
             }
             opt_prop_str(vm, opt, "unit")?
                 .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?

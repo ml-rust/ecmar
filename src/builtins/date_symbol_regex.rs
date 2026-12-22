@@ -711,10 +711,19 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         (src, fl)
     };
     let compiled = compile_js_regexp(vm, &source, &raw_flags)?;
-    vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
     if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(h) {
         **re = compiled;
     }
+    if vm
+        .heap
+        .get_property_descriptor(h, "lastIndex", &vm.shapes)
+        .is_some_and(|(_, d)| !d.attrs.writable)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot assign to read only property 'lastIndex' of object".into(),
+        ));
+    }
+    vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
     Ok(this)
 }
 
@@ -2516,7 +2525,7 @@ fn preprocess_unicode_property_escapes(
     has_u_or_v: bool,
     unicode_sets: bool,
 ) -> EcmaResult<Cow<'_, str>> {
-    if !has_u_or_v || (!pattern.contains("\\p{") && !pattern.contains("\\P{")) {
+    if !has_u_or_v || (!pattern.contains("\\p") && !pattern.contains("\\P")) {
         return Ok(Cow::Borrowed(pattern));
     }
     let chars: Vec<char> = pattern.chars().collect();
@@ -2533,7 +2542,12 @@ fn preprocess_unicode_property_escapes(
                 continue;
             }
             let next = chars[i + 1];
-            if matches!(next, 'p' | 'P') && i + 2 < chars.len() && chars[i + 2] == '{' {
+            if matches!(next, 'p' | 'P') {
+                if i + 2 >= chars.len() || chars[i + 2] != '{' {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: incomplete Unicode property escape".into(),
+                    ));
+                }
                 let negated = next == 'P';
                 let mut j = i + 3;
                 while j < chars.len() && chars[j] != '}' {

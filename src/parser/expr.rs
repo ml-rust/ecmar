@@ -135,7 +135,8 @@ impl Parser {
             false
         };
 
-        let enclosing_async_params = self.in_async_params;
+        let enclosing_async = self.in_async;
+        let enclosing_generator = self.in_generator;
         let saved_param_async = self.in_async;
         let saved_param_async_params = self.in_async_params;
         if is_async {
@@ -181,11 +182,12 @@ impl Parser {
                     vec![Stmt::Return(Some(expr))]
                 };
                 Self::check_use_strict_params(&params, &body)?;
+                Self::check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(
                     &params,
-                    is_async || enclosing_async_params,
-                    false,
+                    is_async || enclosing_async,
+                    enclosing_generator,
                     true,
                     false,
                     strict,
@@ -1012,6 +1014,7 @@ impl Parser {
                 let params = self.parse_params()?;
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
+                Self::check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, false, false, false, true, strict)?;
                 Ok((params, body))
@@ -1049,6 +1052,7 @@ impl Parser {
                 self.in_async_params = false;
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
+                Self::check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, is_async, is_generator, false, true, strict)?;
                 Ok((params, body))
