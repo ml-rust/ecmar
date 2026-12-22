@@ -1802,9 +1802,6 @@ fn try_unicode_prop_alias(
         ("Emoji_Modifier", false, true) => "\\u{1F3FB}-\\u{1F3FF}",
         ("Emoji_Modifier", false, false) => "[\\u{1F3FB}-\\u{1F3FF}]",
         ("Emoji_Modifier", true, false) => "[^\\u{1F3FB}-\\u{1F3FF}]",
-        ("Extended_Pictographic", false, true) => "\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}",
-        ("Extended_Pictographic", false, false) => "[\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}]",
-        ("Extended_Pictographic", true, false) => "[^\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}]",
         ("ASCII", false, true) => "\\x00-\\x7F",
         ("ASCII", false, false) => "[\\x00-\\x7F]",
         _ => return None,
@@ -2330,6 +2327,256 @@ fn canonical_script(name: &str) -> Option<&'static str> {
     }
 }
 
+fn script_extensions_exact(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "Common" => Some(concat!(
+            r"\u{0}-\u{40}\u{5B}-\u{60}\u{7B}-\u{A9}\u{AB}-\u{B6}\u{B8}-\u{B9}",
+            r"\u{BB}-\u{BF}\u{D7}\u{F7}\u{2B9}-\u{2BB}\u{2BD}-\u{2C6}\u{2C8}",
+            r"\u{2CC}\u{2CE}-\u{2D6}\u{2D8}\u{2DA}-\u{2DF}\u{2E5}-\u{2E9}",
+            r"\u{2EC}-\u{2FF}\u{37E}\u{385}\u{387}\u{605}\u{6DD}\u{8E2}\u{E3F}",
+            r"\u{FD5}-\u{FD8}\u{2000}-\u{200B}\u{200E}-\u{202E}\u{2030}-\u{204E}",
+            r"\u{2050}-\u{2059}\u{205B}-\u{205C}\u{205E}-\u{2064}\u{2066}-\u{2070}",
+            r"\u{2074}-\u{207E}\u{2080}-\u{208E}\u{20A0}-\u{20C1}\u{2100}-\u{2125}",
+            r"\u{2127}-\u{2129}\u{212C}-\u{2131}\u{2133}-\u{214D}\u{214F}-\u{215F}",
+            r"\u{2189}-\u{218B}\u{2190}-\u{2429}\u{2440}-\u{244A}\u{2460}-\u{27FF}",
+            r"\u{2900}-\u{2B73}\u{2B76}-\u{2BFF}\u{2E00}-\u{2E16}\u{2E18}-\u{2E2F}",
+            r"\u{2E32}-\u{2E3B}\u{2E3D}-\u{2E40}\u{2E42}\u{2E44}-\u{2E5D}\u{3000}",
+            r"\u{3004}\u{3012}\u{3020}\u{3036}\u{3248}-\u{325F}\u{327F}",
+            r"\u{32B1}-\u{32BF}\u{32CC}-\u{32CF}\u{3371}-\u{337A}\u{3380}-\u{33DF}",
+            r"\u{33FF}\u{4DC0}-\u{4DFF}\u{A708}-\u{A721}\u{A788}-\u{A78A}\u{AB5B}",
+            r"\u{AB6A}-\u{AB6B}\u{FE10}-\u{FE19}\u{FE30}-\u{FE44}\u{FE47}-\u{FE52}",
+            r"\u{FE54}-\u{FE66}\u{FE68}-\u{FE6B}\u{FEFF}\u{FF01}-\u{FF20}",
+            r"\u{FF3B}-\u{FF40}\u{FF5B}-\u{FF60}\u{FFE0}-\u{FFE6}\u{FFE8}-\u{FFEE}",
+            r"\u{FFF9}-\u{FFFD}\u{10190}-\u{1019C}\u{101D0}-\u{101FC}",
+            r"\u{1CC00}-\u{1CCFC}\u{1CD00}-\u{1CEB3}\u{1CEBA}-\u{1CED0}",
+            r"\u{1CEE0}-\u{1CEF0}\u{1CF50}-\u{1CFC3}\u{1D000}-\u{1D0F5}",
+            r"\u{1D100}-\u{1D126}\u{1D129}-\u{1D166}\u{1D16A}-\u{1D17A}",
+            r"\u{1D183}-\u{1D184}\u{1D18C}-\u{1D1A9}\u{1D1AE}-\u{1D1EA}",
+            r"\u{1D2C0}-\u{1D2D3}\u{1D2E0}-\u{1D2F3}\u{1D300}-\u{1D356}",
+            r"\u{1D372}-\u{1D378}\u{1D400}-\u{1D454}\u{1D456}-\u{1D49C}",
+            r"\u{1D49E}-\u{1D49F}\u{1D4A2}\u{1D4A5}-\u{1D4A6}\u{1D4A9}-\u{1D4AC}",
+            r"\u{1D4AE}-\u{1D4B9}\u{1D4BB}\u{1D4BD}-\u{1D4C3}\u{1D4C5}-\u{1D505}",
+            r"\u{1D507}-\u{1D50A}\u{1D50D}-\u{1D514}\u{1D516}-\u{1D51C}",
+            r"\u{1D51E}-\u{1D539}\u{1D53B}-\u{1D53E}\u{1D540}-\u{1D544}\u{1D546}",
+            r"\u{1D54A}-\u{1D550}\u{1D552}-\u{1D6A5}\u{1D6A8}-\u{1D7CB}",
+            r"\u{1D7CE}-\u{1D7FF}\u{1EC71}-\u{1ECB4}\u{1ED01}-\u{1ED3D}",
+            r"\u{1F000}-\u{1F02B}\u{1F030}-\u{1F093}\u{1F0A0}-\u{1F0AE}",
+            r"\u{1F0B1}-\u{1F0BF}\u{1F0C1}-\u{1F0CF}\u{1F0D1}-\u{1F0F5}",
+            r"\u{1F100}-\u{1F1AD}\u{1F1E6}-\u{1F1FF}\u{1F201}-\u{1F202}",
+            r"\u{1F210}-\u{1F23B}\u{1F240}-\u{1F248}\u{1F260}-\u{1F265}",
+            r"\u{1F300}-\u{1F6D8}\u{1F6DC}-\u{1F6EC}\u{1F6F0}-\u{1F6FC}",
+            r"\u{1F700}-\u{1F7D9}\u{1F7E0}-\u{1F7EB}\u{1F7F0}\u{1F800}-\u{1F80B}",
+            r"\u{1F810}-\u{1F847}\u{1F850}-\u{1F859}\u{1F860}-\u{1F887}",
+            r"\u{1F890}-\u{1F8AD}\u{1F8B0}-\u{1F8BB}\u{1F8C0}-\u{1F8C1}",
+            r"\u{1F8D0}-\u{1F8D8}\u{1F900}-\u{1FA57}\u{1FA60}-\u{1FA6D}",
+            r"\u{1FA70}-\u{1FA7C}\u{1FA80}-\u{1FA8A}\u{1FA8E}-\u{1FAC6}\u{1FAC8}",
+            r"\u{1FACD}-\u{1FADC}\u{1FADF}-\u{1FAEA}\u{1FAEF}-\u{1FAF8}",
+            r"\u{1FB00}-\u{1FB92}\u{1FB94}-\u{1FBFA}\u{E0001}\u{E0020}-\u{E007F}",
+        )),
+        "Inherited" => Some(concat!(
+            r"\u{30F}\u{312}\u{314}-\u{322}\u{326}-\u{32C}\u{32F}\u{332}-\u{341}",
+            r"\u{343}-\u{344}\u{346}-\u{357}\u{359}-\u{35D}\u{35F}-\u{362}",
+            r"\u{953}-\u{954}\u{1AB0}-\u{1ADD}\u{1AE0}-\u{1AEB}\u{1DC2}-\u{1DF7}",
+            r"\u{1DF9}\u{1DFB}-\u{1DFF}\u{200C}-\u{200D}\u{20D0}-\u{20EF}",
+            r"\u{FE00}-\u{FE0F}\u{FE20}-\u{FE2D}\u{101FD}\u{1CF00}-\u{1CF2D}",
+            r"\u{1CF30}-\u{1CF46}\u{1D167}-\u{1D169}\u{1D17B}-\u{1D182}",
+            r"\u{1D185}-\u{1D18B}\u{1D1AA}-\u{1D1AD}\u{E0100}-\u{E01EF}",
+        )),
+        _ => None,
+    }
+}
+
+fn script_extensions_extra(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "Adlam" => Some(r"\u{61F}\u{640}\u{204F}\u{2E41}"),
+        "Arabic" => Some(concat!(
+            r"\u{60C}\u{61B}\u{61F}\u{640}\u{64B}-\u{655}\u{670}\u{204F}\u{2E41}",
+            r"\u{FD3E}-\u{FD3F}\u{102E0}-\u{102FB}",
+        )),
+        "Armenian" => Some(r"\u{308}"),
+        "Avestan" => Some(r"\u{B7}\u{2E30}-\u{2E31}"),
+        "Bengali" => Some(concat!(
+            r"\u{2BC}\u{951}-\u{952}\u{964}-\u{965}\u{1CD0}\u{1CD2}",
+            r"\u{1CD5}-\u{1CD6}\u{1CD8}\u{1CE1}\u{1CEA}\u{1CED}\u{1CF2}",
+            r"\u{1CF5}-\u{1CF7}\u{A8F1}",
+        )),
+        "Bopomofo" => Some(concat!(
+            r"\u{2C7}\u{2C9}-\u{2CB}\u{2D9}\u{3001}-\u{3003}\u{3008}-\u{3011}",
+            r"\u{3013}-\u{301F}\u{302A}-\u{302D}\u{3030}\u{3037}\u{30FB}",
+            r"\u{FE45}-\u{FE46}\u{FF61}-\u{FF65}",
+        )),
+        "Buginese" => Some(r"\u{A9CF}"),
+        "Buhid" => Some(r"\u{1735}-\u{1736}"),
+        "Carian" => Some(r"\u{B7}\u{205A}\u{205D}\u{2E31}"),
+        "Caucasian_Albanian" => Some(r"\u{304}\u{331}\u{35E}"),
+        "Chakma" => Some(r"\u{9E6}-\u{9EF}\u{1040}-\u{1049}"),
+        "Cherokee" => Some(r"\u{300}-\u{302}\u{304}\u{30B}-\u{30C}\u{323}-\u{324}\u{330}-\u{331}"),
+        "Coptic" => Some(concat!(
+            r"\u{B7}\u{300}\u{304}-\u{305}\u{307}\u{374}-\u{375}\u{2E17}",
+            r"\u{102E0}-\u{102FB}",
+        )),
+        "Cypriot" => Some(r"\u{10100}-\u{10102}\u{10107}-\u{10133}\u{10137}-\u{1013F}"),
+        "Cypro_Minoan" => Some(r"\u{10100}-\u{10101}"),
+        "Cyrillic" => Some(concat!(
+            r"\u{2BC}\u{300}-\u{302}\u{304}\u{306}\u{308}\u{30B}\u{311}",
+            r"\u{485}-\u{486}\u{1DF8}\u{2E43}",
+        )),
+        "Devanagari" => Some(concat!(
+            r"\u{2BC}\u{951}-\u{952}\u{964}-\u{965}\u{1CD0}-\u{1CF6}",
+            r"\u{1CF8}-\u{1CF9}\u{20F0}\u{A830}-\u{A839}",
+        )),
+        "Dogra" => Some(r"\u{964}-\u{96F}\u{A830}-\u{A839}"),
+        "Duployan" => Some(concat!(
+            r"\u{B7}\u{307}-\u{308}\u{30A}\u{323}-\u{324}\u{2E3C}",
+            r"\u{1BCA0}-\u{1BCA3}",
+        )),
+        "Elbasan" => Some(r"\u{B7}\u{305}"),
+        "Ethiopic" => Some(r"\u{30E}"),
+        "Garay" => Some(r"\u{60C}\u{61B}\u{61F}"),
+        "Georgian" => Some(r"\u{B7}\u{589}\u{10FB}\u{205A}\u{2E31}"),
+        "Glagolitic" => Some(concat!(
+            r"\u{B7}\u{303}\u{305}\u{484}\u{487}\u{589}\u{10FB}\u{205A}\u{2E43}",
+            r"\u{A66F}",
+        )),
+        "Gothic" => Some(r"\u{B7}\u{304}-\u{305}\u{308}\u{331}"),
+        "Grantha" => Some(concat!(
+            r"\u{951}-\u{952}\u{964}-\u{965}\u{BE6}-\u{BF3}\u{1CD0}",
+            r"\u{1CD2}-\u{1CD3}\u{1CF2}-\u{1CF4}\u{1CF8}-\u{1CF9}\u{20F0}\u{1133B}",
+            r"\u{11FD0}-\u{11FD1}\u{11FD3}",
+        )),
+        "Greek" => Some(concat!(
+            r"\u{B7}\u{300}-\u{301}\u{304}\u{306}\u{308}\u{313}\u{342}\u{345}",
+            r"\u{374}\u{1DC0}-\u{1DC1}\u{205D}",
+        )),
+        "Gujarati" => Some(r"\u{951}-\u{952}\u{964}-\u{965}\u{A830}-\u{A839}"),
+        "Gunjala_Gondi" => Some(r"\u{B7}\u{964}-\u{965}"),
+        "Gurmukhi" => Some(r"\u{951}-\u{952}\u{964}-\u{965}\u{A830}-\u{A839}"),
+        "Gurung_Khema" => Some(r"\u{965}"),
+        "Han" => Some(concat!(
+            r"\u{B7}\u{2FF0}-\u{2FFF}\u{3001}-\u{3003}\u{3006}\u{3008}-\u{3011}",
+            r"\u{3013}-\u{301F}\u{302A}-\u{302D}\u{3030}\u{3037}\u{303C}-\u{303F}",
+            r"\u{30FB}\u{3190}-\u{319F}\u{31C0}-\u{31E5}\u{31EF}\u{3220}-\u{3247}",
+            r"\u{3280}-\u{32B0}\u{32C0}-\u{32CB}\u{32FF}\u{3358}-\u{3370}",
+            r"\u{337B}-\u{337F}\u{33E0}-\u{33FE}\u{A700}-\u{A707}\u{FE45}-\u{FE46}",
+            r"\u{FF61}-\u{FF65}\u{1D360}-\u{1D371}\u{1F250}-\u{1F251}",
+        )),
+        "Hangul" => Some(concat!(
+            r"\u{3001}-\u{3003}\u{3008}-\u{3011}\u{3013}-\u{301F}\u{3030}\u{3037}",
+            r"\u{30FB}\u{FE45}-\u{FE46}\u{FF61}-\u{FF65}",
+        )),
+        "Hanifi_Rohingya" => Some(r"\u{60C}\u{61B}\u{61F}\u{640}\u{6D4}"),
+        "Hanunoo" => Some(r"\u{1735}-\u{1736}"),
+        "Hebrew" => Some(r"\u{307}-\u{308}"),
+        "Hiragana" => Some(concat!(
+            r"\u{3001}-\u{3003}\u{3008}-\u{3011}\u{3013}-\u{301F}\u{3030}-\u{3035}",
+            r"\u{3037}\u{303C}-\u{303D}\u{3099}-\u{309C}\u{30A0}\u{30FB}-\u{30FC}",
+            r"\u{FE45}-\u{FE46}\u{FF61}-\u{FF65}\u{FF70}\u{FF9E}-\u{FF9F}",
+        )),
+        "Javanese" => Some(r"\u{A9CF}"),
+        "Kaithi" => Some(r"\u{966}-\u{96F}\u{2E31}\u{A830}-\u{A839}"),
+        "Kannada" => Some(concat!(
+            r"\u{951}-\u{952}\u{964}-\u{965}\u{1CD0}\u{1CD2}-\u{1CD3}\u{1CDA}",
+            r"\u{1CF2}\u{1CF4}\u{A830}-\u{A835}",
+        )),
+        "Katakana" => Some(concat!(
+            r"\u{305}\u{323}\u{3001}-\u{3003}\u{3008}-\u{3011}\u{3013}-\u{301F}",
+            r"\u{3030}-\u{3035}\u{3037}\u{303C}-\u{303D}\u{3099}-\u{309C}\u{30A0}",
+            r"\u{30FB}-\u{30FC}\u{FE45}-\u{FE46}\u{FF61}-\u{FF65}\u{FF70}",
+            r"\u{FF9E}-\u{FF9F}",
+        )),
+        "Kayah_Li" => Some(r"\u{A92E}"),
+        "Khojki" => Some(r"\u{AE6}-\u{AEF}\u{A830}-\u{A839}"),
+        "Khudawadi" => Some(r"\u{964}-\u{965}\u{A830}-\u{A839}"),
+        "Latin" => Some(concat!(
+            r"\u{B7}\u{2BC}\u{2C7}\u{2C9}-\u{2CB}\u{2CD}\u{2D7}\u{2D9}",
+            r"\u{300}-\u{30E}\u{310}-\u{311}\u{313}\u{323}-\u{325}\u{32D}-\u{32E}",
+            r"\u{330}-\u{331}\u{358}\u{35E}\u{363}-\u{36F}\u{485}-\u{486}",
+            r"\u{951}-\u{952}\u{10FB}\u{1DF8}\u{202F}\u{20F0}\u{2E17}",
+            r"\u{A700}-\u{A707}\u{A92E}",
+        )),
+        "Limbu" => Some(r"\u{965}"),
+        "Linear_A" => Some(r"\u{10107}-\u{10133}"),
+        "Linear_B" => Some(r"\u{10100}-\u{10102}\u{10107}-\u{10133}\u{10137}-\u{1013F}"),
+        "Lisu" => Some(r"\u{2BC}\u{2CD}\u{300A}-\u{300B}"),
+        "Lycian" => Some(r"\u{205A}"),
+        "Lydian" => Some(r"\u{B7}\u{2E31}"),
+        "Mahajani" => Some(r"\u{B7}\u{964}-\u{96F}\u{A830}-\u{A839}"),
+        "Malayalam" => Some(r"\u{951}-\u{952}\u{964}-\u{965}\u{1CDA}\u{1CF2}\u{A830}-\u{A832}"),
+        "Mandaic" => Some(r"\u{640}"),
+        "Manichaean" => Some(r"\u{640}"),
+        "Masaram_Gondi" => Some(r"\u{964}-\u{965}"),
+        "Meroitic_Hieroglyphs" => Some(r"\u{205D}"),
+        "Modi" => Some(r"\u{A830}-\u{A839}"),
+        "Mongolian" => Some(r"\u{1802}-\u{1803}\u{1805}\u{202F}\u{3001}-\u{3002}\u{3008}-\u{300B}"),
+        "Multani" => Some(r"\u{A66}-\u{A6F}"),
+        "Myanmar" => Some(r"\u{A92E}"),
+        "Nandinagari" => Some(concat!(
+            r"\u{951}\u{964}-\u{965}\u{CE6}-\u{CEF}\u{1CE9}\u{1CF2}\u{1CFA}",
+            r"\u{A830}-\u{A835}",
+        )),
+        "Newa" => Some(concat!(
+            r"\u{951}-\u{952}\u{1CD5}\u{1CD7}-\u{1CD8}\u{1CE2}\u{1CE9}\u{1CEB}",
+            r"\u{1CED}",
+        )),
+        "Nko" => Some(r"\u{60C}\u{61B}\u{61F}\u{FD3E}-\u{FD3F}"),
+        "Ol_Onal" => Some(r"\u{964}-\u{965}"),
+        "Old_Hungarian" => Some(r"\u{205A}\u{205D}\u{2E31}\u{2E41}"),
+        "Old_Permic" => Some(r"\u{B7}\u{300}\u{306}-\u{308}\u{313}\u{483}"),
+        "Old_Turkic" => Some(r"\u{205A}\u{2E30}"),
+        "Old_Uyghur" => Some(r"\u{640}\u{10AF2}"),
+        "Oriya" => Some(r"\u{951}-\u{952}\u{964}-\u{965}\u{1CDA}\u{1CF2}"),
+        "Osage" => Some(r"\u{301}\u{304}\u{30B}\u{358}"),
+        "Phags_Pa" => Some(r"\u{1802}-\u{1803}\u{1805}\u{202F}\u{3002}"),
+        "Psalter_Pahlavi" => Some(r"\u{640}"),
+        "Runic" => Some(r"\u{16EB}-\u{16ED}"),
+        "Samaritan" => Some(r"\u{2E31}"),
+        "Sharada" => Some(concat!(
+            r"\u{951}\u{1CD7}\u{1CD9}\u{1CDC}-\u{1CDD}\u{1CE0}\u{1CEA}\u{1CED}",
+            r"\u{A830}-\u{A835}\u{A838}",
+        )),
+        "Shavian" => Some(r"\u{B7}"),
+        "Sinhala" => Some(r"\u{964}-\u{965}\u{1CF2}"),
+        "Sogdian" => Some(r"\u{640}"),
+        "Sunuwar" => Some(r"\u{300}-\u{301}\u{303}\u{30D}\u{310}\u{32D}\u{331}"),
+        "Syloti_Nagri" => Some(r"\u{964}-\u{965}\u{9E6}-\u{9EF}"),
+        "Syriac" => Some(concat!(
+            r"\u{303}-\u{304}\u{307}-\u{308}\u{30A}\u{323}-\u{325}\u{32D}-\u{32E}",
+            r"\u{330}-\u{331}\u{60C}\u{61B}-\u{61C}\u{61F}\u{640}\u{64B}-\u{655}",
+            r"\u{670}\u{1DF8}\u{1DFA}",
+        )),
+        "Tagalog" => Some(r"\u{1735}-\u{1736}"),
+        "Tagbanwa" => Some(r"\u{1735}-\u{1736}"),
+        "Tai_Le" => Some(r"\u{300}-\u{301}\u{307}-\u{308}\u{30C}\u{1040}-\u{1049}"),
+        "Takri" => Some(r"\u{964}-\u{965}\u{A830}-\u{A839}"),
+        "Tamil" => Some(concat!(
+            r"\u{951}-\u{952}\u{964}-\u{965}\u{1CDA}\u{A8F3}\u{11301}\u{11303}",
+            r"\u{1133B}-\u{1133C}",
+        )),
+        "Tangut" => Some(r"\u{2FF0}-\u{2FFF}\u{31EF}"),
+        "Telugu" => Some(concat!(
+            r"\u{951}-\u{952}\u{964}-\u{965}\u{1CD5}-\u{1CD6}\u{1CD8}\u{1CDA}",
+            r"\u{1CF2}",
+        )),
+        "Thaana" => Some(r"\u{60C}\u{61B}-\u{61C}\u{61F}\u{660}-\u{669}\u{FDF2}\u{FDFD}"),
+        "Thai" => Some(r"\u{2BC}\u{2D7}\u{303}\u{331}"),
+        "Tibetan" => Some(r"\u{3008}-\u{300B}"),
+        "Tifinagh" => Some(r"\u{302}\u{304}\u{306}-\u{309}\u{323}"),
+        "Tirhuta" => Some(concat!(
+            r"\u{951}-\u{952}\u{964}-\u{965}\u{1CD5}\u{1CE2}\u{1CF2}",
+            r"\u{A830}-\u{A839}",
+        )),
+        "Todhri" => Some(r"\u{301}\u{304}\u{307}\u{311}\u{313}\u{35E}"),
+        "Toto" => Some(r"\u{2BC}"),
+        "Tulu_Tigalari" => Some(r"\u{CE6}-\u{CEF}\u{1CF2}\u{1CF4}\u{A830}-\u{A835}\u{A8F1}"),
+        "Yezidi" => Some(r"\u{60C}\u{61B}\u{61F}\u{660}-\u{669}"),
+        "Yi" => Some(concat!(
+            r"\u{3001}-\u{3002}\u{3008}-\u{3011}\u{3014}-\u{301B}\u{30FB}",
+            r"\u{FF61}-\u{FF65}",
+        )),
+        _ => None,
+    }
+}
+
 fn format_unicode_property_escape(
     expr: &str,
     negated: bool,
@@ -2379,6 +2626,55 @@ fn format_unicode_property_escape(
                         "Invalid RegExp: invalid Script value '{val}'"
                     )));
                 };
+                if matches!(prop, "Script_Extensions" | "scx") {
+                    if let Some(exact) = script_extensions_exact(sc) {
+                        match (negated, in_class) {
+                            (false, false) => {
+                                out.push('[');
+                                out.push_str(exact);
+                                out.push(']');
+                            }
+                            (false, true) => out.push_str(exact),
+                            (true, false) => {
+                                out.push_str("[^");
+                                out.push_str(exact);
+                                out.push(']');
+                            }
+                            (true, true) => {
+                                return Err(EcmaError::SyntaxError(format!(
+                                    "Invalid RegExp: unsupported negated Unicode property '{expr}' in character class"
+                                )));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if let Some(extra) = script_extensions_extra(sc) {
+                        match (negated, in_class) {
+                            (false, false) => {
+                                out.push('[');
+                                push_prop_escape(out, false, sc);
+                                out.push_str(extra);
+                                out.push(']');
+                            }
+                            (false, true) => {
+                                push_prop_escape(out, false, sc);
+                                out.push_str(extra);
+                            }
+                            (true, false) => {
+                                out.push_str("[^");
+                                push_prop_escape(out, false, sc);
+                                out.push_str(extra);
+                                out.push(']');
+                            }
+                            (true, true) => {
+                                return Err(EcmaError::SyntaxError(format!(
+                                    "Invalid RegExp: unsupported negated Unicode property '{expr}' in character class"
+                                )));
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 push_prop_escape(out, negated, sc);
                 return Ok(());
             }
@@ -2404,7 +2700,6 @@ fn format_unicode_property_escape(
         "Alphabetic" | "Alpha" => Some("Alphabetic"),
         "Emoji" => Some("Emoji"),
         "Emoji_Presentation" | "EPres" => Some("Emoji_Presentation"),
-        "Extended_Pictographic" | "ExtPict" => Some("Extended_Pictographic"),
         "Hex_Digit" | "Hex" => Some("Hex_Digit"),
         "ID_Continue" | "IDC" => Some("ID_Continue"),
         "ID_Start" | "IDS" => Some("ID_Start"),
@@ -2708,6 +3003,44 @@ fn format_unicode_property_escape(
                 "Emoji_Component" | "EComp" => Some(
                     r"\u{23}\u{2A}\u{30}-\u{39}\u{200D}\u{20E3}\u{FE0F}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{1F9B0}-\u{1F9B3}\u{E0020}-\u{E007F}",
                 ),
+                "Extended_Pictographic" | "ExtPict" => Some(concat!(
+                    r"\u{A9}\u{AE}\u{203C}\u{2049}\u{2122}\u{2139}\u{2194}-\u{2199}",
+                    r"\u{21A9}-\u{21AA}\u{231A}-\u{231B}\u{2328}\u{23CF}\u{23E9}-\u{23F3}",
+                    r"\u{23F8}-\u{23FA}\u{24C2}\u{25AA}-\u{25AB}\u{25B6}\u{25C0}",
+                    r"\u{25FB}-\u{25FE}\u{2600}-\u{2604}\u{260E}\u{2611}\u{2614}-\u{2615}",
+                    r"\u{2618}\u{261D}\u{2620}\u{2622}-\u{2623}\u{2626}\u{262A}",
+                    r"\u{262E}-\u{262F}\u{2638}-\u{263A}\u{2640}\u{2642}\u{2648}-\u{2653}",
+                    r"\u{265F}-\u{2660}\u{2663}\u{2665}-\u{2666}\u{2668}\u{267B}",
+                    r"\u{267E}-\u{267F}\u{2692}-\u{2697}\u{2699}\u{269B}-\u{269C}",
+                    r"\u{26A0}-\u{26A1}\u{26A7}\u{26AA}-\u{26AB}\u{26B0}-\u{26B1}",
+                    r"\u{26BD}-\u{26BE}\u{26C4}-\u{26C5}\u{26C8}\u{26CE}-\u{26CF}\u{26D1}",
+                    r"\u{26D3}-\u{26D4}\u{26E9}-\u{26EA}\u{26F0}-\u{26F5}\u{26F7}-\u{26FA}",
+                    r"\u{26FD}\u{2702}\u{2705}\u{2708}-\u{270D}\u{270F}\u{2712}\u{2714}",
+                    r"\u{2716}\u{271D}\u{2721}\u{2728}\u{2733}-\u{2734}\u{2744}\u{2747}",
+                    r"\u{274C}\u{274E}\u{2753}-\u{2755}\u{2757}\u{2763}-\u{2764}",
+                    r"\u{2795}-\u{2797}\u{27A1}\u{27B0}\u{27BF}\u{2934}-\u{2935}",
+                    r"\u{2B05}-\u{2B07}\u{2B1B}-\u{2B1C}\u{2B50}\u{2B55}\u{3030}\u{303D}",
+                    r"\u{3297}\u{3299}\u{1F004}\u{1F02C}-\u{1F02F}\u{1F094}-\u{1F09F}",
+                    r"\u{1F0AF}-\u{1F0B0}\u{1F0C0}\u{1F0CF}-\u{1F0D0}\u{1F0F6}-\u{1F0FF}",
+                    r"\u{1F170}-\u{1F171}\u{1F17E}-\u{1F17F}\u{1F18E}\u{1F191}-\u{1F19A}",
+                    r"\u{1F1AE}-\u{1F1E5}\u{1F201}-\u{1F20F}\u{1F21A}\u{1F22F}",
+                    r"\u{1F232}-\u{1F23A}\u{1F23C}-\u{1F23F}\u{1F249}-\u{1F25F}",
+                    r"\u{1F266}-\u{1F321}\u{1F324}-\u{1F393}\u{1F396}-\u{1F397}",
+                    r"\u{1F399}-\u{1F39B}\u{1F39E}-\u{1F3F0}\u{1F3F3}-\u{1F3F5}",
+                    r"\u{1F3F7}-\u{1F3FA}\u{1F400}-\u{1F4FD}\u{1F4FF}-\u{1F53D}",
+                    r"\u{1F549}-\u{1F54E}\u{1F550}-\u{1F567}\u{1F56F}-\u{1F570}",
+                    r"\u{1F573}-\u{1F57A}\u{1F587}\u{1F58A}-\u{1F58D}\u{1F590}",
+                    r"\u{1F595}-\u{1F596}\u{1F5A4}-\u{1F5A5}\u{1F5A8}\u{1F5B1}-\u{1F5B2}",
+                    r"\u{1F5BC}\u{1F5C2}-\u{1F5C4}\u{1F5D1}-\u{1F5D3}\u{1F5DC}-\u{1F5DE}",
+                    r"\u{1F5E1}\u{1F5E3}\u{1F5E8}\u{1F5EF}\u{1F5F3}\u{1F5FA}-\u{1F64F}",
+                    r"\u{1F680}-\u{1F6C5}\u{1F6CB}-\u{1F6D2}\u{1F6D5}-\u{1F6E5}\u{1F6E9}",
+                    r"\u{1F6EB}-\u{1F6F0}\u{1F6F3}-\u{1F6FF}\u{1F7DA}-\u{1F7FF}",
+                    r"\u{1F80C}-\u{1F80F}\u{1F848}-\u{1F84F}\u{1F85A}-\u{1F85F}",
+                    r"\u{1F888}-\u{1F88F}\u{1F8AE}-\u{1F8AF}\u{1F8BC}-\u{1F8BF}",
+                    r"\u{1F8C2}-\u{1F8CF}\u{1F8D9}-\u{1F8FF}\u{1F90C}-\u{1F93A}",
+                    r"\u{1F93C}-\u{1F945}\u{1F947}-\u{1F9FF}\u{1FA58}-\u{1FA5F}",
+                    r"\u{1FA6E}-\u{1FAFF}\u{1FC00}-\u{1FFFD}",
+                )),
                 "IDS_Binary_Operator" | "IDSB" => {
                     Some(r"\u{2FF0}-\u{2FF1}\u{2FF4}-\u{2FFD}\u{31EF}")
                 }
