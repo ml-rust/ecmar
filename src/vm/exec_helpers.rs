@@ -1649,6 +1649,12 @@ impl Vm {
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
+            let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && !entry.optimized
+                    && entry.fast_execs >= 1
+            });
             let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -1678,6 +1684,7 @@ impl Vm {
                         proto_epoch,
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
+                        false,
                     )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
@@ -1691,9 +1698,11 @@ impl Vm {
                         disabled: false,
                         compiled_ic_epoch: proto_ic_epoch,
                         recompile_count: 0,
+                        optimized: false,
+                        fast_execs: 0,
                     },
                 );
-            } else if needs_recompile {
+            } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
                 let recompiled = match (
@@ -1709,6 +1718,39 @@ impl Vm {
                             proto_epoch,
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
+                            true,
+                        )
+                        .map(std::sync::Arc::new),
+                    _ => None,
+                };
+                if recompiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                    if let Some(new_fn) = recompiled {
+                        entry.compiled = Some(new_fn);
+                        entry.compiled_ic_epoch = proto_ic_epoch;
+                    }
+                    entry.optimized = true;
+                }
+            } else if needs_recompile {
+                let optimize = self.osr_boxed_cache.get(&key).is_some_and(|e| e.optimized);
+                let mut osr_boxed = boxed.to_vec();
+                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let recompiled = match (
+                    self.jit_compiler.as_mut(),
+                    self.protos.get(proto_id as usize),
+                ) {
+                    (Some(compiler), Some(proto)) => compiler
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                            self.fuel != u64::MAX,
+                            optimize,
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1724,7 +1766,7 @@ impl Vm {
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
             }
-            let Some(entry) = self.osr_boxed_cache.get(&key) else {
+            let Some(entry) = self.osr_boxed_cache.get_mut(&key) else {
                 return OsrOutcome::Skip;
             };
             if entry.disabled {
@@ -1733,9 +1775,18 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
+            if !entry.optimized {
+                entry.fast_execs = entry.fast_execs.saturating_add(1);
+            }
             compiled
         } else {
             let key = (proto_id, target);
+            let needs_tier_up = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && !entry.optimized
+                    && entry.fast_execs >= 1
+            });
             let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -1764,6 +1815,7 @@ impl Vm {
                         proto_epoch,
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
+                        false,
                     )
                     .map(std::sync::Arc::new);
                 if compiled.is_some() {
@@ -1777,9 +1829,11 @@ impl Vm {
                         disabled: false,
                         compiled_ic_epoch: proto_ic_epoch,
                         recompile_count: 0,
+                        optimized: false,
+                        fast_execs: 0,
                     },
                 );
-            } else if needs_recompile {
+            } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
                 let recompiled = match (
                     self.jit_compiler.as_mut(),
@@ -1794,6 +1848,41 @@ impl Vm {
                             proto_epoch,
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
+                            true,
+                        )
+                        .map(std::sync::Arc::new),
+                    _ => None,
+                };
+                if recompiled.is_some() {
+                    self.stats.native_jit_compilations += 1;
+                }
+                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                    if let Some(new_fn) = recompiled {
+                        entry.compiled = Some(new_fn);
+                        entry.compiled_ic_epoch = proto_ic_epoch;
+                    }
+                    entry.optimized = true;
+                }
+            } else if needs_recompile {
+                let optimize = self
+                    .osr_unboxed_cache
+                    .get(&key)
+                    .is_some_and(|e| e.optimized);
+                let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let recompiled = match (
+                    self.jit_compiler.as_mut(),
+                    self.protos.get(proto_id as usize),
+                ) {
+                    (Some(compiler), Some(proto)) => compiler
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                            self.fuel != u64::MAX,
+                            optimize,
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1809,7 +1898,7 @@ impl Vm {
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
             }
-            let Some(entry) = self.osr_unboxed_cache.get(&key) else {
+            let Some(entry) = self.osr_unboxed_cache.get_mut(&key) else {
                 return OsrOutcome::Skip;
             };
             if entry.disabled {
@@ -1818,6 +1907,9 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
+            if !entry.optimized {
+                entry.fast_execs = entry.fast_execs.saturating_add(1);
+            }
             compiled
         };
         let Some(typeof_bits) = self.ensure_typeof_bits() else {
@@ -1996,13 +2088,23 @@ impl Vm {
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
-            let needs_recompile = !entry.disabled
-                && entry.compiled.is_some()
-                && entry.compiled_ic_epoch != proto_ic_epoch
+            let ic_stale = entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < MAX_JIT_RECOMPILES;
+            let tier_up = !entry.optimized && {
+                let has_loop = self.protos.get(idx).is_some_and(|p| {
+                    p.code
+                        .iter()
+                        .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
+                });
+                let tier_up_threshold = if has_loop { 1 } else { 512 };
+                entry.fast_execs >= tier_up_threshold
+            };
+            let needs_recompile =
+                !entry.disabled && entry.compiled.is_some() && (ic_stale || tier_up);
             if !needs_recompile {
                 return;
             }
+            let optimize = entry.optimized || tier_up || (ic_stale && entry.fast_execs >= 2);
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
@@ -2013,6 +2115,7 @@ impl Vm {
                         proto_epoch,
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
+                        optimize,
                     )
                     .map(std::sync::Arc::new),
                 _ => None,
@@ -2022,11 +2125,15 @@ impl Vm {
                 self.stats.native_jit_compilations += 1;
             }
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
-                if let Some(new_fn) = recompiled
-                    && let Some(old_fn) = entry.compiled.replace(new_fn)
-                    && self.jit_frames_len > 0
-                {
-                    self.jit_retired_code.push(old_fn);
+                if let Some(new_fn) = recompiled {
+                    if let Some(old_fn) = entry.compiled.replace(new_fn)
+                        && self.jit_frames_len > 0
+                    {
+                        self.jit_retired_code.push(old_fn);
+                    }
+                    if optimize {
+                        entry.optimized = true;
+                    }
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
                 entry.recompile_count = entry.recompile_count.saturating_add(1);
@@ -2049,6 +2156,7 @@ impl Vm {
                 proto_epoch,
                 virtual_alloc_clean,
                 self.fuel != u64::MAX,
+                true,
             )
             .map(std::sync::Arc::new);
         if compiled.is_some() {
@@ -2065,6 +2173,8 @@ impl Vm {
                 disabled: false,
                 compiled_ic_epoch: proto_ic_epoch,
                 recompile_count: 0,
+                optimized: true,
+                fast_execs: 0,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -2123,7 +2233,7 @@ impl Vm {
         this_val: JsValue,
         upvalues: Option<&std::rc::Rc<[crate::heap::UpvalueId]>>,
     ) -> Option<EcmaResult<JsValue>> {
-        let proto_ic_epoch = self.protos.get(proto_id as usize)?.ic_epoch;
+        let proto_ic_epoch = self.protos.get(proto_id as usize).map(|p| p.ic_epoch)?;
         let needs_recompile = self
             .jit_table
             .get(proto_id as usize)
@@ -2131,19 +2241,33 @@ impl Vm {
             .is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
-                    && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < MAX_JIT_RECOMPILES
+                    && ((entry.compiled_ic_epoch != proto_ic_epoch
+                        && entry.recompile_count < MAX_JIT_RECOMPILES)
+                        || (!entry.optimized && {
+                            let has_loop = self.protos.get(proto_id as usize).is_some_and(|p| {
+                                p.code.iter().any(|op| {
+                                    matches!(op, crate::bytecode::OpCode::LoopBack { .. })
+                                })
+                            });
+                            let tier_up_threshold = if has_loop { 1 } else { 512 };
+                            entry.fast_execs >= tier_up_threshold
+                        }))
             });
         if needs_recompile {
             self.maybe_compile_native_jit(proto_id);
         }
         let compiled = self
             .jit_table
-            .get(proto_id as usize)
-            .and_then(|entry| entry.as_ref())
+            .get_mut(proto_id as usize)
+            .and_then(Option::as_mut)
             .filter(|entry| !entry.disabled)
-            .and_then(|entry| entry.compiled.as_ref())
-            .cloned()?;
+            .and_then(|entry| {
+                let f = entry.compiled.as_ref()?.clone();
+                if !entry.optimized {
+                    entry.fast_execs = entry.fast_execs.saturating_add(1);
+                }
+                Some(f)
+            })?;
         let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
             if p.arguments_reg.is_some() {
                 None

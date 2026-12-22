@@ -159,6 +159,7 @@ impl CompiledNativeFn {
 /// Cranelift compiler targeting the host architecture.
 pub struct JitCompiler {
     isa: Arc<dyn TargetIsa>,
+    fast_isa: Arc<dyn TargetIsa>,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     has_native_floor: bool,
@@ -172,47 +173,53 @@ impl std::fmt::Debug for JitCompiler {
     }
 }
 
+fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
+    let mut isa_builder = isa::lookup(triple.clone())
+        .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        for (enabled, flag) in [
+            (std::is_x86_feature_detected!("sse4.1"), "has_sse41"),
+            (std::is_x86_feature_detected!("sse4.2"), "has_sse42"),
+            (std::is_x86_feature_detected!("popcnt"), "has_popcnt"),
+            (std::is_x86_feature_detected!("avx"), "has_avx"),
+            (std::is_x86_feature_detected!("avx2"), "has_avx2"),
+            (std::is_x86_feature_detected!("fma"), "has_fma"),
+            (std::is_x86_feature_detected!("bmi1"), "has_bmi1"),
+            (std::is_x86_feature_detected!("bmi2"), "has_bmi2"),
+            (std::is_x86_feature_detected!("lzcnt"), "has_lzcnt"),
+            (std::is_x86_feature_detected!("bmi1"), "has_tzcnt"),
+        ] {
+            if enabled {
+                let _ = isa_builder.enable(flag);
+            }
+        }
+    }
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", opt_level)
+        .map_err(|err| format!("failed to configure Cranelift opt_level={opt_level}: {err}"))?;
+    let flags = settings::Flags::new(flag_builder);
+    isa_builder.finish(flags).map_err(|err| {
+        format!("failed to initialize Cranelift ISA ({opt_level}) for {triple}: {err}")
+    })
+}
+
 impl JitCompiler {
     /// Creates a Cranelift compiler configured for the host target triple.
     pub fn new() -> Result<Self, String> {
         let triple = Triple::host();
-        let mut isa_builder = isa::lookup(triple.clone())
-            .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
-        #[cfg(target_arch = "x86_64")]
-        {
-            for (enabled, flag) in [
-                (std::is_x86_feature_detected!("sse4.1"), "has_sse41"),
-                (std::is_x86_feature_detected!("sse4.2"), "has_sse42"),
-                (std::is_x86_feature_detected!("popcnt"), "has_popcnt"),
-                (std::is_x86_feature_detected!("avx"), "has_avx"),
-                (std::is_x86_feature_detected!("avx2"), "has_avx2"),
-                (std::is_x86_feature_detected!("fma"), "has_fma"),
-                (std::is_x86_feature_detected!("bmi1"), "has_bmi1"),
-                (std::is_x86_feature_detected!("bmi2"), "has_bmi2"),
-                (std::is_x86_feature_detected!("lzcnt"), "has_lzcnt"),
-                (std::is_x86_feature_detected!("bmi1"), "has_tzcnt"),
-            ] {
-                if enabled {
-                    let _ = isa_builder.enable(flag);
-                }
-            }
-        }
         #[cfg(target_arch = "aarch64")]
         let has_native_floor = true;
         #[cfg(target_arch = "x86_64")]
         let has_native_floor = std::is_x86_feature_detected!("sse4.1");
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let has_native_floor = false;
-        let mut flag_builder = settings::builder();
-        flag_builder
-            .set("opt_level", "speed")
-            .map_err(|err| format!("failed to configure Cranelift opt_level: {err}"))?;
-        let flags = settings::Flags::new(flag_builder);
-        let isa = isa_builder
-            .finish(flags)
-            .map_err(|err| format!("failed to initialize Cranelift ISA for {triple}: {err}"))?;
+        let isa = build_host_isa(&triple, "speed")?;
+        let fast_isa = build_host_isa(&triple, "none")?;
         Ok(Self {
             isa,
+            fast_isa,
             ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
             has_native_floor,
@@ -224,11 +231,12 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[], 0, true, true)
+        self.compile_with_boxed(proto, &[], &[], 0, true, true, true)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
     /// (for locals lazily captured by `OpCode::MakeClosure`).
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_with_boxed(
         &mut self,
         proto: &FunctionProto,
@@ -237,6 +245,7 @@ impl JitCompiler {
         cur_proto_epoch: u64,
         object_proto_clean: bool,
         has_fuel_limit: bool,
+        optimize: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
@@ -250,6 +259,7 @@ impl JitCompiler {
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
+            optimize,
         )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
@@ -273,6 +283,7 @@ impl JitCompiler {
         cur_proto_epoch: u64,
         object_proto_clean: bool,
         has_fuel_limit: bool,
+        optimize: bool,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
             return None;
@@ -286,6 +297,7 @@ impl JitCompiler {
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
+            optimize,
         )?;
         let code_size = code_bytes.len();
         let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
@@ -306,10 +318,16 @@ impl JitCompiler {
         cur_proto_epoch: u64,
         object_proto_clean: bool,
         has_fuel_limit: bool,
+        optimize: bool,
     ) -> Option<Vec<u8>> {
         self.ctx.clear();
-        let ptr_ty = self.isa.pointer_type();
-        let call_conv = self.isa.frontend_config().default_call_conv;
+        let isa = if optimize {
+            self.isa.as_ref()
+        } else {
+            self.fast_isa.as_ref()
+        };
+        let ptr_ty = isa.pointer_type();
+        let call_conv = isa.frontend_config().default_call_conv;
         let mut signature = Signature::new(call_conv);
         signature.params.push(AbiParam::new(ptr_ty)); // ctx: *mut JitContext
         signature.returns.push(AbiParam::new(types::I32));
@@ -333,7 +351,7 @@ impl JitCompiler {
             .is_some();
             if built {
                 builder.seal_all_blocks();
-                builder.finalize(self.isa.frontend_config());
+                builder.finalize(isa.frontend_config());
             }
             built
         };
@@ -343,7 +361,7 @@ impl JitCompiler {
         }
 
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-        let compiled = self.ctx.compile(self.isa.as_ref(), &mut trap_sink).ok()?;
+        let compiled = self.ctx.compile(isa, &mut trap_sink).ok()?;
         Some(compiled.code_buffer().to_vec())
     }
 }

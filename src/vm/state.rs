@@ -482,6 +482,10 @@ pub(crate) struct JitTableEntry {
     pub(crate) compiled_ic_epoch: u32,
     /// Number of dynamic recompilations performed for this entry.
     pub(crate) recompile_count: u8,
+    /// `true` once compiled with Tier-2 (`opt_level = "speed"`).
+    pub(crate) optimized: bool,
+    /// Execution count under Tier-1 (`opt_level = "none"`).
+    pub(crate) fast_execs: u32,
 }
 
 /// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
@@ -497,6 +501,10 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) compiled_ic_epoch: u32,
     /// Number of dynamic recompilations performed for this entry.
     pub(crate) recompile_count: u8,
+    /// Whether `compiled` was built with the optimizing (`speed`) backend.
+    pub(crate) optimized: bool,
+    /// Number of unoptimized OSR executions performed before tier-up.
+    pub(crate) fast_execs: u32,
 }
 
 impl std::fmt::Debug for Vm {
