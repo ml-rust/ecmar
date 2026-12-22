@@ -828,7 +828,19 @@ fn find_virtual_allocs(
                     break;
                 }
                 if t > max_branch_target {
+                    if branch_aliases != 0
+                        && (live_at.get(t).copied().unwrap_or(0) & branch_aliases) != 0
+                    {
+                        valid = false;
+                        break;
+                    }
                     max_branch_target = t;
+                } else if branch_aliases != 0
+                    && matches!(op, OpCode::JumpIfFalse { .. } | OpCode::JumpIfTrue { .. })
+                    && (live_at.get(t).copied().unwrap_or(0) & branch_aliases) != 0
+                {
+                    valid = false;
+                    break;
                 }
                 // Leaving the current arm via unconditional forward jump: arm-local
                 // Move aliases must be dead at the target and must not leak into sibling arms.
@@ -2306,5 +2318,42 @@ mod tests {
         live3[6] |= reg_bit(3);
         let a3 = analyze(&proto3, &live3, &[false; 5], None, true);
         assert!(a3.virtual_allocs.allocs.is_empty());
+
+        // Case 4: Nested branch extending max_branch_target while branch_aliases is live
+        // at the extended join point must be rejected.
+        let nested_branch_code = vec![
+            OpCode::LoadSmi { dst: 0, val: 1 },
+            OpCode::LoadSmi { dst: 1, val: 2 },
+            OpCode::NewObject { dst: 2 }, // 2
+            OpCode::SetPropIc {
+                obj: 2,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 0,
+            }, // 3
+            OpCode::JumpIfFalse { cond: 0, target: 7 }, // 4: sets max_branch_target=7
+            OpCode::Move { dst: 3, src: 2 }, // 5: alias inside branch (dead at 7)
+            OpCode::JumpIfFalse { cond: 1, target: 8 }, // 6: extends max_branch_target to 8
+            OpCode::GetPropIc {
+                dst: 4,
+                obj: 2,
+                name_idx: 0,
+                ic_idx: 1,
+            }, // 7
+            OpCode::Return { src: 4 },    // 8: r3 live here
+        ];
+        let proto4 = make_proto(
+            5,
+            nested_branch_code,
+            vec![Constant::String(std::sync::Arc::from("x"))],
+        );
+        let mut live4 = vec![0u64; proto4.code.len() + 1];
+        for slot in &mut live4[3..=7] {
+            *slot |= reg_bit(2);
+        }
+        // Alias r3 is dead at initial max_branch_target=7, but live at extended target=8.
+        live4[8] |= reg_bit(3);
+        let a4 = analyze(&proto4, &live4, &[false; 5], None, true);
+        assert!(a4.virtual_allocs.allocs.is_empty());
     }
 }

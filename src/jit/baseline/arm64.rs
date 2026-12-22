@@ -923,7 +923,7 @@ impl Arm64BaselineEmitter {
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
     }
 
-    fn emit_set_upvalue(&mut self, idx: u16, src: u16) {
+    fn emit_set_upvalue(&mut self, pc: u32, idx: u16, src: u16) {
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.ldr_u64(Reg::X2, REGS, reg_off(src));
         self.a.mov_rr(Reg::X0, CTX);
@@ -933,6 +933,8 @@ impl Arm64BaselineEmitter {
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         let ok = self.a.cbz_w(Reg::X0);
+        self.a.mov_imm64(Reg::X9, u64::from(pc));
+        self.a.str_u32(Reg::X9, CTX, OFF_RESUME_PC);
         let j_err = self.a.b_rel26();
         self.exit_error_patches.push(j_err);
         let ok_pos = self.a.pos();
@@ -1100,7 +1102,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 e.emit_smi_cmp(pc, dst, a, b, Cond::Ge);
             }
             OpCode::GetUpvalue { dst, idx } => e.emit_get_upvalue(dst, idx),
-            OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(idx, src),
+            OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(pc, idx, src),
             OpCode::Call {
                 dst,
                 callee,

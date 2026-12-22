@@ -337,7 +337,7 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
-        fn emit_set_upvalue(&mut self, idx: u16, src: u16) {
+        fn emit_set_upvalue(&mut self, pc: u32, idx: u16, src: u16) {
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);
@@ -346,9 +346,7 @@ mod x86_64_impl {
             self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_UPVALUE);
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
-            self.a.test_rr32(Reg::Rax, Reg::Rax);
-            let err = self.a.jcc_rel32(Cond::Ne);
-            self.exit_error_patches.push(err);
+            self.emit_check_i32_error(pc);
         }
 
         /// Checks `ctx.has_error != 0` without clobbering `rax`; sets `resume_pc = pc` on error.
@@ -1326,7 +1324,7 @@ mod x86_64_impl {
                     );
                 }
                 OpCode::GetUpvalue { dst, idx } => e.emit_get_upvalue(dst, idx),
-                OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(idx, src),
+                OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(pc, idx, src),
                 OpCode::Jump { target } => {
                     let j = e.a.jmp_rel32();
                     e.pc_patches.push((j, target));

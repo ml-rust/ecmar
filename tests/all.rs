@@ -4364,6 +4364,54 @@ fn jit_deopt_table_preserves_inlined_frames_and_error_recovery() -> ecmar::EcmaR
 
 #[cfg(feature = "jit")]
 #[test]
+fn baseline_jit_set_upvalue_and_throw_in_try_catch() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        baseline_threshold: 1,
+        fuel: 10_000_000,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    let out = realm.eval(
+        r#"
+            function outer() {
+                let x = 1;
+                function f() {
+                    try {
+                        x = 2;
+                        throw new Error("boom");
+                    } catch (e) {
+                        return "caught:" + x;
+                    }
+                }
+                f();
+                return f();
+            }
+            outer();
+            "#,
+    )?;
+    assert_eq!(realm.vm().heap.as_str(out).as_deref(), Some("caught:2"));
+    Ok(())
+}
+
+#[test]
+fn sort_comparator_with_rest_params() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const a = [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+            a.sort((x, ...rest) => x - rest[0]);
+            a.join(",");
+            "#,
+    )?;
+    assert_eq!(
+        realm.vm().heap.as_str(out).as_deref(),
+        Some("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
 fn baseline_jit_rest_params_foreach() -> ecmar::EcmaResult<()> {
     for threshold in [8, 1] {
         let mut realm = Realm::with_config(VmConfig {

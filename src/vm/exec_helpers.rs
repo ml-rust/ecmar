@@ -3068,7 +3068,27 @@ impl Vm {
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = effective_pc as usize;
                 }
-                match self.handle_exception(frame_idx, &err) {
+                let saved_jit_frames_len = self.jit_frames_len;
+                if ctx.deopt_site_id != u32::MAX
+                    && let Some(site) = compiled.deopt_sites().get(ctx.deopt_site_id as usize)
+                    && site.frames.len() > 1
+                {
+                    let vm_depth = self.frames.len() as u32;
+                    for df in &site.frames[1..] {
+                        if self.jit_frames_len >= self.jit_frames.len() {
+                            break;
+                        }
+                        self.jit_frames[self.jit_frames_len] = crate::jit::runtime::JitFrame {
+                            proto_id: df.proto_id,
+                            vm_frames_depth: vm_depth,
+                            ..crate::jit::runtime::JitFrame::default()
+                        };
+                        self.jit_frames_len += 1;
+                    }
+                }
+                let handled = self.handle_exception(frame_idx, &err);
+                self.jit_frames_len = saved_jit_frames_len;
+                match handled {
                     Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
                         FrameExit::Return(v) => v,
                         FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
@@ -3140,6 +3160,7 @@ impl Vm {
         let (reg_count, param_count, is_strict, is_arrow) =
             self.protos.get(proto_id as usize).and_then(|p| {
                 if p.arguments_reg.is_some()
+                    || p.has_rest
                     || p.reg_count < 2
                     || p.param_count > 2
                     || p.code.iter().any(|op| {
