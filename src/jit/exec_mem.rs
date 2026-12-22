@@ -570,7 +570,8 @@ impl CodeArena {
             ));
         }
         let mut mem = ExecMem::from_code(bytes, param_count)?;
-        self.allocated_bytes.fetch_add(aligned_len, Ordering::AcqRel);
+        self.allocated_bytes
+            .fetch_add(aligned_len, Ordering::AcqRel);
         if let ExecMemBacking::Dedicated { arena_bytes, .. } = &mut mem.backing {
             *arena_bytes = Some(Arc::clone(&self.allocated_bytes));
         }

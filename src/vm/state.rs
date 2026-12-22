@@ -1826,10 +1826,8 @@ impl Vm {
         fast: FastHostSpec,
     ) -> EcmaResult<JsValue> {
         let fast_id = u32::try_from(self.fast_hosts.len()).map_err(|_| EcmaError::OutOfMemory)?;
-        let fallback_native_id = self.alloc_native(NativeCallable::HostMethodFast {
-            f: slow,
-            fast_id,
-        })?;
+        let fallback_native_id =
+            self.alloc_native(NativeCallable::HostMethodFast { f: slow, fast_id })?;
         self.fast_hosts.push(fast);
         let handle = self.heap.alloc(HeapObject::NativeFn(fallback_native_id))?;
         Ok(JsValue::from_handle(handle))
@@ -2524,9 +2522,13 @@ impl Vm {
                 let mut cleared_call_ic = false;
                 if let Some(proto) = self.protos.get_mut(pid) {
                     for call_ic in &mut proto.call_ics {
-                        if let crate::ic::CallTarget::JsProto { proto_id: target_pid } =
-                            call_ic.target
-                            && !live_protos.get(target_pid as usize).copied().unwrap_or(false)
+                        if let crate::ic::CallTarget::JsProto {
+                            proto_id: target_pid,
+                        } = call_ic.target
+                            && !live_protos
+                                .get(target_pid as usize)
+                                .copied()
+                                .unwrap_or(false)
                         {
                             call_ic.target = crate::ic::CallTarget::Uninitialized;
                             cleared_call_ic = true;
