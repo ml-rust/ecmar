@@ -250,11 +250,13 @@ pub(crate) const WEAK_SET_ENTRY_BYTES: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeFnId(pub u32);
 
-/// Borrowed VM-owned side tables traced lazily when `HeapObject::NativeFn(id)` is marked.
+/// Borrowed VM-owned side tables traced lazily when `HeapObject::NativeFn(id)` or
+/// `HeapObject::Promise` await reactions are marked.
 pub(crate) struct NativeGcTables<'a> {
     pub(crate) natives: &'a [crate::vm::NativeCallable],
     pub(crate) native_props: &'a FxHashMap<u32, Handle>,
     pub(crate) native_protos: &'a FxHashMap<u32, Handle>,
+    pub(crate) async_continuations: &'a FxHashMap<u64, crate::vm::AsyncContinuation>,
 }
 
 /// Identifier referencing a heap-tracked mutable upvalue cell.
@@ -3526,17 +3528,21 @@ impl Heap {
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         let empty_props = FxHashMap::default();
         let empty_protos = FxHashMap::default();
+        let empty_async = FxHashMap::default();
+        let mut live_continuations = FxHashSet::default();
         let empty_natives = NativeGcTables {
             natives: &[],
             native_props: &empty_props,
             native_protos: &empty_protos,
+            async_continuations: &empty_async,
         };
         self.collect_garbage_with_proto_roots(
             roots,
             root_upvalues,
             array_props,
             &empty_natives,
-            |_, _, _| {},
+            &mut live_continuations,
+            |_, _, _, _| {},
         )
     }
 
@@ -3549,10 +3555,11 @@ impl Heap {
         root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         native_tables: &NativeGcTables<'_>,
+        live_continuations: &mut FxHashSet<u64>,
         extra_roots_from_marked: F,
     ) -> (usize, Vec<(JsValue, JsValue)>)
     where
-        F: FnOnce(&[Option<HeapObject>], &[bool], &mut Vec<Handle>),
+        F: FnOnce(&[Option<HeapObject>], &[bool], &mut Vec<Handle>, &FxHashSet<u64>),
     {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
@@ -3583,6 +3590,7 @@ impl Heap {
             &mut pending_ephemerons,
             array_props,
             native_tables,
+            live_continuations,
         );
 
         // Ephemeron fixed-point: scan each discovered WeakMap once and register
@@ -3632,11 +3640,12 @@ impl Heap {
                     &mut pending_ephemerons,
                     array_props,
                     native_tables,
+                    live_continuations,
                 );
             }
         }
 
-        extra_roots_from_marked(&self.slots, &self.marks, &mut worklist);
+        extra_roots_from_marked(&self.slots, &self.marks, &mut worklist, live_continuations);
         if !worklist.is_empty() {
             self.drain_mark_worklist(
                 &mut worklist,
@@ -3647,6 +3656,7 @@ impl Heap {
                 &mut pending_ephemerons,
                 array_props,
                 native_tables,
+                live_continuations,
             );
         }
 
@@ -4013,6 +4023,7 @@ impl Heap {
         pending_ephemerons: &mut FxHashMap<u32, Vec<Handle>>,
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         native_tables: &NativeGcTables<'_>,
+        live_continuations: &mut FxHashSet<u64>,
     ) {
         while let Some(handle) = worklist.pop() {
             let idx = handle.index() as usize;
@@ -4105,6 +4116,52 @@ impl Heap {
                                     }
                                     if let Some(h) = groups.as_handle() {
                                         worklist.push(h);
+                                    }
+                                }
+                            }
+                        }
+                        if let HeapObject::Promise(p) = obj {
+                            for r in &p.reactions {
+                                if let PromiseReaction::Await { continuation_id } = r
+                                    && live_continuations.insert(*continuation_id)
+                                    && let Some(cont) =
+                                        native_tables.async_continuations.get(continuation_id)
+                                {
+                                    worklist.push(cont.result_promise);
+                                    if let Some(gen_h) = cont.generator {
+                                        worklist.push(gen_h);
+                                    }
+                                    for v in cont
+                                        .regs
+                                        .iter()
+                                        .chain(cont.frame.with_stack.iter())
+                                        .chain([&cont.frame.this_val, &cont.frame.new_target])
+                                    {
+                                        if let Some(h) = v.as_handle() {
+                                            worklist.push(h);
+                                        }
+                                    }
+                                    for (_, _, exc) in &cont.frame.pending_throws {
+                                        if let Some(h) = exc.and_then(JsValue::as_handle) {
+                                            worklist.push(h);
+                                        }
+                                    }
+                                    for uv in
+                                        cont.frame.boxed.iter().flatten().chain(
+                                            cont.frame.upvalues.as_deref().unwrap_or(&[]).iter(),
+                                        )
+                                    {
+                                        if let Some(m) = self.upvalue_marks.get_mut(uv.0 as usize)
+                                            && !*m
+                                        {
+                                            *m = true;
+                                            if let Some(Some(val)) =
+                                                self.upvalues.get(uv.0 as usize)
+                                                && let Some(h) = val.as_handle()
+                                            {
+                                                worklist.push(h);
+                                            }
+                                        }
                                     }
                                 }
                             }

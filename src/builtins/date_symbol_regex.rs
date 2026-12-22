@@ -44,7 +44,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
-        let well_known: [(&str, &str); 14] = [
+        let well_known: [(&str, &str); 15] = [
             ("iterator", "Symbol.iterator"),
             ("asyncIterator", "Symbol.asyncIterator"),
             ("toStringTag", "Symbol.toStringTag"),
@@ -59,6 +59,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             ("dispose", "Symbol.dispose"),
             ("asyncDispose", "Symbol.asyncDispose"),
             ("unscopables", "Symbol.unscopables"),
+            ("isConcatSpreadable", "Symbol.isConcatSpreadable"),
         ];
         for (prop, desc) in well_known {
             let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -2455,11 +2456,18 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     cache_update: None,
                 },
                 None => {
-                    let slice = &input[start..];
-                    match regex.try_find(slice) {
-                        Ok(Some(m)) if !sticky || m.start() == 0 => {
-                            let abs_start = start + m.start();
-                            let abs_end = start + m.end();
+                    let found = if start == 0 {
+                        regex
+                            .try_find(input)
+                            .map(|opt| opt.map(|m| (m.start(), m.end())))
+                    } else {
+                        Ok(regex
+                            .find_iter(input)
+                            .find(|m| m.start() >= start)
+                            .map(|m| (m.start(), m.end())))
+                    };
+                    match found {
+                        Ok(Some((abs_start, abs_end))) if !sticky || abs_start == start => {
                             TestOutcome::Match {
                                 start_byte: start,
                                 next_last_index: Some(advance(abs_start, abs_end)),
@@ -2786,17 +2794,23 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     }
                 }
                 None => {
-                    let slice = &input[start..];
-                    match regex.try_captures(slice) {
+                    let found = if start == 0 {
+                        regex.try_captures(input)
+                    } else {
+                        Ok(regex
+                            .captures_iter(input)
+                            .find(|c| c.get(0).is_some_and(|m| m.start() >= start)))
+                    };
+                    match found {
                         Ok(Some(caps)) => {
                             if let Some(m0) = caps.get(0) {
-                                if sticky && m0.start() != 0 {
+                                if sticky && m0.start() != start {
                                     ExecOutcome::NoMatch { cache_update: None }
                                 } else {
-                                    let abs_start = start + m0.start();
-                                    let abs_end = start + m0.end();
-                                    let (groups, last_paren) = capture_groups(&caps, start);
-                                    let spans = collect_spans(&caps, start);
+                                    let abs_start = m0.start();
+                                    let abs_end = m0.end();
+                                    let (groups, last_paren) = capture_groups(&caps, 0);
+                                    let spans = collect_spans(&caps, 0);
                                     let cache_update = if str_handle.is_some() {
                                         Some((start, true, Some(spans.as_slice().to_vec())))
                                     } else {

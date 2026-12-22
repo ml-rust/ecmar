@@ -1215,7 +1215,7 @@ fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
             const re = /foo/gi;
             const matches = "Foo bar FOO".match(re).join(",");
             const all = "a1 b2".matchAll(/([a-z])(\d)/g);
-            const allStr = all.map(m => `${m[1]}=${m[2]}`).join(";");
+            const allStr = all.map(m => `${m[1]}=${m[2]}`).toArray().join(";");
             const replaced = "a1b2".replace(/\d/g, "#");
             const repCb = "hi there".replace(/\w+/g, w => w.toUpperCase());
             const repAll = "x-x-x".replaceAll(/x/g, "y");
@@ -3120,7 +3120,7 @@ fn array_prototype_methods_work_on_array_like_objects() -> EcmaResult<()> {
             results.push(rvRet === rv && rv[0] === 'c' && rv[1] === 'b' && rv[2] === 'a');
 
             // concat
-            const cc = { 0: 'a', 1: 'b', length: 2 };
+            const cc = { 0: 'a', 1: 'b', length: 2, [Symbol.isConcatSpreadable]: true };
             results.push(Array.prototype.concat.call(cc, ['c', 'd']).join(',') === 'a,b,c,d');
 
             results.join(',')
@@ -3261,6 +3261,7 @@ fn reflect_get_and_set_forward_receiver_to_accessors() -> EcmaResult<()> {
     let out = realm.eval(
         r#"
         const log = [];
+        let proxy = null;
         const base = {
             get inherited() {
                 log.push('base-get:' + (this === proxy));
@@ -3294,7 +3295,7 @@ fn reflect_get_and_set_forward_receiver_to_accessors() -> EcmaResult<()> {
         const directReadonly = Reflect.set(target, 'readonly', 99, custom);
 
         // Vue 3-style Proxy forwarding via Reflect.get / Reflect.set.
-        const proxy = new Proxy(target, {
+        proxy = new Proxy(target, {
             get(t, k, r) {
                 return Reflect.get(t, k, r);
             },

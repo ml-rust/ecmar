@@ -984,11 +984,19 @@ impl Vm {
                 let result = self.call_value(ctor, inst_val, args);
                 self.restore_roots(root_mark);
                 let result = result?;
-                return if is_constructor_object_override(result) {
-                    Ok(result)
-                } else {
-                    Ok(inst_val)
-                };
+                if is_constructor_object_override(result) {
+                    if final_proto != proto
+                        && let Some(oh) =
+                            result.as_handle().filter(|h| h.kind() == HeapKind::Object)
+                        && let Some(HeapObject::Object(o)) = self.heap.get_mut(oh)
+                        && o.proto == Some(proto)
+                    {
+                        o.proto = Some(final_proto);
+                        self.bump_proto_epoch();
+                    }
+                    return Ok(result);
+                }
+                return Ok(inst_val);
             }
             let out = self.call_value(ctor, JsValue::undefined(), args)?;
             if let Some(nt) = new_target
@@ -2880,35 +2888,50 @@ impl Vm {
         }
         let obj_clean = match self.object_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
-                if o.dict.is_some() {
-                    self.virtual_alloc_clean_cache
-                        .set((self.proto_epoch, false));
-                    return false;
-                }
-                let proto_slot = self.shapes.slot_of(o.shape, "__proto__");
-                o.descriptors.as_ref().is_none_or(|d| {
-                    d.iter().all(|(&slot, desc)| {
-                        Some(slot) == proto_slot
-                            || (matches!(desc.kind, crate::property::PropertyKind::Data)
-                                && desc.attrs.writable)
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries.iter().all(|(k, v, desc)| {
+                        v.is_empty()
+                            || k == "__proto__"
+                            || desc.is_none_or(|d| {
+                                matches!(d.kind, crate::property::PropertyKind::Data)
+                                    && d.attrs.writable
+                            })
                     })
-                })
+                } else {
+                    let proto_slot = self.shapes.slot_of(o.shape, "__proto__");
+                    o.descriptors.as_ref().is_none_or(|d| {
+                        d.iter().all(|(&slot, desc)| {
+                            Some(slot) == proto_slot
+                                || (matches!(desc.kind, crate::property::PropertyKind::Data)
+                                    && desc.attrs.writable)
+                        })
+                    })
+                }
             }
             _ => true,
         };
         let arr_clean = match self.array_proto.and_then(|h| self.heap.get(h)) {
             Some(HeapObject::Object(o)) => {
-                if o.dict.is_some() {
-                    self.virtual_alloc_clean_cache
-                        .set((self.proto_epoch, false));
-                    return false;
-                }
-                o.descriptors.as_ref().is_none_or(|d| {
-                    d.values().all(|desc| {
-                        matches!(desc.kind, crate::property::PropertyKind::Data)
-                            && desc.attrs.writable
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries.iter().all(|(k, v, desc)| {
+                        v.is_empty()
+                            || crate::vm::state::Vm::is_symbol_key(k)
+                            || desc.is_none_or(|d| {
+                                matches!(d.kind, crate::property::PropertyKind::Data)
+                                    && d.attrs.writable
+                            })
                     })
-                })
+                } else {
+                    let keys = self.shapes.keys(o.shape);
+                    o.descriptors.as_ref().is_none_or(|d| {
+                        d.iter().all(|(&slot, desc)| {
+                            keys.get(slot as usize)
+                                .is_some_and(|k| crate::vm::state::Vm::is_symbol_key(k))
+                                || (matches!(desc.kind, crate::property::PropertyKind::Data)
+                                    && desc.attrs.writable)
+                        })
+                    })
+                }
             }
             _ => true,
         };

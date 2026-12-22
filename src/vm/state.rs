@@ -2037,6 +2037,39 @@ impl Vm {
         res
     }
 
+    fn push_async_continuation_roots(
+        &self,
+        cont: &AsyncContinuation,
+        roots: &mut Vec<JsValue>,
+        root_upvalues: &mut Option<&mut Vec<UpvalueId>>,
+    ) {
+        roots.push(JsValue::from_handle(cont.result_promise));
+        if let Some(gen_h) = cont.generator {
+            roots.push(JsValue::from_handle(gen_h));
+        }
+        roots.extend(cont.regs.iter().copied());
+        roots.extend(cont.frame.with_stack.iter().copied());
+        roots.push(cont.frame.this_val);
+        roots.push(cont.frame.new_target);
+        for uv in cont
+            .frame
+            .boxed
+            .iter()
+            .flatten()
+            .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
+        {
+            if let Some(uvs) = root_upvalues.as_deref_mut() {
+                uvs.push(*uv);
+            }
+            roots.push(self.heap.get_upvalue(*uv));
+        }
+        for (_, _, exc) in &cont.frame.pending_throws {
+            if let Some(v) = exc {
+                roots.push(*v);
+            }
+        }
+    }
+
     fn gather_gc_roots(
         &self,
         roots: &mut Vec<JsValue>,
@@ -2104,8 +2137,17 @@ impl Vm {
                 Microtask::RunCallback(cb) => {
                     roots.push(*cb);
                 }
-                Microtask::ResumeAsync { value, .. } => {
+                Microtask::ResumeAsync {
+                    continuation_id,
+                    value,
+                    ..
+                } => {
                     roots.push(*value);
+                    if !include_proto_caches
+                        && let Some(cont) = self.async_continuations.get(continuation_id)
+                    {
+                        self.push_async_continuation_roots(cont, roots, &mut root_upvalues);
+                    }
                 }
                 Microtask::RunFinalizer {
                     callback,
@@ -2125,31 +2167,11 @@ impl Vm {
                 }
             }
         }
-        for cont in self.async_continuations.values() {
-            roots.push(JsValue::from_handle(cont.result_promise));
-            if let Some(gen_h) = cont.generator {
-                roots.push(JsValue::from_handle(gen_h));
-            }
-            roots.extend(cont.regs.iter().copied());
-            roots.extend(cont.frame.with_stack.iter().copied());
-            roots.push(cont.frame.this_val);
-            roots.push(cont.frame.new_target);
-            for uv in cont
-                .frame
-                .boxed
-                .iter()
-                .flatten()
-                .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
-            {
-                if let Some(uvs) = root_upvalues.as_deref_mut() {
-                    uvs.push(*uv);
-                }
-                roots.push(self.heap.get_upvalue(*uv));
-            }
-            for (_, _, exc) in &cont.frame.pending_throws {
-                if let Some(v) = exc {
-                    roots.push(*v);
-                }
+        if include_proto_caches {
+            // Minor GC: keep suspended async frames rooted so young refs inside them
+            // are traced without write barriers on `async_continuations`.
+            for cont in self.async_continuations.values() {
+                self.push_async_continuation_roots(cont, roots, &mut root_upvalues);
             }
         }
         for ns in self.modules.values() {
@@ -2390,6 +2412,15 @@ impl Vm {
         self.gather_gc_roots(&mut roots, Some(&mut root_upvalues), false);
         let mut live_protos = vec![false; self.protos.len()];
         let mut live_natives = vec![false; self.natives.len()];
+        let mut live_continuations = crate::fxhash::FxHashSet::default();
+        for task in &self.microtasks {
+            if let Microtask::ResumeAsync {
+                continuation_id, ..
+            } = task
+            {
+                live_continuations.insert(*continuation_id);
+            }
+        }
         let protos = &self.protos;
         let frames = &self.frames;
         let async_continuations = &self.async_continuations;
@@ -2399,13 +2430,15 @@ impl Vm {
             natives: &self.natives,
             native_props: &self.native_props,
             native_protos: &self.native_protos,
+            async_continuations: &self.async_continuations,
         };
         let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_proto_roots(
             &roots,
             &root_upvalues,
             &self.array_props,
             &native_tables,
-            |slots, marks, worklist| {
+            &mut live_continuations,
+            |slots, marks, worklist, live_continuations| {
                 let mut proto_stack: Vec<u32> = Vec::new();
                 let mut mark_proto = |pid: u32| {
                     let idx = pid as usize;
@@ -2419,8 +2452,10 @@ impl Vm {
                 for frame in frames {
                     mark_proto(frame.proto_id);
                 }
-                for cont in async_continuations.values() {
-                    mark_proto(cont.frame.proto_id);
+                for cid in live_continuations {
+                    if let Some(cont) = async_continuations.get(cid) {
+                        mark_proto(cont.frame.proto_id);
+                    }
                 }
                 for (slot_idx, slot) in slots.iter().enumerate() {
                     if !marks.get(slot_idx).copied().unwrap_or(false) {
@@ -2478,6 +2513,8 @@ impl Vm {
         root_upvalues.clear();
         self.gc_roots_scratch = roots;
         self.gc_upvalues_scratch = root_upvalues;
+        self.async_continuations
+            .retain(|cid, _| live_continuations.contains(cid));
         self.reclaim_dead_protos(&live_protos);
         self.reclaim_dead_natives(&live_natives);
         self.finish_gc_sweep(pending_finalizers);
@@ -3261,6 +3298,61 @@ mod tests {
             "expected dead young bound thisArg reclaimed in minor GC, got {reclaimed}"
         );
         assert_eq!(realm.eval("__keep()")?, JsValue::from_int(42));
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_async_continuation_reclaimed_on_major_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        // Establish baseline after a major GC.
+        let _ = realm.collect_garbage();
+
+        // 1. Abandoned async continuation holding a 32 KiB payload.
+        realm.eval(
+            r#"
+            (async function() {
+                const payload = "a".repeat(32768);
+                await new Promise(() => {});
+                return payload.length;
+            })();
+            "#,
+        )?;
+        assert_eq!(realm.vm().async_continuations.len(), 1);
+        let before_bytes = realm.vm().heap.live_bytes();
+        let _ = realm.collect_garbage();
+        let after_bytes = realm.vm().heap.live_bytes();
+        assert!(
+            realm.vm().async_continuations.is_empty(),
+            "expected abandoned async continuation to be swept"
+        );
+        assert!(
+            before_bytes.saturating_sub(after_bytes) >= 30_000,
+            "expected >= 30 KiB reclaimed, before={before_bytes}, after={after_bytes}"
+        );
+
+        // 2. Reachable suspended async continuation survives major GC and resolves cleanly.
+        realm.eval(
+            r#"
+            var __resolve;
+            var __result = 0;
+            (async function() {
+                const payload = "b".repeat(1024);
+                const val = await new Promise((res) => { __resolve = res; });
+                __result = val + payload.length;
+            })();
+            "#,
+        )?;
+        assert_eq!(realm.vm().async_continuations.len(), 1);
+        let _ = realm.collect_garbage();
+        assert_eq!(
+            realm.vm().async_continuations.len(),
+            1,
+            "expected reachable async continuation to survive major GC"
+        );
+        realm.eval("__resolve(7);")?;
+        realm.drain_microtasks()?;
+        assert_eq!(realm.eval("__result")?, JsValue::from_int(1031));
+        assert!(realm.vm().async_continuations.is_empty());
         Ok(())
     }
 }

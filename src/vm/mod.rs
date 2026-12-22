@@ -16,7 +16,7 @@ pub(crate) use state::CallFrame;
 pub(crate) use state::FrameExit;
 
 pub(crate) use state::lookup_regexp_results_cache_slice;
-pub(crate) use state::{ArrayPropBag, BuiltinFn, NativeCallable};
+pub(crate) use state::{ArrayPropBag, AsyncContinuation, BuiltinFn, NativeCallable};
 pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
     FastHostSpec, GlobalIcEntry, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES, Microtask, Vm,
