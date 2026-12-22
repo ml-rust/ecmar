@@ -359,6 +359,189 @@ function run() {
 run();
 `,
   },
+  {
+    id: "B17",
+    name: "mat4_float32_threejs",
+    source: `
+function mul4(out, a, b) {
+  for (var r = 0; r < 4; r++) {
+    for (var c = 0; c < 4; c++) {
+      var ci = c * 4;
+      out[ci + r] =
+        a[r] * b[ci] +
+        a[4 + r] * b[ci + 1] +
+        a[8 + r] * b[ci + 2] +
+        a[12 + r] * b[ci + 3];
+    }
+  }
+}
+function run() {
+  var a = new Float32Array(16);
+  var b = new Float32Array(16);
+  var out = new Float32Array(16);
+  for (var k = 0; k < 16; k++) {
+    a[k] = ((k % 5) - 2) * 0.25;
+    b[k] = ((k % 7) - 3) * 0.125;
+  }
+  a[0] = 1;
+  a[5] = 1;
+  a[10] = 1;
+  a[15] = 1;
+  var acc = 0;
+  for (var i = 0; i < 8000; i++) {
+    a[12] = (i & 15) * 0.125;
+    b[13] = ((i >> 4) & 15) * 0.125;
+    mul4(out, a, b);
+    acc =
+      (acc +
+        ((out[12] * 64) | 0) +
+        ((out[13] * 64) | 0) +
+        ((out[0] * 64) | 0)) |
+      0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B18",
+    name: "vertex_project_3d",
+    source: `
+function run() {
+  var n = 3000;
+  var verts = new Float32Array(n * 3);
+  var screen = new Int32Array(n * 2);
+  for (var k = 0; k < n; k++) {
+    var v = k * 3;
+    verts[v] = Math.sin(k * 0.017);
+    verts[v + 1] = Math.cos(k * 0.013);
+    verts[v + 2] = Math.sin(k * 0.011);
+  }
+  for (var frame = 0; frame < 15; frame++) {
+    var ca = Math.cos(frame * 0.1);
+    var sa = Math.sin(frame * 0.1);
+    for (var i = 0; i < n; i++) {
+      var vi = i * 3;
+      var x = verts[vi];
+      var y = verts[vi + 1];
+      var z = verts[vi + 2];
+      var rx = x * ca - z * sa;
+      var ry = y;
+      var rz = x * sa + z * ca;
+      var invZ = 400.0 / (rz + 5.0);
+      var p = i * 2;
+      screen[p] = (rx * invZ + 400) | 0;
+      screen[p + 1] = (ry * invZ + 300) | 0;
+    }
+  }
+  var acc = 0;
+  for (var s = 0; s < n * 2; s++) {
+    acc = (acc + screen[s]) | 0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B19",
+    name: "particle_physics_wgl",
+    source: `
+function run() {
+  var n = 1500;
+  var px = new Float32Array(n);
+  var py = new Float32Array(n);
+  var pz = new Float32Array(n);
+  var vx = new Float32Array(n);
+  var vy = new Float32Array(n);
+  var vz = new Float32Array(n);
+  for (var i = 0; i < n; i++) {
+    px[i] = ((i & 31) - 16) * 0.125;
+    py[i] = (i & 15) * 0.25;
+    pz[i] = (((i >> 4) & 31) - 16) * 0.125;
+    vx[i] = ((i % 9) - 4) * 0.25;
+    vy[i] = ((i % 7) - 3) * 0.25;
+    vz[i] = ((i % 5) - 2) * 0.25;
+  }
+  for (var step = 0; step < 30; step++) {
+    for (var j = 0; j < n; j++) {
+      px[j] += vx[j] * 0.016;
+      py[j] += vy[j] * 0.016;
+      pz[j] += vz[j] * 0.016;
+      vy[j] -= 0.02;
+      if (py[j] < 0) {
+        py[j] = 0;
+        vy[j] = Math.abs(vy[j]) * 0.75;
+      }
+      vx[j] = Math.max(-5, Math.min(5, vx[j]));
+    }
+  }
+  var acc = 0;
+  for (var k = 0; k < n; k++) {
+    acc =
+      (acc +
+        ((Math.sqrt(px[k] * px[k] + py[k] * py[k] + pz[k] * pz[k]) * 16) |
+          0)) |
+      0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B20",
+    name: "scene_graph_frustum",
+    source: `
+function Node(i) {
+  this.x = (i & 31) * 0.25;
+  this.y = ((i >> 5) & 15) * 0.25;
+  this.z = (i % 64) * 0.5;
+  this.rx = i * 0.01;
+  this.ry = i * 0.02;
+  this.elements = new Float32Array(16);
+}
+Node.prototype.update = function(dt) {
+  this.rx += dt;
+  this.ry += dt * 0.5;
+  var c = Math.cos(this.rx);
+  var s = Math.sin(this.rx);
+  var e = this.elements;
+  e[0] = c;
+  e[1] = s;
+  e[4] = -s;
+  e[5] = c;
+  e[10] = 1;
+  e[12] = this.x;
+  e[13] = this.y;
+  e[14] = this.z;
+  e[15] = 1;
+  return this.z;
+};
+function run() {
+  var nodes = new Array(512);
+  for (var i = 0; i < 512; i++) {
+    nodes[i] = new Node(i);
+  }
+  for (var f = 0; f < 20; f++) {
+    for (var k = 0; k < 512; k++) {
+      nodes[k].update(0.016);
+    }
+  }
+  nodes.sort(function(a, b) {
+    return b.z - a.z;
+  });
+  return (
+    (((nodes[0].elements[12] * 16) | 0) +
+      ((nodes[255].elements[0] * 100) | 0) +
+      ((nodes[511].z * 16) | 0)) |
+    0
+  );
+}
+run();
+`,
+  },
 ];
 
 function parseArgs(argv) {
