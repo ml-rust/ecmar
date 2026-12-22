@@ -172,6 +172,19 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
 }
 
 /// Internal `[[BooleanData]]` slot attached to boxed `Boolean` wrapper objects.
+/// Marker host data for ordinary `arguments` objects (ES §10.4.4).
+pub(crate) struct ArgumentsData;
+
+impl crate::HostData for ArgumentsData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 struct BooleanData(bool);
 
 impl crate::HostData for BooleanData {
@@ -346,6 +359,8 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             HeapKind::Object => {
                 if crate::builtins::error_builtins::is_error_object(vm, this) {
                     "Error"
+                } else if vm.heap.host_data::<ArgumentsData>(h).is_some() {
+                    "Arguments"
                 } else if vm
                     .heap
                     .host_data::<crate::builtins::date::DateData>(h)
@@ -651,6 +666,35 @@ fn obj_proto_property_is_enumerable(
                         .get_property_descriptor(bag, &key, &vm.shapes)
                         .is_some_and(|(_, desc)| desc.attrs.enumerable)
                 })
+            }
+        }
+        HeapKind::Proxy => {
+            let key_val = if Vm::is_symbol_key(&key) {
+                if let Some(arg0) = args.first().copied()
+                    && arg0
+                        .as_handle()
+                        .is_some_and(|ah| matches!(vm.heap.get(ah), Some(HeapObject::Symbol(_))))
+                {
+                    arg0
+                } else if let Ok(id) = key[crate::vm::SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
+                    let desc = vm.symbol_description(id);
+                    let sym_h = vm.heap.alloc(HeapObject::Symbol(crate::heap::JsSymbol {
+                        id,
+                        description: desc,
+                    }))?;
+                    JsValue::from_handle(sym_h)
+                } else {
+                    vm.heap.alloc_string(key.clone())?
+                }
+            } else {
+                vm.heap.alloc_string(key.clone())?
+            };
+            let desc = crate::builtins::proxy::proxy_get_own_descriptor(vm, h, key_val)?;
+            if desc.is_undefined() {
+                false
+            } else {
+                let en = vm.get_property(desc, "enumerable")?;
+                vm.is_truthy(en)
             }
         }
         _ => false,

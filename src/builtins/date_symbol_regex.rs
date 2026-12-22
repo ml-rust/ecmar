@@ -667,8 +667,9 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
     };
     let preprocessed =
         preprocess_unicode_property_escapes(&v_sets, has_u_or_v, parsed.unicode_sets)?;
+    let named_fixed = preprocess_named_groups(&preprocessed);
     let effective = build_effective_pattern(
-        &preprocessed,
+        &named_fixed,
         parsed.ignore_case,
         parsed.multiline,
         parsed.dot_all,
@@ -2172,6 +2173,21 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     let next = chars[i + 1];
                     if next == '/' {
                         out.push('/');
+                        i += 2;
+                    } else if next == 'A' || next == 'z' {
+                        if has_u_or_v {
+                            out.push('\\');
+                            out.push(next);
+                        } else {
+                            out.push(next);
+                        }
+                        i += 2;
+                    } else if next == 'Z' {
+                        if has_u_or_v {
+                            out.push_str(r"(?=(?:\r\n|[\r\n\u{2028}\u{2029}])?\z)");
+                        } else {
+                            out.push('Z');
+                        }
                         i += 2;
                     } else if next == 's' {
                         out.push_str(JS_WHITESPACE_CLASS);
@@ -6226,8 +6242,13 @@ fn left_context_kind(pattern: &str) -> LeftContextKind {
     for &b in bytes {
         if escaped {
             escaped = false;
-            if !in_class && (b == b'b' || b == b'B') {
-                return LeftContextKind::PrevChar;
+            if !in_class {
+                if b == b'A' {
+                    return LeftContextKind::Full;
+                }
+                if b == b'b' || b == b'B' {
+                    return LeftContextKind::PrevChar;
+                }
             }
             continue;
         }
@@ -7443,6 +7464,210 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(arr_val)
 }
 
+fn decode_reg_exp_group_name(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'u') {
+            if bytes.get(i + 2) == Some(&b'{') {
+                if let Some(rel) = raw[i + 3..].find('}') {
+                    let hex = &raw[i + 3..i + 3 + rel];
+                    if let Ok(cp) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(cp)
+                    {
+                        out.push(ch);
+                        i += rel + 4;
+                        continue;
+                    }
+                }
+            } else if i + 6 <= bytes.len()
+                && let Some(hex) = raw.get(i + 2..i + 6)
+                && let Ok(u1) = u16::from_str_radix(hex, 16)
+            {
+                if (0xD800..=0xDBFF).contains(&u1)
+                    && raw.get(i + 6..i + 8) == Some("\\u")
+                    && let Some(hex2) = raw.get(i + 8..i + 12)
+                    && let Ok(u2) = u16::from_str_radix(hex2, 16)
+                    && (0xDC00..=0xDFFF).contains(&u2)
+                {
+                    let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 12;
+                        continue;
+                    }
+                }
+                if let Some(ch) = char::from_u32(u1 as u32) {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_regexr_safe_group_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Rewrites JS named capturing groups and `\k<name>` backreferences for `regexr`:
+/// - Non-ASCII / `$` / `\u...`-escaped group names are mapped to safe ASCII names (`__ecmar_gN__`).
+/// - Forward or self-referencing `\k<name>` backreferences are replaced with `(?:)`.
+fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("(?<") && !pattern.contains("\\k<") {
+        return Cow::Borrowed(pattern);
+    }
+    // Check quickly if any rewriting is needed.
+    let bytes = pattern.as_bytes();
+    let mut name_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut next_synth = 0_usize;
+    let mut closed_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut open_groups: Vec<Option<String>> = Vec::new();
+    let mut changed = false;
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut in_class = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_class {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let Some(ch) = pattern[i + 1..].chars().next() else {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                };
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b']' {
+                in_class = false;
+            }
+            let Some(ch) = pattern[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'k') && bytes.get(i + 2) == Some(&b'<') {
+                let name_start = i + 3;
+                if let Some(rel_end) = pattern[name_start..].find('>') {
+                    let raw_name = &pattern[name_start..name_start + rel_end];
+                    let decoded = decode_reg_exp_group_name(raw_name);
+                    if !closed_names.contains(&decoded) {
+                        // Forward or self-referencing \k<name> always matches empty string in JS.
+                        out.push_str("(?:)");
+                        changed = true;
+                    } else if let Some(safe) = name_map.get(&decoded) {
+                        out.push_str("\\k<");
+                        out.push_str(safe);
+                        out.push('>');
+                        changed = true;
+                    } else {
+                        out.push_str(&pattern[i..name_start + rel_end + 1]);
+                    }
+                    i = name_start + rel_end + 1;
+                    continue;
+                }
+            }
+            if i + 1 < bytes.len() {
+                let Some(ch) = pattern[i + 1..].chars().next() else {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                };
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if bytes.get(i + 1) == Some(&b'?')
+                && bytes.get(i + 2) == Some(&b'<')
+                && !matches!(bytes.get(i + 3), Some(b'=') | Some(b'!'))
+            {
+                let name_start = i + 3;
+                if let Some(rel_end) = pattern[name_start..].find('>') {
+                    let raw_name = &pattern[name_start..name_start + rel_end];
+                    let decoded = decode_reg_exp_group_name(raw_name);
+                    let safe_name = if let Some(existing) = name_map.get(&decoded) {
+                        changed = true;
+                        existing.clone()
+                    } else if is_regexr_safe_group_name(&decoded) && raw_name == decoded {
+                        decoded.clone()
+                    } else {
+                        let synth = format!("__ecmar_g{next_synth}__");
+                        next_synth += 1;
+                        name_map.insert(decoded.clone(), synth.clone());
+                        changed = true;
+                        synth
+                    };
+                    out.push_str("(?<");
+                    out.push_str(&safe_name);
+                    out.push('>');
+                    open_groups.push(Some(decoded));
+                    i = name_start + rel_end + 1;
+                    continue;
+                }
+            }
+            open_groups.push(None);
+            out.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(Some(name)) = open_groups.pop() {
+                closed_names.insert(name);
+            }
+            out.push(')');
+            i += 1;
+            continue;
+        }
+        let Some(ch) = pattern[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(pattern)
+    }
+}
+
 fn collect_named_group_indices(pattern: &str) -> Vec<(String, usize)> {
     let bytes = pattern.as_bytes();
     let mut out = Vec::new();
@@ -7474,7 +7699,7 @@ fn collect_named_group_indices(pattern: &str) -> Vec<(String, usize)> {
                     if let Some(rel_end) = pattern[name_start..].find('>') {
                         cap_idx += 1;
                         let name = &pattern[name_start..name_start + rel_end];
-                        out.push((name.to_owned(), cap_idx));
+                        out.push((decode_reg_exp_group_name(name), cap_idx));
                         i = name_start + rel_end + 1;
                         continue;
                     }

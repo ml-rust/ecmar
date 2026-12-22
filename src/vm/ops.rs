@@ -1368,6 +1368,15 @@ impl Vm {
             }
             HeapKind::Function => {
                 if name == "prototype" {
+                    let props = match self.heap.get(handle) {
+                        Some(HeapObject::Function(f)) => f.props,
+                        _ => None,
+                    };
+                    if let Some(props) = props
+                        && let Some(val) = self.read_bag_property(props, "prototype", obj)?
+                    {
+                        return Ok(val);
+                    }
                     if let Some(proto) = self.ensure_fn_prototype(handle)? {
                         return Ok(JsValue::from_handle(proto));
                     }
@@ -1948,10 +1957,16 @@ impl Vm {
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
-                if let Some(kh) = key.as_handle() {
-                    let _ = crate::builtins::proxy_set_with_handle(self, handle, kh, val, obj)?;
+                let ok = if let Some(kh) = key.as_handle() {
+                    crate::builtins::proxy_set_with_handle(self, handle, kh, val, obj)?
                 } else {
-                    let _ = crate::builtins::proxy_set(self, handle, key, val, obj)?;
+                    crate::builtins::proxy_set(self, handle, key, val, obj)?
+                };
+                if !ok && self.is_current_frame_strict() {
+                    return Err(EcmaError::TypeError(format!(
+                        "'set' on proxy: trap returned falsish for property '{name}'{}",
+                        self.format_stack_suffix()
+                    )));
                 }
                 Ok(())
             }
@@ -2080,18 +2095,48 @@ impl Vm {
             HeapKind::Function => {
                 if name == "prototype" {
                     if let Some(ph) = val.as_handle() {
-                        let updated =
-                            if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle) {
-                                f.prototype = Some(ph);
-                                f.has_lazy_proto = false;
-                                true
-                            } else {
-                                false
-                            };
-                        if updated {
-                            self.heap.write_barrier(handle.index() as usize);
-                            self.heap.mark_as_prototype(ph);
+                        let props = if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle)
+                        {
+                            f.prototype = Some(ph);
+                            f.has_lazy_proto = false;
+                            f.props
+                        } else {
+                            None
+                        };
+                        self.heap.write_barrier(handle.index() as usize);
+                        self.heap.mark_as_prototype(ph);
+                        if let Some(bag) = props
+                            && self
+                                .heap
+                                .get_own_property(bag, "prototype", &self.shapes)
+                                .is_some()
+                        {
+                            let _ =
+                                self.heap
+                                    .set_property(bag, "prototype", val, &mut self.shapes)?;
                         }
+                    } else {
+                        let existing_props =
+                            if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle) {
+                                f.prototype = None;
+                                f.has_lazy_proto = false;
+                                f.props
+                            } else {
+                                None
+                            };
+                        let bag = match existing_props {
+                            Some(p) => p,
+                            None => {
+                                let p = self.heap.alloc_object(self.object_proto)?;
+                                if let Some(HeapObject::Function(f)) = self.heap.get_mut(handle) {
+                                    f.props = Some(p);
+                                }
+                                p
+                            }
+                        };
+                        let _ = self
+                            .heap
+                            .set_property(bag, "prototype", val, &mut self.shapes)?;
                     }
                     return Ok(());
                 }
@@ -2578,6 +2623,61 @@ impl Vm {
             let key_val = self.heap.alloc_string(&name)?;
             return self.set_index(obj, key_val, val);
         }
+        if let Some(handle) = obj.as_handle()
+            && matches!(handle.kind(), HeapKind::Function | HeapKind::NativeFn)
+        {
+            let name = self.to_property_key(key).into_owned();
+            let props = match self.heap.get(handle) {
+                Some(HeapObject::Function(f)) => f.props,
+                Some(HeapObject::NativeFn(id)) => self.native_props.get(&id.0).copied(),
+                _ => None,
+            };
+            if let Some(p) = props
+                && let Some((_, desc)) = self.heap.get_property_descriptor(p, &name, &self.shapes)
+            {
+                match desc.kind {
+                    PropertyKind::Accessor { setter, .. } => {
+                        if let Some(setter) = setter {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                            return Ok(());
+                        }
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    PropertyKind::Data if !desc.attrs.writable => {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    PropertyKind::Data => {}
+                }
+            } else {
+                let read_only = match name.as_str() {
+                    "name" => !props.is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    }),
+                    "length" => !props.is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    }),
+                    _ => false,
+                };
+                if read_only {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{name}'{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+            }
+            let key_val = self.heap.alloc_string(&name)?;
+            return self.set_index(obj, key_val, val);
+        }
         self.set_index(obj, key, val)
     }
     pub(crate) fn set_index(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> EcmaResult<()> {
@@ -2647,7 +2747,14 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Proxy => {
-                let _ = crate::builtins::proxy_set(self, handle, key, val, obj)?;
+                let ok = crate::builtins::proxy_set(self, handle, key, val, obj)?;
+                if !ok && self.is_current_frame_strict() {
+                    let name = self.to_property_key(key);
+                    return Err(EcmaError::TypeError(format!(
+                        "'set' on proxy: trap returned falsish for property '{name}'{}",
+                        self.format_stack_suffix()
+                    )));
+                }
                 Ok(())
             }
             HeapKind::TypedArray => {
@@ -3784,6 +3891,18 @@ impl Vm {
                 }
                 Ok(true)
             }
+            HeapKind::RegExp => {
+                let k = self.to_property_key(key).into_owned();
+                if k == "lastIndex" {
+                    return Ok(false);
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                {
+                    return self.heap.remove_property(bag, &k, &mut self.shapes);
+                }
+                Ok(true)
+            }
             HeapKind::Promise
             | HeapKind::Map
             | HeapKind::Set
@@ -3830,10 +3949,15 @@ impl Vm {
             }
             HeapKind::Function => {
                 let k = self.to_property_key(key).into_owned();
-                let props = match self.heap.get(h) {
-                    Some(HeapObject::Function(f)) => f.props,
+                let (props, has_proto) = match self.heap.get(h) {
+                    Some(HeapObject::Function(f)) => {
+                        (f.props, f.prototype.is_some() || f.has_lazy_proto)
+                    }
                     _ => return Ok(true),
                 };
+                if k == "prototype" && has_proto {
+                    return Ok(false);
+                }
                 let del_marker = match k.as_ref() {
                     "name" => Some("__ecmar_del_name"),
                     "length" => Some("__ecmar_del_length"),

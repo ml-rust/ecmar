@@ -460,7 +460,8 @@ fn array_from_iterable(
             k += 1;
         }
         if custom_ctor {
-            vm.set_property(out, "length", Vm::number_to_value(k as f64))?;
+            let len_key = vm.heap.alloc_string("length")?;
+            vm.set_index_strict(out, len_key, Vm::number_to_value(k as f64))?;
         }
         Ok(())
     })();
@@ -526,7 +527,8 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 create_data_property_or_throw(vm, out, i, mapped)?;
                 vm.restore_roots(inner_mark);
             }
-            vm.set_property(out, "length", len_val)?;
+            let len_key = vm.heap.alloc_string("length")?;
+            vm.set_index_strict(out, len_key, len_val)?;
             Ok(())
         })();
         vm.restore_roots(outer_mark);
@@ -1623,7 +1625,7 @@ fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) ->
     if val.is_empty() {
         let _ = vm.delete_property(obj, key)?;
     } else {
-        vm.set_index(obj, key, val)?;
+        vm.set_index_strict(obj, key, val)?;
     }
     Ok(())
 }
@@ -3662,7 +3664,7 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         let mut elems = Vec::with_capacity(len.min(1024));
         for i in 0..len {
             let key = Vm::number_to_value(i as f64);
-            if has_array_like_index(vm, this, i) {
+            if has_property_mop(vm, this, key)? {
                 elems.push(vm.get_index(this, key)?);
             } else {
                 elems.push(JsValue::empty());

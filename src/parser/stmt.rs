@@ -1529,7 +1529,7 @@ impl Parser {
             }
             self.validate_pattern_bindings(&pattern)?;
             if self.eat(&TokenKind::Of) {
-                let iterable = self.parse_expr()?;
+                let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
                 check_for_head_lex_bindings(var_kind, &pattern, &body)?;
@@ -1623,7 +1623,7 @@ impl Parser {
         {
             let name = self.expect_ident()?;
             if self.eat(&TokenKind::Of) {
-                let iterable = self.parse_expr()?;
+                let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForOf {
@@ -1661,9 +1661,19 @@ impl Parser {
                     "The left-hand side of a for-of loop may not start with 'async'".into(),
                 ));
             }
+            if matches!(&init_expr, Expr::Object(_) | Expr::Array(_))
+                && matches!(
+                    self.tokens.get(lhs_start).map(|t| &t.kind),
+                    Some(TokenKind::LParen)
+                )
+            {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in for-of loop".into(),
+                ));
+            }
             self.validate_assign_target(&init_expr)?;
             Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
-            let iterable = self.parse_expr()?;
+            let iterable = self.parse_assign_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
             return Ok(Self::finish_for_of_lhs(init_expr, iterable, body, is_await));

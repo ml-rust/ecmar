@@ -82,6 +82,9 @@ pub(super) struct FuncState {
     pub(super) super_ctx: Option<(String, bool)>,
     /// True while compiling a derived class constructor body.
     pub(super) is_derived_ctor: bool,
+    /// True when this function (a derived class constructor or an arrow nested inside one)
+    /// tracks `this` initialization via `__ecmar_super_init` / `__ecmar_derived_this` locals.
+    pub(super) uses_derived_this_box: bool,
     /// Whether direct `eval` inside this function allows `super.prop` / `super[key]`.
     pub(super) eval_allow_super_property: bool,
     /// Whether direct `eval` inside this function allows `super(...)`.
@@ -145,6 +148,7 @@ impl FuncState {
             pending_labels: Vec::new(),
             super_ctx: None,
             is_derived_ctor: false,
+            uses_derived_this_box: false,
             eval_allow_super_property: false,
             eval_allow_super_call: false,
             eval_allow_new_target: false,
@@ -777,7 +781,7 @@ impl Compiler {
         }
     }
 
-    pub(super) fn emit_throw_tdz(&mut self, name: &str) -> EcmaResult<()> {
+    pub(super) fn emit_throw_ref_error(&mut self, msg: &str) -> EcmaResult<()> {
         self.with_saved_regs(|c| {
             let ctor_reg = c.alloc_temp()?;
             let ref_err_idx = c.cur_mut()?.add_string_const("ReferenceError")?;
@@ -786,9 +790,7 @@ impl Compiler {
                 name_idx: ref_err_idx,
             });
             let msg_reg = c.alloc_temp()?;
-            let msg_idx = c
-                .cur_mut()?
-                .add_string_const(&format!("Cannot access '{name}' before initialization"))?;
+            let msg_idx = c.cur_mut()?.add_string_const(msg)?;
             c.cur_mut()?.emit(OpCode::LoadConst {
                 dst: msg_reg,
                 idx: msg_idx,
@@ -803,6 +805,96 @@ impl Compiler {
             c.cur_mut()?.emit(OpCode::Throw { src: err_reg });
             Ok(())
         })
+    }
+
+    pub(super) fn emit_throw_tdz(&mut self, name: &str) -> EcmaResult<()> {
+        self.emit_throw_ref_error(&format!("Cannot access '{name}' before initialization"))
+    }
+
+    pub(super) fn emit_read_derived_slot(&mut self, name: &str, dst: u16) -> EcmaResult<()> {
+        let frame_idx = self.funcs.len() - 1;
+        if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
+            if reg != dst {
+                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+            }
+            return Ok(());
+        }
+        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
+            self.cur_mut()?
+                .emit(OpCode::GetUpvalue { dst, idx: uv_idx });
+            return Ok(());
+        }
+        self.emit_throw_ref_error(
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        )
+    }
+
+    pub(super) fn emit_write_derived_slot(&mut self, name: &str, src: u16) -> EcmaResult<()> {
+        let frame_idx = self.funcs.len() - 1;
+        if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
+            if reg != src {
+                self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
+            }
+            return Ok(());
+        }
+        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
+            self.cur_mut()?
+                .emit(OpCode::SetUpvalue { idx: uv_idx, src });
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_load_this(&mut self, dst: u16) -> EcmaResult<()> {
+        if !self.cur()?.uses_derived_this_box {
+            self.cur_mut()?.emit(OpCode::LoadThis { dst });
+            return Ok(());
+        }
+        self.with_saved_regs(|c| {
+            let flag_reg = c.alloc_temp()?;
+            c.emit_read_derived_slot("__ecmar_super_init", flag_reg)?;
+            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: flag_reg,
+                target: 0,
+            });
+            c.emit_throw_ref_error(
+                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+            )?;
+            let ok_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            Ok(())
+        })?;
+        self.emit_read_derived_slot("__ecmar_derived_this", dst)
+    }
+
+    pub(super) fn emit_store_super_this(&mut self, val_reg: u16) -> EcmaResult<()> {
+        if !self.cur()?.uses_derived_this_box {
+            self.cur_mut()?.emit(OpCode::BindSuperThis { src: val_reg });
+            return Ok(());
+        }
+        let is_arrow = self.cur()?.is_arrow;
+        self.with_saved_regs(|c| {
+            let flag_reg = c.alloc_temp()?;
+            c.emit_read_derived_slot("__ecmar_super_init", flag_reg)?;
+            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: flag_reg,
+                target: 0,
+            });
+            c.emit_throw_ref_error("Super constructor may only be called once")?;
+            let ok_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            c.emit_write_derived_slot("__ecmar_derived_this", val_reg)?;
+            c.cur_mut()?.emit(OpCode::LoadBool {
+                dst: flag_reg,
+                val: true,
+            });
+            c.emit_write_derived_slot("__ecmar_super_init", flag_reg)?;
+            Ok(())
+        })?;
+        if !is_arrow {
+            self.cur_mut()?.emit(OpCode::BindSuperThis { src: val_reg });
+        }
+        Ok(())
     }
 
     pub(super) fn lookup_local_in_scope(&self, name: &str) -> Option<(u16, bool)> {

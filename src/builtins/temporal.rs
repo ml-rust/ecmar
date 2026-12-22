@@ -2961,7 +2961,11 @@ fn format_iso_duration_with_options(
             .saturating_mul(NS_PER_HOUR as u128)
             .saturating_add(mi_u.saturating_mul(NS_PER_MIN as u128))
             .saturating_add(rounded_sub);
-        (h_u, mi_u, rounded_sub, total)
+        let h_bal = total / (NS_PER_HOUR as u128);
+        let rem_h = total % (NS_PER_HOUR as u128);
+        let mi_bal = rem_h / (NS_PER_MIN as u128);
+        let sec_bal = rem_h % (NS_PER_MIN as u128);
+        (h_bal, mi_bal, sec_bal, total)
     } else {
         let rounded_ns = round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode)
             .unsigned_abs();
@@ -3001,7 +3005,12 @@ fn format_iso_duration_with_options(
     if dy != 0 {
         out.push_str(&format!("{dy}D"));
     }
-    if h != 0 || mi != 0 || sec_ns != 0 || (y == 0 && mo == 0 && w == 0 && dy == 0) {
+    if h != 0
+        || mi != 0
+        || sec_ns != 0
+        || (y == 0 && mo == 0 && w == 0 && dy == 0)
+        || !matches!(opts.precision, ToStringPrecision::Auto)
+    {
         out.push('T');
         if h != 0 {
             out.push_str(&format!("{h}H"));
@@ -3018,9 +3027,7 @@ fn format_iso_duration_with_options(
                 }
             }
             ToStringPrecision::Digits(0) => {
-                if whole != 0 || (h == 0 && mi == 0) {
-                    out.push_str(&format!("{whole}S"));
-                }
+                out.push_str(&format!("{whole}S"));
             }
             ToStringPrecision::Digits(dig) => {
                 let frac_s = format!("{frac:09}");
@@ -3109,7 +3116,7 @@ fn add_date_duration(
         if d.years != 0.0 {
             let mc = lunisolar_month_code(cy, cm, tz);
             cy += d.years as i32;
-            cm = parse_month_code_for_calendar(&mc, &date.calendar, Some(cy), overflow)?;
+            cm = parse_month_code_for_calendar(mc, &date.calendar, Some(cy), overflow)?;
         }
         let mut m_delta = d.months as i64;
         if m_delta > 0 {
@@ -3173,7 +3180,7 @@ fn add_date_duration(
             if date.calendar == "hebrew" {
                 let mc = cal_month_code(&date.calendar, cy, cm);
                 cy += d.years as i32;
-                cm = parse_month_code_for_calendar(&mc, &date.calendar, Some(cy), overflow)?;
+                cm = parse_month_code_for_calendar(mc, &date.calendar, Some(cy), overflow)?;
             } else {
                 cy += d.years as i32;
                 let max_m = cal_months_in_year(&date.calendar, cy);
@@ -3913,6 +3920,23 @@ fn round_i128_mode(ns: i128, increment: i128, mode: &str) -> i128 {
     if neg { -mag } else { mag }
 }
 
+/// Rounds `ns` to a multiple of `increment` using TC39 `RoundNumberToIncrementAsIfPositive`
+/// (rounds toward/away from negative infinity rather than zero).
+fn round_i128_as_if_positive(ns: i128, increment: i128, mode: &str) -> i128 {
+    if increment <= 1 {
+        return ns;
+    }
+    let quot = ns.div_euclid(increment);
+    let rem = ns.rem_euclid(increment);
+    if rem == 0 {
+        return ns;
+    }
+    let is_even = quot.rem_euclid(2) == 0;
+    let round_up = round_progress_up(false, rem as u128, increment as u128, is_even, mode);
+    let rounded_quot = if round_up { quot + 1 } else { quot };
+    rounded_quot * increment
+}
+
 /// Validates and returns a Temporal `roundingMode` option string with the given default.
 fn parse_rounding_mode_default(
     vm: &mut Vm,
@@ -4409,11 +4433,12 @@ fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 /// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, `"M05L"` for Hebrew, or `"M01L"`..`"M12L"` for lunisolar calendars).
 fn parse_month_code_for_calendar(
-    mc: &str,
+    mc: impl AsRef<str>,
     calendar: &str,
     cal_y: Option<i32>,
     overflow: &str,
 ) -> EcmaResult<u8> {
+    let mc = mc.as_ref();
     if let Some(tz) = lunisolar_tz_hours(calendar) {
         let bytes = mc.as_bytes();
         let (month, is_leap_code) = match bytes {
@@ -4543,7 +4568,7 @@ fn resolve_month_from_bag_for_calendar(
             "Missing month or monthCode property".into(),
         )),
         (Some(m), None) => Ok(m),
-        (None, Some(mc)) => parse_month_code_for_calendar(&mc, calendar, cal_y, overflow),
+        (None, Some(mc)) => parse_month_code_for_calendar(mc, calendar, cal_y, overflow),
         (Some(m), Some(mc)) => {
             let mc_m = parse_month_code_for_calendar(&mc, calendar, cal_y, overflow)?;
             if m != mc_m {
@@ -5321,9 +5346,7 @@ fn finalize_plain_date_fields(
             ));
         }
         (Some(m), None) => m,
-        (None, Some(mc)) => {
-            parse_month_code_for_calendar(&mc, &calendar, Some(cal_year), overflow)?
-        }
+        (None, Some(mc)) => parse_month_code_for_calendar(mc, &calendar, Some(cal_year), overflow)?,
         (Some(m), Some(mc)) => {
             let mc_m = parse_month_code_for_calendar(&mc, &calendar, Some(cal_year), overflow)?;
             if m != mc_m {
@@ -6647,7 +6670,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
             smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
         let unit_ns = unit_to_ns(&unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
-        if unit_ns > NS_PER_DAY {
+        if unit_ns >= NS_PER_DAY {
             return Err(EcmaError::RangeError(
                 "Invalid unit for Instant.round".into(),
             ));
@@ -6661,7 +6684,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let rounded = round_i128_mode(ns, inc, r_mode);
+        let rounded = round_i128_as_if_positive(ns, inc, r_mode);
         alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns: rounded })
     })?;
     define_method(vm, proto, "equals", 1, |vm, this, args| {
@@ -6678,7 +6701,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
             Some(t) => parse_tz_id_offset_ns(t)?,
             None => 0,
         };
-        let rounded = round_i128_mode(ns, opts.rounding_increment_ns, opts.rounding_mode);
+        let rounded = round_i128_as_if_positive(ns, opts.rounding_increment_ns, opts.rounding_mode);
         let (date, time) = epoch_ns_to_date_time(rounded, off, ISO_CALENDAR);
         let suffix = if tz.is_some() {
             format_offset_ns(off)
@@ -7350,6 +7373,11 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "toString", 0, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let opts = parse_to_string_options(vm, arg(args, 0))?;
+        if matches!(opts.precision, ToStringPrecision::Minute) {
+            return Err(EcmaError::RangeError(
+                "minute is not a valid smallestUnit for Duration.prototype.toString".into(),
+            ));
+        }
         let s = format_iso_duration_with_options(&d, &opts)?;
         vm.heap.alloc_string(s)
     })?;
@@ -7701,7 +7729,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                 d.month = mi.min(max_m) as u8;
             }
             (None, Some(mc)) => {
-                d.month = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                d.month = parse_month_code_for_calendar(mc, &d.calendar, Some(d.year), overflow)?;
             }
             (None, None) => {}
         }
@@ -8328,12 +8356,22 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let mut dt =
             get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let like = arg(args, 0);
+        if !is_js_object(like) {
+            return Err(EcmaError::TypeError(
+                "PlainDateTime.prototype.with requires an object argument".into(),
+            ));
+        }
+        reject_temporal_like_calendar_tz(vm, like)?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
+        let mut any_defined = false;
         if is_arithmetic_calendar(&dt.date.calendar) {
             let (mut cy, mut cm, mut cd) =
                 iso_to_cal_ymd(&dt.date.calendar, dt.date.year, dt.date.month, dt.date.day);
             let orig_cy = cy;
             let year_opt = opt_prop_f64(vm, like, "year")?;
+            if year_opt.is_some() {
+                any_defined = true;
+            }
             let mut era_year_resolved: Option<i32> = None;
             let mut invalid_lunisolar_era = false;
             if lunisolar_tz_hours(&dt.date.calendar).is_none() {
@@ -8386,14 +8424,14 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
             }
             let max_m = i32::from(cal_months_in_year(&dt.date.calendar, cy));
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(v), Some(mc)) => {
                     let mi = v.trunc() as i32;
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
                     let mc_m =
-                        parse_month_code_for_calendar(&mc, &dt.date.calendar, Some(cy), overflow)?;
+                        parse_month_code_for_calendar(mc, &dt.date.calendar, Some(cy), overflow)?;
                     if mi as u8 != mc_m {
                         return Err(EcmaError::RangeError(format!(
                             "month ({mi}) and monthCode ({mc}) do not match"
@@ -8409,7 +8447,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                     cm = mi.min(max_m) as u8;
                 }
                 (None, Some(mc)) => {
-                    cm = parse_month_code_for_calendar(&mc, &dt.date.calendar, Some(cy), overflow)?;
+                    cm = parse_month_code_for_calendar(mc, &dt.date.calendar, Some(cy), overflow)?;
                 }
                 (None, None) => {
                     if cy != orig_cy {
@@ -8423,7 +8461,15 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                     }
                 }
             }
+            if let Some(ey) = era_year_resolved {
+                let _ = ey;
+                any_defined = true;
+            }
+            if month_opt.is_some() || mc_opt.is_some() {
+                any_defined = true;
+            }
             if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                any_defined = true;
                 let di = v.trunc() as i32;
                 if di < 1 {
                     return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
@@ -8444,6 +8490,9 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             dt.date.day = day;
         } else {
             let year_opt = opt_prop_f64(vm, like, "year")?;
+            if year_opt.is_some() {
+                any_defined = true;
+            }
             if dt.date.calendar != ISO_CALENDAR {
                 let era_opt = opt_prop_str(vm, like, "era")?;
                 let era_year_val = vm.get_property(like, "eraYear")?;
@@ -8479,14 +8528,14 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
             let max_m = i32::from(cal_months_in_year(&dt.date.calendar, dt.date.year));
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(v), Some(mc)) => {
                     let mi = v.trunc() as i32;
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
                     let mc_m = parse_month_code_for_calendar(
-                        &mc,
+                        mc,
                         &dt.date.calendar,
                         Some(dt.date.year),
                         overflow,
@@ -8507,7 +8556,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
                 (None, Some(mc)) => {
                     dt.date.month = parse_month_code_for_calendar(
-                        &mc,
+                        mc,
                         &dt.date.calendar,
                         Some(dt.date.year),
                         overflow,
@@ -8515,7 +8564,11 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
                 (None, None) => {}
             }
+            if month_opt.is_some() || mc_opt.is_some() {
+                any_defined = true;
+            }
             if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                any_defined = true;
                 let di = v.trunc() as i32;
                 if di < 1 {
                     return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
@@ -8533,23 +8586,47 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 dt.date.day = max_d;
             }
         }
+        let clamp_time = |name: &str, v: f64, max: i32| -> EcmaResult<i32> {
+            let i = v.trunc() as i32;
+            if i < 0 {
+                return Err(EcmaError::RangeError(format!("Invalid {name}: {i}")));
+            }
+            if i > max {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid {name}: {i}")));
+                }
+                return Ok(max);
+            }
+            Ok(i)
+        };
         if let Some(v) = opt_prop_f64(vm, like, "hour")? {
-            dt.time.hour = v.trunc() as u8;
+            any_defined = true;
+            dt.time.hour = clamp_time("hour", v, 23)? as u8;
         }
         if let Some(v) = opt_prop_f64(vm, like, "minute")? {
-            dt.time.minute = v.trunc() as u8;
+            any_defined = true;
+            dt.time.minute = clamp_time("minute", v, 59)? as u8;
         }
         if let Some(v) = opt_prop_f64(vm, like, "second")? {
-            dt.time.second = v.trunc() as u8;
+            any_defined = true;
+            dt.time.second = clamp_time("second", v, 59)? as u8;
         }
         if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
-            dt.time.millisecond = v.trunc() as u16;
+            any_defined = true;
+            dt.time.millisecond = clamp_time("millisecond", v, 999)? as u16;
         }
         if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
-            dt.time.microsecond = v.trunc() as u16;
+            any_defined = true;
+            dt.time.microsecond = clamp_time("microsecond", v, 999)? as u16;
         }
         if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
-            dt.time.nanosecond = v.trunc() as u16;
+            any_defined = true;
+            dt.time.nanosecond = clamp_time("nanosecond", v, 999)? as u16;
+        }
+        if !any_defined {
+            return Err(EcmaError::TypeError(
+                "PlainDateTime.prototype.with requires at least one recognized property".into(),
+            ));
         }
         validate_iso_date(dt.date.year, dt.date.month, dt.date.day)?;
         validate_iso_time(&dt.time)?;
@@ -9058,7 +9135,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             }
             (None, Some(mc)) => {
                 ym.month =
-                    parse_month_code_for_calendar(&mc, &ym.calendar, Some(ym.year), overflow)?;
+                    parse_month_code_for_calendar(mc, &ym.calendar, Some(ym.year), overflow)?;
             }
             (None, None) => {}
         }
@@ -9506,12 +9583,83 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let mut md =
             get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
         let like = arg(args, 0);
-        let _ = parse_overflow(vm, arg(args, 1))?;
-        if let Some(m) = opt_prop_f64(vm, like, "month")? {
-            md.month = m.trunc() as u8;
+        if !is_js_object(like) {
+            return Err(EcmaError::TypeError(
+                "PlainMonthDay.prototype.with requires an object argument".into(),
+            ));
+        }
+        reject_temporal_like_calendar_tz(vm, like)?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let mut any_defined = false;
+        let year_opt = opt_prop_f64(vm, like, "year")?;
+        if year_opt.is_some() {
+            any_defined = true;
+        }
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
+        if month_opt.is_some() || mc_opt.is_some() {
+            any_defined = true;
+        }
+        let overflow_year = year_opt.map(|v| v.trunc() as i32).unwrap_or(md.ref_year);
+        let max_m = 12i32;
+        match (month_opt, mc_opt) {
+            (Some(v), Some(mc)) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > max_m && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                let mc_m = parse_month_code_for_calendar(
+                    &mc,
+                    &md.calendar,
+                    Some(overflow_year),
+                    overflow,
+                )?;
+                if mi as u8 != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({mi}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                md.month = mi.min(max_m) as u8;
+            }
+            (Some(v), None) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > max_m && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                md.month = mi.min(max_m) as u8;
+            }
+            (None, Some(mc)) => {
+                md.month = parse_month_code_for_calendar(
+                    &mc,
+                    &md.calendar,
+                    Some(overflow_year),
+                    overflow,
+                )?;
+            }
+            (None, None) => {}
         }
         if let Some(d) = opt_prop_f64(vm, like, "day")? {
-            md.day = d.trunc() as u8;
+            any_defined = true;
+            let di = d.trunc() as i32;
+            if di < 1 {
+                return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+            }
+            md.day = di.min(255) as u8;
+        }
+        if !any_defined {
+            return Err(EcmaError::TypeError(
+                "PlainMonthDay.prototype.with requires at least one recognized property".into(),
+            ));
+        }
+        let max_d = days_in_month(overflow_year, md.month);
+        if md.day > max_d {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid day {} for {}-{}",
+                    md.day, overflow_year, md.month
+                )));
+            }
+            md.day = max_d;
         }
         validate_iso_date(md.ref_year, md.month, md.day)?;
         alloc_with_data(vm, "PlainMonthDay", md)
@@ -9879,13 +10027,13 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 any_defined = true;
             }
             let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(v), Some(mc)) => {
                     let mi = v.trunc() as i32;
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
-                    let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    let mc_m = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                     if mi as u8 != mc_m {
                         return Err(EcmaError::RangeError(format!(
                             "month ({mi}) and monthCode ({mc}) do not match"
@@ -9901,7 +10049,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                     cm = mi.min(max_m) as u8;
                 }
                 (None, Some(mc)) => {
-                    cm = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    cm = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                 }
                 (None, None) => {}
             }
@@ -9947,14 +10095,14 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 any_defined = true;
             }
             let max_m = i32::from(cal_months_in_year(&d.calendar, d.year));
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(v), Some(mc)) => {
                     let mi = v.trunc() as i32;
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
                     let mc_m =
-                        parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                        parse_month_code_for_calendar(mc, &d.calendar, Some(d.year), overflow)?;
                     if mi as u8 != mc_m {
                         return Err(EcmaError::RangeError(format!(
                             "month ({mi}) and monthCode ({mc}) do not match"
@@ -9971,7 +10119,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
                 (None, Some(mc)) => {
                     d.month =
-                        parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                        parse_month_code_for_calendar(mc, &d.calendar, Some(d.year), overflow)?;
                 }
                 (None, None) => {}
             }
@@ -10211,7 +10359,32 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let rounded = round_i128_mode(z.epoch_ns, inc, r_mode);
+        let rounded = if unit == "day" || unit == "days" {
+            let (d, _t, off) = zdt_parts(&z)?;
+            let day_start = i128::from(epoch_days_from_ymd(d.year, d.month, d.day))
+                .checked_mul(NS_PER_DAY)
+                .and_then(|v| v.checked_sub(off))
+                .ok_or_else(|| {
+                    EcmaError::RangeError("ZonedDateTime day start out of range".into())
+                })?;
+            let next_day_start = day_start.checked_add(NS_PER_DAY).ok_or_else(|| {
+                EcmaError::RangeError("ZonedDateTime next day start out of range".into())
+            })?;
+            if day_start.abs() > MAX_INSTANT_NS || next_day_start.abs() > MAX_INSTANT_NS {
+                return Err(EcmaError::RangeError(
+                    "Upper bound for day rounding is out of range".into(),
+                ));
+            }
+            let rem = z.epoch_ns - day_start;
+            let round_up = if rem == 0 {
+                false
+            } else {
+                round_progress_up(false, rem as u128, NS_PER_DAY as u128, true, r_mode)
+            };
+            if round_up { next_day_start } else { day_start }
+        } else {
+            round_i128_as_if_positive(z.epoch_ns, inc, r_mode)
+        };
         if rounded.abs() > MAX_INSTANT_NS {
             return Err(EcmaError::RangeError(
                 "ZonedDateTime rounded outside valid range".into(),
@@ -10309,7 +10482,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let tz_name_opt = parse_time_zone_name(vm, arg(args, 0))?;
         let opts = parse_to_string_options(vm, arg(args, 0))?;
         let rounded_ns =
-            round_i128_mode(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
+            round_i128_as_if_positive(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
         let off = parse_tz_offset_ns(&z.time_zone)?;
         let (d, t) = epoch_ns_to_date_time(rounded_ns, off, &z.calendar);
         let offset_str = if show_offset == "never" {

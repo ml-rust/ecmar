@@ -612,6 +612,33 @@ fn gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let gen_h = require_generator(this)?;
     let is_async = require_not_executing(vm, gen_h)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if is_async
+        && matches!(
+            vm.heap.get(gen_h),
+            Some(HeapObject::Generator(g))
+                if matches!(
+                    g.state,
+                    GeneratorState::SuspendedStart | GeneratorState::Completed
+                )
+        )
+        && arg
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Promise)
+    {
+        // ES2024 §27.6.3.4 AsyncGeneratorAwaitReturn: PromiseResolve(%Promise%, value)
+        // rejects the returned step promise if accessing `value.constructor` throws.
+        if let Err(err) = vm.get_property(arg, "constructor") {
+            set_gen_state(vm, gen_h, GeneratorState::Completed);
+            let reason = vm
+                .pending_exception
+                .take()
+                .or_else(|| vm.error_to_js_value(&err).ok())
+                .unwrap_or_else(JsValue::undefined);
+            let p = vm.heap.alloc_promise()?;
+            vm.reject_promise(p, reason);
+            return Ok(JsValue::from_handle(p));
+        }
+    }
     if let Some((site, iter_v)) = vm.detect_yield_star_suspended(gen_h) {
         if is_async {
             return async_gen_return_yield_star(vm, gen_h, iter_v, arg);

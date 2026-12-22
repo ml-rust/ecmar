@@ -3153,7 +3153,7 @@ fn str_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 #[derive(Clone, Copy)]
-enum NormForm {
+pub(crate) enum NormForm {
     Nfc,
     Nfd,
     Nfkc,
@@ -3794,6 +3794,8 @@ const NORM_CANON_DECOMP: &[(u32, u32, u32)] = &[
     (0x212A, 0x004B, 0x0000),
     (0x212B, 0x00C5, 0x0000),
     (0x2ADC, 0x2ADD, 0x0338),
+    (0x1D15E, 0x1D157, 0x1D165),
+    (0x2F82B, 0x5317, 0x0000),
 ];
 
 const NORM_COMPAT_DECOMP: &[(u32, [u32; 3])] = &[
@@ -4586,7 +4588,7 @@ fn norm_compose(buf: &mut Vec<u32>) {
     buf.truncate(write_idx);
 }
 
-fn unicode_normalize(s: &str, form: NormForm) -> String {
+pub(crate) fn unicode_normalize(s: &str, form: NormForm) -> String {
     let compat = matches!(form, NormForm::Nfkc | NormForm::Nfkd);
     let compose = matches!(form, NormForm::Nfc | NormForm::Nfkc);
     let mut buf = Vec::with_capacity(s.len());

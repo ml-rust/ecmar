@@ -978,7 +978,15 @@ fn get_max_byte_length_option(vm: &mut Vm, options: Option<JsValue>) -> EcmaResu
     Ok(Some(parse_byte_length(vm, Some(max_v))?))
 }
 
-fn array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_none_or(|h| h.kind() != HeapKind::Object)
+    {
+        return Err(EcmaError::TypeError(
+            "Constructor ArrayBuffer requires 'new'".into(),
+        ));
+    }
     let byte_len = parse_byte_length(vm, args.first().copied())?;
     let max_byte_length = get_max_byte_length_option(vm, args.get(1).copied())?;
     if let Some(max_len) = max_byte_length
@@ -1493,7 +1501,15 @@ fn sab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     Ok(JsValue::from_handle(out))
 }
 
-fn shared_array_buffer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn shared_array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_none_or(|h| h.kind() != HeapKind::Object)
+    {
+        return Err(EcmaError::TypeError(
+            "Constructor SharedArrayBuffer requires 'new'".into(),
+        ));
+    }
     let byte_len = parse_byte_length(vm, args.first().copied())?;
     let max_byte_length = get_max_byte_length_option(vm, args.get(1).copied())?;
     if let Some(max_len) = max_byte_length
@@ -1630,21 +1646,23 @@ fn construct_typed_array(
                 }))?;
                 return Ok(JsValue::from_handle(ta));
             }
-            HeapKind::Array => {
-                let values = match vm.heap.get(h) {
-                    Some(HeapObject::Array(a)) => a.clone(),
-                    _ => Vec::new(),
-                };
-                let ta_handle = alloc_backed_typed_array(vm, kind, values.len())?;
-                for (i, val) in values.into_iter().enumerate() {
-                    write_element_value(vm, ta_handle, i, val)?;
-                }
-                return Ok(JsValue::from_handle(ta_handle));
-            }
             HeapKind::TypedArray => {
-                let src_len = match vm.heap.get(h) {
-                    Some(HeapObject::TypedArray(ta)) => ta.length,
-                    _ => 0,
+                let Some(src_ta) = (match vm.heap.get(h) {
+                    Some(HeapObject::TypedArray(ta)) => Some(*ta),
+                    _ => None,
+                }) else {
+                    return Err(EcmaError::TypeError("Invalid TypedArray".into()));
+                };
+                if src_ta.kind.is_bigint() != kind.is_bigint() {
+                    return Err(EcmaError::TypeError(
+                        "Cannot mix BigInt and other TypedArray types".into(),
+                    ));
+                }
+                let Some(src_len) = typed_array_current_length(&vm.heap, src_ta) else {
+                    return Err(EcmaError::TypeError(
+                        "Cannot construct TypedArray from detached or out-of-bounds TypedArray"
+                            .into(),
+                    ));
                 };
                 let ta_handle = alloc_backed_typed_array(vm, kind, src_len)?;
                 for i in 0..src_len {
@@ -1654,7 +1672,8 @@ fn construct_typed_array(
                 }
                 return Ok(JsValue::from_handle(ta_handle));
             }
-            HeapKind::Object
+            HeapKind::Array
+            | HeapKind::Object
             | HeapKind::Proxy
             | HeapKind::Function
             | HeapKind::NativeFn
@@ -2374,15 +2393,15 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     } else {
         src_len
     };
-    if typed_array_buffer_detached(&vm.heap, ta.buffer) {
-        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-    }
     let auto_length = ta.auto_length && end_arg.is_undefined();
     let new_len = end.saturating_sub(begin);
     let width = ta.kind.byte_width();
     let new_off = ta.byte_offset.saturating_add(begin.saturating_mul(width));
     let (default_ctor, ctor) = resolve_typed_array_species_ctor(vm, this, ta)?;
     if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
+        if typed_array_buffer_detached(&vm.heap, ta.buffer) {
+            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        }
         let buf_len = vm.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
         let final_len = if auto_length {
             if new_off > buf_len {
@@ -3106,7 +3125,7 @@ fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             let mut j = i;
             while j > 0 {
                 let res = vm.call_value(cmp, JsValue::undefined(), &[vals[j - 1], vals[j]])?;
-                if vm.to_number(res) > 0.0 {
+                if to_number_checked(vm, res)? > 0.0 {
                     vals.swap(j - 1, j);
                     j -= 1;
                 } else {
@@ -3203,7 +3222,7 @@ fn typed_array_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             let mut j = i;
             while j > 0 {
                 let res = vm.call_value(cmp, JsValue::undefined(), &[vals[j - 1], vals[j]])?;
-                if vm.to_number(res) > 0.0 {
+                if to_number_checked(vm, res)? > 0.0 {
                     vals.swap(j - 1, j);
                     j -= 1;
                 } else {

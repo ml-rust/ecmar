@@ -62,10 +62,7 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadNull { dst });
                 Ok(())
             }
-            Expr::This => {
-                self.cur_mut()?.emit(OpCode::LoadThis { dst });
-                Ok(())
-            }
+            Expr::This => self.emit_load_this(dst),
             Expr::NewTarget => {
                 self.cur_mut()?.emit(OpCode::LoadNewTarget { dst });
                 Ok(())
@@ -418,7 +415,7 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let this_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+        self.emit_load_this(this_reg)?;
         let reflect_reg = self.alloc_temp()?;
         let r_name = self.cur_mut()?.add_string_const("Reflect")?;
         self.cur_mut()?.emit(OpCode::GetGlobal {
@@ -466,7 +463,7 @@ impl Compiler {
     fn emit_super_set(&mut self, base_reg: u16, key_reg: u16, val_reg: u16) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let this_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+        self.emit_load_this(this_reg)?;
         let reflect_reg = self.alloc_temp()?;
         let r_name = self.cur_mut()?.add_string_const("Reflect")?;
         self.cur_mut()?.emit(OpCode::GetGlobal {
@@ -2790,12 +2787,12 @@ impl Compiler {
                         });
                         self.cur_mut()?.restore_regs(base);
                     }
-                    self.cur_mut()?.emit(OpCode::BindSuperThis { src: dst });
+                    self.emit_store_super_this(dst)?;
                     if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
                     {
                         self.emit_instance_inits(&fields, &priv_methods)?;
                     }
-                    self.cur_mut()?.emit(OpCode::LoadThis { dst });
+                    self.emit_load_this(dst)?;
                     return Ok(());
                 }
                 let fn_reg = self.alloc_temp()?;
@@ -2883,7 +2880,7 @@ impl Compiler {
                 let this_reg = self.alloc_temp()?;
                 let base_reg = self.alloc_temp()?;
                 self.emit_super_base(&super_ctx, base_reg)?;
-                self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                self.emit_load_this(this_reg)?;
                 let j_null = if *idx_opt || optional {
                     Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                         val: base_reg,
@@ -3023,7 +3020,7 @@ impl Compiler {
                 {
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
-                    self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                    self.emit_load_this(this_reg)?;
                     base_reg
                 } else {
                     self.compile_expr(object, this_reg)?;

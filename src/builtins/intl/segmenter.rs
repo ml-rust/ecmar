@@ -789,6 +789,26 @@ fn lookup_display_name(kind: &str, code: &str) -> Option<&'static str> {
             "ZAR" => Some("South African Rand"),
             _ => None,
         },
+        "calendar" => match code.to_ascii_lowercase().as_str() {
+            "buddhist" => Some("Buddhist Calendar"),
+            "chinese" => Some("Chinese Calendar"),
+            "coptic" => Some("Coptic Calendar"),
+            "dangi" => Some("Dangi Calendar"),
+            "ethioaa" => Some("Ethiopic Amete Alem Calendar"),
+            "ethiopic" => Some("Ethiopic Calendar"),
+            "gregory" => Some("Gregorian Calendar"),
+            "hebrew" => Some("Hebrew Calendar"),
+            "indian" => Some("Indian National Calendar"),
+            "islamic" => Some("Islamic Calendar"),
+            "islamic-civil" => Some("Islamic Calendar (tabular, civil epoch)"),
+            "islamic-tbla" => Some("Islamic Calendar (tabular, astronomical epoch)"),
+            "islamic-umalqura" => Some("Islamic Calendar (Umm al-Qura)"),
+            "iso8601" => Some("ISO-8601 Calendar"),
+            "japanese" => Some("Japanese Calendar"),
+            "persian" => Some("Persian Calendar"),
+            "roc" => Some("Minguo Calendar"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1253,6 +1273,35 @@ fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10
     Ok((vals, sign < 0))
 }
 
+fn format_grouped_i128(mag: i128) -> String {
+    let digits = format!("{mag}");
+    if digits.len() <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_fraction(full: &str, fractional_digits: Option<usize>, has_rem: bool) -> String {
+    match fractional_digits {
+        Some(0) => String::new(),
+        Some(fd) => full[..fd.min(full.len())].to_owned(),
+        None => {
+            if !has_rem {
+                String::new()
+            } else {
+                full.trim_end_matches('0').to_owned()
+            }
+        }
+    }
+}
+
 fn format_duration_parts(
     vm: &mut Vm,
     data: &DurationFormatData,
@@ -1284,7 +1333,7 @@ fn format_duration_parts(
         if with_sign {
             parts.push(("minusSign", "-".to_owned(), Some(singular)));
         }
-        parts.push(("integer", format!("{mag}"), Some(singular)));
+        parts.push(("integer", format_grouped_i128(mag), Some(singular)));
         if unit_style != "narrow" {
             parts.push(("literal", " ".to_owned(), Some(singular)));
         }
@@ -1306,6 +1355,60 @@ fn format_duration_parts(
     while idx < 10 {
         let cfg = &data.units[idx];
         let is_numeric_like = matches!(cfg.style.as_str(), "numeric" | "2-digit");
+        let next_is_numeric = idx + 1 < 10 && data.units[idx + 1].style == "numeric";
+
+        if matches!(idx, 6..=8) && next_is_numeric {
+            let (raw_sub, scale, width) = match idx {
+                6 => (
+                    vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs(),
+                    1_000_000_000i128,
+                    9usize,
+                ),
+                7 => (vals[8].abs() * 1_000 + vals[9].abs(), 1_000_000i128, 6usize),
+                _ => (vals[9].abs(), 1_000i128, 3usize),
+            };
+            let carry = raw_sub / scale;
+            let rem = raw_sub % scale;
+            let int_val = vals[idx].abs() + carry;
+            if int_val == 0 && rem == 0 && cfg.display == "auto" {
+                break;
+            }
+            push_sep(&mut parts, emitted_any, &data.style);
+            let &(_, singular, plural, short, narrow) = &DURATION_FIELDS[idx];
+            if need_sign {
+                parts.push(("minusSign", "-".to_owned(), Some(singular)));
+            }
+            let int_str = if cfg.style == "2-digit" {
+                format!("{int_val:02}")
+            } else {
+                format_grouped_i128(int_val)
+            };
+            parts.push(("integer", int_str, Some(singular)));
+            let full_frac = format!("{rem:0width$}");
+            let frac_str = truncate_fraction(&full_frac, data.fractional_digits, rem != 0);
+            if !frac_str.is_empty() {
+                parts.push(("decimal", ".".to_owned(), Some(singular)));
+                parts.push(("fraction", frac_str, Some(singular)));
+            }
+            if !is_numeric_like {
+                if cfg.style != "narrow" {
+                    parts.push(("literal", " ".to_owned(), Some(singular)));
+                }
+                let label = match cfg.style.as_str() {
+                    "short" => short,
+                    "narrow" => narrow,
+                    _ => {
+                        if int_val == 1 && rem == 0 {
+                            singular
+                        } else {
+                            plural
+                        }
+                    }
+                };
+                parts.push(("unit", label.to_owned(), Some(singular)));
+            }
+            break;
+        }
 
         if !is_numeric_like {
             let mag = vals[idx].abs();
@@ -1322,8 +1425,10 @@ fn format_duration_parts(
         }
 
         // Numeric / 2-digit group (hours/minutes/seconds and optional sub-seconds).
-        let sub_ns = vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs();
-        let has_sub_seconds = sub_ns != 0;
+        let raw_sub_ns = vals[7].abs() * 1_000_000 + vals[8].abs() * 1_000 + vals[9].abs();
+        let carry_s = raw_sub_ns / 1_000_000_000;
+        let rem_ns = raw_sub_ns % 1_000_000_000;
+        let has_sub_seconds = raw_sub_ns != 0;
         let show_hours = idx == 4 && (vals[4] != 0 || data.units[4].display != "auto");
         let show_seconds =
             idx <= 6 && (vals[6] != 0 || has_sub_seconds || data.units[6].display != "auto");
@@ -1371,28 +1476,15 @@ fn format_duration_parts(
                 if need_sign {
                     parts.push(("minusSign", "-".to_owned(), Some("second")));
                 }
-                let s = vals[6].abs();
+                let s = vals[6].abs() + carry_s;
                 let s_s = if data.units[6].style == "2-digit" {
                     format!("{s:02}")
                 } else {
                     format!("{s}")
                 };
                 parts.push(("integer", s_s, Some("second")));
-                let frac_str = match data.fractional_digits {
-                    Some(0) => String::new(),
-                    Some(fd) => {
-                        let full = format!("{sub_ns:09}");
-                        full[..fd.min(9)].to_owned()
-                    }
-                    None => {
-                        if sub_ns == 0 {
-                            String::new()
-                        } else {
-                            let full = format!("{sub_ns:09}");
-                            full.trim_end_matches('0').to_owned()
-                        }
-                    }
-                };
+                let full = format!("{rem_ns:09}");
+                let frac_str = truncate_fraction(&full, data.fractional_digits, rem_ns != 0);
                 if !frac_str.is_empty() {
                     parts.push(("decimal", ".".to_owned(), Some("second")));
                     parts.push(("fraction", frac_str, Some("second")));

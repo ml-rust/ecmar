@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 
 use crate::builtins::date::{DateData, decompose_utc, now_ms};
+use crate::builtins::string::{NormForm, unicode_normalize};
 use crate::builtins::temporal::{
     TemporalInstantData, TemporalPlainDateData, TemporalPlainDateTimeData,
     TemporalPlainMonthDayData, TemporalPlainTimeData, TemporalPlainYearMonthData,
@@ -2118,6 +2119,7 @@ struct DateTimeFormatData {
 
 fn canonicalize_calendar(cal: &str) -> &str {
     match cal {
+        "islamic" => "islamic-tbla",
         "islamicc" => "islamic-civil",
         "ethiopic-amete-alem" => "ethioaa",
         _ => cal,
@@ -3960,28 +3962,89 @@ fn is_punct_or_ws(c: char) -> bool {
     c.is_ascii_punctuation() || c.is_whitespace()
 }
 
-fn normalize_for_collation(s: &str, sensitivity: &str, ignore_punct: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn collation_primary(nfd: &str, ignore_punct: bool, de_phonebook: bool) -> String {
+    let mut out = String::with_capacity(nfd.len());
+    let mut chars = nfd.chars().peekable();
+    while let Some(c) = chars.next() {
         if ignore_punct && is_punct_or_ws(c) {
             continue;
         }
-        match sensitivity {
-            "base" => {
-                for lc in strip_accent(c).to_lowercase() {
-                    out.push(lc);
-                }
+        if de_phonebook {
+            if c == 'ß' {
+                out.push_str("ss");
+                continue;
             }
-            "accent" => {
+            if matches!(c, 'a' | 'A' | 'o' | 'O' | 'u' | 'U') && chars.peek() == Some(&'\u{0308}') {
+                let _ = chars.next();
                 for lc in c.to_lowercase() {
                     out.push(lc);
                 }
+                out.push('e');
+                continue;
             }
-            "case" => out.push(strip_accent(c)),
-            _ => out.push(c),
+        }
+        if is_combining_mark(c) {
+            continue;
+        }
+        for lc in strip_accent(c).to_lowercase() {
+            out.push(lc);
         }
     }
     out
+}
+
+fn collation_secondary(nfd: &str, ignore_punct: bool) -> String {
+    let mut out = String::with_capacity(nfd.len());
+    for c in nfd.chars() {
+        if ignore_punct && is_punct_or_ws(c) {
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn collation_case_cmp(a: &str, b: &str, case_first: &str, ignore_punct: bool) -> Ordering {
+    let ia = a
+        .chars()
+        .filter(|&c| !is_combining_mark(c) && !(ignore_punct && is_punct_or_ws(c)));
+    let ib = b
+        .chars()
+        .filter(|&c| !is_combining_mark(c) && !(ignore_punct && is_punct_or_ws(c)));
+    for (ca, cb) in ia.zip(ib) {
+        if ca != cb {
+            let a_upper = ca.is_uppercase();
+            let b_upper = cb.is_uppercase();
+            if a_upper != b_upper && ca.to_lowercase().eq(cb.to_lowercase()) {
+                return if case_first == "upper" {
+                    if a_upper {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                } else if a_upper {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            return ca.cmp(&cb);
+        }
+    }
+    Ordering::Equal
 }
 
 fn compare_numeric(a: &str, b: &str) -> Ordering {
@@ -4030,34 +4093,27 @@ fn compare_numeric(a: &str, b: &str) -> Ordering {
 }
 
 fn compare_strings(cfg: &CollatorData, a: &str, b: &str) -> i32 {
-    let na = normalize_for_collation(a, &cfg.sensitivity, cfg.ignore_punctuation);
-    let nb = normalize_for_collation(b, &cfg.sensitivity, cfg.ignore_punctuation);
+    let a_nfd = unicode_normalize(a, NormForm::Nfd);
+    let b_nfd = unicode_normalize(b, NormForm::Nfd);
+    if a_nfd == b_nfd {
+        return 0;
+    }
+    let is_de = cfg.locale == "de" || cfg.locale.starts_with("de-");
+    let de_phonebook = cfg.collation == "phonebk" || (is_de && cfg.usage == "search");
+    let pa = collation_primary(&a_nfd, cfg.ignore_punctuation, de_phonebook);
+    let pb = collation_primary(&b_nfd, cfg.ignore_punctuation, de_phonebook);
     let mut ord = if cfg.numeric {
-        compare_numeric(&na, &nb)
+        compare_numeric(&pa, &pb)
     } else {
-        na.cmp(&nb)
+        pa.cmp(&pb)
     };
-    if ord == Ordering::Equal && matches!(cfg.case_first.as_str(), "upper" | "lower") {
-        for (ca, cb) in a.chars().zip(b.chars()) {
-            if ca != cb && ca.eq_ignore_ascii_case(&cb) {
-                let a_upper = ca.is_uppercase();
-                let b_upper = cb.is_uppercase();
-                if a_upper != b_upper {
-                    ord = if cfg.case_first == "upper" {
-                        if a_upper {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        }
-                    } else if a_upper {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    };
-                    break;
-                }
-            }
-        }
+    if ord == Ordering::Equal && matches!(cfg.sensitivity.as_str(), "accent" | "variant") {
+        let sa = collation_secondary(&a_nfd, cfg.ignore_punctuation);
+        let sb = collation_secondary(&b_nfd, cfg.ignore_punctuation);
+        ord = sa.cmp(&sb);
+    }
+    if ord == Ordering::Equal && matches!(cfg.sensitivity.as_str(), "case" | "variant") {
+        ord = collation_case_cmp(&a_nfd, &b_nfd, &cfg.case_first, cfg.ignore_punctuation);
     }
     match ord {
         Ordering::Less => -1,

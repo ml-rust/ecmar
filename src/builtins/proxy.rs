@@ -400,19 +400,74 @@ fn target_own_descriptor(
     key: &str,
 ) -> Option<(JsValue, Option<crate::property::PropertyDescriptor>)> {
     let h = target.as_handle()?;
-    let HeapObject::Object(o) = vm.heap.get(h)? else {
-        return None;
-    };
-    if let Some(dict) = o.dict.as_ref() {
-        return dict.get(key);
+    match vm.heap.get(h)? {
+        HeapObject::Object(o) => {
+            if let Some(dict) = o.dict.as_ref() {
+                return dict.get(key);
+            }
+            let slot = vm.shapes.lookup(o.shape, key)?;
+            let val = vm
+                .heap
+                .get_object_slot(h, slot)
+                .unwrap_or_else(JsValue::undefined);
+            let desc = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+            Some((val, desc))
+        }
+        HeapObject::Array(a) => {
+            let bag = if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            {
+                Some(bag)
+            } else {
+                None
+            };
+            let frozen = bag
+                .is_some_and(|b| matches!(vm.heap.get(b), Some(HeapObject::Object(o)) if o.frozen));
+            if key == "length" {
+                let len = vm.array_logical_len(h);
+                let val = i32::try_from(len)
+                    .map(JsValue::from_int)
+                    .unwrap_or_else(|_| JsValue::from_f64(len as f64));
+                let writable = !frozen
+                    && bag
+                        .and_then(|b| vm.heap.get_property_descriptor(b, "length", &vm.shapes))
+                        .is_none_or(|(_, d)| d.attrs.writable);
+                return Some((
+                    val,
+                    Some(crate::property::PropertyDescriptor::data(
+                        crate::property::PropertyAttributes::new(writable, false, false),
+                    )),
+                ));
+            }
+            if let Some(idx) = key
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < a.len() && i.to_string() == key)
+            {
+                let val = a[idx];
+                if !val.is_empty() {
+                    if let Some(b) = bag
+                        && let Some((_, d)) = vm.heap.get_property_descriptor(b, key, &vm.shapes)
+                    {
+                        return Some((val, Some(d)));
+                    }
+                    return Some((
+                        val,
+                        Some(crate::property::PropertyDescriptor::data(
+                            crate::property::PropertyAttributes::new(!frozen, true, !frozen),
+                        )),
+                    ));
+                }
+            }
+            if let Some(b) = bag
+                && let Some((val, desc)) = vm.heap.get_property_descriptor(b, key, &vm.shapes)
+            {
+                return Some((val, Some(desc)));
+            }
+            None
+        }
+        _ => None,
     }
-    let slot = vm.shapes.lookup(o.shape, key)?;
-    let val = vm
-        .heap
-        .get_object_slot(h, slot)
-        .unwrap_or_else(JsValue::undefined);
-    let desc = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
-    Some((val, desc))
 }
 
 fn is_non_configurable(desc: &Option<crate::property::PropertyDescriptor>) -> bool {

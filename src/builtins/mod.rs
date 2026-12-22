@@ -37,7 +37,7 @@ pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
 pub(crate) use iterator::{collect_iterable, iterator_instance_proto};
 pub(crate) use json::parse_json_str;
-pub(crate) use object_math::is_extensible_value;
+pub(crate) use object_math::{ArgumentsData, is_extensible_value};
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_with_handle,

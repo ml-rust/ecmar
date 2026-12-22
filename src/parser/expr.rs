@@ -173,6 +173,16 @@ impl Parser {
             _ => None,
         };
         if let Some(assign_op) = op {
+            if matches!(&left, Expr::Object(_) | Expr::Array(_))
+                && matches!(
+                    self.tokens.get(lhs_start).map(|t| &t.kind),
+                    Some(TokenKind::LParen)
+                )
+            {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
             self.validate_assign_target(&left)?;
             Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
             self.advance();

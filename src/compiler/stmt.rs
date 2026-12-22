@@ -365,8 +365,26 @@ impl Compiler {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
                 c.emit_finally_unwind(0)?;
-                if expr.is_some() && c.cur()?.is_derived_ctor {
-                    c.emit_derived_return_check(reg)?;
+                if c.cur()?.is_derived_ctor {
+                    if expr.is_some() {
+                        c.emit_derived_return_check(reg)?;
+                    }
+                    if c.cur()?.uses_derived_this_box {
+                        if expr.is_some() {
+                            let j_undef = c.cur_mut()?.emit(OpCode::JumpIfUndef {
+                                val: reg,
+                                target: 0,
+                            });
+                            let j_ret = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                            let undef_pc = c.cur()?.code.len() as u32;
+                            c.cur_mut()?.patch_jump(j_undef, undef_pc);
+                            c.emit_load_this(reg)?;
+                            let ret_pc = c.cur()?.code.len() as u32;
+                            c.cur_mut()?.patch_jump(j_ret, ret_pc);
+                        } else {
+                            c.emit_load_this(reg)?;
+                        }
+                    }
                 }
                 c.cur_mut()?.emit(OpCode::Return { src: reg });
                 Ok(())
@@ -1336,7 +1354,7 @@ impl Compiler {
         let super_ctx = self.cur()?.super_ctx.clone();
         self.with_saved_regs(|c| {
             let this_reg = c.alloc_temp()?;
-            c.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+            c.emit_load_this(this_reg)?;
             // ECMA-262 InitializeInstanceElements: install private methods before
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
@@ -1414,6 +1432,13 @@ impl Compiler {
             self.funcs.last().and_then(|f| f.super_ctx.clone())
         } else {
             None
+        };
+        let uses_derived_this_box = if is_derived_ctor_return {
+            true
+        } else if func.is_arrow {
+            self.funcs.last().is_some_and(|f| f.uses_derived_this_box)
+        } else {
+            false
         };
         let parent_strict = self.funcs.last().is_some_and(|f| f.is_strict);
         let is_strict = parent_strict || super::scope::has_use_strict_directive(&func.body);
@@ -1559,6 +1584,7 @@ impl Compiler {
         );
         state.super_ctx = effective_super;
         state.is_derived_ctor = is_derived_ctor_return;
+        state.uses_derived_this_box = uses_derived_this_box;
         state.eval_allow_super_property = eval_allow_super_property;
         state.eval_allow_super_call = eval_allow_super_call;
         state.eval_allow_new_target = eval_allow_new_target;
@@ -1586,6 +1612,18 @@ impl Compiler {
                 has_param_inits = true;
             }
             param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
+        }
+
+        if is_derived_ctor_return {
+            let init_flag_reg = self.declare_local("__ecmar_super_init", false)?;
+            self.cur_mut()?.emit(OpCode::LoadBool {
+                dst: init_flag_reg,
+                val: false,
+            });
+            let derived_this_reg = self.declare_local("__ecmar_derived_this", false)?;
+            self.cur_mut()?.emit(OpCode::LoadUndef {
+                dst: derived_this_reg,
+            });
         }
         if has_param_inits {
             for &(reg, _, _, _) in &param_inits {
@@ -1687,7 +1725,7 @@ impl Compiler {
 
         let ret_reg = self.alloc_temp()?;
         if is_derived_ctor {
-            self.cur_mut()?.emit(OpCode::LoadThis { dst: ret_reg });
+            self.emit_load_this(ret_reg)?;
         } else {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
         }

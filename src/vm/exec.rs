@@ -214,7 +214,7 @@ impl Vm {
                     if is_direct_eval
                         && std::ptr::fn_addr_eq(
                             f,
-                                crate::builtins::global_eval as crate::vm::BuiltinFn,
+                            crate::builtins::global_eval as crate::vm::BuiltinFn,
                         )
                     {
                         self.direct_eval_call = true;
@@ -525,7 +525,51 @@ impl Vm {
             None
         };
         let args_val = if arguments_reg.is_some() {
-            let ah = self.heap.alloc_array(args.to_vec())?;
+            let ah = self.heap.alloc_object(self.object_proto)?;
+            self.heap
+                .set_host_data(ah, Box::new(crate::builtins::ArgumentsData))?;
+            let index_desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(true, true, true),
+            );
+            for (i, arg) in args.iter().copied().enumerate() {
+                let _ = self.heap.define_property(
+                    ah,
+                    &i.to_string(),
+                    arg,
+                    index_desc,
+                    &mut self.shapes,
+                )?;
+            }
+            let non_enum_wc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(true, false, true),
+            );
+            let _ = self.heap.define_property(
+                ah,
+                "length",
+                JsValue::from_f64(args.len() as f64),
+                non_enum_wc,
+                &mut self.shapes,
+            )?;
+            if let Some(arr_proto) = self.array_proto
+                && let Some(sym_ctor) = self.globals.get("Symbol").copied()
+                && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
+                && iter_sym
+                    .as_handle()
+                    .is_some_and(|sh| matches!(self.heap.get(sh), Some(HeapObject::Symbol(_))))
+            {
+                let iter_key = self.to_property_key(iter_sym).into_owned();
+                if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
+                    && !arr_iter.is_undefined()
+                {
+                    let _ = self.heap.define_property(
+                        ah,
+                        &iter_key,
+                        arr_iter,
+                        non_enum_wc,
+                        &mut self.shapes,
+                    )?;
+                }
+            }
             if is_strict {
                 fn strict_args_callee_throw(
                     _vm: &mut Vm,
@@ -2886,12 +2930,38 @@ impl Vm {
                 let out_h = self.heap.alloc_object(self.object_proto)?;
                 if let Some(sh) = s.as_handle() {
                     if sh.kind() == HeapKind::Proxy {
-                        for k in crate::builtins::proxy_enumerable_own_keys(self, sh)? {
+                        for k in crate::builtins::proxy_own_keys(self, sh)? {
                             if excluded.contains(&k) {
                                 continue;
                             }
-                            let v = self.get_property(s, &k)?;
-                            let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
+                            let key_val = if Self::is_symbol_key(&k) {
+                                if let Ok(id) =
+                                    k[crate::vm::state::SYMBOL_KEY_PREFIX.len()..].parse::<u64>()
+                                {
+                                    let desc = self.symbol_description(id);
+                                    let sym_h = self.heap.alloc(HeapObject::Symbol(
+                                        crate::heap::JsSymbol {
+                                            id,
+                                            description: desc,
+                                        },
+                                    ))?;
+                                    JsValue::from_handle(sym_h)
+                                } else {
+                                    self.heap.alloc_string(k.clone())?
+                                }
+                            } else {
+                                self.heap.alloc_string(k.clone())?
+                            };
+                            let desc =
+                                crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
+                            if !desc.is_undefined() {
+                                let en = self.get_property(desc, "enumerable")?;
+                                if self.is_truthy(en) {
+                                    let v = self.get_property(s, &k)?;
+                                    let _ =
+                                        self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
+                                }
+                            }
                         }
                     } else {
                         for k in self.own_keys(s) {
