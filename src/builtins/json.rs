@@ -314,34 +314,114 @@ enum Replacer {
     AllowList(Vec<String>),
 }
 
+fn has_number_data(vm: &mut Vm, val: JsValue) -> bool {
+    let Some(h) = val.as_handle() else {
+        return false;
+    };
+    if h.kind() != HeapKind::Object {
+        return false;
+    }
+    let Some(num_proto) = vm.number_proto else {
+        return false;
+    };
+    if num_proto == h {
+        return false;
+    }
+    let Ok(vo) = vm.get_property(JsValue::from_handle(num_proto), "valueOf") else {
+        return false;
+    };
+    is_callable(vo) && vm.call_value(vo, val, &[]).is_ok()
+}
+
+fn has_string_data(vm: &mut Vm, val: JsValue) -> bool {
+    let Some(h) = val.as_handle() else {
+        return false;
+    };
+    if h.kind() != HeapKind::Object {
+        return false;
+    }
+    let Some(str_proto) = vm.string_proto else {
+        return false;
+    };
+    let Ok(vo) = vm.get_property(JsValue::from_handle(str_proto), "valueOf") else {
+        return false;
+    };
+    is_callable(vo) && vm.call_value(vo, val, &[]).is_ok()
+}
+
+fn unwrap_boolean_data(vm: &mut Vm, val: JsValue) -> Option<bool> {
+    let h = val.as_handle()?;
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let bool_proto = vm.bool_proto?;
+    if bool_proto == h {
+        return None;
+    }
+    let vo = vm
+        .get_property(JsValue::from_handle(bool_proto), "valueOf")
+        .ok()?;
+    if !is_callable(vo) {
+        return None;
+    }
+    vm.call_value(vo, val, &[]).ok().and_then(|v| v.as_bool())
+}
+
+fn clamp_space_number(n: f64) -> String {
+    let count = if n.is_nan() || n < 1.0 {
+        0
+    } else if n >= 10.0 {
+        10
+    } else {
+        n.trunc() as usize
+    };
+    " ".repeat(count)
+}
+
+fn to_json_length(vm: &mut Vm, val: JsValue) -> EcmaResult<usize> {
+    let len_val = vm.get_property(val, "length")?;
+    let n = vm.to_number_checked(len_val)?;
+    if n.is_nan() || n <= 0.0 {
+        Ok(0)
+    } else if n.is_infinite() {
+        Ok(usize::MAX)
+    } else {
+        Ok(n.trunc() as usize)
+    }
+}
+
 fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let replacer = match args.get(1).copied() {
         Some(r) if is_callable(r) => Replacer::Func(r),
-        Some(r) => match r.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::Array(elems)) => {
-                let mut list = Vec::with_capacity(elems.len());
-                for e in elems {
-                    let s = vm.format_value(*e);
-                    if !list.contains(&s) {
-                        list.push(s);
-                    }
+        Some(r) if unwrap_array_handle(vm, r)?.is_some() => {
+            let len = to_json_length(vm, r)?;
+            let mut list = Vec::new();
+            for i in 0..len {
+                let key = i.to_string();
+                let v = vm.get_property(r, &key)?;
+                let item = if v.is_string() {
+                    Some(vm.format_value(v))
+                } else if v.is_number() || has_string_data(vm, v) || has_number_data(vm, v) {
+                    Some(vm.to_js_string(v)?)
+                } else {
+                    None
+                };
+                if let Some(s) = item
+                    && !list.contains(&s)
+                {
+                    list.push(s);
                 }
-                Replacer::AllowList(list)
             }
-            _ => Replacer::None,
-        },
-        None => Replacer::None,
+            Replacer::AllowList(list)
+        }
+        _ => Replacer::None,
     };
     let indent = match args.get(2).copied() {
-        Some(s) if s.is_number() => {
-            let n = (vm.to_number(s).trunc() as isize).clamp(0, 10) as usize;
-            " ".repeat(n)
-        }
-        Some(s) if s.is_string() => {
-            let raw = vm.format_value(s);
-            raw.chars().take(10).collect()
-        }
+        Some(s) if s.is_number() => clamp_space_number(vm.to_number_checked(s)?),
+        Some(s) if s.is_string() => vm.format_value(s).chars().take(10).collect(),
+        Some(s) if has_number_data(vm, s) => clamp_space_number(vm.to_number_checked(s)?),
+        Some(s) if has_string_data(vm, s) => vm.to_js_string(s)?.chars().take(10).collect(),
         _ => String::new(),
     };
     let holder = vm.heap.alloc_object(vm.object_proto)?;
@@ -369,9 +449,12 @@ fn apply_replacer(
     mut val: JsValue,
 ) -> EcmaResult<JsValue> {
     if let Some(h) = val.as_handle()
-        && h.kind() == HeapKind::Object
+        && matches!(
+            h.kind(),
+            HeapKind::Object | HeapKind::Array | HeapKind::Proxy | HeapKind::BigInt
+        )
     {
-        let to_json = vm.get_proto_property(Some(h), val, "toJSON")?;
+        let to_json = vm.get_property(val, "toJSON")?;
         if is_callable(to_json) {
             let k = vm.heap.alloc_string(key)?;
             val = vm.call_value(to_json, val, &[k])?;
@@ -380,6 +463,20 @@ fn apply_replacer(
     if let Replacer::Func(f) = replacer {
         let k = vm.heap.alloc_string(key)?;
         val = vm.call_value(*f, holder, &[k, val])?;
+    }
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Object)
+    {
+        if has_number_data(vm, val) {
+            let n = vm.to_number_checked(val)?;
+            val = JsValue::from_f64(n);
+        } else if has_string_data(vm, val) {
+            let s = vm.to_js_string(val)?;
+            val = vm.heap.alloc_string(s)?;
+        } else if let Some(b) = unwrap_boolean_data(vm, val) {
+            val = JsValue::from_bool(b);
+        }
     }
     Ok(val)
 }
@@ -424,7 +521,7 @@ fn stringify_value(
             if f == 0.0 {
                 out.push('0');
             } else {
-                out.push_str(&format!("{f}"));
+                out.push_str(&vm.format_value(val));
             }
         } else {
             out.push_str("null");
@@ -462,6 +559,15 @@ fn stringify_value(
                     out.push_str(&raw_s);
                     return Ok(());
                 }
+                if vm
+                    .heap
+                    .host_data::<crate::builtins::bigint::BigIntData>(h)
+                    .is_some()
+                {
+                    return Err(EcmaError::TypeError(
+                        "Do not know how to serialize a BigInt".into(),
+                    ));
+                }
                 if depth >= MAX_JSON_DEPTH {
                     return Err(EcmaError::RangeError(
                         "Maximum JSON stringify depth exceeded".into(),
@@ -482,26 +588,36 @@ fn stringify_value(
                 let cur_indent = indent.repeat(depth);
                 let mut first = true;
                 for k in keys {
-                    if let Some(raw_v) = vm.heap.get_own_property(h, &k, &vm.shapes) {
-                        let v = apply_replacer(vm, replacer, val, &k, raw_v)?;
-                        if v.is_undefined() || is_callable(v) {
-                            continue;
-                        }
-                        if !first {
-                            out.push(',');
-                        }
-                        first = false;
-                        if !indent.is_empty() {
-                            out.push('\n');
-                            out.push_str(&child_indent);
-                        }
-                        stringify_string(&k, out);
-                        out.push(':');
-                        if !indent.is_empty() {
-                            out.push(' ');
-                        }
-                        stringify_value(vm, v, depth + 1, visited, replacer, indent, out)?;
+                    if matches!(replacer, Replacer::AllowList(_)) {
+                        // PropertyList keys are always read via [[Get]] (ES2026 §25.5.2.3).
+                    } else if let Some((_, desc)) =
+                        vm.heap.get_property_descriptor(h, &k, &vm.shapes)
+                        && !desc.attrs.enumerable
+                    {
+                        continue;
                     }
+                    let raw_v = vm.get_property(val, &k)?;
+                    let v = apply_replacer(vm, replacer, val, &k, raw_v)?;
+                    if v.is_undefined()
+                        || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol)
+                        || is_callable(v)
+                    {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    if !indent.is_empty() {
+                        out.push('\n');
+                        out.push_str(&child_indent);
+                    }
+                    stringify_string(&k, out);
+                    out.push(':');
+                    if !indent.is_empty() {
+                        out.push(' ');
+                    }
+                    stringify_value(vm, v, depth + 1, visited, replacer, indent, out)?;
                 }
                 if !first && !indent.is_empty() {
                     out.push('\n');
@@ -539,16 +655,13 @@ fn stringify_array(
             "Converting circular structure to JSON".into(),
         ));
     }
-    let elems = match vm.heap.get(h) {
-        Some(HeapObject::Array(a)) => a.clone(),
-        _ => Vec::new(),
-    };
+    let len = to_json_length(vm, holder)?;
     visited.push(h);
     out.push('[');
-    if !elems.is_empty() {
+    if len > 0 {
         let child_indent = indent.repeat(depth + 1);
         let cur_indent = indent.repeat(depth);
-        for (i, e) in elems.iter().enumerate() {
+        for i in 0..len {
             if i > 0 {
                 out.push(',');
             }
@@ -557,8 +670,14 @@ fn stringify_array(
                 out.push_str(&child_indent);
             }
             let key = i.to_string();
-            let eff = apply_replacer(vm, replacer, holder, &key, *e)?;
-            if eff.is_undefined() || is_callable(eff) {
+            let elem = vm.get_property(holder, &key)?;
+            let eff = apply_replacer(vm, replacer, holder, &key, elem)?;
+            if eff.is_undefined()
+                || eff
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
+                || is_callable(eff)
+            {
                 out.push_str("null");
             } else {
                 stringify_value(vm, eff, depth + 1, visited, replacer, indent, out)?;

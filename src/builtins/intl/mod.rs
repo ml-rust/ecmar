@@ -257,7 +257,8 @@ where
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     let ctor_len = match name {
-        "Locale" | "DisplayNames" => 1,
+        "Locale" => 1,
+        "DisplayNames" => 2,
         _ => 0,
     };
     set_fn_meta(vm, ctor_val, name, ctor_len)?;

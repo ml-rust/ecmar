@@ -80,6 +80,8 @@ pub(super) struct FuncState {
     pub(super) pending_labels: Vec<String>,
     /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
     pub(super) super_ctx: Option<(String, bool)>,
+    /// True while compiling a derived class constructor body.
+    pub(super) is_derived_ctor: bool,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -124,6 +126,7 @@ impl FuncState {
             try_stack: Vec::new(),
             pending_labels: Vec::new(),
             super_ctx: None,
+            is_derived_ctor: false,
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
         }
@@ -385,9 +388,12 @@ impl Compiler {
         Ok((compiler.finished, entry_id))
     }
 
-    fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
+    pub(super) fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
         match stmt {
             Stmt::Expr(expr) => self.compile_expr(expr, result_reg),
+            Stmt::Switch { discr, cases } => {
+                self.compile_switch_with_result(discr, cases, Some(result_reg))
+            }
             Stmt::Block(stmts) => {
                 if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
                     if !stmts.iter().all(stmt_has_empty_completion) {
@@ -1754,7 +1760,9 @@ fn stmt_has_empty_completion(stmt: &Stmt) -> bool {
         | Stmt::VarDecl { .. }
         | Stmt::VarDeclList(_)
         | Stmt::Function(_)
-        | Stmt::Class(_) => true,
+        | Stmt::Class(_)
+        | Stmt::Break(_)
+        | Stmt::Continue(_) => true,
         Stmt::Block(stmts) => stmts.iter().all(stmt_has_empty_completion),
         _ => false,
     }

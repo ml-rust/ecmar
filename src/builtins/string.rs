@@ -1930,15 +1930,14 @@ pub(crate) fn str_replace_plain(
                     Some(crate::heap::HeapObject::String(js_s)) => js_s.as_flat_str(),
                     _ => None,
                 };
-                let s_cow = if s_flat.is_some() {
-                    None
-                } else {
-                    Some(
-                        vm.heap
-                            .as_str(this)
-                            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?,
-                    )
-                };
+                let s_cow =
+                    if s_flat.is_some() {
+                        None
+                    } else {
+                        Some(vm.heap.as_str(this).ok_or_else(|| {
+                            EcmaError::TypeError("Expected string receiver".into())
+                        })?)
+                    };
                 let s: &str = match (s_flat, s_cow.as_deref()) {
                     (Some(f), _) => f,
                     (None, Some(c)) => c,

@@ -40,15 +40,23 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
 }
 
 fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 4] = [
-        ("get", wm_get),
-        ("set", wm_set),
-        ("has", wm_has),
-        ("delete", wm_delete),
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 6] = [
+        ("get", wm_get, 1),
+        ("getOrInsert", wm_get_or_insert, 2),
+        ("getOrInsertComputed", wm_get_or_insert_computed, 2),
+        ("set", wm_set, 2),
+        ("has", wm_has, 1),
+        ("delete", wm_delete, 1),
     ];
-    for (name, f) in methods {
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        crate::builtins::intl::set_fn_meta(vm, val, name, len)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
@@ -98,6 +106,73 @@ fn wm_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
         wm.entries.insert(kh, val);
     }
     Ok(this)
+}
+
+fn wm_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    };
+    if !matches!(vm.heap.get(h), Some(HeapObject::WeakMap(_))) {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    }
+    let kh = require_weak_target(
+        args.first().copied().unwrap_or_else(JsValue::undefined),
+        "Invalid value used as WeakMap key",
+    )?;
+    let default_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let existing = match vm.heap.get(h) {
+        Some(HeapObject::WeakMap(wm)) => wm.entries.get(&kh).copied(),
+        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
+    };
+    if let Some(v) = existing {
+        return Ok(v);
+    }
+    vm.heap.grow_accounting(WEAK_MAP_ENTRY_BYTES)?;
+    if let Some(HeapObject::WeakMap(wm)) = vm.heap.get_mut(h) {
+        wm.entries.insert(kh, default_val);
+    }
+    Ok(default_val)
+}
+
+fn wm_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    };
+    if !matches!(vm.heap.get(h), Some(HeapObject::WeakMap(_))) {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    }
+    let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let kh = require_weak_target(key, "Invalid value used as WeakMap key")?;
+    let callback = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if !Vm::is_callable_value(callback) {
+        return Err(EcmaError::TypeError(
+            "WeakMap.prototype.getOrInsertComputed callback is not callable".into(),
+        ));
+    }
+    let existing = match vm.heap.get(h) {
+        Some(HeapObject::WeakMap(wm)) => wm.entries.get(&kh).copied(),
+        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
+    };
+    if let Some(v) = existing {
+        return Ok(v);
+    }
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(key);
+    let value_res = vm.call_value(callback, JsValue::undefined(), &[key]);
+    vm.restore_roots(root_mark);
+    let value = value_res?;
+    let exists = match vm.heap.get(h) {
+        Some(HeapObject::WeakMap(wm)) => wm.entries.contains_key(&kh),
+        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
+    };
+    if !exists {
+        vm.heap.grow_accounting(WEAK_MAP_ENTRY_BYTES)?;
+    }
+    if let Some(HeapObject::WeakMap(wm)) = vm.heap.get_mut(h) {
+        wm.entries.insert(kh, value);
+    }
+    Ok(value)
 }
 
 fn wm_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

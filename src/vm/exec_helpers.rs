@@ -386,6 +386,23 @@ impl Vm {
                 "Cannot initialize private member '{display}' on non-object"
             )));
         };
+        if !self.heap.is_extensible(bag) {
+            let display = name
+                .strip_prefix("\0get:")
+                .or_else(|| name.strip_prefix("\0set:"))
+                .or_else(|| name.strip_prefix("\0meth:"))
+                .unwrap_or(name);
+            let is_existing_accessor = (name.starts_with("\0get:") || name.starts_with("\0set:"))
+                && matches!(
+                    self.heap.get_private(bag, display),
+                    Some(PrivateEntry::Accessor { .. })
+                );
+            if !is_existing_accessor {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot initialize private member '{display}' on non-extensible object"
+                )));
+            }
+        }
         if let Some(key) = name.strip_prefix("\0get:") {
             self.heap.init_private_getter(bag, key, val)
         } else if let Some(key) = name.strip_prefix("\0set:") {
@@ -1373,8 +1390,8 @@ impl Vm {
             }
             return Ok(inst_val);
         }
-        let proto_id = match self.heap.get(ch) {
-            Some(HeapObject::Function(func)) => func.proto_id,
+        let (proto_id, is_derived_ctor) = match self.heap.get(ch) {
+            Some(HeapObject::Function(func)) => (func.proto_id, func.super_ctor.is_some()),
             _ => {
                 return Err(EcmaError::TypeError(format!(
                     "Constructor is not callable: {}",
@@ -1416,6 +1433,10 @@ impl Vm {
         let result = result?;
         if is_constructor_object_override(result) {
             Ok(result)
+        } else if is_derived_ctor && !result.is_undefined() {
+            Err(EcmaError::TypeError(
+                "Derived constructors may only return object or undefined".into(),
+            ))
         } else {
             Ok(inst_val)
         }
@@ -2086,28 +2107,6 @@ impl Vm {
             .heap
             .set_property(obj, "url", url_val, &mut self.shapes)?;
         self.write_reg(frame_idx, dst, JsValue::from_handle(obj));
-        Ok(())
-    }
-
-    /// Executes `OpCode::DynamicImport`, returning a `Promise` to the loaded module namespace.
-    #[inline(never)]
-    pub(super) fn exec_dynamic_import(
-        &mut self,
-        frame_idx: usize,
-        dst: u16,
-        src: u16,
-    ) -> EcmaResult<()> {
-        let spec = self.format_value(self.read_reg(frame_idx, src));
-        let referrer = self.current_module_url.clone().unwrap_or_default();
-        let promise = self.heap.alloc_promise()?;
-        match self.eval_module_specifier(&spec, &referrer, None) {
-            Ok(ns_handle) => self.fulfill_promise(promise, JsValue::from_handle(ns_handle)),
-            Err(err) => {
-                let reason = self.error_to_js_value(&err)?;
-                self.reject_promise(promise, reason);
-            }
-        }
-        self.write_reg(frame_idx, dst, JsValue::from_handle(promise));
         Ok(())
     }
 
@@ -3504,8 +3503,7 @@ impl Vm {
                 && !is_large_fn
                 && (self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
                     || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
-            let use_sync_tier2 =
-                self.sync_jit || (has_osr && self.can_spend_sync_tier2_budget());
+            let use_sync_tier2 = self.sync_jit || (has_osr && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {

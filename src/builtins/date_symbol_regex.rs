@@ -4311,12 +4311,115 @@ fn validate_inline_modifiers(pattern: &str) -> EcmaResult<()> {
                         }
                         i = j + 1;
                     } else {
-                        i = start;
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid group specifier".into(),
+                        ));
                     }
                 }
             },
             _ => i += 1,
         }
+    }
+    Ok(())
+}
+
+fn is_regexp_id_start(ch: char) -> bool {
+    ch.is_alphabetic()
+        || matches!(
+            ch,
+            '_' | '$' | '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+        )
+}
+
+fn is_regexp_id_part(ch: char) -> bool {
+    is_regexp_id_start(ch)
+        || ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '\u{00B7}' | '\u{0387}' | '\u{1369}'
+                ..='\u{1371}' | '\u{19DA}' | '\u{200C}' | '\u{200D}'
+        )
+}
+
+fn validate_group_name(name: &str) -> EcmaResult<()> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut k = 0;
+    let mut first = true;
+    while k < chars.len() {
+        let ch = if chars[k] == '\\' {
+            if chars.get(k + 1) != Some(&'u') {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Invalid RegExp: invalid capture group name '{name}'"
+                )));
+            }
+            if chars.get(k + 2) == Some(&'{') {
+                let mut end = k + 3;
+                let mut val = 0u32;
+                while end < chars.len() && chars[end] != '}' {
+                    let Some(d) = chars[end].to_digit(16) else {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    };
+                    val = val.saturating_mul(16).saturating_add(d);
+                    if val > 0x10_FFFF {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    }
+                    end += 1;
+                }
+                if end == k + 3 || end >= chars.len() {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid capture group name '{name}'"
+                    )));
+                }
+                let Some(decoded) = char::from_u32(val) else {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid capture group name '{name}'"
+                    )));
+                };
+                k = end + 1;
+                decoded
+            } else {
+                if k + 5 >= chars.len() {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid capture group name '{name}'"
+                    )));
+                }
+                let mut val = 0u32;
+                for &hex in &chars[k + 2..k + 6] {
+                    let Some(d) = hex.to_digit(16) else {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    };
+                    val = (val << 4) | d;
+                }
+                let Some(decoded) = char::from_u32(val) else {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid capture group name '{name}'"
+                    )));
+                };
+                k += 6;
+                decoded
+            }
+        } else {
+            let c = chars[k];
+            k += 1;
+            c
+        };
+        let valid = if first {
+            is_regexp_id_start(ch)
+        } else {
+            is_regexp_id_part(ch)
+        };
+        if !valid {
+            return Err(EcmaError::SyntaxError(format!(
+                "Invalid RegExp: invalid capture group name '{name}'"
+            )));
+        }
+        first = false;
     }
     Ok(())
 }
@@ -4370,6 +4473,7 @@ fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
                     }
                     if j < chars.len() && j > name_start {
                         let name: String = chars[name_start..j].iter().collect();
+                        validate_group_name(&name)?;
                         if stack.iter().any(|s| s.current_alt.contains(&name)) {
                             return Err(EcmaError::SyntaxError(format!(
                                 "Invalid RegExp: duplicate capture group name '{name}'"
@@ -4418,10 +4522,15 @@ fn validate_consecutive_quantifiers(pattern: &str) -> EcmaResult<()> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     let mut in_class = false;
+    let mut at_atom_start = true;
+    let mut group_is_lookbehind: Vec<bool> = Vec::new();
     while i < chars.len() {
         match chars[i] {
             '\\' => {
                 i += if i + 1 < chars.len() { 2 } else { 1 };
+                if !in_class {
+                    at_atom_start = false;
+                }
             }
             '[' if !in_class => {
                 in_class = true;
@@ -4429,9 +4538,68 @@ fn validate_consecutive_quantifiers(pattern: &str) -> EcmaResult<()> {
             }
             ']' if in_class => {
                 in_class = false;
+                at_atom_start = false;
+                i += 1;
+            }
+            '|' if !in_class => {
+                at_atom_start = true;
+                i += 1;
+            }
+            '(' if !in_class => {
+                let mut is_lookbehind = false;
+                if chars.get(i + 1) == Some(&'?') {
+                    match chars.get(i + 2) {
+                        Some(':' | '=' | '!') => {
+                            i += 3;
+                        }
+                        Some('<') => {
+                            if matches!(chars.get(i + 3), Some('=' | '!')) {
+                                is_lookbehind = true;
+                                i += 4;
+                            } else {
+                                let mut j = i + 3;
+                                while j < chars.len() && chars[j] != '>' {
+                                    j += 1;
+                                }
+                                i = if j < chars.len() { j + 1 } else { j };
+                            }
+                        }
+                        _ => {
+                            let mut j = i + 2;
+                            while j < chars.len() && chars[j] != ':' && chars[j] != ')' {
+                                j += 1;
+                            }
+                            i = if chars.get(j) == Some(&':') {
+                                j + 1
+                            } else {
+                                i + 1
+                            };
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+                group_is_lookbehind.push(is_lookbehind);
+                at_atom_start = true;
+            }
+            ')' if !in_class => {
+                if let Some(is_lookbehind) = group_is_lookbehind.pop()
+                    && is_lookbehind
+                    && is_quantifier_start(&chars, i + 1)
+                {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: nothing to repeat".into(),
+                    ));
+                }
+                at_atom_start = false;
                 i += 1;
             }
             '*' | '+' | '?' if !in_class => {
+                if at_atom_start {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: nothing to repeat".into(),
+                    ));
+                }
                 i += 1;
                 if chars.get(i) == Some(&'?') {
                     i += 1;
@@ -4441,9 +4609,15 @@ fn validate_consecutive_quantifiers(pattern: &str) -> EcmaResult<()> {
                         "Invalid RegExp: nothing to repeat".into(),
                     ));
                 }
+                at_atom_start = false;
             }
             '{' if !in_class => {
                 if let Some(end) = quantifier_brace_end(&chars, i) {
+                    if at_atom_start {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: nothing to repeat".into(),
+                        ));
+                    }
                     i = end + 1;
                     if chars.get(i) == Some(&'?') {
                         i += 1;
@@ -4456,8 +4630,14 @@ fn validate_consecutive_quantifiers(pattern: &str) -> EcmaResult<()> {
                 } else {
                     i += 1;
                 }
+                at_atom_start = false;
             }
-            _ => i += 1,
+            _ => {
+                if !in_class {
+                    at_atom_start = false;
+                }
+                i += 1;
+            }
         }
     }
     Ok(())
@@ -4503,6 +4683,11 @@ fn validate_unicode_restrictions(pattern: &str) -> EcmaResult<()> {
             '\\' => {
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
+                    if matches!(next, 'a' | 'e') {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid escape sequence '\\{next}'"
+                        )));
+                    }
                     if in_class {
                         if matches!(next, '1'..='9')
                             || (next == '0' && chars.get(i + 2).is_some_and(char::is_ascii_digit))
@@ -5992,8 +6177,7 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 let reused = if let Some(m) = vm.last_regexp_match.as_mut()
                     && m.pending_regex.as_ref().is_some_and(|(r, sb)| {
                         *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
-                    })
-                {
+                    }) {
                     m.input = ih;
                     m.start = 0;
                     m.end = 0;
@@ -6008,9 +6192,7 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     vm.record_regexp_match_lazy(ih, regex_arc, 0);
                 }
                 if let Some((rp, matched, has_spans, spans_len, spans)) = results_hit {
-                    vm.store_last_regexp_hit_raw(
-                        rp, ih, 0, matched, has_spans, spans_len, spans,
-                    );
+                    vm.store_last_regexp_hit_raw(rp, ih, 0, matched, has_spans, spans_len, spans);
                 }
                 return Ok(JsValue::from_bool(true));
             }

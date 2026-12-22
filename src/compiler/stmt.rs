@@ -364,6 +364,9 @@ impl Compiler {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
                 c.emit_finally_unwind(0)?;
+                if expr.is_some() && c.cur()?.is_derived_ctor {
+                    c.emit_derived_return_check(reg)?;
+                }
                 c.cur_mut()?.emit(OpCode::Return { src: reg });
                 Ok(())
             }),
@@ -590,7 +593,19 @@ impl Compiler {
     }
 
     fn compile_switch(&mut self, discr: &crate::ast::Expr, cases: &[SwitchCase]) -> EcmaResult<()> {
+        self.compile_switch_with_result(discr, cases, None)
+    }
+
+    pub(super) fn compile_switch_with_result(
+        &mut self,
+        discr: &crate::ast::Expr,
+        cases: &[SwitchCase],
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         self.push_scope()?;
         let discr_reg = self.alloc_temp()?;
         self.compile_expr(discr, discr_reg)?;
@@ -636,7 +651,11 @@ impl Compiler {
         for (i, case) in cases.iter().enumerate() {
             case_starts[i] = self.cur()?.code.len() as u32;
             for s in &case.body {
-                self.compile_stmt(s)?;
+                if let Some(r) = result_reg {
+                    self.compile_script_stmt(s, r)?;
+                } else {
+                    self.compile_stmt(s)?;
+                }
             }
         }
         let switch_end = self.cur()?.code.len() as u32;
@@ -1041,7 +1060,7 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, None)
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, None, false)
     }
 
     pub(super) fn compile_func_value_with_super(
@@ -1050,7 +1069,71 @@ impl Compiler {
         dst: u16,
         super_ctx: Option<(String, bool)>,
     ) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx)
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx, false)
+    }
+
+    /// Throws `TypeError` when a derived constructor explicitly returns a non-undefined primitive.
+    fn emit_derived_return_check(&mut self, val_reg: u16) -> EcmaResult<()> {
+        let j_undef = self.cur_mut()?.emit(OpCode::JumpIfUndef {
+            val: val_reg,
+            target: 0,
+        });
+        let typeof_reg = self.alloc_temp()?;
+        let lit_reg = self.alloc_temp()?;
+        let cmp_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::Typeof {
+            dst: typeof_reg,
+            src: val_reg,
+        });
+        let fn_idx = self.cur_mut()?.add_string_const("function")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: lit_reg,
+            idx: fn_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: cmp_reg,
+            a: typeof_reg,
+            b: lit_reg,
+        });
+        let j_fn = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: cmp_reg,
+            target: 0,
+        });
+        let obj_idx = self.cur_mut()?.add_string_const("object")?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: lit_reg,
+            idx: obj_idx,
+        });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: cmp_reg,
+            a: typeof_reg,
+            b: lit_reg,
+        });
+        let j_not_obj = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cmp_reg,
+            target: 0,
+        });
+        self.cur_mut()?.emit(OpCode::LoadNull { dst: lit_reg });
+        self.cur_mut()?.emit(OpCode::StrictEq {
+            dst: cmp_reg,
+            a: val_reg,
+            b: lit_reg,
+        });
+        let j_not_null = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: cmp_reg,
+            target: 0,
+        });
+        let throw_pc = self.cur()?.code.len() as u32;
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Derived constructors may only return object or undefined")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let ok_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_not_obj, throw_pc);
+        self.cur_mut()?.patch_jump(j_undef, ok_pc);
+        self.cur_mut()?.patch_jump(j_fn, ok_pc);
+        self.cur_mut()?.patch_jump(j_not_null, ok_pc);
+        Ok(())
     }
 
     /// Throws `TypeError` when a static computed class field key resolves to `"prototype"`
@@ -1191,6 +1274,7 @@ impl Compiler {
         extra_stmts: &[Vec<Stmt>],
         bind_this_as: Option<&str>,
         super_ctx: Option<(String, bool)>,
+        is_derived_ctor_return: bool,
     ) -> EcmaResult<()> {
         let is_derived_ctor = super_ctx.as_ref().is_some_and(|(_, is_static)| !is_static);
         let effective_super = if super_ctx.is_some() {
@@ -1300,6 +1384,7 @@ impl Compiler {
             is_strict,
         );
         state.super_ctx = effective_super;
+        state.is_derived_ctor = is_derived_ctor_return;
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
@@ -2036,6 +2121,7 @@ impl Compiler {
             &[],
             None,
             inst_super_ctx.clone(),
+            inst_super_ctx.is_some(),
         )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
@@ -2240,6 +2326,7 @@ impl Compiler {
                     &class.static_blocks,
                     None,
                     static_super_ctx.clone(),
+                    false,
                 )?;
                 let ignore_dst = c.alloc_temp()?;
                 let call_ic_idx = c.cur_mut()?.alloc_call_ic();

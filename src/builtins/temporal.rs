@@ -1895,6 +1895,37 @@ fn resolve_year_from_bag(vm: &mut Vm, val: JsValue, calendar: &str) -> EcmaResul
     ))
 }
 
+/// Validates and resolves optional `era` + `eraYear` fields for `.prototype.with()`.
+/// Returns `Ok(Some(resolved_year))` if both are present, `Ok(None)` if neither is present,
+/// or `Err(TypeError)` if only one is present.
+fn resolve_with_era_year(
+    vm: &mut Vm,
+    like: JsValue,
+    calendar: &str,
+    is_arith: bool,
+) -> EcmaResult<Option<i32>> {
+    if calendar == ISO_CALENDAR || lunisolar_tz_hours(calendar).is_some() {
+        return Ok(None);
+    }
+    let era_opt = opt_prop_str(vm, like, "era")?;
+    let era_year_val = vm.get_property(like, "eraYear")?;
+    match (era_opt, era_year_val.is_undefined()) {
+        (Some(era), false) => {
+            let ey = req_i32(vm, era_year_val)?;
+            let y = if is_arith {
+                cal_year_from_era(calendar, &era, ey)?
+            } else {
+                iso_year_from_era(calendar, &era, ey)?
+            };
+            Ok(Some(y))
+        }
+        (Some(_), true) | (None, false) => Err(EcmaError::TypeError(
+            "era and eraYear must both be provided".into(),
+        )),
+        (None, true) => Ok(None),
+    }
+}
+
 /// Checks if `core` is a valid ISO YearMonth (`YYYY-MM`) or MonthDay (`MM-DD` / `--MM-DD`) string.
 fn is_iso_year_month_or_month_day(core: &str) -> bool {
     let trimmed = core.strip_prefix("--").unwrap_or(core);
@@ -5219,17 +5250,29 @@ fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPla
         None
     };
     let date = to_plain_date_data(vm, val)?;
-    if !is_temporal_obj
-        && is_js_object(val)
-        && let Some(tz) = opt_prop_tz_str(vm, val, "timeZone")?
-    {
-        let tz_off = parse_tz_id_offset_ns(&tz)?;
-        if let Some(off_ns) = pre_offset_ns
-            && off_ns != tz_off
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Offset does not match time zone {tz}"
-            )));
+    if !is_temporal_obj && is_js_object(val) {
+        for field in [
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+            "microsecond",
+            "nanosecond",
+        ] {
+            let v = vm.get_property(val, field)?;
+            if !v.is_undefined() {
+                let _ = to_integer_with_truncation_i32(vm, v)?;
+            }
+        }
+        if let Some(tz) = opt_prop_tz_str(vm, val, "timeZone")? {
+            let tz_off = parse_tz_id_offset_ns(&tz)?;
+            if let Some(off_ns) = pre_offset_ns
+                && off_ns != tz_off
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Offset does not match time zone {tz}"
+                )));
+            }
         }
     }
     Ok(date)
@@ -5428,10 +5471,12 @@ fn to_plain_year_month_data_with_overflow(
             )));
         }
         let calendar = normalize_calendar(cal_ann.as_deref())?;
+        if let Some(ann) = &tz_ann {
+            let _ = parse_tz_id_offset_ns(ann)?;
+        }
+        let mut has_day = false;
         let (year, month) = if let Some(idx) = core.find(['T', 't', ' ']) {
-            if let Some(ann) = &tz_ann {
-                let _ = parse_tz_id_offset_ns(ann)?;
-            }
+            has_day = true;
             let (date_str, to) = (&core[..idx], &core[idx + 1..]);
             let (y, m, _) = parse_iso_date_core_raw(date_str)?;
             let time_str =
@@ -5451,6 +5496,7 @@ fn to_plain_year_month_data_with_overflow(
                     let sign = if core.starts_with('-') { -1i32 } else { 1i32 };
                     if let Some((y_part, after_y)) = rest.split_once('-') {
                         let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
+                            has_day = true;
                             let _ = parse_iso_date_core_raw(core)?;
                             m_p
                         } else {
@@ -5486,6 +5532,7 @@ fn to_plain_year_month_data_with_overflow(
                     }
                 } else if let Some((y_part, after_y)) = core.split_once('-') {
                     let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
+                        has_day = true;
                         let _ = parse_iso_date_core_raw(core)?;
                         m_p
                     } else {
@@ -5520,6 +5567,11 @@ fn to_plain_year_month_data_with_overflow(
             }
             (sign * (y_mag as i32), parse_digits(m_str)? as u8)
         };
+        if !has_day && calendar != ISO_CALENDAR {
+            return Err(EcmaError::RangeError(format!(
+                "Non-ISO calendar requires a day component in PlainYearMonth string: {s}"
+            )));
+        }
         if !(1..=12).contains(&month) {
             return Err(EcmaError::RangeError(format!("Invalid month: {month}")));
         }
@@ -5608,7 +5660,14 @@ fn to_plain_month_day_data_with_overflow(
         return Err(EcmaError::TypeError("Invalid PlainMonthDay value".into()));
     }
     let calendar = resolve_calendar_property(vm, val)?;
-    let month_res = resolve_month_from_bag_for_calendar(vm, val, &calendar, None, overflow, None);
+    let mv_present = !vm.get_property(val, "month")?.is_undefined();
+    let cal_year = if calendar != ISO_CALENDAR && mv_present {
+        Some(resolve_year_from_bag(vm, val, &calendar)?)
+    } else {
+        None
+    };
+    let month_res =
+        resolve_month_from_bag_for_calendar(vm, val, &calendar, cal_year, overflow, None);
     if let Err(e @ EcmaError::TypeError(_)) = month_res {
         return Err(e);
     }
@@ -7963,6 +8022,12 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "until", 1, |vm, this, args| {
         let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let b = to_plain_date_time_data(vm, arg(args, 0))?;
+        if a.date.calendar != b.date.calendar {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between calendars {} and {}",
+                a.date.calendar, b.date.calendar
+            )));
+        }
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
         let mut diff = ymd_time_to_ns_unchecked(&b.date, &b.time)?
             - ymd_time_to_ns_unchecked(&a.date, &a.time)?;
@@ -7983,6 +8048,12 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "since", 1, |vm, this, args| {
         let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let b = to_plain_date_time_data(vm, arg(args, 0))?;
+        if a.date.calendar != b.date.calendar {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between calendars {} and {}",
+                a.date.calendar, b.date.calendar
+            )));
+        }
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
         let mut diff = ymd_time_to_ns_unchecked(&a.date, &a.time)?
             - ymd_time_to_ns_unchecked(&b.date, &b.time)?;
@@ -8154,8 +8225,16 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
     )?;
 
     define_static(vm, cid, "from", 1, |vm, _, args| {
-        let overflow = parse_overflow(vm, arg(args, 1))?;
-        let ym = to_plain_year_month_data_with_overflow(vm, arg(args, 0), overflow)?;
+        let item = arg(args, 0);
+        let opts = arg(args, 1);
+        let ym = if vm.heap.as_str(item).is_some() {
+            let ym = to_plain_year_month_data_with_overflow(vm, item, "constrain")?;
+            let _ = parse_overflow(vm, opts)?;
+            ym
+        } else {
+            let overflow = parse_overflow(vm, opts)?;
+            to_plain_year_month_data_with_overflow(vm, item, overflow)?
+        };
         alloc_with_data(vm, "PlainYearMonth", ym)
     })?;
     define_static(vm, cid, "compare", 2, |vm, _, args| {
@@ -8284,8 +8363,19 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
             return alloc_with_data(vm, "PlainYearMonth", ym);
         }
+        let era_year = resolve_with_era_year(vm, like, &ym.calendar, false)?;
         if let Some(y) = opt_prop_f64(vm, like, "year")? {
-            ym.year = iso_year_from_calendar_year(&ym.calendar, y.trunc() as i32);
+            let yi = iso_year_from_calendar_year(&ym.calendar, y.trunc() as i32);
+            if let Some(ey) = era_year
+                && ey != yi
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "year ({yi}) does not match era/eraYear"
+                )));
+            }
+            ym.year = yi;
+        } else if let Some(ey) = era_year {
+            ym.year = ey;
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
         let mc_opt = opt_prop_month_code(vm, like)?;
@@ -8998,9 +9088,21 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             d.month = m;
             d.day = day;
         } else {
+            let era_year = resolve_with_era_year(vm, like, &d.calendar, false)?;
             if let Some(v) = opt_prop_f64(vm, like, "year")? {
                 any_defined = true;
-                d.year = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
+                let yi = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
+                if let Some(ey) = era_year
+                    && ey != yi
+                {
+                    return Err(EcmaError::RangeError(format!(
+                        "year ({yi}) does not match era/eraYear"
+                    )));
+                }
+                d.year = yi;
+            } else if let Some(ey) = era_year {
+                any_defined = true;
+                d.year = ey;
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
@@ -9205,6 +9307,12 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "until", 1, |vm, this, args| {
         let az = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let bz = to_zoned_date_time_data(vm, arg(args, 0))?;
+        if az.calendar != bz.calendar {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between calendars {} and {}",
+                az.calendar, bz.calendar
+            )));
+        }
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
         let mut diff = bz.epoch_ns - az.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
@@ -9225,6 +9333,12 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "since", 1, |vm, this, args| {
         let az = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let bz = to_zoned_date_time_data(vm, arg(args, 0))?;
+        if az.calendar != bz.calendar {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between calendars {} and {}",
+                az.calendar, bz.calendar
+            )));
+        }
         let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
         let mut diff = az.epoch_ns - bz.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {

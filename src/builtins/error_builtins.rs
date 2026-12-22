@@ -2,12 +2,14 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
-use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 /// Unforgeable internal brand marking real ECMAScript `Error` objects.
-struct ErrorBrand;
+struct ErrorBrand {
+    stack: String,
+}
 
 impl HostData for ErrorBrand {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -149,12 +151,12 @@ fn alloc_error_object_opt_msg(
         .or(vm.error_proto)
         .or(vm.object_proto);
     let obj = vm.heap.alloc_object(proto)?;
-    let _ = vm.heap.set_host_data(obj, Box::new(ErrorBrand));
+    let stack_str = format_stack(vm, name, message.unwrap_or(""));
+    let _ = vm
+        .heap
+        .set_host_data(obj, Box::new(ErrorBrand { stack: stack_str }));
 
     let name_val = vm.heap.alloc_string(name)?;
-    let stack_str = format_stack(vm, name, message.unwrap_or(""));
-    let stack_val = vm.heap.alloc_string(stack_str)?;
-
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let _ = vm
         .heap
@@ -165,9 +167,6 @@ fn alloc_error_object_opt_msg(
             .heap
             .define_property(obj, "message", msg_val, non_enum, &mut vm.shapes)?;
     }
-    let _ = vm
-        .heap
-        .define_property(obj, "stack", stack_val, non_enum, &mut vm.shapes)?;
 
     if let Some(c) = cause {
         let _ = vm
@@ -228,6 +227,126 @@ fn error_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 fn error_is_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     Ok(JsValue::from_bool(is_error_object(vm, val)))
+}
+
+fn error_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = is_object_value(this) else {
+        return Err(EcmaError::TypeError(
+            "Error.prototype.stack getter called on non-object".into(),
+        ));
+    };
+    let Some(brand) = vm.heap.host_data::<ErrorBrand>(h) else {
+        return Ok(JsValue::undefined());
+    };
+    let stack = brand.stack.clone();
+    vm.heap.alloc_string(stack)
+}
+
+fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = is_object_value(this) else {
+        return Err(EcmaError::TypeError(
+            "Error.prototype.stack setter called on non-object".into(),
+        ));
+    };
+    let v = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if !v.is_string() {
+        return Err(EcmaError::TypeError(
+            "Error.prototype.stack setter value must be a string".into(),
+        ));
+    }
+    if vm.error_proto == Some(h) {
+        return Err(EcmaError::TypeError(
+            "Cannot assign to read only property 'stack' of Error.prototype".into(),
+        ));
+    }
+    if h.kind() == HeapKind::Proxy {
+        let key_val = vm.heap.alloc_string("stack")?;
+        let existing = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
+        if existing.is_undefined() {
+            let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+            let def = PropertyDescriptor::data_default();
+            let _ = vm
+                .heap
+                .define_property(desc_obj, "value", v, def, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "writable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "enumerable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "configurable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let ok = crate::builtins::proxy_define_property(
+                vm,
+                h,
+                key_val,
+                JsValue::from_handle(desc_obj),
+            )?;
+            if !ok {
+                return Err(EcmaError::TypeError(
+                    "Cannot define property 'stack' on object".into(),
+                ));
+            }
+        } else {
+            let ok = crate::builtins::proxy_set(vm, h, key_val, v, this)?;
+            if !ok {
+                return Err(EcmaError::TypeError(
+                    "Cannot set property 'stack' on object".into(),
+                ));
+            }
+        }
+        return Ok(JsValue::undefined());
+    }
+    let bag = vm.resolve_prop_target(h)?;
+    match vm.heap.get_property_descriptor(bag, "stack", &vm.shapes) {
+        None => {
+            if !vm.heap.is_extensible(bag) {
+                return Err(EcmaError::TypeError(
+                    "Cannot add property stack, object is not extensible".into(),
+                ));
+            }
+            let _ = vm.heap.define_property(
+                bag,
+                "stack",
+                v,
+                PropertyDescriptor::data_default(),
+                &mut vm.shapes,
+            )?;
+        }
+        Some((_, desc)) => match desc.kind {
+            PropertyKind::Accessor { setter, .. } => {
+                if let Some(setter_fn) = setter {
+                    let _ = vm.call_value(setter_fn, this, &[v])?;
+                } else {
+                    return Err(EcmaError::TypeError(
+                        "Cannot set property stack which has only a getter".into(),
+                    ));
+                }
+            }
+            PropertyKind::Data => {
+                if !desc.attrs.writable {
+                    return Err(EcmaError::TypeError(
+                        "Cannot assign to read only property 'stack'".into(),
+                    ));
+                }
+                let _ = vm.heap.set_property(bag, "stack", v, &mut vm.shapes)?;
+            }
+        },
+    }
+    Ok(JsValue::undefined())
 }
 
 fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -412,6 +531,27 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     let _ = vm
         .heap
         .define_property(error_proto, "toString", to_str, non_enum, &mut vm.shapes)?;
+    let stack_get = vm.alloc_builtin(error_stack_get)?;
+    if let Some(nid) = stack_get.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        set_ctor_meta(vm, nid, "get stack", 0)?;
+    }
+    let stack_set = vm.alloc_builtin(error_stack_set)?;
+    if let Some(nid) = stack_set.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        set_ctor_meta(vm, nid, "set stack", 1)?;
+    }
+    vm.define_accessor(
+        error_proto,
+        "stack",
+        Some(stack_get),
+        Some(stack_set),
+        PropertyAttributes::new(false, false, true),
+    )?;
 
     let err_nid = match vm.heap.get(err_ctor) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),

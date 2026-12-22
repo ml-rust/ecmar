@@ -637,7 +637,8 @@ impl Parser {
             if matches!(self.peek(), TokenKind::Import)
                 && (matches!(self.peek_at(1), TokenKind::LParen)
                     || (matches!(self.peek_at(1), TokenKind::Dot)
-                        && self.is_unescaped_ident(2, "source")))
+                        && (self.is_unescaped_ident(2, "source")
+                            || self.is_unescaped_ident(2, "defer"))))
             {
                 return Err(EcmaError::SyntaxError(
                     "Cannot use new with import()".into(),
@@ -966,11 +967,11 @@ impl Parser {
                     .tokens
                     .get(self.pos.saturating_sub(1))
                     .is_some_and(|t| t.has_escape);
-                if prop == "source" && !prop_has_escape {
+                if (prop == "source" || prop == "defer") && !prop_has_escape {
                     if !matches!(self.peek(), TokenKind::LParen) {
-                        return Err(EcmaError::SyntaxError(
-                            "Expected '(' after 'import.source'".into(),
-                        ));
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Expected '(' after 'import.{prop}'"
+                        )));
                     }
                     return self.parse_import_call_args();
                 }
@@ -1286,6 +1287,11 @@ impl Parser {
                 computed: false,
             })
         } else if self.eat(&TokenKind::Eq) {
+            if !Self::cover_init_is_assign_target(&self.tokens, self.pos) {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid shorthand property initializer".into(),
+                ));
+            }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
             if self.is_strict && Self::is_strict_future_reserved(&name) {
@@ -1343,6 +1349,86 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen)?;
         Ok(Expr::DynamicImport(Box::new(spec)))
+    }
+
+    /// Returns `true` if a `CoverInitializedName` (`{ a = ... }`) inside the current object
+    /// literal is followed (at the current or enclosing `{`/`[` level) by `=`, `in`, or `of`.
+    fn cover_init_is_assign_target(tokens: &[Token], start: usize) -> bool {
+        let mut i = start;
+        let mut inner_paren = 0usize;
+        let mut inner_bracket = 0usize;
+        let mut inner_brace = 1usize;
+        while i < tokens.len() && inner_brace > 0 {
+            match tokens[i].kind {
+                TokenKind::LParen => inner_paren += 1,
+                TokenKind::RParen => {
+                    if inner_paren == 0 {
+                        return false;
+                    }
+                    inner_paren -= 1;
+                }
+                TokenKind::LBracket => inner_bracket += 1,
+                TokenKind::RBracket => {
+                    if inner_bracket == 0 {
+                        return false;
+                    }
+                    inner_bracket -= 1;
+                }
+                TokenKind::LBrace => inner_brace += 1,
+                TokenKind::RBrace => inner_brace -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if inner_brace != 0 {
+            return false;
+        }
+        while i < tokens.len() {
+            match tokens[i].kind {
+                TokenKind::Eq | TokenKind::In | TokenKind::Of => return true,
+                TokenKind::RBracket | TokenKind::RBrace => {
+                    i += 1;
+                }
+                TokenKind::Comma => {
+                    i += 1;
+                    let mut p = 0usize;
+                    let mut b = 0usize;
+                    let mut c = 0usize;
+                    while i < tokens.len() {
+                        match tokens[i].kind {
+                            TokenKind::LParen => p += 1,
+                            TokenKind::RParen => {
+                                if p == 0 {
+                                    return false;
+                                }
+                                p -= 1;
+                            }
+                            TokenKind::LBracket => b += 1,
+                            TokenKind::RBracket => {
+                                if b == 0 {
+                                    break;
+                                }
+                                b -= 1;
+                            }
+                            TokenKind::LBrace => c += 1,
+                            TokenKind::RBrace => {
+                                if c == 0 {
+                                    break;
+                                }
+                                c -= 1;
+                            }
+                            TokenKind::Semi | TokenKind::Eof if p == 0 && b == 0 && c == 0 => {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn is_strict_future_reserved(name: &str) -> bool {

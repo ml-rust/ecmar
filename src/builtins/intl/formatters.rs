@@ -1755,19 +1755,19 @@ fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
         .ok_or_else(|| EcmaError::TypeError("Expected Intl.NumberFormat receiver".into()))
 }
 
-fn to_intl_decimal_input(vm: &mut Vm, arg: JsValue) -> DecimalInput {
+fn to_intl_decimal_input(vm: &mut Vm, arg: JsValue) -> EcmaResult<DecimalInput> {
     if let Some(s) = vm.heap.as_str(arg)
         && let Some(dec) = DecimalInput::from_js_str(&s)
     {
-        return dec;
+        return Ok(dec);
     }
-    DecimalInput::from_f64(vm.to_number(arg))
+    Ok(DecimalInput::from_f64(vm.to_number_checked(arg)?))
 }
 
 fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = unwrap_nf(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let dec = to_intl_decimal_input(vm, arg);
+    let dec = to_intl_decimal_input(vm, arg)?;
     let parts = format_number_parts_dec(nf_data(vm, JsValue::from_handle(h))?, dec);
     let mut out = String::new();
     for (_, v) in parts {
@@ -1779,7 +1779,7 @@ fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = unwrap_nf(vm, this)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let dec = to_intl_decimal_input(vm, arg);
+    let dec = to_intl_decimal_input(vm, arg)?;
     let parts = format_number_parts_dec(nf_data(vm, JsValue::from_handle(h))?, dec);
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
@@ -2372,17 +2372,25 @@ fn format_datetime_parts(
         )
     } else {
         match input.kind {
-            DateTimeInputKind::Date
-            | DateTimeInputKind::Instant
-            | DateTimeInputKind::PlainDateTime
-            | DateTimeInputKind::PlainDate => (
+            DateTimeInputKind::Date | DateTimeInputKind::Instant | DateTimeInputKind::PlainDate => {
+                (
+                    None,
+                    Some("numeric"),
+                    Some("numeric"),
+                    Some("numeric"),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            DateTimeInputKind::PlainDateTime => (
                 None,
                 Some("numeric"),
                 Some("numeric"),
                 Some("numeric"),
-                None,
-                None,
-                None,
+                Some("numeric"),
+                Some("2-digit"),
+                Some("2-digit"),
             ),
             DateTimeInputKind::PlainYearMonth => (
                 None,
@@ -2605,10 +2613,18 @@ fn format_datetime_parts(
         }
     }
 
+    let eff_tzn = cfg
+        .time_zone_name
+        .as_deref()
+        .or(match cfg.time_style.as_deref() {
+            Some("full") => Some("long"),
+            Some("long") => Some("short"),
+            _ => None,
+        });
     if matches!(
         input.kind,
         DateTimeInputKind::Date | DateTimeInputKind::Instant
-    ) && let Some(tzn) = cfg.time_zone_name.as_deref()
+    ) && let Some(tzn) = eff_tzn
     {
         if !parts.is_empty() {
             let sep = if has_time { " " } else { ", " };
@@ -2741,6 +2757,13 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
         let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
         let weekday = get_opt_str(vm, opts, "weekday")?;
+        if let Some(w) = &weekday
+            && !matches!(w.as_str(), "narrow" | "short" | "long")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid weekday value '{w}'"
+            )));
+        }
         let era = get_opt_str(vm, opts, "era")?;
         if let Some(e) = &era
             && !matches!(e.as_str(), "narrow" | "short" | "long")
@@ -2748,8 +2771,26 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             return Err(EcmaError::RangeError(format!("Invalid era value '{e}'")));
         }
         let year = get_opt_str(vm, opts, "year")?;
+        if let Some(y) = &year
+            && !matches!(y.as_str(), "numeric" | "2-digit")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid year value '{y}'")));
+        }
         let month = get_opt_str(vm, opts, "month")?;
+        if let Some(m) = &month
+            && !matches!(
+                m.as_str(),
+                "numeric" | "2-digit" | "narrow" | "short" | "long"
+            )
+        {
+            return Err(EcmaError::RangeError(format!("Invalid month value '{m}'")));
+        }
         let day = get_opt_str(vm, opts, "day")?;
+        if let Some(d) = &day
+            && !matches!(d.as_str(), "numeric" | "2-digit")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid day value '{d}'")));
+        }
         let day_period = get_opt_str(vm, opts, "dayPeriod")?;
         if let Some(dp) = &day_period
             && !matches!(dp.as_str(), "narrow" | "short" | "long")
@@ -2759,8 +2800,23 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             )));
         }
         let hour = get_opt_str(vm, opts, "hour")?;
+        if let Some(h) = &hour
+            && !matches!(h.as_str(), "numeric" | "2-digit")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid hour value '{h}'")));
+        }
         let minute = get_opt_str(vm, opts, "minute")?;
+        if let Some(m) = &minute
+            && !matches!(m.as_str(), "numeric" | "2-digit")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid minute value '{m}'")));
+        }
         let second = get_opt_str(vm, opts, "second")?;
+        if let Some(s) = &second
+            && !matches!(s.as_str(), "numeric" | "2-digit")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid second value '{s}'")));
+        }
         let fractional_second_digits = if check_options_arg(opts)? {
             let val = vm.get_prop_ic(opts, "fractionalSecondDigits", u32::MAX, 0)?;
             if val.is_undefined() {
@@ -3602,7 +3658,12 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 "false".to_owned()
             }
         };
-        let obj = ctor_instance(vm, this, proto)?;
+        let obj = match this.as_handle() {
+            Some(h) if vm.heap.host_data::<CollatorData>(h).is_none() => {
+                ctor_instance(vm, this, proto)?
+            }
+            _ => vm.heap.alloc_object(Some(proto))?,
+        };
         vm.heap.set_host_data(
             obj,
             Box::new(CollatorData {

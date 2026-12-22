@@ -3392,7 +3392,27 @@ impl Vm {
                 self.exec_import_meta(frame_idx, dst)?;
             }
             OpCode::DynamicImport { dst, src } => {
-                self.exec_dynamic_import(frame_idx, dst, src)?;
+                let spec_val = self.read_reg(frame_idx, src);
+                let promise = self.heap.alloc_promise()?;
+                match self.to_js_string(spec_val) {
+                    Ok(spec) => {
+                        let referrer = self.current_module_url.clone().unwrap_or_default();
+                        match self.eval_module_specifier(&spec, &referrer, None) {
+                            Ok(ns_handle) => {
+                                self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
+                            }
+                            Err(err) => {
+                                let reason = self.error_to_js_value(&err)?;
+                                self.reject_promise(promise, reason);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let reason = self.error_to_js_value(&err)?;
+                        self.reject_promise(promise, reason);
+                    }
+                }
+                self.write_reg(frame_idx, dst, JsValue::from_handle(promise));
             }
             OpCode::DefineObjectProto { obj, proto } => {
                 self.exec_define_object_proto(frame_idx, obj, proto);

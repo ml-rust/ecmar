@@ -234,11 +234,45 @@ impl ParsedLocale {
     /// Adds likely `script` and `region` subtags when omitted.
     pub(crate) fn maximized(&self) -> Self {
         let mut next = self.clone();
-        if next.language == "und" && next.script.is_none() && next.region.is_none() {
-            next.language = "en".to_owned();
-            next.script = Some("Latn".to_owned());
-            next.region = Some("US".to_owned());
-            return next;
+        if next.language == "und" {
+            match (next.script.as_deref(), next.region.as_deref()) {
+                (None, None) => {
+                    next.language = "en".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    next.region = Some("US".to_owned());
+                    return next;
+                }
+                (Some("Thai"), None) => {
+                    next.language = "th".to_owned();
+                    next.region = Some("TH".to_owned());
+                    return next;
+                }
+                (Some("Cyrl"), Some("RO")) => {
+                    next.language = "bg".to_owned();
+                    return next;
+                }
+                (None, Some("419")) => {
+                    next.language = "es".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
+                (None, Some("150")) => {
+                    next.language = "en".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
+                (None, Some("AT")) => {
+                    next.language = "de".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
+                (None, Some("AQ")) | (Some("Latn"), Some("AQ")) => {
+                    next.language = "en".to_owned();
+                    next.script = Some("Latn".to_owned());
+                    return next;
+                }
+                _ => {}
+            }
         }
         let (def_script, def_region) = likely_subtags(
             &next.language,
@@ -261,7 +295,8 @@ impl ParsedLocale {
     /// Removes redundant `script` and `region` subtags that match likely defaults.
     pub(crate) fn minimized(&self) -> Self {
         let max = self.maximized();
-        let (def_script, def_region) = likely_subtags(&max.language, None, None);
+        let (def_script, _) = likely_subtags(&max.language, None, None);
+        let (_, def_region) = likely_subtags(&max.language, max.script.as_deref(), None);
         let mut next = max.clone();
         if next.script.as_deref() == def_script {
             next.script = None;
@@ -314,6 +349,7 @@ fn likely_subtags(
         "nl" => (Some("Latn"), Some("NL")),
         "pl" => (Some("Latn"), Some("PL")),
         "ro" => (Some("Latn"), Some("RO")),
+        "bg" => (Some("Cyrl"), Some("BG")),
         "jbo" => (Some("Latn"), Some("001")),
         "hak" | "hsn" => (Some("Hans"), Some("CN")),
         "uk" => (Some("Cyrl"), Some("UA")),

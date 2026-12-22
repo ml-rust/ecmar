@@ -624,6 +624,58 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         {
             vm.native_protos.insert(nid, ta_h);
         }
+        if kind == TypedArrayKind::Uint8 {
+            let from_b64_fn = vm.alloc_builtin(uint8_from_base64)?;
+            set_fn_meta(vm, from_b64_fn, "fromBase64", 1)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "fromBase64",
+                from_b64_fn,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+            let from_hex_fn = vm.alloc_builtin(uint8_from_hex)?;
+            set_fn_meta(vm, from_hex_fn, "fromHex", 1)?;
+            let _ =
+                vm.heap
+                    .define_property(bag, "fromHex", from_hex_fn, non_enum, &mut vm.shapes)?;
+            let to_b64_fn = vm.alloc_builtin(uint8_to_base64)?;
+            set_fn_meta(vm, to_b64_fn, "toBase64", 0)?;
+            let _ = vm.heap.define_property(
+                ctor_proto,
+                "toBase64",
+                to_b64_fn,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+            let to_hex_fn = vm.alloc_builtin(uint8_to_hex)?;
+            set_fn_meta(vm, to_hex_fn, "toHex", 0)?;
+            let _ = vm.heap.define_property(
+                ctor_proto,
+                "toHex",
+                to_hex_fn,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+            let set_b64_fn = vm.alloc_builtin(uint8_set_from_base64)?;
+            set_fn_meta(vm, set_b64_fn, "setFromBase64", 1)?;
+            let _ = vm.heap.define_property(
+                ctor_proto,
+                "setFromBase64",
+                set_b64_fn,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+            let set_hex_fn = vm.alloc_builtin(uint8_set_from_hex)?;
+            set_fn_meta(vm, set_hex_fn, "setFromHex", 1)?;
+            let _ = vm.heap.define_property(
+                ctor_proto,
+                "setFromHex",
+                set_hex_fn,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+        }
         if let Some(ctor_h) = ctor.as_handle() {
             install_species_getter(vm, ctor_h)?;
         }
@@ -1021,14 +1073,14 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
     };
-    let byte_len = match vm.heap.get(h) {
+    let (byte_len, is_shared) = match vm.heap.get(h) {
         Some(HeapObject::ArrayBuffer(b)) => {
             if b.detached {
                 return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
             }
-            b.data.len()
+            (b.data.len(), false)
         }
-        Some(HeapObject::SharedArrayBuffer(b)) => b.len(),
+        Some(HeapObject::SharedArrayBuffer(b)) => (b.len(), true),
         _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
     };
     let start = args
@@ -1042,6 +1094,82 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
         .unwrap_or(byte_len);
     let new_len = end.saturating_sub(start);
+    if !is_shared
+        && let Ok(ctor_val) = vm.get_property(this, "constructor")
+        && !ctor_val.is_undefined()
+    {
+        if !ctor_val.as_handle().is_some_and(|ch| {
+            !matches!(
+                ch.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) {
+            return Err(EcmaError::TypeError(
+                "ArrayBuffer constructor is not an object".into(),
+            ));
+        }
+        let species = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
+            && species_sym
+                .as_handle()
+                .is_some_and(|sh| sh.kind() == HeapKind::Symbol)
+        {
+            let species_key = vm.to_property_key(species_sym).into_owned();
+            vm.get_property(ctor_val, &species_key)?
+        } else {
+            JsValue::undefined()
+        };
+        if !species.is_nullish() {
+            let new_val =
+                vm.exec_new_with_target(species, &[JsValue::from_f64(new_len as f64)], None)?;
+            let Some(new_h) = new_val.as_handle() else {
+                return Err(EcmaError::TypeError(
+                    "Species constructor did not return an ArrayBuffer".into(),
+                ));
+            };
+            if new_h == h {
+                return Err(EcmaError::TypeError(
+                    "Species constructor returned same ArrayBuffer".into(),
+                ));
+            }
+            match vm.heap.get(new_h) {
+                Some(HeapObject::ArrayBuffer(b)) => {
+                    if b.detached {
+                        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+                    }
+                    if b.immutable {
+                        return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
+                    }
+                    if b.data.len() < new_len {
+                        return Err(EcmaError::TypeError(
+                            "Species ArrayBuffer is too small".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(EcmaError::TypeError(
+                        "Species constructor did not return an ArrayBuffer".into(),
+                    ));
+                }
+            }
+            if matches!(vm.heap.get(h), Some(HeapObject::ArrayBuffer(b)) if b.detached) {
+                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            let copied = vm
+                .heap
+                .buffer_bytes_synced(h)
+                .and_then(|src| src.get(start..start + new_len))
+                .map(|s| s.to_vec());
+            if let Some(bytes) = copied
+                && let Some(HeapObject::ArrayBuffer(dst)) = vm.heap.get_mut(new_h)
+                && let Some(out_slice) = dst.data.get_mut(..bytes.len())
+            {
+                out_slice.copy_from_slice(&bytes);
+                dst.dirty = true;
+            }
+            return Ok(new_val);
+        }
+    }
     vm.heap
         .check_budget(new_len.saturating_add(32))
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -3682,6 +3810,545 @@ fn to_uint32(num: f64) -> u32 {
         return 0;
     }
     num.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+const BASE64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Base64Alphabet {
+    Standard,
+    Url,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastChunkHandling {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+fn is_ascii_whitespace_b64(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+fn b64_char_val(b: u8, alphabet: Base64Alphabet) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' if alphabet == Base64Alphabet::Standard => Some(62),
+        b'/' if alphabet == Base64Alphabet::Standard => Some(63),
+        b'-' if alphabet == Base64Alphabet::Url => Some(62),
+        b'_' if alphabet == Base64Alphabet::Url => Some(63),
+        _ => None,
+    }
+}
+
+fn parse_b64_options(
+    vm: &mut Vm,
+    opts: Option<JsValue>,
+    allow_last_chunk: bool,
+) -> EcmaResult<(Base64Alphabet, LastChunkHandling, bool)> {
+    let mut alphabet = Base64Alphabet::Standard;
+    let mut last_chunk = LastChunkHandling::Loose;
+    let mut omit_padding = false;
+    let Some(opt) = opts else {
+        return Ok((alphabet, last_chunk, omit_padding));
+    };
+    if opt.is_undefined() {
+        return Ok((alphabet, last_chunk, omit_padding));
+    }
+    if !opt.as_handle().is_some_and(|oh| {
+        !matches!(
+            oh.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) {
+        return Err(EcmaError::TypeError("options must be an object".into()));
+    }
+    let alpha_val = vm.get_property(opt, "alphabet")?;
+    if !alpha_val.is_undefined() {
+        let Some(s) = vm.heap.as_str(alpha_val) else {
+            return Err(EcmaError::TypeError(
+                "alphabet must be 'base64' or 'base64url'".into(),
+            ));
+        };
+        alphabet = match s.as_ref() {
+            "base64" => Base64Alphabet::Standard,
+            "base64url" => Base64Alphabet::Url,
+            _ => {
+                return Err(EcmaError::TypeError(
+                    "alphabet must be 'base64' or 'base64url'".into(),
+                ));
+            }
+        };
+    }
+    if allow_last_chunk {
+        let lch_val = vm.get_property(opt, "lastChunkHandling")?;
+        if !lch_val.is_undefined() {
+            let Some(s) = vm.heap.as_str(lch_val) else {
+                return Err(EcmaError::TypeError(
+                    "lastChunkHandling must be 'loose', 'strict', or 'stop-before-partial'".into(),
+                ));
+            };
+            last_chunk = match s.as_ref() {
+                "loose" => LastChunkHandling::Loose,
+                "strict" => LastChunkHandling::Strict,
+                "stop-before-partial" => LastChunkHandling::StopBeforePartial,
+                _ => {
+                    return Err(EcmaError::TypeError(
+                        "lastChunkHandling must be 'loose', 'strict', or 'stop-before-partial'"
+                            .into(),
+                    ));
+                }
+            };
+        }
+    } else {
+        let omit_val = vm.get_property(opt, "omitPadding")?;
+        omit_padding = vm.is_truthy(omit_val);
+    }
+    Ok((alphabet, last_chunk, omit_padding))
+}
+
+fn require_uint8_array(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, Handle, usize, usize)> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError("Expected Uint8Array receiver".into()));
+    };
+    let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h) else {
+        return Err(EcmaError::TypeError("Expected Uint8Array receiver".into()));
+    };
+    if ta.kind != TypedArrayKind::Uint8 {
+        return Err(EcmaError::TypeError("Expected Uint8Array receiver".into()));
+    }
+    let buf_h = ta.buffer;
+    let offset = ta.byte_offset;
+    let len = if ta.auto_length {
+        match vm.heap.get(buf_h) {
+            Some(HeapObject::ArrayBuffer(b)) if !b.detached => b.data.len().saturating_sub(offset),
+            Some(HeapObject::SharedArrayBuffer(b)) => b.len().saturating_sub(offset),
+            _ => return Err(EcmaError::TypeError("ArrayBuffer is detached".into())),
+        }
+    } else {
+        ta.length
+    };
+    match vm.heap.get(buf_h) {
+        Some(HeapObject::ArrayBuffer(b)) if b.detached => {
+            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        }
+        Some(HeapObject::ArrayBuffer(b)) if offset.saturating_add(len) > b.data.len() => {
+            return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+        }
+        Some(HeapObject::SharedArrayBuffer(b)) if offset.saturating_add(len) > b.len() => {
+            return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+        }
+        None => return Err(EcmaError::TypeError("ArrayBuffer is detached".into())),
+        _ => {}
+    }
+    Ok((h, buf_h, offset, len))
+}
+
+fn decode_base64_chunk(
+    chunk: &[u8; 4],
+    chunk_len: usize,
+    last_chunk: LastChunkHandling,
+    out: &mut Vec<u8>,
+    max_length: usize,
+) -> EcmaResult<bool> {
+    match chunk_len {
+        2 => {
+            if last_chunk == LastChunkHandling::Strict {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid base64 padding in strict mode".into(),
+                ));
+            }
+            if out.len() + 1 > max_length {
+                return Ok(false);
+            }
+            let c0 = chunk[0];
+            let c1 = chunk[1];
+            out.push((c0 << 2) | (c1 >> 4));
+            Ok(true)
+        }
+        3 => {
+            if last_chunk == LastChunkHandling::Strict {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid base64 padding in strict mode".into(),
+                ));
+            }
+            if out.len() + 2 > max_length {
+                return Ok(false);
+            }
+            let c0 = chunk[0];
+            let c1 = chunk[1];
+            let c2 = chunk[2];
+            out.push((c0 << 2) | (c1 >> 4));
+            out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
+            Ok(true)
+        }
+        4 => {
+            let c0 = chunk[0];
+            let c1 = chunk[1];
+            let c2 = chunk[2];
+            let c3 = chunk[3];
+            if out.len() + 3 > max_length {
+                return Ok(false);
+            }
+            out.push((c0 << 2) | (c1 >> 4));
+            out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
+            out.push(((c2 & 0x03) << 6) | c3);
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn from_base64_core(
+    input: &str,
+    alphabet: Base64Alphabet,
+    last_chunk: LastChunkHandling,
+    max_length: usize,
+) -> EcmaResult<(usize, Vec<u8>)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4];
+    let mut chunk_len = 0usize;
+    let mut chunk_start_idx = 0usize;
+    let mut read;
+    let mut i = 0usize;
+    if max_length == 0 {
+        return Ok((0, out));
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if is_ascii_whitespace_b64(b) {
+            continue;
+        }
+        if b == b'=' {
+            if chunk_len < 2 {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid base64 padding position".into(),
+                ));
+            }
+            if chunk_len == 2 {
+                let mut found_second_eq = false;
+                while i < bytes.len() {
+                    let nb = bytes[i];
+                    i += 1;
+                    if is_ascii_whitespace_b64(nb) {
+                        continue;
+                    }
+                    if nb == b'=' {
+                        found_second_eq = true;
+                        break;
+                    }
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid character after base64 padding".into(),
+                    ));
+                }
+                if !found_second_eq {
+                    if last_chunk == LastChunkHandling::StopBeforePartial {
+                        return Ok((chunk_start_idx, out));
+                    }
+                    return Err(EcmaError::SyntaxError("Incomplete base64 padding".into()));
+                }
+            }
+            // Check only whitespace remains after padding
+            while i < bytes.len() {
+                let nb = bytes[i];
+                i += 1;
+                if !is_ascii_whitespace_b64(nb) {
+                    return Err(EcmaError::SyntaxError(
+                        "Unexpected character after base64 padding".into(),
+                    ));
+                }
+            }
+            if last_chunk == LastChunkHandling::Strict {
+                let bad = if chunk_len == 2 {
+                    (chunk[1] & 0x0f) != 0
+                } else {
+                    (chunk[2] & 0x03) != 0
+                };
+                if bad {
+                    return Err(EcmaError::SyntaxError(
+                        "Non-zero padding bits in strict mode".into(),
+                    ));
+                }
+            }
+            let needed = if chunk_len == 2 { 1 } else { 2 };
+            if out.len() + needed > max_length {
+                return Ok((chunk_start_idx, out));
+            }
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            if chunk_len == 3 {
+                out.push(((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2));
+            }
+            return Ok((bytes.len(), out));
+        }
+        let Some(v) = b64_char_val(b, alphabet) else {
+            return Err(EcmaError::SyntaxError("Invalid base64 character".into()));
+        };
+        if chunk_len == 0 {
+            chunk_start_idx = i - 1;
+        }
+        chunk[chunk_len] = v;
+        chunk_len += 1;
+        if chunk_len == 4 {
+            if !decode_base64_chunk(&chunk, 4, last_chunk, &mut out, max_length)? {
+                return Ok((chunk_start_idx, out));
+            }
+            read = i;
+            chunk_len = 0;
+            if out.len() == max_length {
+                return Ok((read, out));
+            }
+        }
+    }
+    if chunk_len > 0 {
+        if chunk_len == 1 {
+            if last_chunk == LastChunkHandling::StopBeforePartial {
+                return Ok((chunk_start_idx, out));
+            }
+            return Err(EcmaError::SyntaxError(
+                "Invalid trailing base64 character".into(),
+            ));
+        }
+        if last_chunk == LastChunkHandling::StopBeforePartial {
+            return Ok((chunk_start_idx, out));
+        }
+        if !decode_base64_chunk(&chunk, chunk_len, last_chunk, &mut out, max_length)? {
+            return Ok((chunk_start_idx, out));
+        }
+        read = bytes.len();
+    } else {
+        read = bytes.len();
+    }
+    Ok((read, out))
+}
+
+fn uint8_from_base64(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(s_val) = args.first().copied() else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let Some(s) = vm.heap.as_str(s_val) else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let input = s.into_owned();
+    let (alphabet, last_chunk, _) = parse_b64_options(vm, args.get(1).copied(), true)?;
+    let (_, bytes) = from_base64_core(&input, alphabet, last_chunk, usize::MAX)?;
+    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
+    let buf_h = match vm.heap.get(ta_h) {
+        Some(HeapObject::TypedArray(ta)) => ta.buffer,
+        _ => return Err(EcmaError::TypeError("Allocation failed".into())),
+    };
+    if let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h) {
+        ab.data.copy_from_slice(&bytes);
+    }
+    Ok(JsValue::from_handle(ta_h))
+}
+
+fn uint8_to_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_ta_h, buf_h, offset, len) = require_uint8_array(vm, this)?;
+    let (alphabet, _, omit_padding) = parse_b64_options(vm, args.first().copied(), false)?;
+    let table = match alphabet {
+        Base64Alphabet::Standard => BASE64_STD,
+        Base64Alphabet::Url => BASE64_URL,
+    };
+    let src = vm
+        .heap
+        .buffer_bytes_synced(buf_h)
+        .and_then(|b| b.get(offset..offset + len))
+        .ok_or_else(|| EcmaError::TypeError("ArrayBuffer is detached".into()))?;
+    let mut out = String::with_capacity(src.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= src.len() {
+        let a = src[i] as usize;
+        let b = src[i + 1] as usize;
+        let c = src[i + 2] as usize;
+        out.push(table[a >> 2] as char);
+        out.push(table[((a & 0x03) << 4) | (b >> 4)] as char);
+        out.push(table[((b & 0x0f) << 2) | (c >> 6)] as char);
+        out.push(table[c & 0x3f] as char);
+        i += 3;
+    }
+    let rem = src.len() - i;
+    if rem == 1 {
+        let a = src[i] as usize;
+        out.push(table[a >> 2] as char);
+        out.push(table[(a & 0x03) << 4] as char);
+        if !omit_padding {
+            out.push('=');
+            out.push('=');
+        }
+    } else if rem == 2 {
+        let a = src[i] as usize;
+        let b = src[i + 1] as usize;
+        out.push(table[a >> 2] as char);
+        out.push(table[((a & 0x03) << 4) | (b >> 4)] as char);
+        out.push(table[(b & 0x0f) << 2] as char);
+        if !omit_padding {
+            out.push('=');
+        }
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn uint8_set_from_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_ta_h, buf_h, _offset, len) = require_uint8_array(vm, this)?;
+    let Some(s_val) = args.first().copied() else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let Some(s) = vm.heap.as_str(s_val) else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let input = s.into_owned();
+    let (alphabet, last_chunk, _) = parse_b64_options(vm, args.get(1).copied(), true)?;
+    let (_ta_h2, buf_h2, offset2, len2) = require_uint8_array(vm, this)?;
+    if matches!(vm.heap.get(buf_h2), Some(HeapObject::ArrayBuffer(b)) if b.immutable) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
+    let (read, bytes) = from_base64_core(&input, alphabet, last_chunk, len2)?;
+    let written = bytes.len().min(len);
+    if buf_h == buf_h2
+        && let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h2)
+        && let Some(dst) = ab.data.get_mut(offset2..offset2 + written)
+    {
+        dst.copy_from_slice(&bytes[..written]);
+        ab.dirty = true;
+    }
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        true, true, true,
+    ));
+    let _ = vm.heap.define_property(
+        obj,
+        "read",
+        JsValue::from_f64(read as f64),
+        data,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        obj,
+        "written",
+        JsValue::from_f64(written as f64),
+        data,
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn from_hex_core(input: &str, max_length: usize) -> EcmaResult<(usize, Vec<u8>)> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(EcmaError::SyntaxError(
+            "Hex string must have even length".into(),
+        ));
+    }
+    let pairs = (bytes.len() / 2).min(max_length);
+    let mut out = Vec::with_capacity(pairs);
+    let mut read = 0usize;
+    for p in 0..pairs {
+        let hi = hex_nibble(bytes[p * 2])
+            .ok_or_else(|| EcmaError::SyntaxError("Invalid hex character".into()))?;
+        let lo = hex_nibble(bytes[p * 2 + 1])
+            .ok_or_else(|| EcmaError::SyntaxError("Invalid hex character".into()))?;
+        out.push((hi << 4) | lo);
+        read += 2;
+    }
+    Ok((read, out))
+}
+
+fn uint8_from_hex(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(s_val) = args.first().copied() else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let Some(s) = vm.heap.as_str(s_val) else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let input = s.into_owned();
+    let (_, bytes) = from_hex_core(&input, usize::MAX)?;
+    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
+    let buf_h = match vm.heap.get(ta_h) {
+        Some(HeapObject::TypedArray(ta)) => ta.buffer,
+        _ => return Err(EcmaError::TypeError("Allocation failed".into())),
+    };
+    if let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h) {
+        ab.data.copy_from_slice(&bytes);
+    }
+    Ok(JsValue::from_handle(ta_h))
+}
+
+fn uint8_to_hex(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let (_ta_h, buf_h, offset, len) = require_uint8_array(vm, this)?;
+    let src = vm
+        .heap
+        .buffer_bytes_synced(buf_h)
+        .and_then(|b| b.get(offset..offset + len))
+        .ok_or_else(|| EcmaError::TypeError("ArrayBuffer is detached".into()))?;
+    let mut out = String::with_capacity(src.len() * 2);
+    for &byte in src {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn uint8_set_from_hex(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_ta_h, buf_h, _offset, len) = require_uint8_array(vm, this)?;
+    let Some(s_val) = args.first().copied() else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let Some(s) = vm.heap.as_str(s_val) else {
+        return Err(EcmaError::TypeError("Expected string argument".into()));
+    };
+    let input = s.into_owned();
+    if matches!(vm.heap.get(buf_h), Some(HeapObject::ArrayBuffer(b)) if b.immutable) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
+    let (_ta_h2, buf_h2, offset2, len2) = require_uint8_array(vm, this)?;
+    let (read, bytes) = from_hex_core(&input, len2)?;
+    let written = bytes.len().min(len);
+    if buf_h == buf_h2
+        && let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h2)
+        && let Some(dst) = ab.data.get_mut(offset2..offset2 + written)
+    {
+        dst.copy_from_slice(&bytes[..written]);
+        ab.dirty = true;
+    }
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        true, true, true,
+    ));
+    let _ = vm.heap.define_property(
+        obj,
+        "read",
+        JsValue::from_f64(read as f64),
+        data,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        obj,
+        "written",
+        JsValue::from_f64(written as f64),
+        data,
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(obj))
 }
 
 #[cfg(test)]

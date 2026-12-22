@@ -809,7 +809,7 @@ impl<'a> Lexer<'a> {
         let mut in_class = false;
         let mut closed = false;
         while let Some(ch) = self.advance() {
-            if ch == '\n' || ch == '\r' {
+            if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                 return Err(EcmaError::SyntaxError(
                     "Unterminated regular expression literal".into(),
                 ));
@@ -821,7 +821,7 @@ impl<'a> Lexer<'a> {
                         "Unterminated escape in regular expression literal".into(),
                     ));
                 };
-                if next == '\n' || next == '\r' {
+                if matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                     return Err(EcmaError::SyntaxError(
                         "Unterminated regular expression literal".into(),
                     ));
