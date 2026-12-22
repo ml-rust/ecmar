@@ -2522,7 +2522,7 @@ impl Vm {
                             entry_pc: target,
                             boxed_key: Some(boxed.clone()),
                         },
-                        0,
+                        2,
                         true,
                         osr_boxed,
                     );
@@ -2768,7 +2768,7 @@ impl Vm {
                             entry_pc: target,
                             boxed_key: None,
                         },
-                        0,
+                        2,
                         true,
                         osr_boxed,
                     );
@@ -3006,16 +3006,16 @@ impl Vm {
                         let mut osr_boxed =
                             boxed_key.as_ref().map_or_else(Vec::new, |b| b.to_vec());
                         osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                        self.enqueue_bg_compile(
-                            crate::jit::bg::BgJobKind::Osr {
-                                proto_id,
-                                entry_pc: target,
-                                boxed_key,
-                            },
-                            0,
-                            true,
-                            osr_boxed,
-                        );
+                            self.enqueue_bg_compile(
+                                crate::jit::bg::BgJobKind::Osr {
+                                    proto_id,
+                                    entry_pc: target,
+                                    boxed_key,
+                                },
+                                2,
+                                true,
+                                osr_boxed,
+                            );
                     }
                 }
                 OsrOutcome::Return(JsValue::from_bits(bits))
@@ -3311,7 +3311,7 @@ impl Vm {
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {
-                    0
+                    2
                 } else if optimize && (has_loop || fast_execs >= 512) {
                     1
                 } else {
