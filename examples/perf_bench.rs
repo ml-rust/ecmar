@@ -8,11 +8,12 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use ecmar::vm::VmConfig;
-use ecmar::{DEFAULT_MAX_HEAP_BYTES, EcmaError, Realm};
+use ecmar::vm::{VmConfig, VmStats};
+use ecmar::{DEFAULT_MAX_HEAP_BYTES, EcmaError, EcmaResult, JsValue, Realm};
 
 const WARMUP_RUNS: usize = 1;
 const MEASURED_RUNS: usize = 5;
+const IFRAME_CHURN_COUNT: usize = 20;
 
 struct BenchSpec {
     id: &'static str,
@@ -912,6 +913,13 @@ run();
 "#
             .to_owned(),
         },
+        BenchSpec {
+            id: "B25",
+            name: "iframe_churn",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: None,
+            source: String::new(),
+        },
     ]
 }
 
@@ -939,6 +947,257 @@ impl BenchMode {
             Self::Warm => "warm",
         }
     }
+}
+
+fn register_dom_host_fns(realm: &mut Realm) -> EcmaResult<()> {
+    realm.register_host_fn(
+        "__dom_set_attr",
+        Box::new(|_vm, args| {
+            let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            let key = args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            let val = args.get(2).and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            Ok(JsValue::from_int((id ^ key ^ val) & 0x7fff_ffff))
+        }),
+    )?;
+    realm.register_host_fn(
+        "__dom_append",
+        Box::new(|_vm, args| {
+            let parent = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            let child = args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            Ok(JsValue::from_int(
+                parent.wrapping_mul(31).wrapping_add(child) & 0x7fff_ffff,
+            ))
+        }),
+    )?;
+    realm.register_host_fn(
+        "__dom_query",
+        Box::new(|_vm, args| {
+            let sel = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+            Ok(JsValue::from_int(
+                sel.wrapping_mul(17).wrapping_add(3) & 0x7fff_ffff,
+            ))
+        }),
+    )?;
+    Ok(())
+}
+
+fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
+    acc.tier1_compilations += s.tier1_compilations;
+    acc.native_jit_compilations += s.native_jit_compilations;
+    acc.native_jit_executions += s.native_jit_executions;
+    acc.ic_hits += s.ic_hits;
+    acc.ic_misses += s.ic_misses;
+    acc.gc_runs += s.gc_runs;
+    acc.instructions_executed += s.instructions_executed;
+    acc.jit_compile_ns += s.jit_compile_ns;
+    acc.jit_tier1_compiles += s.jit_tier1_compiles;
+    acc.jit_tier2_compiles += s.jit_tier2_compiles;
+    acc.jit_compile_failures += s.jit_compile_failures;
+}
+
+fn build_iframe_churn_source(seed: usize) -> String {
+    let mut s = String::with_capacity(28_000);
+    let _ = writeln!(s, "var SEED = {seed};");
+
+    // 110 dead/uncalled framework module functions (~50% of bundle).
+    for i in 0..110 {
+        let _ = writeln!(
+            s,
+            "function deadModule_{i}(a, b) {{\n\
+               var x = (a + {k}) ^ (b + {i});\n\
+               if ((x & 3) === 0) {{ return (x * 13 + {j}) | 0; }}\n\
+               var obj = {{ k: x, v: b + {i}, flag: (x & 1) }};\n\
+               return (obj.k + obj.v + obj.flag) | 0;\n\
+             }}",
+            k = (i * 7 + 3) % 97,
+            j = (i * 11 + 5) % 89
+        );
+    }
+
+    // Active Widget constructor + 10 prototype methods.
+    s.push_str(
+        "function Widget(id, seed) {\n\
+           this.id = id;\n\
+           this.seed = seed;\n\
+           this.x = (id * 3 + seed) | 0;\n\
+           this.y = (id * 5 + seed * 2) | 0;\n\
+           this.w = 10 + (id & 15);\n\
+           this.h = 8 + ((id >> 1) & 7);\n\
+           this.dirty = 1;\n\
+           this.acc = seed;\n\
+         }\n\
+         Widget.prototype.render = function(t) {\n\
+           this.acc = (this.acc + this.x * 3 + this.y + t) | 0;\n\
+           this.dirty = 0;\n\
+           return __dom_set_attr(this.id, 11, this.acc);\n\
+         };\n\
+         Widget.prototype.update = function(dx, dy) {\n\
+           this.x = (this.x + dx) | 0;\n\
+           this.y = (this.y + dy) | 0;\n\
+           this.dirty = 1;\n\
+           return (this.x ^ this.y) | 0;\n\
+         };\n\
+         Widget.prototype.layout = function(pad) {\n\
+           this.w = (this.w + (pad & 3)) | 0;\n\
+           this.h = (this.h + ((pad >> 2) & 3)) | 0;\n\
+           return (this.w * this.h) | 0;\n\
+         };\n\
+         Widget.prototype.style = function(k) {\n\
+           return __dom_set_attr(this.id, k, (this.w ^ this.h) | 0);\n\
+         };\n\
+         Widget.prototype.measure = function() {\n\
+           return (this.x + this.y + this.w + this.h) | 0;\n\
+         };\n\
+         Widget.prototype.diff = function(other) {\n\
+           return ((this.x - other.x) + (this.y - other.y) + (this.acc ^ other.acc)) | 0;\n\
+         };\n\
+         Widget.prototype.patch = function(v) {\n\
+           this.acc = (this.acc + v) | 0;\n\
+           return __dom_append(this.id, v & 255);\n\
+         };\n\
+         Widget.prototype.serialize = function() {\n\
+           return (this.id * 31 + this.acc) | 0;\n\
+         };\n\
+         Widget.prototype.reset = function(s) {\n\
+           this.x = s; this.y = s + 1; this.dirty = 0;\n\
+           return this.x;\n\
+         };\n\
+         Widget.prototype.score = function() {\n\
+           return (this.acc + this.measure() + this.dirty) | 0;\n\
+         };\n",
+    );
+
+    // 29 small active utility functions.
+    for i in 0..29 {
+        let _ = writeln!(
+            s,
+            "function util_{i}(a, b) {{ return ((a * {m}) + (b ^ {c})) | 0; }}",
+            m = (i % 7) + 3,
+            c = i * 5 + 1
+        );
+    }
+
+    // 40 active component helper functions.
+    for i in 0..40 {
+        let u = i % 29;
+        let _ = writeln!(
+            s,
+            "function comp_{i}(w, n) {{\n\
+               var v = util_{u}(w.x + n, w.y + {i});\n\
+               w.acc = (w.acc + (v & 1023)) | 0;\n\
+               return v;\n\
+             }}"
+        );
+    }
+
+    // 30 closure/event-handler factories.
+    for i in 0..30 {
+        let _ = writeln!(
+            s,
+            "function makeHandler_{i}(base) {{\n\
+               var state = (base + {i}) | 0;\n\
+               return function(ev) {{\n\
+                 state = (state + ev + {k}) | 0;\n\
+                 return __dom_query(state & 1023);\n\
+               }};\n\
+             }}",
+            k = (i % 13) + 1
+        );
+    }
+
+    // Build small dispatch tables so all active helpers/handlers are exercised cleanly.
+    s.push_str("var COMPS = [");
+    for i in 0..40 {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "comp_{i}");
+    }
+    s.push_str("];\nvar HANDLERS = [\n");
+    for i in 0..30 {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "makeHandler_{i}(SEED + {i})");
+    }
+    s.push_str(
+        "\n];\n\
+         function run() {\n\
+           var w1 = new Widget(SEED + 1, SEED * 17 + 3);\n\
+           var w2 = new Widget(SEED + 2, SEED * 29 + 7);\n\
+           var sum = 0;\n\
+           for (var i = 0; i < 150; i++) {\n\
+             sum = (sum + w1.update(i & 7, (i >> 2) & 7)) | 0;\n\
+             sum = (sum + w1.layout(i)) | 0;\n\
+             sum = (sum + w1.render(i + SEED)) | 0;\n\
+             sum = (sum + w1.style((i & 15) + 1)) | 0;\n\
+             sum = (sum + w2.patch(w1.measure())) | 0;\n\
+             sum = (sum + w1.diff(w2)) | 0;\n\
+             var c = COMPS[i % 40];\n\
+             sum = (sum + c(w1, i)) | 0;\n\
+             var h = HANDLERS[i % 30];\n\
+             sum = (sum + h(i + SEED)) | 0;\n\
+             if ((i & 31) === 31) {\n\
+               sum = (sum + w2.serialize()) | 0;\n\
+               w2.reset(i + SEED);\n\
+             }\n\
+           }\n\
+           sum = (sum + w1.score() + w2.score()) | 0;\n\
+           return sum | 0;\n\
+         }\n\
+         run();\n",
+    );
+
+    s
+}
+
+struct IframeChurnRun {
+    elapsed_ms: f64,
+    checksum: JsValue,
+    stats: VmStats,
+    peak_live_bytes: usize,
+}
+
+fn run_iframe_churn(
+    spec: &BenchSpec,
+    sources: &[String],
+    jit_enabled: bool,
+) -> Result<Result<IframeChurnRun, &'static str>, String> {
+    let mut agg_stats = VmStats::default();
+    let mut peak_live_bytes = 0usize;
+    let mut total_checksum = 0_i32;
+
+    let start = Instant::now();
+    for (idx, source) in sources.iter().enumerate() {
+        let cfg = make_config(spec);
+        let mut realm = Realm::with_config(cfg)
+            .map_err(|err| format!("failed to create realm {idx} for {}: {err}", spec.id))?;
+        realm.set_jit_enabled(jit_enabled);
+        register_dom_host_fns(&mut realm)
+            .map_err(|err| format!("failed to register host fns for {}: {err}", spec.id))?;
+
+        match realm.eval(source) {
+            Ok(val) => {
+                let n = val.as_number().unwrap_or(0.0) as i32;
+                total_checksum = total_checksum
+                    .wrapping_mul(31)
+                    .wrapping_add(n ^ (idx as i32));
+                add_vm_stats(&mut agg_stats, realm.stats());
+                peak_live_bytes = peak_live_bytes.max(realm.live_bytes());
+            }
+            Err(err) => {
+                return Ok(Err(error_variant(&err)));
+            }
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(Ok(IframeChurnRun {
+        elapsed_ms,
+        checksum: JsValue::from_int(total_checksum),
+        stats: agg_stats,
+        peak_live_bytes,
+    }))
 }
 
 fn format_checksum(val: ecmar::JsValue) -> String {
@@ -1049,85 +1308,117 @@ fn main() -> Result<(), String> {
         let mut last_stats = None;
         let mut last_live_bytes = 0usize;
 
-        match mode {
-            BenchMode::Fresh => {
-                for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                    let cfg = make_config(spec);
-                    let mut realm = Realm::with_config(cfg)
-                        .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
-                    realm.set_jit_enabled(jit_enabled);
-
-                    let start = Instant::now();
-                    let res = realm.eval(&spec.source);
-                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-                    match res {
-                        Ok(val) => {
-                            let bits = val.to_bits();
-                            if let Some(expected) = expected_bits {
-                                if bits != expected {
-                                    failed = Some("ChecksumMismatch");
-                                    break;
-                                }
-                            } else {
-                                expected_bits = Some(bits);
-                                checksum = format_checksum(val);
+        if spec.id == "B25" {
+            let sources: Vec<String> = (0..IFRAME_CHURN_COUNT)
+                .map(build_iframe_churn_source)
+                .collect();
+            for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
+                match run_iframe_churn(spec, &sources, jit_enabled)? {
+                    Ok(run) => {
+                        let bits = run.checksum.to_bits();
+                        if let Some(expected) = expected_bits {
+                            if bits != expected {
+                                failed = Some("ChecksumMismatch");
+                                break;
                             }
-                            if run_idx >= WARMUP_RUNS {
-                                samples_ms.push(elapsed_ms);
-                                last_stats = Some(realm.stats());
-                                last_live_bytes = realm.live_bytes();
-                            }
+                        } else {
+                            expected_bits = Some(bits);
+                            checksum = format_checksum(run.checksum);
                         }
-                        Err(err) => {
-                            failed = Some(error_variant(&err));
-                            break;
+                        if run_idx >= WARMUP_RUNS {
+                            samples_ms.push(run.elapsed_ms);
+                            last_stats = Some(run.stats);
+                            last_live_bytes = run.peak_live_bytes;
                         }
+                    }
+                    Err(variant) => {
+                        failed = Some(variant);
+                        break;
                     }
                 }
             }
-            BenchMode::Warm => {
-                let cfg = make_config(spec);
-                let fuel = spec.fuel.map(|_| cfg.fuel);
-                let mut realm = Realm::with_config(cfg)
-                    .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
-                realm.set_jit_enabled(jit_enabled);
+        } else {
+            match mode {
+                BenchMode::Fresh => {
+                    for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
+                        let cfg = make_config(spec);
+                        let mut realm = Realm::with_config(cfg).map_err(|err| {
+                            format!("failed to create realm for {}: {err}", spec.id)
+                        })?;
+                        realm.set_jit_enabled(jit_enabled);
 
-                match realm.eval(&spec.source) {
-                    Ok(val) => {
-                        expected_bits = Some(val.to_bits());
-                        checksum = format_checksum(val);
-                    }
-                    Err(err) => {
-                        failed = Some(error_variant(&err));
-                    }
-                }
-
-                if failed.is_none() {
-                    for _ in 0..MEASURED_RUNS {
-                        if let Some(f) = fuel {
-                            realm.set_fuel(f);
-                        }
                         let start = Instant::now();
-                        let res = realm.eval("run();");
+                        let res = realm.eval(&spec.source);
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
                         match res {
                             Ok(val) => {
                                 let bits = val.to_bits();
-                                if let Some(expected) = expected_bits
-                                    && bits != expected
-                                {
-                                    failed = Some("ChecksumMismatch");
-                                    break;
+                                if let Some(expected) = expected_bits {
+                                    if bits != expected {
+                                        failed = Some("ChecksumMismatch");
+                                        break;
+                                    }
+                                } else {
+                                    expected_bits = Some(bits);
+                                    checksum = format_checksum(val);
                                 }
-                                samples_ms.push(elapsed_ms);
-                                last_stats = Some(realm.stats());
-                                last_live_bytes = realm.live_bytes();
+                                if run_idx >= WARMUP_RUNS {
+                                    samples_ms.push(elapsed_ms);
+                                    last_stats = Some(realm.stats());
+                                    last_live_bytes = realm.live_bytes();
+                                }
                             }
                             Err(err) => {
                                 failed = Some(error_variant(&err));
                                 break;
+                            }
+                        }
+                    }
+                }
+                BenchMode::Warm => {
+                    let cfg = make_config(spec);
+                    let fuel = spec.fuel.map(|_| cfg.fuel);
+                    let mut realm = Realm::with_config(cfg)
+                        .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
+                    realm.set_jit_enabled(jit_enabled);
+
+                    match realm.eval(&spec.source) {
+                        Ok(val) => {
+                            expected_bits = Some(val.to_bits());
+                            checksum = format_checksum(val);
+                        }
+                        Err(err) => {
+                            failed = Some(error_variant(&err));
+                        }
+                    }
+
+                    if failed.is_none() {
+                        for _ in 0..MEASURED_RUNS {
+                            if let Some(f) = fuel {
+                                realm.set_fuel(f);
+                            }
+                            let start = Instant::now();
+                            let res = realm.eval("run();");
+                            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+                            match res {
+                                Ok(val) => {
+                                    let bits = val.to_bits();
+                                    if let Some(expected) = expected_bits
+                                        && bits != expected
+                                    {
+                                        failed = Some("ChecksumMismatch");
+                                        break;
+                                    }
+                                    samples_ms.push(elapsed_ms);
+                                    last_stats = Some(realm.stats());
+                                    last_live_bytes = realm.live_bytes();
+                                }
+                                Err(err) => {
+                                    failed = Some(error_variant(&err));
+                                    break;
+                                }
                             }
                         }
                     }
