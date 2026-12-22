@@ -2920,28 +2920,19 @@ fn get_own_descriptor_for(
                     PropertyDescriptor::data(PropertyAttributes::new(writable, false, false)),
                 )));
             }
-            if let Some(entry) = vm.array_props.get(&target_h).copied() {
-                match entry {
-                    crate::vm::ArrayPropBag::Obj(bag) => {
-                        if let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes) {
-                            return Ok(Some(found));
-                        }
-                    }
-                    crate::vm::ArrayPropBag::RegExpMatch {
-                        index,
-                        input,
-                        groups,
-                    } => {
-                        if let Some(val) =
-                            crate::vm::ArrayPropBag::regexp_prop(index, input, groups, key)
-                        {
-                            return Ok(Some((
-                                val,
-                                PropertyDescriptor::data(PropertyAttributes::new(true, true, true)),
-                            )));
-                        }
-                    }
-                }
+            if let Some(m) = vm.get_regexp_match(target_h)
+                && let Some(val) =
+                    crate::vm::ArrayPropBag::regexp_prop(m.index, m.input, m.groups, key)
+            {
+                return Ok(Some((
+                    val,
+                    PropertyDescriptor::data(PropertyAttributes::new(true, true, true)),
+                )));
+            }
+            if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h).copied()
+                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+            {
+                return Ok(Some(found));
             }
             if let Ok(idx) = key.parse::<usize>()
                 && let Some(HeapObject::Array(a)) = vm.heap.get(target_h)
@@ -3792,7 +3783,7 @@ fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
         | HeapKind::WeakRef
         | HeapKind::FinalizationRegistry => match vm.array_props.get(&h).copied() {
             Some(crate::vm::ArrayPropBag::Obj(bag)) => Some(bag),
-            Some(crate::vm::ArrayPropBag::RegExpMatch { .. }) | None => None,
+            None => None,
         },
         HeapKind::Function => match vm.heap.get(h) {
             Some(HeapObject::Function(f)) => f.props,
@@ -4434,14 +4425,11 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                 vm.array_props
                     .get(&h)
                     .copied()
-                    .is_some_and(|entry| match entry {
-                        crate::vm::ArrayPropBag::Obj(bag) => {
-                            vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                        }
-                        crate::vm::ArrayPropBag::RegExpMatch { .. } => {
-                            matches!(key.as_ref(), "index" | "input" | "groups")
-                        }
+                    .is_some_and(|crate::vm::ArrayPropBag::Obj(bag)| {
+                        vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
                     })
+                    || (vm.get_regexp_match(h).is_some()
+                        && matches!(key.as_ref(), "index" | "input" | "groups"))
             }
         }
         HeapKind::String => key == "length",

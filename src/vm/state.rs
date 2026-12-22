@@ -32,23 +32,22 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
 /// Maximum number of slots permitted on the contiguous VM register stack (1 MiB of `JsValue`).
 pub(crate) const MAX_REG_STACK: usize = 131_072;
 
+/// Lazy `{ index, input, groups }` metadata for a `RegExp.exec` result array.
+#[derive(Clone, Copy)]
+pub(crate) struct RegExpMatchMeta {
+    /// Match start UTF-16 code unit index.
+    pub(crate) index: u32,
+    /// Input string value.
+    pub(crate) input: JsValue,
+    /// Named capture groups value (`undefined` when none).
+    pub(crate) groups: JsValue,
+}
+
 /// Property bag backing named own properties on `Array` instances.
-///
-/// `RegExp.exec` results avoid allocating a heap `Object` bag until a named property
-/// is mutated, deleted, or otherwise requires a real object handle.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ArrayPropBag {
     /// Materialized property bag object.
     Obj(Handle),
-    /// Lazy `{ index, input, groups }` bag for a `RegExp.exec` result array.
-    RegExpMatch {
-        /// Match start UTF-16 code unit index.
-        index: u32,
-        /// Input string value.
-        input: JsValue,
-        /// Named capture groups value (`undefined` when none).
-        groups: JsValue,
-    },
 }
 
 impl ArrayPropBag {
@@ -708,6 +707,10 @@ pub struct Vm {
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
+    /// Slot-indexed side-table for lazy `RegExp.exec` match metadata (`{ index, input, groups }`).
+    pub(crate) regexp_match_slots: Vec<Option<RegExpMatchMeta>>,
+    /// Live handles with active entries in `regexp_match_slots` for O(K) GC tracing and sweeping.
+    pub(crate) regexp_match_handles: Vec<Handle>,
     /// Whether any `HeapKind::RegExp` handle has an own-property bag in `array_props`.
     pub(crate) has_regexp_own_props: bool,
     /// Per-instance custom `[[Prototype]]` for non-`Object` built-ins (`Array`, `RegExp`, `Map`, etc.).
@@ -998,6 +1001,8 @@ impl Vm {
             native_protos: FxHashMap::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
+            regexp_match_slots: Vec::new(),
+            regexp_match_handles: Vec::new(),
             has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
             template_cache: FxHashMap::default(),
@@ -1941,35 +1946,36 @@ impl Vm {
             | crate::value::HeapKind::DataView
             | crate::value::HeapKind::WeakRef
             | crate::value::HeapKind::FinalizationRegistry => {
-                match self.array_props.get(&obj).copied() {
-                    Some(ArrayPropBag::Obj(bag)) => return Ok(bag),
-                    Some(ArrayPropBag::RegExpMatch {
-                        index,
-                        input,
-                        groups,
-                    }) => {
-                        let shape = self.regexp_match_bag_shape()?;
-                        let index_val = i32::try_from(index)
-                            .map(JsValue::from_int)
-                            .unwrap_or_else(|_| JsValue::from_f64(f64::from(index)));
-                        let saved = self.save_roots();
-                        self.push_root(input);
-                        self.push_root(groups);
-                        let bag = self.heap.alloc_object_with_inline_3(
-                            self.object_proto,
-                            shape,
-                            [index_val, input, groups],
-                        );
-                        self.restore_roots(saved);
-                        let bag = bag?;
-                        self.array_props.insert(obj, ArrayPropBag::Obj(bag));
-                        if obj.kind() == crate::value::HeapKind::RegExp {
-                            self.has_regexp_own_props = true;
-                        }
-                        self.heap.write_barrier(obj.index() as usize);
-                        return Ok(bag);
+                if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&obj).copied() {
+                    return Ok(bag);
+                }
+                if let Some(RegExpMatchMeta {
+                    index,
+                    input,
+                    groups,
+                }) = self.take_regexp_match(obj)
+                {
+                    let shape = self.regexp_match_bag_shape()?;
+                    let index_val = i32::try_from(index)
+                        .map(JsValue::from_int)
+                        .unwrap_or_else(|_| JsValue::from_f64(f64::from(index)));
+                    let saved = self.save_roots();
+                    self.push_root(input);
+                    self.push_root(groups);
+                    let bag = self.heap.alloc_object_with_inline_3(
+                        self.object_proto,
+                        shape,
+                        [index_val, input, groups],
+                    );
+                    self.restore_roots(saved);
+                    let bag = bag?;
+                    self.array_props.insert(obj, ArrayPropBag::Obj(bag));
+                    self.array_props_len = self.array_props.len() as u64;
+                    if obj.kind() == crate::value::HeapKind::RegExp {
+                        self.has_regexp_own_props = true;
                     }
-                    None => {}
+                    self.heap.write_barrier(obj.index() as usize);
+                    return Ok(bag);
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, ArrayPropBag::Obj(bag));
@@ -2446,6 +2452,17 @@ impl Vm {
             uvs.clear();
         }
         roots.extend(self.temp_roots.iter().copied());
+        for &h in &self.regexp_match_handles {
+            if let Some(m) = self
+                .regexp_match_slots
+                .get(h.index() as usize)
+                .copied()
+                .flatten()
+            {
+                roots.push(m.input);
+                roots.push(m.groups);
+            }
+        }
         let active_top = self.reg_top.min(self.reg_stack.len());
         roots.extend(self.reg_stack[..active_top].iter().copied());
         #[cfg(feature = "jit")]
@@ -2649,12 +2666,74 @@ impl Vm {
         self.instance_protos.get(&h).copied().unwrap_or(default)
     }
 
+    /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) slot side-table.
+    #[inline]
+    pub(crate) fn set_regexp_match(
+        &mut self,
+        handle: Handle,
+        index: u32,
+        input: JsValue,
+        groups: JsValue,
+    ) {
+        let idx = handle.index() as usize;
+        if idx >= self.regexp_match_slots.len() {
+            self.regexp_match_slots.resize(idx + 1, None);
+        }
+        let was_none = self.regexp_match_slots[idx].is_none();
+        self.regexp_match_slots[idx] = Some(RegExpMatchMeta {
+            index,
+            input,
+            groups,
+        });
+        if was_none {
+            self.regexp_match_handles.push(handle);
+        }
+    }
+
+    /// Reads lazy `RegExp.exec` match metadata for `handle` in O(1).
+    #[inline]
+    pub(crate) fn get_regexp_match(&self, handle: Handle) -> Option<RegExpMatchMeta> {
+        if self.regexp_match_handles.is_empty() {
+            return None;
+        }
+        self.regexp_match_slots
+            .get(handle.index() as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Removes and returns lazy `RegExp.exec` match metadata for `handle`.
+    #[inline]
+    pub(crate) fn take_regexp_match(&mut self, handle: Handle) -> Option<RegExpMatchMeta> {
+        if self.regexp_match_handles.is_empty() {
+            return None;
+        }
+        let idx = handle.index() as usize;
+        self.regexp_match_slots
+            .get_mut(idx)
+            .and_then(Option::take)
+    }
+
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
         self.regex_exec_cache = None;
         self.last_regexp_hit = None;
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
+        if !self.regexp_match_handles.is_empty() {
+            let heap = &self.heap;
+            let slots = &mut self.regexp_match_slots;
+            self.regexp_match_handles.retain(|&h| {
+                if heap.get(h).is_some() {
+                    true
+                } else {
+                    if let Some(slot) = slots.get_mut(h.index() as usize) {
+                        *slot = None;
+                    }
+                    false
+                }
+            });
+        }
         self.instance_protos
             .retain(|h, _| self.heap.get(*h).is_some());
         let mut cleared_proto_ic = false;

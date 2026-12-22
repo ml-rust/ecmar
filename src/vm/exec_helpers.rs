@@ -3596,6 +3596,45 @@ impl Vm {
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
                 if tier_up_capped && ctx.baseline_osr_budget == 0 && ctx.fuel != 0 {
+                    if !self.sync_jit {
+                        let should_enqueue = match &boxed_key {
+                            Some(boxed) => self
+                                .osr_boxed_cache
+                                .get(&(proto_id, target, boxed.clone()))
+                                .is_some_and(|e| {
+                                    !e.disabled
+                                        && !e.bg_pending
+                                        && e.compiled.is_some()
+                                        && !e.optimized
+                                        && e.fast_execs >= osr_tier_up_threshold
+                                }),
+                            None => self
+                                .osr_unboxed_cache
+                                .get(&(proto_id, target))
+                                .is_some_and(|e| {
+                                    !e.disabled
+                                        && !e.bg_pending
+                                        && e.compiled.is_some()
+                                        && !e.optimized
+                                        && e.fast_execs >= osr_tier_up_threshold
+                                }),
+                        };
+                        if should_enqueue {
+                            let mut osr_boxed =
+                                boxed_key.as_ref().map_or_else(Vec::new, |b| b.to_vec());
+                            osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                            self.enqueue_bg_compile(
+                                crate::jit::bg::BgJobKind::Osr {
+                                    proto_id,
+                                    entry_pc: target,
+                                    boxed_key,
+                                },
+                                2,
+                                true,
+                                osr_boxed,
+                            );
+                        }
+                    }
                     OsrOutcome::Deopt
                 } else {
                     OsrOutcome::Error(EcmaError::FuelExhausted)

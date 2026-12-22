@@ -2202,15 +2202,12 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 items.push(val);
             }
             if ok && let Ok(arr_h) = vm.heap.alloc_array(items) {
-                vm.array_props.insert(
+                vm.set_regexp_match(
                     arr_h,
-                    crate::vm::ArrayPropBag::RegExpMatch {
-                        index: u32::try_from(m0_start).unwrap_or(u32::MAX),
-                        input: arg_val,
-                        groups: JsValue::undefined(),
-                    },
+                    u32::try_from(m0_start).unwrap_or(u32::MAX),
+                    arg_val,
+                    JsValue::undefined(),
                 );
-                vm.array_props_len = vm.array_props.len() as u64;
                 if let Some(re_arc) = regex_arc {
                     vm.record_regexp_match_lazy(arg_h, re_arc, 0);
                 } else if let Some(m) = vm.last_regexp_match.as_mut() {

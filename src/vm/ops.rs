@@ -966,23 +966,21 @@ impl Vm {
                     let len = self.array_logical_len(handle);
                     return Ok(Self::number_to_value(len as f64));
                 }
+                if let Some(m) = self.get_regexp_match(handle)
+                    && let Some(val) =
+                        ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                {
+                    return Ok(val);
+                }
                 let entry = if self.array_props_len > 0 {
                     self.array_props.get(&handle).copied()
                 } else {
                     None
                 };
-                if let Some(entry) = entry {
-                    let hit = match entry {
-                        ArrayPropBag::Obj(bag) => self.read_bag_property(bag, name, obj)?,
-                        ArrayPropBag::RegExpMatch {
-                            index,
-                            input,
-                            groups,
-                        } => ArrayPropBag::regexp_prop(index, input, groups, name),
-                    };
-                    if let Some(val) = hit {
-                        return Ok(val);
-                    }
+                if let Some(ArrayPropBag::Obj(bag)) = entry
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
                 }
                 if let Some(idx) = parse_array_index(name)
                     && let Some(HeapObject::Array(a)) = self.heap.get(handle)
@@ -1594,20 +1592,16 @@ impl Vm {
                     } else {
                         None
                     };
-                    if let Some(entry) = entry {
-                        let hit = match entry {
-                            ArrayPropBag::Obj(bag) => {
-                                self.read_bag_property(bag, name, receiver)?
-                            }
-                            ArrayPropBag::RegExpMatch {
-                                index,
-                                input,
-                                groups,
-                            } => ArrayPropBag::regexp_prop(index, input, groups, name),
-                        };
-                        if let Some(val) = hit {
-                            return Ok(val);
-                        }
+                    if let Some(m) = self.get_regexp_match(h)
+                        && let Some(val) =
+                            ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                    {
+                        return Ok(val);
+                    }
+                    if let Some(ArrayPropBag::Obj(bag)) = entry
+                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
+                    {
+                        return Ok(val);
                     }
                     if let Some(idx) = parse_array_index(name)
                         && let Some(HeapObject::Array(a)) = self.heap.get(h)
@@ -2340,18 +2334,16 @@ impl Vm {
                     let len = self.array_logical_len(handle);
                     return Ok(Self::number_to_value(len as f64));
                 }
-                if let Some(entry) = entry {
-                    let hit = match entry {
-                        ArrayPropBag::Obj(bag) => self.read_bag_property(bag, &name, obj)?,
-                        ArrayPropBag::RegExpMatch {
-                            index,
-                            input,
-                            groups,
-                        } => ArrayPropBag::regexp_prop(index, input, groups, &name),
-                    };
-                    if let Some(val) = hit {
-                        return Ok(val);
-                    }
+                if let Some(m) = self.get_regexp_match(handle)
+                    && let Some(val) =
+                        ArrayPropBag::regexp_prop(m.index, m.input, m.groups, &name)
+                {
+                    return Ok(val);
+                }
+                if let Some(ArrayPropBag::Obj(bag)) = entry
+                    && let Some(val) = self.read_bag_property(bag, &name, obj)?
+                {
+                    return Ok(val);
                 }
                 if let Some(idx) = parse_array_index(&name)
                     && let Some(HeapObject::Array(a)) = self.heap.get(handle)
@@ -3735,17 +3727,7 @@ impl Vm {
                     self.heap.refresh_fast_meta(h);
                     return Ok(true);
                 }
-                if let Some(entry) = self.array_props.get(&h).copied() {
-                    let bag = match entry {
-                        ArrayPropBag::Obj(bag) => bag,
-                        ArrayPropBag::RegExpMatch { .. } => {
-                            if matches!(name.as_ref(), "index" | "input" | "groups") {
-                                self.resolve_prop_target(h)?
-                            } else {
-                                return Ok(true);
-                            }
-                        }
-                    };
+                if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&h).copied() {
                     let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
                     if deleted
                         && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.is_prototype)
@@ -3753,6 +3735,13 @@ impl Vm {
                         self.bump_proto_epoch();
                     }
                     return Ok(deleted);
+                }
+                if self.get_regexp_match(h).is_some() {
+                    if matches!(name.as_ref(), "index" | "input" | "groups") {
+                        let bag = self.resolve_prop_target(h)?;
+                        return self.heap.remove_property(bag, &name, &mut self.shapes);
+                    }
+                    return Ok(true);
                 }
                 Ok(true)
             }

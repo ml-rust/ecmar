@@ -6638,15 +6638,12 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 items.push(val);
             }
             let arr_h = vm.heap.alloc_array(items)?;
-            vm.array_props.insert(
+            vm.set_regexp_match(
                 arr_h,
-                crate::vm::ArrayPropBag::RegExpMatch {
-                    index: u32::try_from(m0_start).unwrap_or(u32::MAX),
-                    input: arg0,
-                    groups: JsValue::undefined(),
-                },
+                u32::try_from(m0_start).unwrap_or(u32::MAX),
+                arg0,
+                JsValue::undefined(),
             );
-            vm.array_props_len = vm.array_props.len() as u64;
             if let Some(re_arc) = regex_arc {
                 vm.record_regexp_match_lazy(ih, re_arc, 0);
             }
@@ -7267,15 +7264,12 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         vm.record_regexp_match(ih, a_start, a_end, groups, last_paren);
     }
     if !has_indices {
-        vm.array_props.insert(
+        vm.set_regexp_match(
             arr,
-            crate::vm::ArrayPropBag::RegExpMatch {
-                index: u32::try_from(match_index_u16).unwrap_or(u32::MAX),
-                input: input_val,
-                groups: groups_val,
-            },
+            u32::try_from(match_index_u16).unwrap_or(u32::MAX),
+            input_val,
+            groups_val,
         );
-        vm.array_props_len = vm.array_props.len() as u64;
     }
     Ok(arr_val)
 }
@@ -7822,16 +7816,16 @@ mod tests {
             .as_handle()
             .ok_or("expected array handle")?;
         assert!(matches!(
-            realm.vm().array_props.get(&m_handle),
-            Some(crate::vm::ArrayPropBag::RegExpMatch { index: 0, .. })
+            realm.vm().get_regexp_match(m_handle),
+            Some(crate::vm::RegExpMatchMeta { index: 0, .. })
         ));
         let _ = realm.eval(
             "for (let i = 0; i < 6000; i++) { globalThis.__churn = { a: i, b: 'x' + i }; }",
         )?;
         realm.vm_mut().collect_garbage();
         assert!(matches!(
-            realm.vm().array_props.get(&m_handle),
-            Some(crate::vm::ArrayPropBag::RegExpMatch { index: 0, .. })
+            realm.vm().get_regexp_match(m_handle),
+            Some(crate::vm::RegExpMatchMeta { index: 0, .. })
         ));
         let after_gc = realm.eval(r#"__m.index === 0 && __m.input === "item-42""#)?;
         assert_eq!(realm.format_value(after_gc), "true");

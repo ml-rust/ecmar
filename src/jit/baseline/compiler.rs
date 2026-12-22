@@ -135,19 +135,19 @@ mod x86_64_impl {
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
-        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FAST_META_TA_F32,
-        FAST_META_TA_I32,
-        FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
+        FAST_META_ARRAY, FAST_META_DIRECT_FN_TAG, FAST_META_NO_PROTO, FAST_META_READONLY_BIT,
+        FAST_META_TA_F32, FAST_META_TA_I32, FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, LiveProtoIc};
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
         CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
-        JIT_STATUS_OK_INT, collect_boxed_regs,
+        JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF, collect_boxed_regs,
     };
     use crate::jit::runtime::{
-        JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+        DirectCallTarget, JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
+        SINGLE_OP_RETURN,
     };
     use crate::value::JsValue;
     use crate::vm::GlobalIcEntry;
@@ -165,6 +165,7 @@ mod x86_64_impl {
     const STRING_HANDLE_PREFIX: u64 = 0xfffd_0000;
     const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
     const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
+    const FUNCTION_HANDLE_PREFIX: u64 = 0xfffd_0003;
     const TYPED_ARRAY_HANDLE_PREFIX: u64 = 0xfffd_000a;
     const REGEXP_HANDLE_PREFIX: u64 = 0xfffd_000b;
 
@@ -195,6 +196,36 @@ mod x86_64_impl {
     const OFF_RESUME_PC: i32 = offset_of!(JitContext, resume_pc) as i32;
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
     const OFF_FAST_STATUS: i32 = offset_of!(JitContext, fast_status) as i32;
+    const OFF_PROTO_ID: i32 = offset_of!(JitContext, proto_id) as i32;
+    const OFF_UPVALUES_PTR: i32 = offset_of!(JitContext, upvalues_ptr) as i32;
+    const OFF_UPVALUES_LEN: i32 = offset_of!(JitContext, upvalues_len) as i32;
+    const OFF_REG_BASE: i32 = offset_of!(JitContext, reg_base) as i32;
+    const OFF_REG_COUNT: i32 = offset_of!(JitContext, reg_count) as i32;
+    const OFF_REG_STACK_BASE_PTR: i32 = offset_of!(JitContext, reg_stack_base_ptr) as i32;
+    const OFF_REG_STACK_CAP: i32 = offset_of!(JitContext, reg_stack_cap) as i32;
+    const OFF_REG_TOP_PTR: i32 = offset_of!(JitContext, reg_top_ptr) as i32;
+    const OFF_DIRECT_TARGETS_PTR: i32 = offset_of!(JitContext, direct_targets_ptr) as i32;
+    const OFF_DIRECT_TARGETS_LEN: i32 = offset_of!(JitContext, direct_targets_len) as i32;
+    const OFF_JIT_FRAMES_PTR: i32 = offset_of!(JitContext, jit_frames_ptr) as i32;
+    const OFF_JIT_FRAMES_LEN_PTR: i32 = offset_of!(JitContext, jit_frames_len_ptr) as i32;
+    const OFF_JIT_FRAMES_CAP: i32 = offset_of!(JitContext, jit_frames_cap) as i32;
+    const OFF_VM_FRAMES_DEPTH: i32 = offset_of!(JitContext, vm_frames_depth) as i32;
+    const OFF_GLOBAL_THIS_BITS: i32 = offset_of!(JitContext, global_this_bits) as i32;
+
+    const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
+    const OFF_DT_REG_COUNT: i32 = offset_of!(DirectCallTarget, reg_count) as i32;
+    const OFF_DT_IS_STRICT: i32 = offset_of!(DirectCallTarget, is_strict) as i32;
+    const OFF_DT_GLOBAL_ICS_PTR: i32 = offset_of!(DirectCallTarget, global_ics_ptr) as i32;
+    const OFF_DT_GLOBAL_ICS_LEN: i32 = offset_of!(DirectCallTarget, global_ics_len) as i32;
+    const SIZE_DIRECT_TARGET: usize = std::mem::size_of::<DirectCallTarget>();
+
+    const OFF_JF_PROTO_ID: i32 = offset_of!(JitFrame, proto_id) as i32;
+    const OFF_JF_REG_BASE: i32 = offset_of!(JitFrame, reg_base) as i32;
+    const OFF_JF_REG_COUNT: i32 = offset_of!(JitFrame, reg_count) as i32;
+    const OFF_JF_THIS_BITS: i32 = offset_of!(JitFrame, this_bits) as i32;
+    const OFF_JF_CALLEE_BITS: i32 = offset_of!(JitFrame, callee_bits) as i32;
+    const OFF_JF_VM_FRAMES_DEPTH: i32 = offset_of!(JitFrame, vm_frames_depth) as i32;
+    const SIZE_JIT_FRAME: usize = std::mem::size_of::<JitFrame>();
 
     const OFF_MATH_FLOOR: i32 = offset_of!(JitHelpers, math_floor) as i32;
     const OFF_MATH_SIN: i32 = offset_of!(JitHelpers, math_sin) as i32;
@@ -1272,7 +1303,7 @@ mod x86_64_impl {
                 self.emit_load_number_xmm(base + 1, Xmm::Xmm1, &mut miss);
                 self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
                 let j_nan = self.a.jcc_rel32(Cond::P);
-                miss.push(self.a.jcc_rel32(Cond::E));
+                let j_eq = self.a.jcc_rel32(Cond::E);
 
                 let pick_rhs_cond = match id {
                     BuiltinId::MathMin => Cond::A,
@@ -1282,6 +1313,14 @@ mod x86_64_impl {
                 let j_pick_rhs = self.a.jcc_rel32(pick_rhs_cond);
                 self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
                 let j_store = self.a.jmp_rel32();
+
+                let eq_pos = self.a.pos();
+                self.a.patch_rel32(j_eq, eq_pos);
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm1);
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+                let j_store_eq = self.a.jmp_rel32();
 
                 let rhs_pos = self.a.pos();
                 self.a.patch_rel32(j_pick_rhs, rhs_pos);
@@ -1294,6 +1333,7 @@ mod x86_64_impl {
 
                 let store_pos = self.a.pos();
                 self.a.patch_rel32(j_store, store_pos);
+                self.a.patch_rel32(j_store_eq, store_pos);
                 self.a.patch_rel32(j_store2, store_pos);
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 j_after_fast_host = Some(self.a.jmp_rel32());
@@ -1349,6 +1389,243 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_CALL_HOST_METHOD);
                 self.a.call_r(Reg::Rax);
                 j_after_host = Some(self.a.jmp_rel32());
+            } else if let Some(CallTarget::JsProto {
+                proto_id: target_proto_id,
+            }) = call_target
+            {
+                // 1. Guard callee is a plain Function handle matching `target_proto_id`.
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.emit_load_fast_meta_addr(FUNCTION_HANDLE_PREFIX, &mut miss);
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                self.a.cmp_ri32(Reg::Rcx, FAST_META_DIRECT_FN_TAG as i32);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.cmp_ri32(Reg::Rcx, target_proto_id as i32);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                // 2. Guard `target_proto_id < direct_targets_len` and `target.fn_ptr != 0`.
+                self.a.mov_rm(Reg::R9, CTX, OFF_DIRECT_TARGETS_LEN);
+                self.a.mov_ri64(Reg::R10, u64::from(target_proto_id));
+                self.a.cmp_rr(Reg::R10, Reg::R9);
+                miss.push(self.a.jcc_rel32(Cond::Ae));
+
+                self.a.mov_rm(Reg::Rsi, CTX, OFF_DIRECT_TARGETS_PTR);
+                let dt_off = (target_proto_id as usize * SIZE_DIRECT_TARGET) as i32;
+                self.a.lea_rm(Reg::Rsi, Reg::Rsi, dt_off);
+                self.a.mov_rm(Reg::Rdi, Reg::Rsi, OFF_DT_FN_PTR);
+                self.a.test_rr(Reg::Rdi, Reg::Rdi);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
+                // 3. Guard `jit_frames_len < jit_frames_cap`, `caller_top + reg_count <= reg_stack_cap`,
+                //    and `argc <= reg_count`.
+                self.a.mov_rm(Reg::R8, CTX, OFF_JIT_FRAMES_LEN_PTR);
+                self.a.mov_rm(Reg::R9, Reg::R8, 0); // old_jf_len
+                self.a.mov_rm(Reg::R10, CTX, OFF_JIT_FRAMES_CAP);
+                self.a.cmp_rr(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ae));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rsi, OFF_DT_REG_COUNT); // target_reg_count (zero-ext)
+                self.a.cmp_ri32(Reg::Rcx, i32::from(argc));
+                miss.push(self.a.jcc_rel32(Cond::B));
+
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_TOP_PTR);
+                self.a.mov_rm(Reg::R11, Reg::R10, 0); // caller_top
+                self.a.mov_rr(Reg::Rax, Reg::R11);
+                self.a.add_rr(Reg::Rax, Reg::Rcx); // new_top
+                self.a.cmp_rr(Reg::Rax, Reg::R11);
+                miss.push(self.a.jcc_rel32(Cond::B)); // wrap guard
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_STACK_CAP);
+                self.a.cmp_rr(Reg::Rax, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::A));
+
+                // Fast path: all guards passed.
+                // Registers currently live:
+                //   Rdx = &fast_meta[callee_idx]
+                //   Rsi = &direct_targets[target_proto_id]
+                //   Rdi = target_fn_ptr
+                //   Rcx = target_reg_count (u32 zero-ext)
+                //   R8  = jit_frames_len_ptr
+                //   R9  = old_jf_len
+                //   R11 = caller_top
+                //   Rax = new_top
+                self.a.sub_ri64(Reg::Rsp, 112);
+                self.a.mov_mr(Reg::Rsp, 72, Reg::R8); // jit_frames_len_ptr
+                self.a.mov_mr(Reg::Rsp, 80, Reg::R9); // old_jf_len
+                self.a.mov_mr(Reg::Rsp, 96, Reg::R11); // caller_top
+
+                // Save caller's JitContext fields.
+                self.a.mov_rm32(Reg::R10, CTX, OFF_PROTO_ID);
+                self.a.mov_mr(Reg::Rsp, 0, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_UPVALUES_PTR);
+                self.a.mov_mr(Reg::Rsp, 8, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_UPVALUES_LEN);
+                self.a.mov_mr(Reg::Rsp, 16, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_BASE);
+                self.a.mov_mr(Reg::Rsp, 24, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_REGS_PTR);
+                self.a.mov_mr(Reg::Rsp, 32, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_COUNT);
+                self.a.mov_mr(Reg::Rsp, 40, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_THIS_BITS);
+                self.a.mov_mr(Reg::Rsp, 48, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_GLOBAL_ICS_PTR);
+                self.a.mov_mr(Reg::Rsp, 56, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_GLOBAL_ICS_LEN);
+                self.a.mov_mr(Reg::Rsp, 64, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_TOP_PTR);
+                self.a.mov_mr(Reg::Rsp, 88, Reg::R10);
+                // Update reg_top = new_top.
+                self.a.mov_mr(Reg::R10, 0, Reg::Rax);
+
+                // Compute callee_regs_ptr = reg_stack_base_ptr + caller_top * 8.
+                self.a.mov_rm(Reg::R10, CTX, OFF_REG_STACK_BASE_PTR);
+                self.a.mov_rr(Reg::Rax, Reg::R11);
+                self.a.shl_ri8(Reg::Rax, 3);
+                self.a.add_rr(Reg::R10, Reg::Rax); // callee_regs_ptr
+
+                // Copy `argc` arguments from caller regs to callee regs.
+                for i in 0..argc {
+                    self.a.mov_rm(Reg::Rax, REGS, reg_off(base + i));
+                    self.a.mov_mr(Reg::R10, i32::from(i) * 8, Reg::Rax);
+                }
+
+                // Fill `argc..target_reg_count` with `TAG_UNDEFINED`.
+                self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                self.a.mov_ri32(Reg::R11, u32::from(argc));
+                self.a.lea_rm(Reg::R8, Reg::R10, i32::from(argc) * 8);
+                let fill_hdr = self.a.pos();
+                self.a.cmp_rr(Reg::R11, Reg::Rcx);
+                let j_fill_done = self.a.jcc_rel32(Cond::Ae);
+                self.a.mov_mr(Reg::R8, 0, Reg::Rax);
+                self.a.add_ri64(Reg::R8, 8);
+                self.a.add_ri32(Reg::R11, 1);
+                let j_fill_back = self.a.jmp_rel32();
+                self.a.patch_rel32(j_fill_back, fill_hdr);
+                let fill_done = self.a.pos();
+                self.a.patch_rel32(j_fill_done, fill_done);
+
+                // Push shadow JitFrame and bump jit_frames_len.
+                self.a.mov_rm(Reg::R11, CTX, OFF_JIT_FRAMES_PTR);
+                self.a.mov_rr(Reg::R8, Reg::R9); // old_jf_len
+                self.a.mov_ri32(Reg::Rax, SIZE_JIT_FRAME as u32);
+                self.a.imul_rr32(Reg::R8, Reg::Rax);
+                self.a.add_rr(Reg::R11, Reg::R8); // jf_entry
+
+                self.a.mov_ri32(Reg::Rax, target_proto_id);
+                self.a.mov_mr32(Reg::R11, OFF_JF_PROTO_ID, Reg::Rax);
+                self.a.mov_rm(Reg::Rax, Reg::Rsp, 96); // caller_top
+                self.a.mov_mr32(Reg::R11, OFF_JF_REG_BASE, Reg::Rax);
+                self.a.mov_mr32(Reg::R11, OFF_JF_REG_COUNT, Reg::Rcx);
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.a.mov_mr(Reg::R11, OFF_JF_CALLEE_BITS, Reg::Rax);
+                self.a.mov_rm32(Reg::Rax, CTX, OFF_VM_FRAMES_DEPTH);
+                self.a.mov_mr32(Reg::R11, OFF_JF_VM_FRAMES_DEPTH, Reg::Rax);
+
+                // Compute effective `this` for sloppy vs strict mode.
+                if let Some(tr) = this_reg {
+                    self.a.mov_rm(Reg::Rax, REGS, reg_off(tr));
+                } else {
+                    self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                }
+                self.a.mov_rm32(Reg::R8, Reg::Rsi, OFF_DT_IS_STRICT);
+                self.a.test_rr32(Reg::R8, Reg::R8);
+                let j_this_ready_strict = self.a.jcc_rel32(Cond::Ne);
+                self.a.mov_ri64(Reg::R8, TAG_NULL);
+                self.a.cmp_rr(Reg::Rax, Reg::R8);
+                let j_is_nullish = self.a.jcc_rel32(Cond::E);
+                self.a.mov_ri64(Reg::R8, TAG_UNDEFINED);
+                self.a.cmp_rr(Reg::Rax, Reg::R8);
+                let j_this_ready_non_null = self.a.jcc_rel32(Cond::Ne);
+                let nullish_pos = self.a.pos();
+                self.a.patch_rel32(j_is_nullish, nullish_pos);
+                self.a.mov_rm(Reg::R8, CTX, OFF_GLOBAL_THIS_BITS);
+                self.a.mov_ri64(Reg::R9, TAG_UNDEFINED);
+                self.a.cmp_rr(Reg::R8, Reg::R9);
+                let j_this_ready_gt_undef = self.a.jcc_rel32(Cond::E);
+                self.a.mov_rr(Reg::Rax, Reg::R8);
+                let this_ready = self.a.pos();
+                self.a.patch_rel32(j_this_ready_strict, this_ready);
+                self.a.patch_rel32(j_this_ready_non_null, this_ready);
+                self.a.patch_rel32(j_this_ready_gt_undef, this_ready);
+                self.a.mov_mr(Reg::R11, OFF_JF_THIS_BITS, Reg::Rax);
+                self.a.mov_mr(CTX, OFF_THIS_BITS, Reg::Rax);
+
+                // Bump jit_frames_len = old_jf_len + 1.
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72); // jit_frames_len_ptr
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 80); // old_jf_len
+                self.a.add_ri64(Reg::R9, 1);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
+
+                // Populate callee's dynamic JitContext fields.
+                self.a.mov_ri32(Reg::Rax, target_proto_id);
+                self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rax);
+                self.a.mov_rm(Reg::Rax, Reg::Rdx, OFF_FM_DATA_PTR);
+                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::Rax);
+                self.a.mov_rm32(Reg::Rax, Reg::Rdx, OFF_FM_PROTO_INDEX);
+                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::Rax);
+                self.a.mov_rm(Reg::Rax, Reg::Rsp, 96); // caller_top
+                self.a.mov_mr(CTX, OFF_REG_BASE, Reg::Rax);
+                self.a.mov_mr(CTX, OFF_REGS_PTR, Reg::R10);
+                self.a.mov_mr(CTX, OFF_REG_COUNT, Reg::Rcx);
+                self.a.mov_rm(Reg::Rax, Reg::Rsi, OFF_DT_GLOBAL_ICS_PTR);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::Rax);
+                self.a.mov_rm(Reg::Rax, Reg::Rsi, OFF_DT_GLOBAL_ICS_LEN);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::Rax);
+                self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+                self.a.mov_ri32(Reg::Rax, 0);
+                self.a.mov_mr32(CTX, OFF_HAS_ERROR, Reg::Rax);
+                self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rax);
+                self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                self.a.mov_mr(CTX, OFF_OUT_BITS, Reg::Rax);
+
+                // Call target_fn_ptr(ctx, 0).
+                self.a.mov_rr(Reg::Rax, Reg::Rdi);
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_ri32(Reg::Rsi, 0);
+                self.a.call_r(Reg::Rax);
+
+                // Restore jit_frames_len, reg_top, and caller JitContext fields.
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 88);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 96);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
+
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 0);
+                self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 8);
+                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 16);
+                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 24);
+                self.a.mov_mr(CTX, OFF_REG_BASE, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 32);
+                self.a.mov_mr(CTX, OFF_REGS_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 40);
+                self.a.mov_mr(CTX, OFF_REG_COUNT, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 48);
+                self.a.mov_mr(CTX, OFF_THIS_BITS, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 56);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 64);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::R10);
+                self.a.add_ri64(Reg::Rsp, 112);
+
+                reload_cached_ptrs(&mut self.a);
+                // If status <= JIT_STATUS_OK_UNDEF, read out_bits and store to dst.
+                self.a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_UNDEF);
+                let j_ok = self.a.jcc_rel32(Cond::Be);
+                self.emit_check_has_error(pc);
+                self.a.mov_ri32(Reg::Rcx, pc);
+                self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
+                self.exit_bailout_patches.push(self.a.jmp_rel32());
+
+                let ok_pos = self.a.pos();
+                self.a.patch_rel32(j_ok, ok_pos);
+                self.a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                j_after_fast_host = Some(self.a.jmp_rel32());
             }
 
             let generic_pos = self.a.pos();
