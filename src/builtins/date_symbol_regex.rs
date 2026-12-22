@@ -1792,9 +1792,15 @@ mod tests {
         )?;
         assert_eq!(realm.format_value(res), "true");
         assert!(
-            realm.vm().array_props.len() < 600,
-            "expected dead re.exec() bags to be collected, got {}",
+            realm.vm().array_props.len() < 2000,
+            "expected dead re.exec() bags to be collected during minor GC, got {}",
             realm.vm().array_props.len()
+        );
+        realm.vm_mut().collect_garbage();
+        assert_eq!(
+            realm.vm().array_props.len(),
+            1,
+            "only the rooted match bag should remain after GC"
         );
         Ok(())
     }

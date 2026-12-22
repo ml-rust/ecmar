@@ -48,6 +48,9 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Minimum combined byte length before concatenation allocates a lazy [`JsString::Cons`] rope node.
 pub const CONS_MIN_BYTES: usize = 32;
 
+/// Maximum UTF-8 byte length stored inline inside [`JsString::Inline`] without a heap allocation.
+pub const INLINE_STR_MAX_BYTES: usize = 22;
+
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
 pub const SLICE_MIN_BYTES: usize = 4;
 
@@ -61,6 +64,17 @@ pub const SLICE_RETENTION_MAX_RATIO: usize = 8;
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
 pub enum JsString {
+    /// Small string stored inline inside the heap slot (`<= 22` UTF-8 bytes, zero Rust heap alloc/Drop).
+    Inline {
+        /// UTF-8 bytes (`buf[..len as usize]` is always valid UTF-8).
+        buf: [u8; INLINE_STR_MAX_BYTES],
+        /// Valid UTF-8 byte length (`<= 22`).
+        len: u8,
+        /// UTF-16 code unit length.
+        utf16_len: u8,
+        /// `true` when every byte is ASCII (`< 0x80`).
+        is_ascii: bool,
+    },
     /// Contiguous UTF-8 string owned directly as a `String` (zero extra allocation and no atomic refcount).
     Flat {
         /// Contiguous UTF-8 text.
@@ -108,9 +122,45 @@ pub enum JsString {
 }
 
 impl JsString {
-    /// Constructs a [`JsString::Flat`] from a `String`, caching `is_ascii` and `utf16_len`.
+    /// Constructs a [`JsString::Inline`] when `s.len() <= INLINE_STR_MAX_BYTES`, or [`JsString::Flat`] otherwise.
+    #[inline]
+    pub fn from_str_inline_or_flat(s: &str) -> Self {
+        let len = s.len();
+        if len <= INLINE_STR_MAX_BYTES {
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            buf[..len].copy_from_slice(s.as_bytes());
+            let is_ascii = s.is_ascii();
+            let utf16_len = if is_ascii {
+                len as u8
+            } else {
+                s.encode_utf16().count() as u8
+            };
+            return Self::Inline {
+                buf,
+                len: len as u8,
+                utf16_len,
+                is_ascii,
+            };
+        }
+        let is_ascii = s.is_ascii();
+        let utf16_len = if is_ascii {
+            len
+        } else {
+            s.encode_utf16().count()
+        } as u32;
+        Self::Flat {
+            text: s.to_owned(),
+            utf16_len,
+            is_ascii,
+        }
+    }
+
+    /// Constructs a [`JsString::Inline`] when `text.len() <= INLINE_STR_MAX_BYTES`, or [`JsString::Flat`] otherwise.
     #[inline]
     pub fn from_flat(text: String) -> Self {
+        if text.len() <= INLINE_STR_MAX_BYTES {
+            return Self::from_str_inline_or_flat(&text);
+        }
         let is_ascii = text.is_ascii();
         let utf16_len = if is_ascii {
             text.len()
@@ -128,6 +178,7 @@ impl JsString {
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
+            Self::Inline { len, .. } => *len as usize,
             Self::Flat { text, .. } => text.len(),
             Self::Shared { text, .. } => text.len(),
             Self::Sliced { byte_len, .. } | Self::Cons { byte_len, .. } => *byte_len as usize,
@@ -138,6 +189,7 @@ impl JsString {
     #[inline]
     pub const fn utf16_len(&self) -> usize {
         match self {
+            Self::Inline { utf16_len, .. } => *utf16_len as usize,
             Self::Flat { utf16_len, .. }
             | Self::Shared { utf16_len, .. }
             | Self::Sliced { utf16_len, .. }
@@ -149,17 +201,19 @@ impl JsString {
     #[inline]
     pub const fn is_ascii(&self) -> bool {
         match self {
-            Self::Flat { is_ascii, .. }
+            Self::Inline { is_ascii, .. }
+            | Self::Flat { is_ascii, .. }
             | Self::Shared { is_ascii, .. }
             | Self::Sliced { is_ascii, .. }
             | Self::Cons { is_ascii, .. } => *is_ascii,
         }
     }
 
-    /// Returns a borrowed `&str` if this string is already flat, shared, or sliced, or `None` for a rope.
+    /// Returns a borrowed `&str` if this string is already inline, flat, shared, or sliced, or `None` for a rope.
     #[inline]
     pub fn as_flat_str(&self) -> Option<&str> {
         match self {
+            Self::Inline { buf, len, .. } => std::str::from_utf8(&buf[..*len as usize]).ok(),
             Self::Flat { text, .. } => Some(text.as_str()),
             Self::Shared { text, .. } => Some(text),
             Self::Sliced {
@@ -1246,6 +1300,7 @@ impl HeapObject {
         HEADER_BYTES
             + match self {
                 Self::String(s) => match s {
+                    JsString::Inline { .. } => 0,
                     JsString::Flat { text, .. } => text.len(),
                     JsString::Shared { text, .. } => text.len(),
                     JsString::Sliced { .. } | JsString::Cons { .. } => 0,
@@ -1496,11 +1551,14 @@ impl Heap {
                 let Ok(len) = u32::try_from(s.utf16_len()) else {
                     return FastSlotMeta::default();
                 };
-                let (proto_index, data_ptr) = match s.as_flat_str() {
-                    Some(slice) if slice.is_ascii() => {
-                        (1u32, slice.as_ptr().cast_mut().cast::<u64>())
-                    }
-                    _ => (0u32, std::ptr::null_mut()),
+                let (proto_index, data_ptr) = match s {
+                    JsString::Inline { .. } => (0u32, std::ptr::null_mut()),
+                    _ => match s.as_flat_str() {
+                        Some(slice) if slice.is_ascii() => {
+                            (1u32, slice.as_ptr().cast_mut().cast::<u64>())
+                        }
+                        _ => (0u32, std::ptr::null_mut()),
+                    },
                 };
                 FastSlotMeta {
                     shape_or_tag: FAST_META_STRING,
@@ -1968,6 +2026,12 @@ impl Heap {
         }
     }
 
+    /// Allocates a string object, storing strings up to [`INLINE_STR_MAX_BYTES`] inline.
+    #[inline]
+    pub fn alloc_str(&mut self, s: &str) -> EcmaResult<Handle> {
+        self.alloc(HeapObject::String(JsString::from_str_inline_or_flat(s)))
+    }
+
     /// Allocates a flat string object.
     pub fn alloc_string(&mut self, s: impl Into<String>) -> EcmaResult<JsValue> {
         let handle = self.alloc(HeapObject::String(JsString::from_flat(s.into())))?;
@@ -2000,6 +2064,22 @@ impl Heap {
             self.append_string_to(right, &mut buf);
             return self.alloc(HeapObject::String(JsString::from_flat(buf)));
         };
+        if total_bytes <= INLINE_STR_MAX_BYTES
+            && let (Some(HeapObject::String(ls)), Some(HeapObject::String(rs))) =
+                (self.get(left), self.get(right))
+            && let (Some(l_str), Some(r_str)) = (ls.as_flat_str(), rs.as_flat_str())
+        {
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            let l_len = l_str.len();
+            buf[..l_len].copy_from_slice(l_str.as_bytes());
+            buf[l_len..total_bytes].copy_from_slice(r_str.as_bytes());
+            return self.alloc(HeapObject::String(JsString::Inline {
+                buf,
+                len: total_bytes as u8,
+                utf16_len: total_u16 as u8,
+                is_ascii: l_ascii && r_ascii,
+            }));
+        }
         if total_bytes < CONS_MIN_BYTES {
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
@@ -2024,18 +2104,30 @@ impl Heap {
         byte_end: usize,
     ) -> EcmaResult<Handle> {
         if byte_end <= byte_start {
-            return self.alloc(HeapObject::String(JsString::from_flat(String::new())));
+            return self.alloc(HeapObject::String(JsString::from_str_inline_or_flat("")));
         }
         let slice_len = byte_end - byte_start;
-        if slice_len < SLICE_MIN_BYTES {
+        if slice_len <= INLINE_STR_MAX_BYTES {
             let s = self
                 .flatten_string(handle)
                 .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
             let sub = s
                 .get(byte_start..byte_end)
-                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
-                .to_owned();
-            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            buf[..slice_len].copy_from_slice(sub.as_bytes());
+            let is_ascii = sub.is_ascii();
+            let utf16_len = if is_ascii {
+                slice_len as u8
+            } else {
+                sub.encode_utf16().count() as u8
+            };
+            return self.alloc(HeapObject::String(JsString::Inline {
+                buf,
+                len: slice_len as u8,
+                utf16_len,
+                is_ascii,
+            }));
         }
         let _ = self
             .flatten_string(handle)
@@ -2044,6 +2136,9 @@ impl Heap {
         let (parent, abs_start, is_ascii, promoted) =
             match self.slots.get_mut(idx).and_then(Option::as_mut) {
                 Some(HeapObject::String(s)) => match s {
+                    JsString::Inline { .. } => {
+                        return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
+                    }
                     JsString::Flat {
                         text,
                         utf16_len,
@@ -3741,7 +3836,10 @@ impl Heap {
                 worklist.push(*right);
             }
             HeapObject::String(
-                JsString::Flat { .. } | JsString::Shared { .. } | JsString::Sliced { .. },
+                JsString::Inline { .. }
+                | JsString::Flat { .. }
+                | JsString::Shared { .. }
+                | JsString::Sliced { .. },
             )
             | HeapObject::NativeFn(_)
             | HeapObject::Symbol(_)
@@ -4369,12 +4467,12 @@ mod tests {
         let large = heap.alloc(HeapObject::String(JsString::from_flat("x".repeat(4096))))?;
         let small_slice = heap.alloc_sliced_string(large, 10, 16)?;
         match heap.get(small_slice) {
-            Some(HeapObject::String(JsString::Flat { text, .. })) => {
-                assert_eq!(text, "xxxxxx");
+            Some(HeapObject::String(JsString::Inline { buf, len, .. })) => {
+                assert_eq!(&buf[..*len as usize], b"xxxxxx");
             }
             other => {
                 return Err(EcmaError::TypeError(format!(
-                    "expected JsString::Flat, got {other:?}"
+                    "expected JsString::Inline, got {other:?}"
                 )));
             }
         }
@@ -4383,16 +4481,16 @@ mod tests {
             Some(HeapObject::String(JsString::Flat { .. }))
         ));
 
-        let short = heap.alloc(HeapObject::String(JsString::from_flat("item-123".into())))?;
-        let short_slice = heap.alloc_sliced_string(short, 0, 4)?;
-        match heap.get(short_slice) {
+        let medium = heap.alloc(HeapObject::String(JsString::from_flat("a".repeat(64))))?;
+        let medium_slice = heap.alloc_sliced_string(medium, 0, 30)?;
+        match heap.get(medium_slice) {
             Some(HeapObject::String(JsString::Sliced {
                 byte_start,
                 byte_len,
                 ..
             })) => {
                 assert_eq!(*byte_start, 0);
-                assert_eq!(*byte_len, 4);
+                assert_eq!(*byte_len, 30);
             }
             other => {
                 return Err(EcmaError::TypeError(format!(

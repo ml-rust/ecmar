@@ -1192,21 +1192,46 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
                         && ha.kind() == crate::value::HeapKind::String
                     {
-                        use std::fmt::Write;
-                        let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
-                        let mut buf = String::with_capacity(sa.len() + 12);
-                        buf.push_str(sa);
-                        let _ = write!(&mut buf, "{bi}");
-                        match vm.heap.alloc_string(buf) {
-                            Err(EcmaError::OutOfMemory) => {
-                                vm.collect_garbage();
-                                let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
-                                let mut retry = String::with_capacity(sa.len() + 12);
-                                retry.push_str(sa);
-                                let _ = write!(&mut retry, "{bi}");
-                                vm.heap.alloc_string(retry)?
+                        let mut num_buf = [0u8; 12];
+                        let num_len = fmt_i32_to_stack(bi, &mut num_buf);
+                        let inline_buf = vm.heap.flatten_string_info(ha).and_then(|(sa, _)| {
+                            let total = sa.len() + num_len;
+                            if total <= crate::heap::INLINE_STR_MAX_BYTES {
+                                let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                                out[..sa.len()].copy_from_slice(sa.as_bytes());
+                                out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
+                                Some((out, total))
+                            } else {
+                                None
                             }
-                            other => other?,
+                        });
+                        if let Some((out, total)) = inline_buf {
+                            let s = std::str::from_utf8(&out[..total]).unwrap_or("");
+                            let h = match vm.heap.alloc_str(s) {
+                                Err(EcmaError::OutOfMemory) => {
+                                    vm.collect_garbage();
+                                    vm.heap.alloc_str(s)?
+                                }
+                                other => other?,
+                            };
+                            JsValue::from_handle(h)
+                        } else {
+                            use std::fmt::Write;
+                            let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                            let mut buf = String::with_capacity(sa.len() + 12);
+                            buf.push_str(sa);
+                            let _ = write!(&mut buf, "{bi}");
+                            match vm.heap.alloc_string(buf) {
+                                Err(EcmaError::OutOfMemory) => {
+                                    vm.collect_garbage();
+                                    let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                                    let mut retry = String::with_capacity(sa.len() + 12);
+                                    retry.push_str(sa);
+                                    let _ = write!(&mut retry, "{bi}");
+                                    vm.heap.alloc_string(retry)?
+                                }
+                                other => other?,
+                            }
                         }
                     } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
                         && hb.kind() == crate::value::HeapKind::String
@@ -1404,6 +1429,30 @@ pub extern "C" fn jit_resume_child(
         }
     }
 }
+/// Formats `n` as decimal ASCII bytes into `buf`, returning byte count.
+#[inline]
+fn fmt_i32_to_stack(n: i32, buf: &mut [u8; 12]) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let neg = n < 0;
+    let mut val = n.unsigned_abs();
+    let mut pos = buf.len();
+    while val != 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    let len = buf.len() - pos;
+    buf.copy_within(pos.., 0);
+    len
+}
+
 /// Fast path for `Array.prototype.push(value)` on a plain mutable array.
 ///
 /// Returns the new array length as a NaN-boxed Smi, or `TAG_EMPTY` on any guard miss
