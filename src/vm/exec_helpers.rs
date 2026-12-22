@@ -4565,4 +4565,59 @@ mod jit_deopt_tests {
         assert_eq!(acc.get(), expected);
         Ok(())
     }
+
+    #[test]
+    fn jit_straight_line_local_f64_mat4_and_oob_bailout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            "function step(a, b, out) { \
+               const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3]; \
+               const b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3]; \
+               const t0 = a0 * b0 + a1 * b2; \
+               const t1 = a0 * b1 + a1 * b3; \
+               const t2 = a2 * b0 - a3 * b2; \
+               const t3 = (a2 * b1 + a3 * b3) / 2.0; \
+               out[0] = t0; out[1] = t1; out[2] = t2; out[3] = t3; \
+             } \
+             const a = new Float32Array([1.5, 2.5, 3.5, 4.5]); \
+             const b = new Float32Array([2.0, 4.0, 6.0, 8.0]); \
+             const out = new Float32Array(4); \
+             for (let i = 0; i < 400; i++) step(a, b, out); \
+             out[0] + out[1] + out[2] + out[3];",
+        )?;
+        let expected = (1.5 * 2.0 + 2.5 * 6.0)
+            + (1.5 * 4.0 + 2.5 * 8.0)
+            + (3.5 * 2.0 - 4.5 * 6.0)
+            + ((3.5 * 4.0 + 4.5 * 8.0) / 2.0);
+        assert_eq!(res.as_number(), Some(expected));
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.compiled.is_some()),
+            "expected straight-line Float32Array function to compile into jit_table"
+        );
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts on straight-line F32 math");
+
+        let oob = realm.eval(
+            "function readOob(arr, idx) { \
+               const x = arr[idx]; \
+               return x + 1.0; \
+             } \
+             const f = new Float32Array([1.0, 2.0, 3.0]); \
+             for (let i = 0; i < 400; i++) readOob(f, 1); \
+             readOob(f, 10);",
+        )?;
+        assert!(oob.as_number().is_some_and(f64::is_nan));
+        Ok(())
+    }
 }

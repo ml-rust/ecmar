@@ -805,6 +805,8 @@ struct IrState<'a> {
     f64_vars: Vec<Option<Variable>>,
     active_i32_mask: Cell<u64>,
     active_f64_mask: Cell<u64>,
+    local_f64: [Cell<Option<Value>>; 64],
+    local_f64_dirty: Cell<u64>,
     active_mod_i32_mask: Cell<u64>,
     active_mod_f64_mask: Cell<u64>,
     active_no_overflow_inc_mask: Cell<u64>,
@@ -1029,6 +1031,76 @@ impl<'a> IrState<'a> {
         }
     }
 
+    fn get_local_f64(&self, reg: u16) -> Option<Value> {
+        if self.val_vars.is_empty()
+            || (reg as usize) >= 64
+            || self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
+        {
+            return None;
+        }
+        self.local_f64[reg as usize].get()
+    }
+
+    fn set_local_f64(&self, reg: u16, fv: Value) {
+        if !self.val_vars.is_empty()
+            && (reg as usize) < 64
+            && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
+            && self.active_f64_var(reg).is_none()
+            && self.active_i32_var(reg).is_none()
+        {
+            self.local_f64[reg as usize].set(Some(fv));
+            self.local_f64_dirty
+                .set(self.local_f64_dirty.get() | (1u64 << reg));
+        }
+    }
+
+    fn set_local_f64_clean(&self, reg: u16, fv: Value) {
+        if !self.val_vars.is_empty()
+            && (reg as usize) < 64
+            && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
+            && self.active_f64_var(reg).is_none()
+            && self.active_i32_var(reg).is_none()
+        {
+            self.local_f64[reg as usize].set(Some(fv));
+        }
+    }
+
+    fn clear_local_f64_reg(&self, reg: u16) {
+        if (reg as usize) < 64 {
+            self.local_f64[reg as usize].set(None);
+            self.local_f64_dirty
+                .set(self.local_f64_dirty.get() & !(1u64 << reg));
+        }
+    }
+
+    fn clear_all_local_f64(&self) {
+        if self.local_f64_dirty.get() == 0 {
+            for slot in &self.local_f64 {
+                slot.set(None);
+            }
+            return;
+        }
+        for slot in &self.local_f64 {
+            slot.set(None);
+        }
+        self.local_f64_dirty.set(0);
+    }
+
+    fn flush_and_clear_local_f64(&self, builder: &mut FunctionBuilder<'_>) {
+        let mut dirty = self.local_f64_dirty.get();
+        while dirty != 0 {
+            let r = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            if let Some(fv) = self.local_f64[r].get()
+                && let Some(&var) = self.val_vars.get(r)
+            {
+                let boxed = self.box_f64(builder, fv);
+                builder.def_var(var, boxed);
+            }
+        }
+        self.clear_all_local_f64();
+    }
+
     fn read_reg(&self, builder: &mut FunctionBuilder<'_>, reg: u16, pc: u32) -> Option<Value> {
         let idx = reg as usize;
         if *self.boxed_mask.get(idx)? {
@@ -1048,6 +1120,11 @@ impl<'a> IrState<'a> {
             let fv = builder.use_var(f64_var);
             Some(self.box_f64_or_smi(builder, fv))
         } else if let Some(&var) = self.val_vars.get(idx) {
+            if let Some(fv) = self.get_local_f64(reg)
+                && (self.local_f64_dirty.get() & (1u64 << reg)) != 0
+            {
+                return Some(self.box_f64(builder, fv));
+            }
             Some(builder.use_var(var))
         } else {
             let regs_ptr = builder.ins().load(
@@ -1072,6 +1149,7 @@ impl<'a> IrState<'a> {
         val: Value,
         pc: u32,
     ) -> Option<()> {
+        self.clear_local_f64_reg(reg);
         let idx = reg as usize;
         if *self.boxed_mask.get(idx)? {
             let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, set_boxed));
@@ -1122,6 +1200,7 @@ impl<'a> IrState<'a> {
         );
         let active_i32 = self.active_i32_mask.get();
         let active_f64 = self.active_f64_mask.get();
+        let local_f64_dirty = self.local_f64_dirty.get();
         for (r, &var) in self.val_vars.iter().enumerate() {
             if (mask & (1u64 << r)) != 0 && !self.boxed_mask.get(r).copied().unwrap_or(false) {
                 let val = if (active_i32 & (1u64 << r)) != 0
@@ -1134,6 +1213,11 @@ impl<'a> IrState<'a> {
                 {
                     let fv = builder.use_var(f64_var);
                     self.box_f64_or_smi(builder, fv)
+                } else if r < 64
+                    && (local_f64_dirty & (1u64 << r)) != 0
+                    && let Some(fv) = self.local_f64[r].get()
+                {
+                    self.box_f64(builder, fv)
                 } else {
                     builder.use_var(var)
                 };
@@ -2139,6 +2223,8 @@ fn build_ir<'a>(
         f64_vars,
         active_i32_mask: Cell::new(0),
         active_f64_mask: Cell::new(0),
+        local_f64: [const { Cell::new(None) }; 64],
+        local_f64_dirty: Cell::new(0),
         active_mod_i32_mask: Cell::new(0),
         active_mod_f64_mask: Cell::new(0),
         active_no_overflow_inc_mask: Cell::new(0),
@@ -2362,6 +2448,7 @@ fn build_ir<'a>(
         };
         if let Some(blk) = blocks.get(idx).copied().flatten() {
             if !block_terminated {
+                state.flush_and_clear_local_f64(builder);
                 if active_loop_idx.is_some() && active_loop_idx != next_loop_idx {
                     state.box_active_modified_to_val_vars(builder);
                 }
@@ -2377,6 +2464,7 @@ fn build_ir<'a>(
                 };
                 builder.ins().jump(fall_target, &[]);
             }
+            state.clear_all_local_f64();
             builder.switch_to_block(blk);
         } else if block_terminated {
             idx += 1;
@@ -2514,6 +2602,7 @@ fn build_ir<'a>(
             && (state.live_mask((idx + 2) as u32) & (1u64 << dst)) == 0
             && (state.live_mask(target) & (1u64 << dst)) == 0
         {
+            state.flush_and_clear_local_f64(builder);
             let next_block = blocks.get(idx + 2).copied().flatten();
             block_terminated = emit_fused_num_cmp_branch(
                 builder,
@@ -2552,6 +2641,20 @@ fn emit_op(
     blocks: &[Option<Block>],
     next_block: Option<Block>,
 ) -> Option<bool> {
+    if matches!(
+        op,
+        OpCode::Jump { .. }
+            | OpCode::JumpIfFalse { .. }
+            | OpCode::JumpIfTrue { .. }
+            | OpCode::JumpIfNullish { .. }
+            | OpCode::JumpIfUndef { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::Throw { .. }
+            | OpCode::ThrowTypeError { .. }
+            | OpCode::Return { .. }
+    ) {
+        state.flush_and_clear_local_f64(builder);
+    }
     match op {
         OpCode::Nop => Some(false),
         OpCode::LoadConst { dst, idx } => emit_load_const(builder, state, pc, dst, idx),
@@ -2590,8 +2693,18 @@ fn emit_op(
             emit_new_array(builder, state, pc, dst, start, count)
         }
         OpCode::Move { dst, src } => {
-            let v = state.read_reg(builder, src, pc)?;
-            state.write_reg(builder, dst, v, pc)?;
+            if let Some(fv) = state.get_local_f64(src)
+                && !state.val_vars.is_empty()
+                && (dst as usize) < 64
+                && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true)
+                && state.active_f64_var(dst).is_none()
+                && state.active_i32_var(dst).is_none()
+            {
+                state.set_local_f64(dst, fv);
+            } else {
+                let v = state.read_reg(builder, src, pc)?;
+                state.write_reg(builder, dst, v, pc)?;
+            }
             Some(false)
         }
         OpCode::GetGlobal { dst, name_idx } => emit_get_global(builder, state, pc, dst, name_idx),
@@ -2850,6 +2963,10 @@ fn emit_load_const(
                     .ins()
                     .iconst(types::I64, JsValue::from_f64(*n).to_bits() as i64);
                 state.write_reg(builder, dst, bits, pc)?;
+                if state.active_i32_var(dst).is_none() {
+                    let f = builder.ins().f64const(*n);
+                    state.set_local_f64_clean(dst, f);
+                }
             }
         }
         Constant::String(_) => {
@@ -5230,9 +5347,18 @@ fn emit_get_index(
             let key_ok = builder.ins().band(is_int, in_bounds);
             (k, builder.ins().band(ptr_ok, key_ok))
         };
+        let use_local_f64 = (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
+            && state.active_f64_var(dst).is_none()
+            && state.active_i32_var(dst).is_none()
+            && !state.val_vars.is_empty()
+            && (dst as usize) < 64
+            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
         let hit_block = builder.create_block();
         let slow_block = builder.create_block();
         let done_block = builder.create_block();
+        if use_local_f64 {
+            let _ = builder.append_block_param(done_block, types::F64);
+        }
         builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
 
         builder.switch_to_block(hit_block);
@@ -5241,6 +5367,7 @@ fn emit_get_index(
         } else {
             builder.ins().uextend(state.ptr_ty, key_i32)
         };
+        let mut hit_f64 = None;
         match ta_tag {
             FAST_META_TA_F32 => {
                 let off = builder.ins().ishl_imm_s(key_ptr, 2);
@@ -5251,6 +5378,8 @@ fn emit_get_index(
                 let val_f64 = builder.ins().fpromote(types::F64, val_f32);
                 if let Some(dst_f64_var) = state.active_f64_var(dst) {
                     builder.def_var(dst_f64_var, val_f64);
+                } else if use_local_f64 {
+                    hit_f64 = Some(val_f64);
                 } else {
                     let boxed = state.box_f64(builder, val_f64);
                     state.write_reg(builder, dst, boxed, pc + 1)?;
@@ -5264,6 +5393,8 @@ fn emit_get_index(
                     .load(types::F64, MemFlagsData::trusted(), elem_ptr, 0);
                 if let Some(dst_f64_var) = state.active_f64_var(dst) {
                     builder.def_var(dst_f64_var, val_f64);
+                } else if use_local_f64 {
+                    hit_f64 = Some(val_f64);
                 } else {
                     let boxed = state.box_f64(builder, val_f64);
                     state.write_reg(builder, dst, boxed, pc + 1)?;
@@ -5283,7 +5414,13 @@ fn emit_get_index(
                 }
             }
         }
-        builder.ins().jump(done_block, &[]);
+        if let Some(fv) = hit_f64 {
+            builder
+                .ins()
+                .jump(done_block, &[cranelift_codegen::ir::BlockArg::Value(fv)]);
+        } else {
+            builder.ins().jump(done_block, &[]);
+        }
 
         builder.switch_to_block(slow_block);
         let obj_v = state.read_reg(builder, obj, pc)?;
@@ -5300,10 +5437,53 @@ fn emit_get_index(
         state.reload_fuel(builder);
         state.check_helper_error(builder, pc + 1);
         state.reload_fast_meta(builder);
-        state.write_reg(builder, dst, slow_val, pc + 1)?;
-        builder.ins().jump(done_block, &[]);
+        if use_local_f64 {
+            let is_i = state.is_int(builder, slow_val);
+            let is_f = state.is_f64(builder, slow_val);
+            let slow_i = builder.create_block();
+            let slow_not_i = builder.create_block();
+            let slow_f = builder.create_block();
+            let slow_bail = builder.create_block();
+            builder.ins().brif(is_i, slow_i, &[], slow_not_i, &[]);
+
+            builder.switch_to_block(slow_i);
+            let iv = builder.ins().ireduce(types::I32, slow_val);
+            let fv = builder.ins().fcvt_from_sint(types::F64, iv);
+            builder
+                .ins()
+                .jump(done_block, &[cranelift_codegen::ir::BlockArg::Value(fv)]);
+
+            builder.switch_to_block(slow_not_i);
+            builder.ins().brif(is_f, slow_f, &[], slow_bail, &[]);
+
+            builder.switch_to_block(slow_f);
+            let fv = builder
+                .ins()
+                .bitcast(types::F64, MemFlagsData::new(), slow_val);
+            builder
+                .ins()
+                .jump(done_block, &[cranelift_codegen::ir::BlockArg::Value(fv)]);
+
+            builder.switch_to_block(slow_bail);
+            let prev_f64 = state.local_f64[dst as usize].get();
+            let prev_dirty = state.local_f64_dirty.get();
+            state.clear_local_f64_reg(dst);
+            if let Some(&var) = state.val_vars.get(dst as usize) {
+                builder.def_var(var, slow_val);
+            }
+            state.jump_deopt(builder, pc + 1);
+            state.local_f64[dst as usize].set(prev_f64);
+            state.local_f64_dirty.set(prev_dirty);
+        } else {
+            state.write_reg(builder, dst, slow_val, pc + 1)?;
+            builder.ins().jump(done_block, &[]);
+        }
 
         builder.switch_to_block(done_block);
+        if use_local_f64 {
+            let fv = builder.block_params(done_block)[0];
+            state.set_local_f64(dst, fv);
+        }
         return Some(false);
     }
 
@@ -5321,9 +5501,20 @@ fn emit_get_index(
     let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
     let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
     let emit_ta = emit_f32 || emit_i32 || emit_f64;
+    let use_local_f64 = !emit_arr
+        && !emit_i32
+        && (emit_f32 || emit_f64)
+        && state.active_f64_var(dst).is_none()
+        && state.active_i32_var(dst).is_none()
+        && !state.val_vars.is_empty()
+        && (dst as usize) < 64
+        && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
 
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
+    if use_local_f64 {
+        let _ = builder.append_block_param(done_block, types::F64);
+    }
 
     if !emit_arr && !emit_ta {
         builder.ins().jump(slow_block, &[]);
@@ -5491,9 +5682,16 @@ fn emit_get_index(
                     .ins()
                     .load(types::F32, MemFlagsData::trusted(), ptr_f32, 0);
                 let val_f64 = builder.ins().fpromote(types::F64, val_f32);
-                let boxed_f32 = state.box_f64(builder, val_f64);
-                builder.def_var(state.tmp_i64, boxed_f32);
-                builder.ins().jump(done_block, &[]);
+                if use_local_f64 {
+                    builder.ins().jump(
+                        done_block,
+                        &[cranelift_codegen::ir::BlockArg::Value(val_f64)],
+                    );
+                } else {
+                    let boxed_f32 = state.box_f64(builder, val_f64);
+                    builder.def_var(state.tmp_i64, boxed_f32);
+                    builder.ins().jump(done_block, &[]);
+                }
             }
             if emit_i32 {
                 if let Some(chk) = next_chk.take() {
@@ -5540,9 +5738,16 @@ fn emit_get_index(
                 let val_f64 = builder
                     .ins()
                     .load(types::F64, MemFlagsData::trusted(), ptr_f64, 0);
-                let boxed_f64 = state.box_f64(builder, val_f64);
-                builder.def_var(state.tmp_i64, boxed_f64);
-                builder.ins().jump(done_block, &[]);
+                if use_local_f64 {
+                    builder.ins().jump(
+                        done_block,
+                        &[cranelift_codegen::ir::BlockArg::Value(val_f64)],
+                    );
+                } else {
+                    let boxed_f64 = state.box_f64(builder, val_f64);
+                    builder.def_var(state.tmp_i64, boxed_f64);
+                    builder.ins().jump(done_block, &[]);
+                }
             }
         }
     }
@@ -5559,12 +5764,56 @@ fn emit_get_index(
     state.reload_fuel(builder);
     state.check_helper_error(builder, pc + 1);
     state.reload_fast_meta(builder);
-    builder.def_var(state.tmp_i64, slow_val);
-    builder.ins().jump(done_block, &[]);
+    if use_local_f64 {
+        let is_i = state.is_int(builder, slow_val);
+        let is_f = state.is_f64(builder, slow_val);
+        let slow_i = builder.create_block();
+        let slow_not_i = builder.create_block();
+        let slow_f = builder.create_block();
+        let slow_bail = builder.create_block();
+        builder.ins().brif(is_i, slow_i, &[], slow_not_i, &[]);
+
+        builder.switch_to_block(slow_i);
+        let iv = builder.ins().ireduce(types::I32, slow_val);
+        let fv = builder.ins().fcvt_from_sint(types::F64, iv);
+        builder
+            .ins()
+            .jump(done_block, &[cranelift_codegen::ir::BlockArg::Value(fv)]);
+
+        builder.switch_to_block(slow_not_i);
+        builder.ins().brif(is_f, slow_f, &[], slow_bail, &[]);
+
+        builder.switch_to_block(slow_f);
+        let fv = builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), slow_val);
+        builder
+            .ins()
+            .jump(done_block, &[cranelift_codegen::ir::BlockArg::Value(fv)]);
+
+        builder.switch_to_block(slow_bail);
+        let prev_f64 = state.local_f64[dst as usize].get();
+        let prev_dirty = state.local_f64_dirty.get();
+        state.clear_local_f64_reg(dst);
+        if let Some(&var) = state.val_vars.get(dst as usize) {
+            builder.def_var(var, slow_val);
+        }
+        state.jump_deopt(builder, pc + 1);
+        state.local_f64[dst as usize].set(prev_f64);
+        state.local_f64_dirty.set(prev_dirty);
+    } else {
+        builder.def_var(state.tmp_i64, slow_val);
+        builder.ins().jump(done_block, &[]);
+    }
 
     builder.switch_to_block(done_block);
-    let merged_val = builder.use_var(state.tmp_i64);
-    state.write_reg(builder, dst, merged_val, pc + 1)?;
+    if use_local_f64 {
+        let fv = builder.block_params(done_block)[0];
+        state.set_local_f64(dst, fv);
+    } else {
+        let merged_val = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, merged_val, pc + 1)?;
+    }
     Some(false)
 }
 
@@ -5608,6 +5857,8 @@ fn emit_set_index(
             FAST_META_TA_F32 | FAST_META_TA_F64 => {
                 let v_f64 = if let Some(val_f64_var) = state.active_f64_var(val) {
                     builder.use_var(val_f64_var)
+                } else if let Some(fv) = state.get_local_f64(val) {
+                    fv
                 } else if let Some(val_i32_var) = state.active_i32_var(val) {
                     let v_i32 = builder.use_var(val_i32_var);
                     builder.ins().fcvt_from_sint(types::F64, v_i32)
@@ -5703,10 +5954,6 @@ fn emit_set_index(
         return Some(false);
     }
 
-    let obj_v = state.read_reg(builder, obj, pc)?;
-    let key_v = state.read_reg(builder, key, pc)?;
-    let val_v = state.read_reg(builder, val, pc)?;
-
     let fb = state
         .proto
         .index_feedback
@@ -5718,6 +5965,16 @@ fn emit_set_index(
     let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
     let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
     let emit_ta = emit_f32 || emit_i32 || emit_f64;
+
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    let key_v = state.read_reg(builder, key, pc)?;
+    let defer_val_box =
+        state.get_local_f64(val).is_some() && !emit_arr && !emit_i32 && (emit_f32 || emit_f64);
+    let val_v = if defer_val_box {
+        None
+    } else {
+        Some(state.read_reg(builder, val, pc)?)
+    };
 
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
@@ -5749,6 +6006,7 @@ fn emit_set_index(
         };
 
         if emit_arr {
+            let val_v = val_v?;
             let want_arr = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
             let is_arr_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_arr);
             let arr_check = builder.create_block();
@@ -5865,9 +6123,12 @@ fn emit_set_index(
             } else {
                 builder.ins().uextend(state.ptr_ty, key_i32)
             };
-            let val_tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
-            let val_masked = builder.ins().band(val_v, val_tag_mask);
-            let val_is_int = builder.ins().icmp_imm_s(IntCC::Equal, val_masked, TAG_INT);
+            let val_tag_info = val_v.map(|vv| {
+                let val_tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let val_masked = builder.ins().band(vv, val_tag_mask);
+                let val_is_int = builder.ins().icmp_imm_s(IntCC::Equal, val_masked, TAG_INT);
+                (vv, val_masked, val_is_int)
+            });
 
             let ta_chk_i32 = if emit_i32 {
                 Some(builder.create_block())
@@ -5905,34 +6166,43 @@ fn emit_set_index(
 
                 // Share one is_number + F64 unbox path for F32/F64.
                 builder.switch_to_block(ta_float_blk);
-                let i_blk = builder.create_block();
-                let not_i_blk = builder.create_block();
-                let f_blk = builder.create_block();
-                let float_join = builder.create_block();
-                let _ = builder.append_block_param(float_join, types::F64);
-                builder.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
-                builder.switch_to_block(i_blk);
-                let low = builder.ins().ireduce(types::I32, val_v);
-                let fi = builder.ins().fcvt_from_sint(types::F64, low);
-                builder
-                    .ins()
-                    .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
-                builder.switch_to_block(not_i_blk);
-                let is_non_num = builder.ins().icmp_imm_s(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    val_masked,
-                    TAG_INT,
-                );
-                builder.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
-                builder.switch_to_block(f_blk);
-                let ff = builder
-                    .ins()
-                    .bitcast(types::F64, MemFlagsData::new(), val_v);
-                builder
-                    .ins()
-                    .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
-                builder.switch_to_block(float_join);
-                let unboxed_f64 = builder.block_params(float_join)[0];
+                let unboxed_f64 = if let Some(fv) = state
+                    .active_f64_var(val)
+                    .map(|v| builder.use_var(v))
+                    .or_else(|| state.get_local_f64(val))
+                {
+                    fv
+                } else {
+                    let i_blk = builder.create_block();
+                    let not_i_blk = builder.create_block();
+                    let f_blk = builder.create_block();
+                    let float_join = builder.create_block();
+                    let _ = builder.append_block_param(float_join, types::F64);
+                    let (val_v, val_masked, val_is_int) = val_tag_info?;
+                    builder.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
+                    builder.switch_to_block(i_blk);
+                    let low = builder.ins().ireduce(types::I32, val_v);
+                    let fi = builder.ins().fcvt_from_sint(types::F64, low);
+                    builder
+                        .ins()
+                        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
+                    builder.switch_to_block(not_i_blk);
+                    let is_non_num = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        val_masked,
+                        TAG_INT,
+                    );
+                    builder.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
+                    builder.switch_to_block(f_blk);
+                    let ff = builder
+                        .ins()
+                        .bitcast(types::F64, MemFlagsData::new(), val_v);
+                    builder
+                        .ins()
+                        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
+                    builder.switch_to_block(float_join);
+                    builder.block_params(float_join)[0]
+                };
 
                 if let Some(is_f32) = is_f32_opt {
                     let ta_f32_store = builder.create_block();
@@ -5978,6 +6248,7 @@ fn emit_set_index(
             }
 
             if let Some(ta_chk_i32) = ta_chk_i32 {
+                let (val_v, _, val_is_int) = val_tag_info?;
                 builder.switch_to_block(ta_chk_i32);
                 let ta_i32_blk = builder.create_block();
                 let tag_i32 = builder
@@ -6002,6 +6273,10 @@ fn emit_set_index(
     }
 
     builder.switch_to_block(slow_block);
+    let val_v = match val_v {
+        Some(v) => v,
+        None => state.read_reg(builder, val, pc)?,
+    };
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
@@ -8100,24 +8375,35 @@ fn emit_arith(
         kind,
         ArithKind::Add | ArithKind::Sub | ArithKind::Mul | ArithKind::Div
     ) {
-        let a_f64 = state.active_f64_var(a_reg);
-        let b_f64 = state.active_f64_var(b_reg);
+        let a_f64 = state
+            .active_f64_var(a_reg)
+            .map(|v| builder.use_var(v))
+            .or_else(|| state.get_local_f64(a_reg));
+        let b_f64 = state
+            .active_f64_var(b_reg)
+            .map(|v| builder.use_var(v))
+            .or_else(|| state.get_local_f64(b_reg));
         let a_i32 = state.active_i32_var(a_reg);
         let b_i32 = state.active_i32_var(b_reg);
         let dst_f64 = state.active_f64_var(dst);
+        let can_local_f64 = !state.val_vars.is_empty()
+            && (dst as usize) < 64
+            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true)
+            && state.active_i32_var(dst).is_none();
         if (a_f64.is_some() || b_f64.is_some() || dst_f64.is_some())
             && (a_f64.is_some() || a_i32.is_some())
             && (b_f64.is_some() || b_i32.is_some())
+            && (dst_f64.is_some() || can_local_f64)
         {
             let fa = if let Some(v) = a_f64 {
-                builder.use_var(v)
+                v
             } else {
                 let v = a_i32?;
                 let iv = builder.use_var(v);
                 builder.ins().fcvt_from_sint(types::F64, iv)
             };
             let fb = if let Some(v) = b_f64 {
-                builder.use_var(v)
+                v
             } else {
                 let v = b_i32?;
                 let iv = builder.use_var(v);
@@ -8133,8 +8419,7 @@ fn emit_arith(
             if let Some(dv) = dst_f64 {
                 builder.def_var(dv, fres);
             } else {
-                let boxed = state.box_f64(builder, fres);
-                state.write_reg(builder, dst, boxed, pc + 1)?;
+                state.set_local_f64(dst, fres);
             }
             return Some(false);
         }
