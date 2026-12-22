@@ -232,6 +232,8 @@ pub(crate) struct BgCompileJob {
     pub(crate) compiled_ic_epoch: u32,
     pub(crate) object_proto_clean: bool,
     pub(crate) has_fuel_limit: bool,
+    pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) generation: u64,
     pub(crate) reply: std::sync::mpsc::Sender<BgCompileResult>,
 }
 
@@ -240,6 +242,7 @@ pub(crate) struct BgCompileResult {
     pub(crate) key: BgJobKey,
     pub(crate) cache_boxed_regs: Box<[u16]>,
     pub(crate) compiled_ic_epoch: u32,
+    pub(crate) generation: u64,
     pub(crate) compiled: Option<CompiledNativeFn>,
     pub(crate) elapsed_ns: u64,
 }
@@ -259,6 +262,9 @@ pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
                     return;
                 };
                 while let Ok(job) = rx.recv() {
+                    if job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
                     let t0 = std::time::Instant::now();
                     let compiled = compiler.compile_bg_job(&job);
                     let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -266,6 +272,7 @@ pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
                         key: job.key,
                         cache_boxed_regs: job.cache_boxed_regs,
                         compiled_ic_epoch: job.compiled_ic_epoch,
+                        generation: job.generation,
                         compiled,
                         elapsed_ns,
                     };

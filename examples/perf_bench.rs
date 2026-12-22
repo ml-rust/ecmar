@@ -995,7 +995,7 @@ fn main() -> Result<(), String> {
     );
     if profile {
         println!(
-            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12} {:>8} {:>4} {:>4} {:>4}",
+            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12} {:>8} {:>8} {:>8} {:>4} {:>4} {:>4} {:>4} {:>4}",
             "id",
             "name",
             "median_ms",
@@ -1009,8 +1009,12 @@ fn main() -> Result<(), String> {
             "live_kb",
             "checksum",
             "jit_ms",
+            "fg_ms",
+            "bg_ms",
             "t1",
             "t2",
+            "inst",
+            "disc",
             "fail"
         );
     } else {
@@ -1033,6 +1037,8 @@ fn main() -> Result<(), String> {
 
     let mut sum_median_ms = 0.0_f64;
     let mut sum_jit_ms = 0.0_f64;
+    let mut sum_fg_ms = 0.0_f64;
+    let mut sum_bg_ms = 0.0_f64;
 
     for spec in &benchmarks {
         if let Some(f) = &filter
@@ -1151,9 +1157,13 @@ fn main() -> Result<(), String> {
 
         if profile {
             let jit_ms = stats.jit_compile_ns as f64 / 1e6;
+            let fg_ms = stats.jit_fg_compile_ns as f64 / 1e6;
+            let bg_ms = stats.jit_bg_compile_ns as f64 / 1e6;
             sum_jit_ms += jit_ms;
+            sum_fg_ms += fg_ms;
+            sum_bg_ms += bg_ms;
             println!(
-                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12} {:>8.3} {:>4} {:>4} {:>4}",
+                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12} {:>8.3} {:>8.3} {:>8.3} {:>4} {:>4} {:>4} {:>4} {:>4}",
                 spec.id,
                 spec.name,
                 median_ms,
@@ -1167,8 +1177,12 @@ fn main() -> Result<(), String> {
                 live_kb,
                 checksum,
                 jit_ms,
+                fg_ms,
+                bg_ms,
                 stats.jit_tier1_compiles,
                 stats.jit_tier2_compiles,
+                stats.jit_bg_installed,
+                stats.jit_bg_discarded,
                 stats.jit_compile_failures
             );
         } else {
@@ -1193,6 +1207,8 @@ fn main() -> Result<(), String> {
     println!("SUM_MEDIAN_MS={sum_median_ms:.3}");
     if profile {
         println!("SUM_JIT_MS={sum_jit_ms:.3}");
+        println!("SUM_FG_MS={sum_fg_ms:.3}");
+        println!("SUM_BG_MS={sum_bg_ms:.3}");
     }
     Ok(())
 }

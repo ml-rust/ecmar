@@ -1670,6 +1670,8 @@ impl Vm {
             compiled_ic_epoch,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
             has_fuel_limit: self.fuel != u64::MAX,
+            cancelled: self.jit_bg_cancelled.clone(),
+            generation: self.jit_generation,
             reply,
         };
         if crate::jit::cranelift::enqueue_bg_compile(job) {
@@ -1693,21 +1695,20 @@ impl Vm {
             self.jit_bg_pending = self.jit_bg_pending.saturating_sub(1);
             self.jit_bg_in_flight.remove(&res.key);
             self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(res.elapsed_ns);
-            if res.compiled.is_some() {
-                self.stats.native_jit_compilations += 1;
-                self.stats.jit_tier2_compiles += 1;
-            } else {
-                self.stats.jit_compile_failures += 1;
-            }
-            if self.jit_compiler.is_none() {
+            self.stats.jit_bg_compile_ns =
+                self.stats.jit_bg_compile_ns.saturating_add(res.elapsed_ns);
+            if res.generation != self.jit_generation || self.jit_compiler.is_none() {
+                self.stats.jit_bg_discarded += 1;
                 continue;
             }
             let Some(new_fn) = res.compiled.map(std::sync::Arc::new) else {
+                self.stats.jit_compile_failures += 1;
+                self.stats.jit_bg_discarded += 1;
                 continue;
             };
-            match res.key {
+            let installed = match res.key {
                 crate::jit::cranelift::BgJobKey::Func(proto_id) => {
-                    let mut installed = false;
+                    let mut ok = false;
                     if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
                         && !entry.disabled
                     {
@@ -1719,12 +1720,13 @@ impl Vm {
                         entry.optimized = true;
                         entry.compiled_ic_epoch = res.compiled_ic_epoch;
                         entry.recompile_count = entry.recompile_count.saturating_add(1);
-                        installed = true;
+                        ok = true;
                     }
-                    if installed {
+                    if ok {
                         self.heap.enable_fast_meta();
                         self.update_direct_call_target(proto_id);
                     }
+                    ok
                 }
                 crate::jit::cranelift::BgJobKey::Osr {
                     proto_id,
@@ -1743,6 +1745,9 @@ impl Vm {
                         entry.optimized = true;
                         entry.compiled_ic_epoch = res.compiled_ic_epoch;
                         entry.recompile_count = entry.recompile_count.saturating_add(1);
+                        true
+                    } else {
+                        false
                     }
                 }
                 crate::jit::cranelift::BgJobKey::Osr {
@@ -1762,8 +1767,18 @@ impl Vm {
                         entry.optimized = true;
                         entry.compiled_ic_epoch = res.compiled_ic_epoch;
                         entry.recompile_count = entry.recompile_count.saturating_add(1);
+                        true
+                    } else {
+                        false
                     }
                 }
+            };
+            if installed {
+                self.stats.native_jit_compilations += 1;
+                self.stats.jit_tier2_compiles += 1;
+                self.stats.jit_bg_installed += 1;
+            } else {
+                self.stats.jit_bg_discarded += 1;
             }
         }
     }
@@ -1861,10 +1876,9 @@ impl Vm {
                         false,
                     )
                     .map(std::sync::Arc::new);
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     self.stats.jit_tier1_compiles += 1;
@@ -1923,10 +1937,9 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     self.stats.jit_tier2_compiles += 1;
@@ -1963,10 +1976,9 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     if optimize {
@@ -2038,10 +2050,9 @@ impl Vm {
                         false,
                     )
                     .map(std::sync::Arc::new);
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     self.stats.jit_tier1_compiles += 1;
@@ -2098,10 +2109,9 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     self.stats.jit_tier2_compiles += 1;
@@ -2140,10 +2150,9 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
-                self.stats.jit_compile_ns = self
-                    .stats
-                    .jit_compile_ns
-                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
                     if optimize {
@@ -2428,10 +2437,9 @@ impl Vm {
                     .map(std::sync::Arc::new),
                 _ => None,
             };
-            self.stats.jit_compile_ns = self
-                .stats
-                .jit_compile_ns
-                .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+            self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
             if recompiled.is_some() {
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
@@ -2480,10 +2488,9 @@ impl Vm {
             )
             .map(std::sync::Arc::new);
         let compiled_ok = compiled.is_some();
-        self.stats.jit_compile_ns = self
-            .stats
-            .jit_compile_ns
-            .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+        self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
         if compiled_ok {
             self.heap.enable_fast_meta();
             self.stats.native_jit_compilations += 1;
@@ -5343,7 +5350,7 @@ mod jit_deopt_tests {
              }\n\
              function runLarge() {\n\
                let total = 0;\n\
-               for (let k = 0; k < 20; k++) {\n\
+               for (let k = 0; k < 80; k++) {\n\
                  total = (total + largeHot(120)) | 0;\n\
                }\n\
                return total;\n\
@@ -5361,6 +5368,12 @@ mod jit_deopt_tests {
 
         #[cfg(feature = "jit")]
         {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while jit.vm().jit_bg_pending > 0 && std::time::Instant::now() < deadline {
+                jit.vm_mut().poll_background_compiles();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            jit.vm_mut().poll_background_compiles();
             let vm = jit.vm();
             let large_entry = vm.jit_table.iter().enumerate().find_map(|(idx, slot)| {
                 let proto = vm.protos.get(idx)?;
@@ -5484,6 +5497,67 @@ mod jit_deopt_tests {
         let mut short_lived = crate::Realm::new()?;
         let _ = short_lived.eval(script)?;
         drop(short_lived);
+        Ok(())
+    }
+
+    #[test]
+    fn jit_background_tier2_cancellation_generation_and_ic_invalidation_stress() -> EcmaResult<()> {
+        let script = "
+            const proto = { base: 3 };
+            const obj = Object.create(proto);
+            function hot(o, n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc = (acc + o.base + i) | 0;
+                }
+                return acc;
+            }
+            let sum = 0;
+            for (let k = 0; k < 250; k++) {
+                sum = (sum + hot(obj, 10)) | 0;
+            }
+            sum
+        ";
+        let mutate_script = "
+            const proto = { base: 3 };
+            const obj = Object.create(proto);
+            function hot(o, n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc = (acc + o.base + i) | 0;
+                }
+                return acc;
+            }
+            let sum = 0;
+            for (let k = 0; k < 250; k++) {
+                sum = (sum + hot(obj, 10)) | 0;
+            }
+            proto.base = 17;
+            Object.prototype.extra = 5;
+            for (let k = 0; k < 250; k++) {
+                sum = (sum + hot(obj, 10) + (obj.extra | 0)) | 0;
+            }
+            sum
+        ";
+
+        for _ in 0..12 {
+            let mut r = crate::Realm::new()?;
+            let _ = r.eval(script)?;
+            drop(r);
+        }
+
+        let mut interp = crate::Realm::new()?;
+        interp.vm_mut().hot_threshold = u32::MAX;
+        let expected = interp.eval(mutate_script)?;
+
+        let mut jit = crate::Realm::new()?;
+        let _ = jit.eval(script)?;
+        jit.vm_mut().set_jit_enabled(false);
+        jit.vm_mut().set_jit_enabled(true);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        jit.vm_mut().poll_background_compiles();
+        let got = jit.eval(mutate_script)?;
+        assert_eq!(jit.format_value(got), interp.format_value(expected));
         Ok(())
     }
 }

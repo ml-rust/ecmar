@@ -69,8 +69,16 @@ pub struct VmStats {
     pub gc_runs: u64,
     /// Total bytecode instructions executed.
     pub instructions_executed: u64,
-    /// Total nanoseconds spent inside Cranelift JIT compilation.
+    /// Total nanoseconds spent inside Cranelift JIT compilation (foreground + background).
     pub jit_compile_ns: u64,
+    /// Foreground (main-thread blocking) nanoseconds spent in Cranelift compilation.
+    pub jit_fg_compile_ns: u64,
+    /// Background worker nanoseconds for completed jobs received by this VM.
+    pub jit_bg_compile_ns: u64,
+    /// Background Tier-2 compilations successfully installed.
+    pub jit_bg_installed: u64,
+    /// Background Tier-2 compilations discarded (stale generation, disabled JIT/entry, or missing slot).
+    pub jit_bg_discarded: u64,
     /// Number of successful Tier-1 (non-optimized) JIT compilations.
     pub jit_tier1_compiles: u64,
     /// Number of successful Tier-2 (optimized) JIT compilations.
@@ -548,6 +556,20 @@ pub struct Vm {
     /// Set of keys for background Tier-2 JIT jobs currently in flight for this VM.
     #[cfg(feature = "jit")]
     pub(crate) jit_bg_in_flight: crate::fxhash::FxHashSet<crate::jit::cranelift::BgJobKey>,
+    /// Shared flag set on `Vm::drop` so queued background Tier-2 jobs are skipped.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_bg_cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic generation bumped when JIT is disabled to discard stale background results.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_generation: u64,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        #[cfg(feature = "jit")]
+        self.jit_bg_cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Maximum number of JIT bailouts before a compiled entry is permanently disabled.
@@ -722,6 +744,10 @@ impl Vm {
             jit_bg_pending: 0,
             #[cfg(feature = "jit")]
             jit_bg_in_flight: crate::fxhash::FxHashSet::default(),
+            #[cfg(feature = "jit")]
+            jit_bg_cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "jit")]
+            jit_generation: 0,
         }
     }
 
@@ -738,6 +764,11 @@ impl Vm {
                 }
             } else {
                 self.jit_compiler = None;
+                self.jit_generation = self.jit_generation.wrapping_add(1);
+                self.jit_bg_in_flight.clear();
+                self.jit_bg_tx = None;
+                self.jit_bg_rx = None;
+                self.jit_bg_pending = 0;
                 if self.jit_frames_len > 0 {
                     for entry in self.jit_table.drain(..).flatten() {
                         if let Some(compiled) = entry.compiled {
@@ -1400,11 +1431,12 @@ impl Vm {
                         | OpCode::LoadNewTarget { .. }
                 )
             });
+        let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
         let fn_ptr = if eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
-                .filter(|e| !e.disabled)
+                .filter(|e| !e.disabled && (e.optimized || !is_large_fn))
                 .and_then(|e| e.compiled.as_ref())
                 .map_or(std::ptr::null(), |c| c.entry_ptr())
         } else {
