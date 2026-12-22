@@ -26,6 +26,10 @@
 //! do not isolate untrusted code. The optional `jit` feature adds Cranelift
 //! native compilation to the bytecode runtime.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ml-rust/ecmar/main/docs/assets/icons/ecmar.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ml-rust/ecmar/main/docs/assets/icons/favicon.ico"
+)]
 #![deny(unsafe_code)]
 
 pub mod ast;

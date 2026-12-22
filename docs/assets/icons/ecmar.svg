@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 288 288" width="288" height="288" role="img" aria-label="ecmar">
+  <path id="hexagon" fill="#000" d="M0 144 75 21H213L288 144 213 267H75Z"/>
+  <path id="e" fill="#fff" fill-rule="evenodd" d="M223 140 101 171Q108 188 125 194L210 215C160 250 81 234 61 178C42 125 76 73 133 67C179 62 211 88 223 140ZM98 138 180 120C171 89 106 93 98 138Z"/>
+  <path id="wedge" fill="#ffcf00" d="M124 194 240 158 210 216Z"/>
+</svg>
