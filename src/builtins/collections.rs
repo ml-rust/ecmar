@@ -67,18 +67,25 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         ));
     }
     let promise = vm.heap.alloc_promise()?;
+    let promise_val = JsValue::from_handle(promise);
     let res_promise = promise;
-    let resolve_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
-        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-        vm.fulfill_promise(res_promise, val);
-        Ok(JsValue::undefined())
-    }))?;
+    let resolve_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.fulfill_promise(res_promise, val);
+            Ok(JsValue::undefined())
+        }),
+        &[promise_val],
+    )?;
     let rej_promise = promise;
-    let reject_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
-        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-        vm.reject_promise(rej_promise, reason);
-        Ok(JsValue::undefined())
-    }))?;
+    let reject_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(rej_promise, reason);
+            Ok(JsValue::undefined())
+        }),
+        &[promise_val],
+    )?;
     let root_mark = vm.save_roots();
     vm.push_root(JsValue::from_handle(promise));
     vm.push_root(resolve_fn);
@@ -144,35 +151,48 @@ fn promise_finally(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let Some(cb) = on_finally else {
         return vm.promise_then(h, None, None);
     };
-    let on_fulfill = vm.alloc_host_method(Box::new(move |vm, _this, fargs| {
-        let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-        let _ = vm.call_value(cb, JsValue::undefined(), &[])?;
-        Ok(val)
-    }))?;
-    let on_reject = vm.alloc_host_method(Box::new(move |vm, _this, rargs| {
-        let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-        let _ = vm.call_value(cb, JsValue::undefined(), &[])?;
-        let p = vm.heap.alloc_promise()?;
-        vm.reject_promise(p, reason);
-        Ok(JsValue::from_handle(p))
-    }))?;
+    let on_fulfill = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, fargs| {
+            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+            let _ = vm.call_value(cb, JsValue::undefined(), &[])?;
+            Ok(val)
+        }),
+        &[cb],
+    )?;
+    let on_reject = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, rargs| {
+            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+            let _ = vm.call_value(cb, JsValue::undefined(), &[])?;
+            let p = vm.heap.alloc_promise()?;
+            vm.reject_promise(p, reason);
+            Ok(JsValue::from_handle(p))
+        }),
+        &[cb],
+    )?;
     vm.promise_then(h, Some(on_fulfill), Some(on_reject))
 }
 
 fn promise_with_resolvers(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let promise = vm.heap.alloc_promise()?;
+    let promise_val = JsValue::from_handle(promise);
     let rp = promise;
-    let resolve_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
-        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-        vm.fulfill_promise(rp, val);
-        Ok(JsValue::undefined())
-    }))?;
+    let resolve_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.fulfill_promise(rp, val);
+            Ok(JsValue::undefined())
+        }),
+        &[promise_val],
+    )?;
     let jp = promise;
-    let reject_fn = vm.alloc_host_method(Box::new(move |vm, _this, args| {
-        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-        vm.reject_promise(jp, reason);
-        Ok(JsValue::undefined())
-    }))?;
+    let reject_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(jp, reason);
+            Ok(JsValue::undefined())
+        }),
+        &[promise_val],
+    )?;
     let out = vm.heap.alloc_object(vm.object_proto)?;
     let _ = vm.heap.set_property(
         out,
@@ -217,28 +237,38 @@ fn promise_all(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return Ok(JsValue::from_handle(out));
     }
     let total = items.len();
-    let results = std::rc::Rc::new(std::cell::RefCell::new(vec![JsValue::undefined(); total]));
+    let results_h = vm.heap.alloc_array(vec![JsValue::undefined(); total])?;
+    let results_val = JsValue::from_handle(results_h);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(total));
     for (idx, item) in items.into_iter().enumerate() {
         let p = wrap_as_promise(vm, item)?;
-        let res_rc = std::rc::Rc::clone(&results);
         let rem_rc = std::rc::Rc::clone(&remaining);
-        let on_fulfill = vm.alloc_host_method(Box::new(move |vm, _this, fargs| {
-            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-            res_rc.borrow_mut()[idx] = val;
-            let left = rem_rc.get().saturating_sub(1);
-            rem_rc.set(left);
-            if left == 0 {
-                let arr = vm.heap.alloc_array(res_rc.borrow().clone())?;
-                vm.fulfill_promise(out, JsValue::from_handle(arr));
-            }
-            Ok(JsValue::undefined())
-        }))?;
-        let on_reject = vm.alloc_host_method(Box::new(move |vm, _this, rargs| {
-            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(out, reason);
-            Ok(JsValue::undefined())
-        }))?;
+        let out_val = JsValue::from_handle(out);
+        let on_fulfill = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, fargs| {
+                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                    && let Some(slot) = elems.get_mut(idx)
+                {
+                    *slot = val;
+                }
+                let left = rem_rc.get().saturating_sub(1);
+                rem_rc.set(left);
+                if left == 0 {
+                    vm.fulfill_promise(out, results_val);
+                }
+                Ok(JsValue::undefined())
+            }),
+            &[out_val, results_val],
+        )?;
+        let on_reject = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, rargs| {
+                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.reject_promise(out, reason);
+                Ok(JsValue::undefined())
+            }),
+            &[out_val],
+        )?;
         let _ = vm.promise_then(p, Some(on_fulfill), Some(on_reject))?;
     }
     Ok(JsValue::from_handle(out))
@@ -257,16 +287,23 @@ fn promise_race(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     };
     for item in items {
         let p = wrap_as_promise(vm, item)?;
-        let on_fulfill = vm.alloc_host_method(Box::new(move |vm, _this, fargs| {
-            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.fulfill_promise(out, val);
-            Ok(JsValue::undefined())
-        }))?;
-        let on_reject = vm.alloc_host_method(Box::new(move |vm, _this, rargs| {
-            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(out, reason);
-            Ok(JsValue::undefined())
-        }))?;
+        let out_val = JsValue::from_handle(out);
+        let on_fulfill = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, fargs| {
+                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.fulfill_promise(out, val);
+                Ok(JsValue::undefined())
+            }),
+            &[out_val],
+        )?;
+        let on_reject = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, rargs| {
+                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.reject_promise(out, reason);
+                Ok(JsValue::undefined())
+            }),
+            &[out_val],
+        )?;
         let _ = vm.promise_then(p, Some(on_fulfill), Some(on_reject))?;
     }
     Ok(JsValue::from_handle(out))
@@ -289,50 +326,62 @@ fn promise_all_settled(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         return Ok(JsValue::from_handle(out));
     }
     let total = items.len();
-    let results = std::rc::Rc::new(std::cell::RefCell::new(vec![JsValue::undefined(); total]));
+    let results_h = vm.heap.alloc_array(vec![JsValue::undefined(); total])?;
+    let results_val = JsValue::from_handle(results_h);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(total));
     for (idx, item) in items.into_iter().enumerate() {
         let p = wrap_as_promise(vm, item)?;
-        let res_f = std::rc::Rc::clone(&results);
         let rem_f = std::rc::Rc::clone(&remaining);
-        let on_fulfill = vm.alloc_host_method(Box::new(move |vm, _this, fargs| {
-            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-            let entry = vm.heap.alloc_object(vm.object_proto)?;
-            let status = vm.heap.alloc_string("fulfilled")?;
-            let _ = vm
-                .heap
-                .set_property(entry, "status", status, &mut vm.shapes)?;
-            let _ = vm.heap.set_property(entry, "value", val, &mut vm.shapes)?;
-            res_f.borrow_mut()[idx] = JsValue::from_handle(entry);
-            let left = rem_f.get().saturating_sub(1);
-            rem_f.set(left);
-            if left == 0 {
-                let arr = vm.heap.alloc_array(res_f.borrow().clone())?;
-                vm.fulfill_promise(out, JsValue::from_handle(arr));
-            }
-            Ok(JsValue::undefined())
-        }))?;
-        let res_r = std::rc::Rc::clone(&results);
+        let out_val = JsValue::from_handle(out);
+        let on_fulfill = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, fargs| {
+                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                let entry = vm.heap.alloc_object(vm.object_proto)?;
+                let status = vm.heap.alloc_string("fulfilled")?;
+                let _ = vm
+                    .heap
+                    .set_property(entry, "status", status, &mut vm.shapes)?;
+                let _ = vm.heap.set_property(entry, "value", val, &mut vm.shapes)?;
+                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                    && let Some(slot) = elems.get_mut(idx)
+                {
+                    *slot = JsValue::from_handle(entry);
+                }
+                let left = rem_f.get().saturating_sub(1);
+                rem_f.set(left);
+                if left == 0 {
+                    vm.fulfill_promise(out, results_val);
+                }
+                Ok(JsValue::undefined())
+            }),
+            &[out_val, results_val],
+        )?;
         let rem_r = std::rc::Rc::clone(&remaining);
-        let on_reject = vm.alloc_host_method(Box::new(move |vm, _this, rargs| {
-            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-            let entry = vm.heap.alloc_object(vm.object_proto)?;
-            let status = vm.heap.alloc_string("rejected")?;
-            let _ = vm
-                .heap
-                .set_property(entry, "status", status, &mut vm.shapes)?;
-            let _ = vm
-                .heap
-                .set_property(entry, "reason", reason, &mut vm.shapes)?;
-            res_r.borrow_mut()[idx] = JsValue::from_handle(entry);
-            let left = rem_r.get().saturating_sub(1);
-            rem_r.set(left);
-            if left == 0 {
-                let arr = vm.heap.alloc_array(res_r.borrow().clone())?;
-                vm.fulfill_promise(out, JsValue::from_handle(arr));
-            }
-            Ok(JsValue::undefined())
-        }))?;
+        let on_reject = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, rargs| {
+                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                let entry = vm.heap.alloc_object(vm.object_proto)?;
+                let status = vm.heap.alloc_string("rejected")?;
+                let _ = vm
+                    .heap
+                    .set_property(entry, "status", status, &mut vm.shapes)?;
+                let _ = vm
+                    .heap
+                    .set_property(entry, "reason", reason, &mut vm.shapes)?;
+                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                    && let Some(slot) = elems.get_mut(idx)
+                {
+                    *slot = JsValue::from_handle(entry);
+                }
+                let left = rem_r.get().saturating_sub(1);
+                rem_r.set(left);
+                if left == 0 {
+                    vm.fulfill_promise(out, results_val);
+                }
+                Ok(JsValue::undefined())
+            }),
+            &[out_val, results_val],
+        )?;
         let _ = vm.promise_then(p, Some(on_fulfill), Some(on_reject))?;
     }
     Ok(JsValue::from_handle(out))
@@ -366,42 +415,49 @@ fn promise_any(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return Ok(JsValue::from_handle(out));
     }
     let total = items.len();
-    let errors = std::rc::Rc::new(std::cell::RefCell::new(vec![JsValue::undefined(); total]));
+    let errors_h = vm.heap.alloc_array(vec![JsValue::undefined(); total])?;
+    let errors_val = JsValue::from_handle(errors_h);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(total));
     for (idx, item) in items.into_iter().enumerate() {
         let p = wrap_as_promise(vm, item)?;
-        let on_fulfill = vm.alloc_host_method(Box::new(move |vm, _this, fargs| {
-            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.fulfill_promise(out, val);
-            Ok(JsValue::undefined())
-        }))?;
-        let errs_rc = std::rc::Rc::clone(&errors);
+        let out_val = JsValue::from_handle(out);
+        let on_fulfill = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, fargs| {
+                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.fulfill_promise(out, val);
+                Ok(JsValue::undefined())
+            }),
+            &[out_val],
+        )?;
         let rem_rc = std::rc::Rc::clone(&remaining);
-        let on_reject = vm.alloc_host_method(Box::new(move |vm, _this, rargs| {
-            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-            errs_rc.borrow_mut()[idx] = reason;
-            let left = rem_rc.get().saturating_sub(1);
-            rem_rc.set(left);
-            if left == 0 {
-                let arr = vm.heap.alloc_array(errs_rc.borrow().clone())?;
-                let agg = crate::builtins::alloc_error_object(
-                    vm,
-                    "AggregateError",
-                    "All promises were rejected",
-                    None,
-                )?;
-                if let Some(ah) = agg.as_handle() {
-                    let _ = vm.heap.set_property(
-                        ah,
-                        "errors",
-                        JsValue::from_handle(arr),
-                        &mut vm.shapes,
-                    )?;
+        let on_reject = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, rargs| {
+                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(errors_h)
+                    && let Some(slot) = elems.get_mut(idx)
+                {
+                    *slot = reason;
                 }
-                vm.reject_promise(out, agg);
-            }
-            Ok(JsValue::undefined())
-        }))?;
+                let left = rem_rc.get().saturating_sub(1);
+                rem_rc.set(left);
+                if left == 0 {
+                    let agg = crate::builtins::alloc_error_object(
+                        vm,
+                        "AggregateError",
+                        "All promises were rejected",
+                        None,
+                    )?;
+                    if let Some(ah) = agg.as_handle() {
+                        let _ = vm
+                            .heap
+                            .set_property(ah, "errors", errors_val, &mut vm.shapes)?;
+                    }
+                    vm.reject_promise(out, agg);
+                }
+                Ok(JsValue::undefined())
+            }),
+            &[out_val, errors_val],
+        )?;
         let _ = vm.promise_then(p, Some(on_fulfill), Some(on_reject))?;
     }
     Ok(JsValue::from_handle(out))

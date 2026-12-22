@@ -238,13 +238,16 @@ impl Vm {
         source_key: &str,
     ) -> EcmaResult<()> {
         let key_owned = source_key.to_owned();
-        let getter = self.alloc_host_method(Box::new(move |vm, _this, _args| {
-            let val = vm
-                .heap
-                .get_own_property(source_ns, &key_owned, &vm.shapes)
-                .unwrap_or_else(JsValue::undefined);
-            Ok(val)
-        }))?;
+        let getter = self.alloc_host_method_rooted(
+            Box::new(move |vm, _this, _args| {
+                let val = vm
+                    .heap
+                    .get_own_property(source_ns, &key_owned, &vm.shapes)
+                    .unwrap_or_else(JsValue::undefined);
+                Ok(val)
+            }),
+            &[JsValue::from_handle(source_ns)],
+        )?;
         let desc = PropertyDescriptor::accessor(
             Some(getter),
             None,

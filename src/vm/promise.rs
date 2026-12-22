@@ -320,24 +320,31 @@ impl Vm {
         then_fn: JsValue,
     ) -> EcmaResult<()> {
         let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let promise_val = JsValue::from_handle(promise);
         let res_flag = std::rc::Rc::clone(&already_resolved);
-        let resolve_fn = self.alloc_host_method(Box::new(move |vm, _this, args| {
-            if res_flag.replace(true) {
-                return Ok(JsValue::undefined());
-            }
-            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.fulfill_promise(promise, val);
-            Ok(JsValue::undefined())
-        }))?;
+        let resolve_fn = self.alloc_host_method_rooted(
+            Box::new(move |vm, _this, args| {
+                if res_flag.replace(true) {
+                    return Ok(JsValue::undefined());
+                }
+                let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.fulfill_promise(promise, val);
+                Ok(JsValue::undefined())
+            }),
+            &[promise_val],
+        )?;
         let rej_flag = std::rc::Rc::clone(&already_resolved);
-        let reject_fn = self.alloc_host_method(Box::new(move |vm, _this, args| {
-            if rej_flag.replace(true) {
-                return Ok(JsValue::undefined());
-            }
-            let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(promise, reason);
-            Ok(JsValue::undefined())
-        }))?;
+        let reject_fn = self.alloc_host_method_rooted(
+            Box::new(move |vm, _this, args| {
+                if rej_flag.replace(true) {
+                    return Ok(JsValue::undefined());
+                }
+                let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.reject_promise(promise, reason);
+                Ok(JsValue::undefined())
+            }),
+            &[promise_val],
+        )?;
         let root_mark = self.save_roots();
         self.push_root(JsValue::from_handle(promise));
         self.push_root(thenable);
@@ -409,6 +416,63 @@ impl Vm {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::value::JsValue;
+
+    #[test]
+    fn promise_resolver_roots_pending_promise_across_minor_and_major_gc()
+    -> Result<(), crate::error::EcmaError> {
+        let mut realm = crate::Realm::with_config(crate::VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..crate::VmConfig::default()
+        })?;
+        realm.eval(
+            r#"
+            globalThis.result = undefined;
+            new Promise((r) => {
+                globalThis.onload = () => r(42);
+            }).then((v) => {
+                globalThis.result = v;
+            });
+            "#,
+        )?;
+        // Heavy young-object allocation churn to trigger minor GC.
+        realm.eval(
+            r#"
+            for (let i = 0; i < 8000; i++) {
+                globalThis._junk = { a: i, b: "payload_" + i };
+            }
+            globalThis._junk = null;
+            "#,
+        )?;
+        assert!(
+            realm.vm().heap.minor_gc_runs() > 0,
+            "expected minor GC to run during allocation churn"
+        );
+        // Explicit major GC.
+        realm.vm_mut().collect_garbage();
+        assert!(
+            realm.vm().heap.native_fn_roots_len() > 0,
+            "expected resolver closure to keep native_fn_roots alive"
+        );
+        // Now resolve the promise and drain microtasks.
+        realm.eval("globalThis.onload();")?;
+        realm.vm_mut().drain_microtasks()?;
+        let res = realm.eval("globalThis.result;")?;
+        assert_eq!(res, JsValue::from_int(42));
+        // Clear the resolver reference and run major GC: verify zero leak.
+        realm.eval("globalThis.onload = null;")?;
+        realm.vm_mut().collect_garbage();
+        assert_eq!(
+            realm.vm().heap.native_fn_roots_len(),
+            0,
+            "expected native_fn_roots to be swept after resolver is unreachable"
+        );
         Ok(())
     }
 }

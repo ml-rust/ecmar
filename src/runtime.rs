@@ -68,6 +68,15 @@ impl Realm {
         self.vm.alloc_host_method(f)
     }
 
+    /// Allocates a `this`-receiving host method callable with extra GC roots.
+    pub fn alloc_host_method_rooted(
+        &mut self,
+        f: HostMethodFn,
+        roots: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        self.vm.alloc_host_method_rooted(f, roots)
+    }
+
     /// Attaches a `this`-receiving host method onto an object or prototype.
     pub fn register_host_method(
         &mut self,

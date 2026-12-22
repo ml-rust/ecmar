@@ -1361,6 +1361,7 @@ pub struct Heap {
     minor_gc_runs: u64,
     has_weak_or_finalizer: bool,
     free_list: Vec<u32>,
+    native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
     upvalues: Vec<Option<JsValue>>,
     upvalue_marks: Vec<bool>,
     upvalue_free_list: Vec<u32>,
@@ -1394,6 +1395,7 @@ impl Heap {
             minor_gc_runs: 0,
             has_weak_or_finalizer: false,
             free_list: Vec::new(),
+            native_fn_roots: FxHashMap::default(),
             upvalues: Vec::new(),
             upvalue_marks: Vec::new(),
             upvalue_free_list: Vec::new(),
@@ -1763,6 +1765,24 @@ impl Heap {
         self.minor_gc_runs
     }
 
+    /// Returns the number of live `NativeFn` slots with attached GC roots.
+    pub fn native_fn_roots_len(&self) -> usize {
+        self.native_fn_roots.len()
+    }
+
+    /// Allocates a [`HeapObject::NativeFn`] with extra GC roots kept alive as long as the function lives.
+    pub(crate) fn alloc_native_fn_rooted(
+        &mut self,
+        id: NativeFnId,
+        roots: Box<[JsValue]>,
+    ) -> EcmaResult<Handle> {
+        let h = self.alloc(HeapObject::NativeFn(id))?;
+        if !roots.is_empty() {
+            self.native_fn_roots.insert(h.index(), roots);
+        }
+        Ok(h)
+    }
+
     #[inline]
     const fn gc_threshold(&self) -> usize {
         (self.max_heap_bytes / 4).saturating_mul(3)
@@ -1811,6 +1831,9 @@ impl Heap {
         );
         let is_ta = matches!(obj, HeapObject::TypedArray(_));
         let index = if let Some(idx) = self.free_list.pop() {
+            if !self.native_fn_roots.is_empty() {
+                self.native_fn_roots.remove(&idx);
+            }
             if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
                 *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
             }
@@ -3255,6 +3278,9 @@ impl Heap {
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
                 if let Ok(i) = u32::try_from(idx) {
+                    if !self.native_fn_roots.is_empty() {
+                        self.native_fn_roots.remove(&i);
+                    }
                     self.free_list.push(i);
                 }
             }
@@ -3328,6 +3354,15 @@ impl Heap {
                 let inline_row = self.inline_slots.get(old_idx);
                 trace_buf.clear();
                 Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                if !self.native_fn_roots.is_empty()
+                    && let Some(roots) = self.native_fn_roots.get(&old_idx_u32)
+                {
+                    for v in roots {
+                        if let Some(h) = v.as_handle() {
+                            trace_buf.push(h);
+                        }
+                    }
+                }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
                     if self.slot_gen.get(i) == Some(&GEN_YOUNG)
@@ -3347,6 +3382,15 @@ impl Heap {
                 let inline_row = self.inline_slots.get(idx);
                 trace_buf.clear();
                 Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                if !self.native_fn_roots.is_empty()
+                    && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
+                {
+                    for v in roots {
+                        if let Some(h) = v.as_handle() {
+                            trace_buf.push(h);
+                        }
+                    }
+                }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
                     if self.slot_gen.get(i) == Some(&GEN_YOUNG)
@@ -3386,6 +3430,9 @@ impl Heap {
                     *fm = FastSlotMeta::default();
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
+                if !self.native_fn_roots.is_empty() {
+                    self.native_fn_roots.remove(&idx_u32);
+                }
                 self.free_list.push(idx_u32);
             }
         }
@@ -3439,6 +3486,17 @@ impl Heap {
                             &mut self.upvalue_marks,
                             worklist,
                         );
+                    }
+                    HeapObject::NativeFn(_) => {
+                        if !self.native_fn_roots.is_empty()
+                            && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
+                        {
+                            for v in roots {
+                                if let Some(h) = v.as_handle() {
+                                    worklist.push(h);
+                                }
+                            }
+                        }
                     }
                     _ => {
                         Self::trace_object(

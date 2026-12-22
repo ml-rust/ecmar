@@ -895,6 +895,21 @@ impl Vm {
         Ok(JsValue::from_handle(handle))
     }
 
+    /// Allocates a `this`-receiving host method callable with extra GC roots kept alive as long
+    /// as the returned callable remains reachable.
+    pub fn alloc_host_method_rooted(
+        &mut self,
+        f: HostMethodFn,
+        roots: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let id = crate::heap::NativeFnId(self.natives.len() as u32);
+        self.natives.push(NativeCallable::HostMethod(f));
+        let handle = self
+            .heap
+            .alloc_native_fn_rooted(id, roots.to_vec().into_boxed_slice())?;
+        Ok(JsValue::from_handle(handle))
+    }
+
     /// Allocates a re-entrancy-safe stateless `this`-receiving native method.
     pub fn alloc_stateless_method(
         &mut self,

@@ -85,14 +85,17 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     let handler = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let proxy_h = alloc_proxy(vm, target, handler)?;
-    let revoke_fn = vm.alloc_host_method(Box::new(move |vm, _this, _args| {
-        if let Some(HeapObject::Proxy(px)) = vm.heap.get_mut(proxy_h) {
-            px.revoked = true;
-            px.target = JsValue::null();
-            px.handler = JsValue::null();
-        }
-        Ok(JsValue::undefined())
-    }))?;
+    let revoke_fn = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, _args| {
+            if let Some(HeapObject::Proxy(px)) = vm.heap.get_mut(proxy_h) {
+                px.revoked = true;
+                px.target = JsValue::null();
+                px.handler = JsValue::null();
+            }
+            Ok(JsValue::undefined())
+        }),
+        &[JsValue::from_handle(proxy_h)],
+    )?;
     let out = vm.heap.alloc_object(vm.object_proto)?;
     let _ = vm
         .heap
