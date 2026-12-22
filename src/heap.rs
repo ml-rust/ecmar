@@ -257,6 +257,7 @@ pub(crate) struct NativeGcTables<'a> {
     pub(crate) native_props: &'a FxHashMap<u32, Handle>,
     pub(crate) native_protos: &'a FxHashMap<u32, Handle>,
     pub(crate) async_continuations: &'a FxHashMap<u64, crate::vm::AsyncContinuation>,
+    pub(crate) regexp_match_slots: &'a [Option<crate::vm::RegExpMatchMeta>],
 }
 
 /// Identifier referencing a heap-tracked mutable upvalue cell.
@@ -3592,6 +3593,7 @@ impl Heap {
             native_props: &empty_props,
             native_protos: &empty_protos,
             async_continuations: &empty_async,
+            regexp_match_slots: &[],
         };
         self.collect_garbage_with_proto_roots(
             roots,
@@ -3881,6 +3883,7 @@ impl Heap {
         roots: &[JsValue],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         natives: &[crate::vm::NativeCallable],
+        regexp_match_slots: &[Option<crate::vm::RegExpMatchMeta>],
     ) -> usize {
         if !self.can_minor_collect() {
             return 0;
@@ -3939,6 +3942,16 @@ impl Heap {
                 {
                     trace_buf.push(bag);
                 }
+                if matches!(obj, HeapObject::Array(_))
+                    && let Some(m) = regexp_match_slots.get(old_idx).copied().flatten()
+                {
+                    if let Some(h) = m.input.as_handle() {
+                        trace_buf.push(h);
+                    }
+                    if let Some(h) = m.groups.as_handle() {
+                        trace_buf.push(h);
+                    }
+                }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
                     if self.slot_gen.get(i) == Some(&GEN_YOUNG)
@@ -3993,6 +4006,16 @@ impl Heap {
                         array_props.get(&Handle::new(obj.kind(), idx as u32))
                 {
                     trace_buf.push(bag);
+                }
+                if matches!(obj, HeapObject::Array(_))
+                    && let Some(m) = regexp_match_slots.get(idx).copied().flatten()
+                {
+                    if let Some(h) = m.input.as_handle() {
+                        trace_buf.push(h);
+                    }
+                    if let Some(h) = m.groups.as_handle() {
+                        trace_buf.push(h);
+                    }
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -4174,6 +4197,20 @@ impl Heap {
                                 array_props.get(&handle)
                         {
                             worklist.push(bag);
+                        }
+                        if matches!(obj, HeapObject::Array(_))
+                            && let Some(m) = native_tables
+                                .regexp_match_slots
+                                .get(idx)
+                                .copied()
+                                .flatten()
+                        {
+                            if let Some(h) = m.input.as_handle() {
+                                worklist.push(h);
+                            }
+                            if let Some(h) = m.groups.as_handle() {
+                                worklist.push(h);
+                            }
                         }
                         if let HeapObject::Promise(p) = obj {
                             for r in &p.reactions {
@@ -4798,6 +4835,7 @@ mod tests {
         let reclaimed = heap.collect_minor_garbage(
             &[JsValue::from_handle(old_obj)],
             &FxHashMap::default(),
+            &[],
             &[],
         );
         assert!(reclaimed > 0);

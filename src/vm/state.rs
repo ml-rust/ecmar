@@ -2452,17 +2452,6 @@ impl Vm {
             uvs.clear();
         }
         roots.extend(self.temp_roots.iter().copied());
-        for &h in &self.regexp_match_handles {
-            if let Some(m) = self
-                .regexp_match_slots
-                .get(h.index() as usize)
-                .copied()
-                .flatten()
-            {
-                roots.push(m.input);
-                roots.push(m.groups);
-            }
-        }
         let active_top = self.reg_top.min(self.reg_stack.len());
         roots.extend(self.reg_stack[..active_top].iter().copied());
         #[cfg(feature = "jit")]
@@ -2991,6 +2980,7 @@ impl Vm {
             native_props: &self.native_props,
             native_protos: &self.native_protos,
             async_continuations: &self.async_continuations,
+            regexp_match_slots: &self.regexp_match_slots,
         };
         let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_proto_roots(
             &roots,
@@ -3086,9 +3076,12 @@ impl Vm {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, None, true);
-            let reclaimed =
-                self.heap
-                    .collect_minor_garbage(&roots, &self.array_props, &self.natives);
+            let reclaimed = self.heap.collect_minor_garbage(
+                &roots,
+                &self.array_props,
+                &self.natives,
+                &self.regexp_match_slots,
+            );
             roots.clear();
             self.gc_roots_scratch = roots;
             self.finish_gc_sweep(Vec::new());
