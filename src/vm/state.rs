@@ -23,6 +23,9 @@ pub(crate) const SYMBOL_KEY_PREFIX: &str = "\u{0001}__sym_";
 /// Default hotness threshold before promoting a function from Tier-0 to Tier-1.
 pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
 
+/// Default hotness threshold before compiling a loop-free function with the baseline JIT.
+pub const DEFAULT_BASELINE_THRESHOLD: u32 = 8;
+
 /// Default maximum JavaScript call-stack depth before raising `RangeError`.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
 
@@ -126,6 +129,12 @@ pub struct VmStats {
     pub jit_tier2_compiles: u64,
     /// Number of successful Sparkplug-style baseline JIT compilations.
     pub jit_baseline_compiles: u64,
+    /// Number of functions skipped by the baseline JIT profitability gate.
+    pub jit_baseline_rejected: u64,
+    /// Number of background compile jobs evicted from a full queue.
+    pub jit_bg_evicted: u64,
+    /// Number of background compile jobs discarded due to `proto_epoch` invalidation.
+    pub jit_bg_proto_epoch_discards: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
     /// Number of lazily deferred inner function prototypes materialized on first call.
@@ -186,7 +195,7 @@ impl Default for VmConfig {
                 feature = "jit",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )) {
-                8
+                DEFAULT_BASELINE_THRESHOLD
             } else {
                 u32::MAX
             },
@@ -792,6 +801,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) optimized: bool,
     /// Execution count under Baseline or Tier-1 (`opt_level = "none"`).
     pub(crate) fast_execs: u32,
+    /// `true` while a background compilation job for this function is in flight.
+    pub(crate) bg_pending: bool,
 }
 
 /// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
@@ -811,6 +822,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) optimized: bool,
     /// Number of unoptimized OSR executions performed before tier-up.
     pub(crate) fast_execs: u32,
+    /// `true` while a background compilation job for this OSR entry is in flight.
+    pub(crate) bg_pending: bool,
 }
 
 impl std::fmt::Debug for Vm {
@@ -847,11 +860,21 @@ impl Vm {
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
             #[cfg(feature = "jit")]
-            baseline_threshold: config.baseline_threshold,
+            baseline_threshold: if config.baseline_threshold == DEFAULT_BASELINE_THRESHOLD {
+                if config.hot_threshold == u32::MAX {
+                    u32::MAX
+                } else {
+                    DEFAULT_BASELINE_THRESHOLD.max(config.hot_threshold / 2)
+                }
+            } else {
+                config.baseline_threshold
+            },
             #[cfg(feature = "jit")]
             jit_threshold: config.hot_threshold.saturating_mul(4),
             #[cfg(feature = "jit")]
-            jit_loop_free_threshold: config.jit_loop_free_threshold.max(config.hot_threshold),
+            jit_loop_free_threshold: config
+                .jit_loop_free_threshold
+                .max(config.hot_threshold.saturating_mul(16)),
             #[cfg(feature = "jit")]
             sync_tier2_budget_ns_per_sec: config.sync_tier2_budget_ns_per_sec,
             #[cfg(feature = "jit")]

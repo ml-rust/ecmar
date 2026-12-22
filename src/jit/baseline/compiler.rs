@@ -1590,7 +1590,7 @@ mod x86_64_impl {
             || proto.is_generator
             || proto.has_rest
             || proto.arguments_reg.is_some()
-            || proto.code.is_empty()
+            || proto.code.len() < 3
             || proto.reg_count == 0
             || proto.code.len() > MAX_BASELINE_CODE_LEN
         {
@@ -1601,11 +1601,13 @@ mod x86_64_impl {
         let mut e = BaselineEmitter::new(proto.code.len());
         e.emit_prologue();
 
+        let mut slow_ops = 0usize;
         let mut pc_offsets = Vec::with_capacity(proto.code.len() + 1);
         for (pc_usize, &op) in proto.code.iter().enumerate() {
             pc_offsets.push(e.a.pos());
             let pc = pc_usize as u32;
             if super::touches_boxed(op, &boxed_regs) {
+                slow_ops += 1;
                 e.emit_single_op(pc);
                 continue;
             }
@@ -1628,7 +1630,10 @@ mod x86_64_impl {
                         e.emit_load_bits(dst, JsValue::from_f64(*n).to_bits());
                     }
                     Some(Constant::String(_)) => e.emit_load_const_str(pc, dst, idx),
-                    _ => e.emit_single_op(pc),
+                    _ => {
+                        slow_ops += 1;
+                        e.emit_single_op(pc);
+                    }
                 },
                 OpCode::LoadThis { dst } => {
                     e.a.mov_rm(Reg::Rax, CTX, OFF_THIS_BITS);
@@ -1751,8 +1756,16 @@ mod x86_64_impl {
                 OpCode::NewObject { dst } => e.emit_new_object(pc, dst),
                 OpCode::NewArray { dst, start, count } => e.emit_new_array(pc, dst, start, count),
                 OpCode::Typeof { dst, src } => e.emit_typeof(pc, dst, src),
-                _ => e.emit_single_op(pc),
+                _ => {
+                    slow_ops += 1;
+                    e.emit_single_op(pc);
+                }
             }
+        }
+        // Reject functions dominated by `slow_single_op` fallbacks where the
+        // C-ABI trampoline per opcode is slower than the bytecode interpreter.
+        if slow_ops.saturating_mul(2) > proto.code.len() {
+            return None;
         }
         // Implicit fallthrough return `undefined`.
         pc_offsets.push(e.a.pos());
