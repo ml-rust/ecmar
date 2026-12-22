@@ -194,6 +194,8 @@ pub struct JitHelpers {
     pub array_pop: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Returns a cached single-ASCII-char string handle for `s.charAt(idx)`.
     pub string_char_at: extern "C" fn(*mut JitContext, u64, i32) -> u64,
+    /// Returns the UTF-16 code unit for `s.charCodeAt(idx)` as a Smi or `NaN`.
+    pub string_char_code_at: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Allocates and returns `s.slice(start, end)` for an ASCII string.
     pub string_slice: extern "C" fn(*mut JitContext, u64, i32, i32) -> u64,
     /// Records an old-generation slot in `Heap::remembered_set` without allocating or throwing.
@@ -230,6 +232,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
     string_char_at: jit_string_char_at,
+    string_char_code_at: jit_string_char_code_at,
     string_slice: jit_string_slice,
     write_barrier: jit_write_barrier,
 };
@@ -1068,8 +1071,12 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
     let Some(crate::heap::HeapObject::Array(elems)) = vm.heap.get_mut(h) else {
         return fallback;
     };
-    elems.push(JsValue::from_bits(val_bits));
+    let val = JsValue::from_bits(val_bits);
+    elems.push(val);
     let new_len = elems.len();
+    if val.as_handle().is_some() {
+        vm.heap.write_barrier(h.index() as usize);
+    }
     vm.heap.refresh_fast_meta(h);
     JsValue::from_int(new_len as i32).to_bits()
 }
@@ -1147,6 +1154,56 @@ pub extern "C" fn jit_string_char_at(ctx: *mut JitContext, str_bits: u64, idx: i
         return fallback;
     };
     JsValue::from_handle(char_h).to_bits()
+}
+
+/// Fast path for `String.prototype.charCodeAt(idx)`.
+///
+/// Returns the UTF-16 code unit as a Smi (or `NaN` when out of bounds), or `TAG_EMPTY`
+/// when `recv` is not a string or `idx` is not an integer. Never allocates a GC object or triggers GC.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_string_char_code_at(
+    ctx: *mut JitContext,
+    recv_bits: u64,
+    idx_bits: u64,
+) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    let recv = JsValue::from_bits(recv_bits);
+    let Some(h) = recv.as_handle() else {
+        return fallback;
+    };
+    if h.kind() != crate::value::HeapKind::String {
+        return fallback;
+    }
+    let Some(idx) = JsValue::from_bits(idx_bits).as_int() else {
+        return fallback;
+    };
+    let Some((s, is_ascii)) = vm.heap.flatten_string_info(h) else {
+        return fallback;
+    };
+    if idx < 0 {
+        return JsValue::from_f64(f64::NAN).to_bits();
+    }
+    if is_ascii {
+        if (idx as usize) >= s.len() {
+            return JsValue::from_f64(f64::NAN).to_bits();
+        }
+        return JsValue::from_int(i32::from(s.as_bytes()[idx as usize])).to_bits();
+    }
+    s.encode_utf16()
+        .nth(idx as usize)
+        .map_or_else(
+            || JsValue::from_f64(f64::NAN),
+            |cu| JsValue::from_int(i32::from(cu)),
+        )
+        .to_bits()
 }
 
 /// Fast path for `String.prototype.slice(start, end)` on an ASCII string.

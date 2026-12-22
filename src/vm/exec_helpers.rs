@@ -2727,6 +2727,7 @@ mod jit_deopt_tests {
                     let s = 0;
                     for (let i = 0; i < 200; i++) {
                         arr.push(i);
+                        s += arr[0];
                         s += arr.pop();
                     }
                     return s;
@@ -2757,6 +2758,17 @@ mod jit_deopt_tests {
                 const strNonAsciiChar = "héllo".charAt(1);
                 const strNonAsciiSlice = "héllo".slice(1, 3);
 
+                function testCharCode(s) {
+                    let sum = 0;
+                    for (let i = 0; i < 150; i++) {
+                        sum += s.charCodeAt(i % 4);
+                    }
+                    return sum;
+                }
+                const ccAscii = testCharCode("abcd");
+                const ccOob = Number.isNaN("abcd".charCodeAt(10));
+                const ccPair = "😀".charCodeAt(0);
+
                 function testMath(x) {
                     let acc = 0;
                     for (let i = 0; i < 200; i++) {
@@ -2768,12 +2780,20 @@ mod jit_deopt_tests {
                 const mathNegZero = Object.is(Math.abs(-0.0), 0.0);
                 const mathNaN = Number.isNaN(Math.sqrt(-1));
                 const mathSmi = Math.floor(7);
+                const mathAbsPos = Math.abs(42);
+                const mathAbsNeg = Math.abs(-42);
+                const mathAbsZero = Math.abs(0);
+                const mathAbsMin = Math.abs(-2147483648);
 
                 const ne = [1, 2];
                 Object.preventExtensions(ne);
                 const nePopOk = ne.pop() === 2 && ne.length === 1;
 
-                [arrSum, patchedRes, frozenThrew, strAscii, strNonAsciiSlice, mathFloat, mathNegZero, mathNaN, mathSmi, strNonAsciiChar, nePopOk];
+                [
+                    arrSum, patchedRes, frozenThrew, strAscii, strNonAsciiSlice,
+                    mathFloat, mathNegZero, mathNaN, mathSmi, strNonAsciiChar, nePopOk,
+                    ccAscii, ccOob, ccPair, mathAbsPos, mathAbsNeg, mathAbsZero, mathAbsMin,
+                ];
             "#,
         )?;
         let Some(arr) = res.as_handle() else {
@@ -2790,7 +2810,14 @@ mod jit_deopt_tests {
                 })
                 .unwrap_or_else(JsValue::undefined)
         };
-        assert_eq!(get_idx(0).as_number(), Some(19_900.0));
+        assert_eq!(get_idx(0).as_number(), Some(39_800.0));
+        assert_eq!(get_idx(11).as_number(), Some(14_773.0));
+        assert_eq!(get_idx(12).as_bool(), Some(true));
+        assert_eq!(get_idx(13).as_number(), Some(0xD83D as f64));
+        assert_eq!(get_idx(14).as_number(), Some(42.0));
+        assert_eq!(get_idx(15).as_number(), Some(42.0));
+        assert_eq!(get_idx(16).as_number(), Some(0.0));
+        assert_eq!(get_idx(17).as_number(), Some(2_147_483_648.0));
         assert_eq!(get_idx(1).as_number(), Some(999.0));
         assert_eq!(get_idx(2).as_bool(), Some(true));
         assert_eq!(

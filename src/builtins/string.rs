@@ -44,6 +44,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         match name {
             "slice" => vm.tag_builtin(val, crate::ic::BuiltinId::StringSlice),
             "charAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharAt),
+            "charCodeAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharCodeAt),
             _ => {}
         }
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;

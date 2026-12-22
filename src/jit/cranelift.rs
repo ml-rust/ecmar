@@ -633,6 +633,7 @@ struct HelperSigs {
     array_push_one: SigRef,
     array_pop: SigRef,
     string_char_at: SigRef,
+    string_char_code_at: SigRef,
     string_slice: SigRef,
     write_barrier: SigRef,
 }
@@ -709,6 +710,8 @@ impl HelperSigs {
             array_pop: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             string_char_at: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
+            string_char_code_at: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             string_slice: builder.import_signature(mk(
                 &[ptr_ty, types::I64, types::I32, types::I32],
                 types::I64,
@@ -4845,6 +4848,7 @@ fn emit_call(
             (crate::ic::BuiltinId::ArrayPush, 1)
                 | (crate::ic::BuiltinId::ArrayPop, 0)
                 | (crate::ic::BuiltinId::StringCharAt, 1)
+                | (crate::ic::BuiltinId::StringCharCodeAt, 1)
                 | (crate::ic::BuiltinId::StringSlice, 2)
                 | (crate::ic::BuiltinId::MathFloor, 1)
                 | (crate::ic::BuiltinId::MathAbs, 1)
@@ -4959,6 +4963,28 @@ fn emit_call(
                     let ret = *builder.inst_results(call_inst).first()?;
                     emit_ret_or_slow(builder, ret);
                 }
+                (crate::ic::BuiltinId::StringCharCodeAt, 1) => {
+                    let arg0_v = arg_vals[0];
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_str =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                    let is_smi = state.is_int(builder, arg0_v);
+                    let ok = builder.ins().band(is_str, is_smi);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, string_char_code_at));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.string_char_code_at,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v, arg0_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
                 (crate::ic::BuiltinId::StringSlice, 2) => {
                     let arg0_v = arg_vals[0];
                     let arg1_v = arg_vals[1];
@@ -5027,9 +5053,24 @@ fn emit_call(
                     builder.ins().brif(is_smi, smi_blk, &[], f64_check_blk, &[]);
                     builder.switch_to_block(smi_blk);
                     let x_i32 = builder.ins().ireduce(types::I32, arg0_v);
-                    let x_f64 = builder.ins().fcvt_from_sint(types::F64, x_i32);
-                    let y_f64 = builder.ins().fabs(x_f64);
-                    let y_i64 = state.box_f64(builder, y_f64);
+                    let is_min = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, x_i32, i32::MIN as i64);
+                    let smi_ok_blk = builder.create_block();
+                    let smi_min_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(is_min, smi_min_blk, &[], smi_ok_blk, &[]);
+                    builder.switch_to_block(smi_min_blk);
+                    let min_f64 = builder.ins().f64const(2_147_483_648.0);
+                    let min_boxed = state.box_f64(builder, min_f64);
+                    builder.def_var(state.tmp_i64, min_boxed);
+                    builder.ins().jump(done_blk, &[]);
+                    builder.switch_to_block(smi_ok_blk);
+                    let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, x_i32, 0);
+                    let neg_x = builder.ins().ineg(x_i32);
+                    let abs_i = builder.ins().select(is_neg, neg_x, x_i32);
+                    let y_i64 = state.box_i32(builder, abs_i);
                     builder.def_var(state.tmp_i64, y_i64);
                     builder.ins().jump(done_blk, &[]);
                     builder.switch_to_block(f64_check_blk);

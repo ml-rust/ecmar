@@ -209,6 +209,8 @@ pub enum BuiltinId {
     StringSlice,
     /// `String.prototype.charAt`
     StringCharAt,
+    /// `String.prototype.charCodeAt`
+    StringCharCodeAt,
     /// `Math.abs`
     MathAbs,
     /// `Math.floor`
@@ -224,7 +226,7 @@ pub enum BuiltinId {
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 10;
+pub const BUILTIN_ID_COUNT: usize = 11;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.
