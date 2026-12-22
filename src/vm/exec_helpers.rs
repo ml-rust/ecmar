@@ -3542,7 +3542,7 @@ impl Vm {
             pending_error: None,
             baseline_osr_budget,
         };
-        self.add_proto_backedge_work(proto_id, self.osr_threshold.max(32));
+        self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
         let outcome = compiled.execute(&mut ctx);
         self.fuel = ctx.fuel;
         self.stats.ic_hits += ctx.ic_hits;
