@@ -519,7 +519,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         global,
         sticky,
         last_index: 0,
-        has_named_groups: regex.capture_names().any(|n| n.is_some()),
+        has_named_groups: regex.capture_names().next().is_some(),
         regex,
     })
 }
