@@ -470,32 +470,112 @@ impl Vm {
         }
     }
 
-    /// Executes `OpCode::InheritClass`.
-    pub(super) fn exec_inherit_class(&mut self, frame_idx: usize, sub_ctor: u16, super_ctor: u16) {
+    /// Returns `true` if `val` satisfies ES2024 `IsConstructor`.
+    fn is_constructor_value(&self, val: JsValue) -> bool {
+        let mut cur = val;
+        for _ in 0..MAX_PROTO_DEPTH {
+            let Some(h) = cur.as_handle() else {
+                return false;
+            };
+            match self.heap.get(h) {
+                Some(HeapObject::Function(f)) => {
+                    return self
+                        .protos
+                        .get(f.proto_id as usize)
+                        .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
+                }
+                Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
+                    Some(NativeCallable::HostCtor { .. } | NativeCallable::BuiltinCtor { .. }) => {
+                        return true;
+                    }
+                    Some(NativeCallable::Bound { target, .. }) => cur = *target,
+                    _ => return false,
+                },
+                Some(HeapObject::Proxy(px)) if !px.revoked => cur = px.target,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Executes `OpCode::InheritClass` per ES2024 §15.7.14.
+    pub(super) fn exec_inherit_class(
+        &mut self,
+        frame_idx: usize,
+        sub_ctor: u16,
+        super_ctor: u16,
+    ) -> EcmaResult<()> {
         let sub_v = self.read_reg(frame_idx, sub_ctor);
         let sup_v = self.read_reg(frame_idx, super_ctor);
-        if let (Some(sub_h), Some(sup_h)) = (sub_v.as_handle(), sup_v.as_handle()) {
-            let sub_proto = self.ensure_fn_prototype(sub_h).ok().flatten();
-            let sup_proto = match self.heap.get(sup_h) {
-                Some(HeapObject::Function(_)) => self.ensure_fn_prototype(sup_h).ok().flatten(),
-                Some(HeapObject::NativeFn(_)) => self
-                    .get_property(sup_v, "prototype")
-                    .ok()
-                    .and_then(|v| v.as_handle()),
-                _ => None,
-            };
-            if let (Some(sp), Some(supp)) = (sub_proto, sup_proto) {
-                self.heap.mark_as_prototype(supp);
+        let Some(sub_h) = sub_v.as_handle() else {
+            return Ok(());
+        };
+        if sup_v.is_null() {
+            let sub_proto = self.ensure_fn_prototype(sub_h)?;
+            if let Some(sp) = sub_proto {
                 if let Some(HeapObject::Object(o)) = self.heap.get_mut(sp) {
-                    o.proto = Some(supp);
+                    o.proto = None;
                 }
                 self.bump_proto_epoch();
             }
             if let Some(HeapObject::Function(f)) = self.heap.get_mut(sub_h) {
-                f.super_ctor = Some(sup_h);
-                f.proto = Some(sup_h);
+                f.super_ctor = None;
+                f.proto = self.function_proto;
             }
+            return Ok(());
         }
+        if !self.is_constructor_value(sup_v) {
+            return Err(EcmaError::TypeError(format!(
+                "Class extends value {} is not a constructor or null",
+                self.format_not_a_function(sup_v)
+            )));
+        }
+        let sup_proto_val = if let Some(sup_h) = sup_v.as_handle()
+            && let Some(HeapObject::NativeFn(id)) = self.heap.get(sup_h)
+            && matches!(
+                self.natives.get(id.0 as usize),
+                Some(NativeCallable::BuiltinCtor { .. })
+            )
+            && !self.native_props.get(&id.0).is_some_and(|bag| {
+                self.heap
+                    .get_property_descriptor(*bag, "prototype", &self.shapes)
+                    .is_some()
+            }) {
+            JsValue::undefined()
+        } else {
+            self.get_property(sup_v, "prototype")?
+        };
+        let proto_parent = if sup_proto_val.is_null() {
+            None
+        } else if let Some(h) = sup_proto_val.as_handle()
+            && !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        {
+            Some(h)
+        } else {
+            return Err(EcmaError::TypeError(
+                "Superclass prototype is not an object or null".into(),
+            ));
+        };
+        let sub_proto = self.ensure_fn_prototype(sub_h)?;
+        if let Some(sp) = sub_proto {
+            if let Some(supp) = proto_parent {
+                self.heap.mark_as_prototype(supp);
+            }
+            if let Some(HeapObject::Object(o)) = self.heap.get_mut(sp) {
+                o.proto = proto_parent;
+            }
+            self.bump_proto_epoch();
+        }
+        if let Some(sup_h) = sup_v.as_handle()
+            && let Some(HeapObject::Function(f)) = self.heap.get_mut(sub_h)
+        {
+            f.super_ctor = Some(sup_h);
+            f.proto = Some(sup_h);
+        }
+        Ok(())
     }
 
     /// Executes `OpCode::PushWith`, coercing `null`/`undefined` to `TypeError`.
@@ -1058,12 +1138,21 @@ impl Vm {
             let result = result?;
             if is_constructor_object_override(result) {
                 if final_proto != proto
-                    && let Some(oh) = result.as_handle().filter(|h| h.kind() == HeapKind::Object)
-                    && let Some(HeapObject::Object(o)) = self.heap.get_mut(oh)
-                    && o.proto == Some(proto)
+                    && let Some(oh) = result.as_handle()
                 {
-                    o.proto = Some(final_proto);
-                    self.bump_proto_epoch();
+                    match self.heap.get_mut(oh) {
+                        Some(HeapObject::Object(o)) if o.proto == Some(proto) => {
+                            o.proto = Some(final_proto);
+                            self.bump_proto_epoch();
+                        }
+                        Some(HeapObject::Function(f))
+                            if f.proto == Some(proto) || f.proto.is_none() =>
+                        {
+                            f.proto = Some(final_proto);
+                            self.bump_proto_epoch();
+                        }
+                        _ => {}
+                    }
                 }
                 return Ok(result);
             }

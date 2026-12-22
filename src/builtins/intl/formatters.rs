@@ -673,6 +673,14 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(bound)
 }
 
+fn to_intl_numeric_f64(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    let num = vm.to_numeric_checked(val)?;
+    if let Some(bi) = vm.heap.as_bigint(num) {
+        return Ok(bi as f64);
+    }
+    Ok(vm.to_number(num))
+}
+
 fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = nf_data(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -682,8 +690,8 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "formatRange requires start and end arguments".into(),
         ));
     }
-    let start = vm.to_number_checked(start_arg)?;
-    let end = vm.to_number_checked(end_arg)?;
+    let start = to_intl_numeric_f64(vm, start_arg)?;
+    let end = to_intl_numeric_f64(vm, end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in formatRange".into(),
@@ -716,8 +724,8 @@ fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             "formatRangeToParts requires start and end arguments".into(),
         ));
     }
-    let start = vm.to_number_checked(start_arg)?;
-    let end = vm.to_number_checked(end_arg)?;
+    let start = to_intl_numeric_f64(vm, start_arg)?;
+    let end = to_intl_numeric_f64(vm, end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in formatRangeToParts".into(),
@@ -2476,7 +2484,7 @@ fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let n = vm.to_number_checked(args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let n = to_intl_numeric_f64(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.PluralRules receiver".into(),

@@ -485,7 +485,7 @@ impl Compiler {
                 kind: VarKind::Var,
                 pattern,
                 ..
-            } => self.predeclare_pattern(pattern, false),
+            } => self.predeclare_pattern(pattern, false, false),
             Stmt::VarDeclList(decls) | Stmt::Block(decls) => self.predeclare_hoisted_vars(decls),
             Stmt::If {
                 then_branch,
@@ -505,7 +505,7 @@ impl Compiler {
             Stmt::For { init, body, .. } => {
                 if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
                     for (pattern, _) in decls {
-                        self.predeclare_pattern(pattern, false)?;
+                        self.predeclare_pattern(pattern, false, false)?;
                     }
                 }
                 self.predeclare_hoisted_vars_stmt(body)
@@ -523,7 +523,7 @@ impl Compiler {
                 ..
             } => {
                 if *kind == Some(VarKind::Var) {
-                    self.predeclare_pattern(pattern, false)?;
+                    self.predeclare_pattern(pattern, false, false)?;
                 }
                 self.predeclare_hoisted_vars_stmt(body)
             }
@@ -560,9 +560,14 @@ impl Compiler {
                     if *kind == VarKind::Var && self.cur()?.scope_depth > 0 {
                         continue;
                     }
+                    let is_lexical = matches!(
+                        *kind,
+                        VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                    );
                     self.predeclare_pattern(
                         pattern,
                         matches!(*kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                        is_lexical,
                     )?;
                 }
                 Stmt::VarDeclList(decls) => {
@@ -573,6 +578,7 @@ impl Compiler {
                         && self.lookup_local_in_scope(name).is_none()
                     {
                         let reg = self.declare_local(name, false)?;
+                        self.set_local_tdz(reg, true);
                         if self.cur()?.closure_loop_depth > 0 {
                             self.emit_box_local(reg)?;
                         }
@@ -592,6 +598,7 @@ impl Compiler {
                                     is_const: false,
                                     is_captured: false,
                                     is_boxed: false,
+                                    is_tdz: false,
                                 });
                                 state.emit(OpCode::LoadUndef { dst: r });
                             }
@@ -613,11 +620,19 @@ impl Compiler {
         Ok(())
     }
 
-    fn predeclare_pattern(&mut self, pattern: &Pattern, is_const: bool) -> EcmaResult<()> {
+    fn predeclare_pattern(
+        &mut self,
+        pattern: &Pattern,
+        is_const: bool,
+        is_tdz: bool,
+    ) -> EcmaResult<()> {
         match pattern {
             Pattern::Ident(name) => {
                 if self.lookup_local_in_scope(name).is_none() {
                     let reg = self.declare_local(name, is_const)?;
+                    if is_tdz {
+                        self.set_local_tdz(reg, true);
+                    }
                     if self.cur()?.closure_loop_depth > 0 {
                         self.emit_box_local(reg)?;
                     }
@@ -628,7 +643,7 @@ impl Compiler {
             Pattern::Array(elems) => {
                 for elem in elems {
                     if let Some(pat) = &elem.pattern {
-                        self.predeclare_pattern(pat, is_const)?;
+                        self.predeclare_pattern(pat, is_const, is_tdz)?;
                     }
                 }
                 Ok(())
@@ -637,11 +652,14 @@ impl Compiler {
                 for prop in props {
                     match prop {
                         crate::ast::ObjectPatProp::Key { pattern, .. } => {
-                            self.predeclare_pattern(pattern, is_const)?;
+                            self.predeclare_pattern(pattern, is_const, is_tdz)?;
                         }
                         crate::ast::ObjectPatProp::Rest(name) => {
                             if self.lookup_local_in_scope(name).is_none() {
                                 let reg = self.declare_local(name, is_const)?;
+                                if is_tdz {
+                                    self.set_local_tdz(reg, true);
+                                }
                                 if self.cur()?.closure_loop_depth > 0 {
                                     self.emit_box_local(reg)?;
                                 }
@@ -666,7 +684,7 @@ impl Compiler {
                 if kind == VarKind::Var && init.is_none() {
                     return Ok(());
                 }
-                return self.with_saved_regs(|c| {
+                let res = self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
                     if let Some(e) = init {
                         c.compile_expr(e, tmp)?;
@@ -683,6 +701,13 @@ impl Compiler {
                     }
                     Ok(())
                 });
+                if matches!(
+                    kind,
+                    VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                ) {
+                    self.clear_script_tdz(name);
+                }
+                return res;
             }
             let (reg, existed) = if kind == VarKind::Var {
                 let frame_idx = self.funcs.len().saturating_sub(1);
@@ -715,6 +740,12 @@ impl Compiler {
             } else if !existed {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
             }
+            if matches!(
+                kind,
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+            ) {
+                self.set_local_tdz(reg, false);
+            }
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(name, reg)?;
             }
@@ -726,7 +757,14 @@ impl Compiler {
         } else {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
         }
-        self.emit_bind_pattern(pattern, val_reg, Some(kind))
+        self.emit_bind_pattern(pattern, val_reg, Some(kind))?;
+        if matches!(
+            kind,
+            VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+        ) {
+            self.clear_pattern_tdz(pattern);
+        }
+        Ok(())
     }
 
     pub(super) fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
@@ -760,6 +798,7 @@ impl Compiler {
                         is_const: false,
                         is_captured: false,
                         is_boxed: false,
+                        is_tdz: false,
                     });
                     r
                 }
@@ -971,6 +1010,7 @@ impl Compiler {
 
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
+        let mut has_param_inits = false;
         for (i, param) in func.params.iter().enumerate() {
             let (reg, destruct, inferred_name) = match &param.pattern {
                 Pattern::Ident(name) => {
@@ -982,15 +1022,22 @@ impl Compiler {
                 }
             };
             if param.default.is_some() || destruct.is_some() {
-                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
+                has_param_inits = true;
             }
+            param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
         }
-        for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
-            if let Some(default_expr) = default_expr {
-                self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+        if has_param_inits {
+            for &(reg, _, _, _) in &param_inits {
+                self.set_local_tdz(reg, true);
             }
-            if let Some(pat) = destruct_pat {
-                self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+            for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
+                if let Some(default_expr) = default_expr {
+                    self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                }
+                if let Some(pat) = destruct_pat {
+                    self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+                }
+                self.set_local_tdz(reg, false);
             }
         }
 
@@ -1111,6 +1158,7 @@ impl Compiler {
 
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
+        let mut has_param_inits = false;
         for (i, param) in lazy.params.iter().enumerate() {
             let (reg, destruct, inferred_name) = match &param.pattern {
                 Pattern::Ident(name) => (
@@ -1124,15 +1172,22 @@ impl Compiler {
                 }
             };
             if param.default.is_some() || destruct.is_some() {
-                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
+                has_param_inits = true;
             }
+            param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
         }
-        for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
-            if let Some(default_expr) = default_expr {
-                compiler.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+        if has_param_inits {
+            for &(reg, _, _, _) in &param_inits {
+                compiler.set_local_tdz(reg, true);
             }
-            if let Some(pat) = destruct_pat {
-                compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+            for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
+                if let Some(default_expr) = default_expr {
+                    compiler.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                }
+                if let Some(pat) = destruct_pat {
+                    compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+                }
+                compiler.set_local_tdz(reg, false);
             }
         }
 
@@ -1177,16 +1232,21 @@ impl Compiler {
     fn compile_class_stmt(&mut self, class: &ClassDecl) -> EcmaResult<()> {
         let name = class.name.clone().unwrap_or_default();
         if self.cur()?.is_script {
-            self.with_saved_regs(|c| {
+            let res = self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 c.compile_class_value_with_binding(class, tmp, Some(&name), None)
-            })
+            });
+            if !name.is_empty() {
+                self.clear_script_tdz(&name);
+            }
+            res
         } else {
             let reg = match self.lookup_local_in_scope(&name) {
                 Some((existing, _)) => existing,
                 None => self.declare_local(&name, false)?,
             };
             self.compile_class_value_with_binding(class, reg, None, None)?;
+            self.set_local_tdz(reg, false);
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(&name, reg)?;
             }

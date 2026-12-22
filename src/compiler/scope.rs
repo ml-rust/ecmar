@@ -1,6 +1,6 @@
 //! Compiler state, register allocation, lexical scopes, and upvalue resolution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SUPER_ID: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +24,7 @@ pub(super) struct Local {
     pub(super) is_const: bool,
     pub(super) is_captured: bool,
     pub(super) is_boxed: bool,
+    pub(super) is_tdz: bool,
 }
 
 /// Active loop or switch patch lists for `break` and `continue`.
@@ -82,6 +83,8 @@ pub(super) struct FuncState {
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
+    /// Top-level lexical names still in TDZ while compiling a script body.
+    pub(super) script_tdz: HashSet<String>,
 }
 
 impl FuncState {
@@ -122,6 +125,7 @@ impl FuncState {
             pending_labels: Vec::new(),
             super_ctx: None,
             pending_instance_inits: None,
+            script_tdz: HashSet::new(),
         }
     }
 
@@ -334,6 +338,8 @@ impl Compiler {
         if program.is_module {
             compiler.predeclare_hoisted_vars(prog_body)?;
             compiler.predeclare_bindings(prog_body)?;
+        } else {
+            compiler.predeclare_script_tdz(prog_body);
         }
 
         let len = prog_body.len();
@@ -435,8 +441,165 @@ impl Compiler {
             is_const,
             is_captured: false,
             is_boxed: false,
+            is_tdz: false,
         });
         Ok(reg)
+    }
+
+    pub(super) fn set_local_tdz(&mut self, reg: u16, is_tdz: bool) {
+        if let Some(state) = self.funcs.last_mut() {
+            for local in state.locals.iter_mut().rev() {
+                if local.reg == reg {
+                    local.is_tdz = is_tdz;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_local_tdz(&self, frame_idx: usize, reg: u16) -> bool {
+        self.funcs
+            .get(frame_idx)
+            .and_then(|state| state.locals.iter().rev().find(|l| l.reg == reg))
+            .is_some_and(|l| l.is_tdz)
+    }
+
+    pub(super) fn is_script_tdz(&self, name: &str) -> bool {
+        self.funcs
+            .last()
+            .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
+    }
+
+    pub(super) fn clear_script_tdz(&mut self, name: &str) {
+        if let Some(state) = self.funcs.last_mut() {
+            state.script_tdz.remove(name);
+        }
+    }
+
+    pub(super) fn predeclare_script_tdz(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDecl { kind, pattern, .. }
+                    if matches!(
+                        *kind,
+                        crate::ast::VarKind::Let
+                            | crate::ast::VarKind::Const
+                            | crate::ast::VarKind::Using
+                            | crate::ast::VarKind::AwaitUsing
+                    ) =>
+                {
+                    self.add_pattern_to_script_tdz(pattern);
+                }
+                Stmt::VarDeclList(decls) => {
+                    self.predeclare_script_tdz(decls);
+                }
+                Stmt::Class(class) => {
+                    if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty())
+                        && let Some(state) = self.funcs.last_mut()
+                    {
+                        state.script_tdz.insert(name.to_owned());
+                    }
+                }
+                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
+                    self.predeclare_script_tdz(std::slice::from_ref(inner.as_ref()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn add_pattern_to_script_tdz(&mut self, pattern: &crate::ast::Pattern) {
+        match pattern {
+            crate::ast::Pattern::Ident(name) => {
+                if let Some(state) = self.funcs.last_mut() {
+                    state.script_tdz.insert(name.clone());
+                }
+            }
+            crate::ast::Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.add_pattern_to_script_tdz(pat);
+                    }
+                }
+            }
+            crate::ast::Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                            self.add_pattern_to_script_tdz(pattern);
+                        }
+                        crate::ast::ObjectPatProp::Rest(name) => {
+                            if let Some(state) = self.funcs.last_mut() {
+                                state.script_tdz.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_pattern_tdz(&mut self, pattern: &crate::ast::Pattern) {
+        match pattern {
+            crate::ast::Pattern::Ident(name) => {
+                if self.funcs.last().is_some_and(|s| s.is_script) {
+                    self.clear_script_tdz(name);
+                } else if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+                    self.set_local_tdz(reg, false);
+                }
+            }
+            crate::ast::Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.clear_pattern_tdz(pat);
+                    }
+                }
+            }
+            crate::ast::Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                            self.clear_pattern_tdz(pattern);
+                        }
+                        crate::ast::ObjectPatProp::Rest(name) => {
+                            if self.funcs.last().is_some_and(|s| s.is_script) {
+                                self.clear_script_tdz(name);
+                            } else if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+                                self.set_local_tdz(reg, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_throw_tdz(&mut self, name: &str) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let ctor_reg = c.alloc_temp()?;
+            let ref_err_idx = c.cur_mut()?.add_string_const("ReferenceError")?;
+            c.cur_mut()?.emit(OpCode::GetGlobal {
+                dst: ctor_reg,
+                name_idx: ref_err_idx,
+            });
+            let msg_reg = c.alloc_temp()?;
+            let msg_idx = c
+                .cur_mut()?
+                .add_string_const(&format!("Cannot access '{name}' before initialization"))?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: msg_reg,
+                idx: msg_idx,
+            });
+            let err_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::New {
+                dst: err_reg,
+                callee: ctor_reg,
+                base: msg_reg,
+                argc: 1,
+            });
+            c.cur_mut()?.emit(OpCode::Throw { src: err_reg });
+            Ok(())
+        })
     }
 
     pub(super) fn lookup_local_in_scope(&self, name: &str) -> Option<(u16, bool)> {

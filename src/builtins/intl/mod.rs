@@ -277,19 +277,13 @@ pub(crate) fn is_supported_numbering_system(nu: &str) -> bool {
     SUPPORTED_NUMBERING_SYSTEMS.contains(&nu)
 }
 
-/// Checks an ECMA-402 options argument per `GetOptionsObject` (`undefined` -> `false`,
-/// non-object -> `TypeError`).
+/// Checks an ECMA-402 options argument per `CoerceOptionsToObject` (`undefined` -> `false`,
+/// `null` -> `TypeError`, primitives accepted via `ToObject` semantics).
 pub(crate) fn check_options_arg(options: JsValue) -> EcmaResult<bool> {
     if options.is_undefined() {
         return Ok(false);
     }
-    let is_obj = options.as_handle().is_some_and(|h| {
-        !matches!(
-            h.kind(),
-            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-        )
-    });
-    if !is_obj {
+    if options.is_null() {
         return Err(EcmaError::TypeError(
             "Options argument must be an object".into(),
         ));

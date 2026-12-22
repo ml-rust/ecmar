@@ -356,15 +356,28 @@ fn extract_iter_result_value(vm: &mut Vm, step_obj: JsValue) -> EcmaResult<Optio
 
 fn array_from_iterable(
     vm: &mut Vm,
+    this: JsValue,
     iterable: JsValue,
     map_fn: Option<JsValue>,
     this_arg: JsValue,
 ) -> EcmaResult<JsValue> {
+    let default_ctor = vm
+        .globals
+        .get("Array")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    let custom_ctor = Vm::is_callable_value(this)
+        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle());
+    let out = if custom_ctor {
+        vm.exec_new_with_target(this, &[], None)?
+    } else {
+        let out_h = vm.heap.alloc_array(Vec::new())?;
+        JsValue::from_handle(out_h)
+    };
     let iter_h = make_iterator_handle(vm, iterable)?;
-    let out_h = vm.heap.alloc_array(Vec::new())?;
     let outer_mark = vm.save_roots();
     vm.push_root(JsValue::from_handle(iter_h));
-    vm.push_root(JsValue::from_handle(out_h));
+    vm.push_root(out);
     vm.push_root(this_arg);
     if let Some(mf) = map_fn {
         vm.push_root(mf);
@@ -391,15 +404,26 @@ fn array_from_iterable(
             } else {
                 v
             };
-            push_array_value(vm, out_h, mapped)?;
+            if custom_ctor {
+                if let Err(err) = create_data_property_or_throw(vm, out, k, mapped) {
+                    iterator_close_silent(vm, iter_h);
+                    vm.restore_roots(inner_mark);
+                    return Err(err);
+                }
+            } else if let Some(out_h) = out.as_handle() {
+                push_array_value(vm, out_h, mapped)?;
+            }
             vm.restore_roots(inner_mark);
             k += 1;
+        }
+        if custom_ctor {
+            vm.set_property(out, "length", Vm::number_to_value(k as f64))?;
         }
         Ok(())
     })();
     vm.restore_roots(outer_mark);
     res?;
-    Ok(JsValue::from_handle(out_h))
+    Ok(out)
 }
 
 fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -421,7 +445,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     match src.as_handle().map(Handle::kind) {
         Some(HeapKind::Object | HeapKind::Proxy) => {
             if let Some(iter) = vm.lookup_symbol_iterator(src, false)? {
-                return array_from_iterable(vm, iter, map_fn, this_arg);
+                return array_from_iterable(vm, this, iter, map_fn, this_arg);
             }
             let len = to_length(vm, src)?;
             if len > u32::MAX as usize {
@@ -508,12 +532,12 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             | HeapKind::Set
             | HeapKind::Generator
             | HeapKind::Iterator,
-        ) => array_from_iterable(vm, src, map_fn, this_arg),
+        ) => array_from_iterable(vm, this, src, map_fn, this_arg),
         _ => {
             if src.as_handle().is_some()
                 && let Some(iter) = vm.lookup_symbol_iterator(src, false)?
             {
-                return array_from_iterable(vm, iter, map_fn, this_arg);
+                return array_from_iterable(vm, this, iter, map_fn, this_arg);
             }
             let h = vm.heap.alloc_array(Vec::new())?;
             Ok(JsValue::from_handle(h))
@@ -3342,7 +3366,25 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     if idx < 0 || idx >= ilen {
         return Err(EcmaError::RangeError("Invalid index for Array.with".into()));
     }
-    elems[idx as usize] = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let idx = idx as usize;
+    let value = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(value);
+    for (k, slot) in elems.iter_mut().enumerate() {
+        if k == idx {
+            *slot = value;
+        } else if slot.is_empty() {
+            match vm.get_property(this, &k.to_string()) {
+                Ok(v) => *slot = v,
+                Err(err) => {
+                    vm.restore_roots(mark);
+                    return Err(err);
+                }
+            }
+        }
+    }
+    vm.restore_roots(mark);
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
 }

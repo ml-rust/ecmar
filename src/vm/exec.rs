@@ -2846,7 +2846,7 @@ impl Vm {
             OpCode::InheritClass {
                 sub_ctor,
                 super_ctor,
-            } => self.exec_inherit_class(frame_idx, sub_ctor, super_ctor),
+            } => self.exec_inherit_class(frame_idx, sub_ctor, super_ctor)?,
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                 self.exec_add_prim(frame_idx, dst, a, b)?;
             }

@@ -457,6 +457,12 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                     )));
                 }
                 if sub.len() == 2 {
+                    let kb = sub.as_bytes();
+                    if !kb[0].is_ascii_alphanumeric() || !kb[1].is_ascii_alphabetic() {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid Unicode extension key '{sub}' in '{raw}'"
+                        )));
+                    }
                     let key = sub.to_ascii_lowercase();
                     let mut val_parts = Vec::new();
                     idx += 1;
@@ -603,10 +609,10 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
     create_intl_ctor(vm, intl, "Locale", proto, move |vm, this, args| {
         let obj = require_ctor_instance::<LocaleData>(vm, this, proto, "Locale")?;
         let tag_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-        let mut parsed = if let Some(h) = tag_arg.as_handle()
+        let (mut parsed, is_legacy_no_tag) = if let Some(h) = tag_arg.as_handle()
             && let Some(existing) = vm.heap.host_data::<LocaleData>(h)
         {
-            existing.0.clone()
+            (existing.0.clone(), false)
         } else {
             let valid_type = tag_arg.as_handle().is_some_and(|h| {
                 matches!(
@@ -637,11 +643,19 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
                 }
                 vm.format_value(prim)
             };
-            parse_bcp47(&tag)?
+            let is_legacy =
+                tag.eq_ignore_ascii_case("no-bok") || tag.eq_ignore_ascii_case("no-nyn");
+            (parse_bcp47(&tag)?, is_legacy)
         };
 
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-        if let Some(lang) = get_opt_str(vm, opts, "language")? {
+        let opt_lang = get_opt_str(vm, opts, "language")?;
+        if let Some(lang) = opt_lang {
+            if is_legacy_no_tag {
+                return Err(EcmaError::RangeError(
+                    "Cannot apply language option to grandfathered tag".into(),
+                ));
+            }
             if !is_valid_language_subtag(&lang) {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid language subtag '{lang}'"
@@ -656,6 +670,11 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             };
         }
         if let Some(script) = get_opt_str(vm, opts, "script")? {
+            if is_legacy_no_tag {
+                return Err(EcmaError::RangeError(
+                    "Cannot apply script option to grandfathered tag".into(),
+                ));
+            }
             if !is_valid_script_subtag(&script) {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid script subtag '{script}'"
@@ -664,6 +683,11 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.script = Some(title_case(&script));
         }
         if let Some(region) = get_opt_str(vm, opts, "region")? {
+            if is_legacy_no_tag {
+                return Err(EcmaError::RangeError(
+                    "Cannot apply region option to grandfathered tag".into(),
+                ));
+            }
             if !is_valid_region_subtag(&region) {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid region subtag '{region}'"

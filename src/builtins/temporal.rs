@@ -897,6 +897,45 @@ fn isl_is_leap_year(year: i32) -> bool {
     (11 * i64::from(year) + 14).rem_euclid(30) < 11
 }
 
+fn isl_umalqura_is_leap_year(year: i32) -> bool {
+    if (1390..1470).contains(&year) {
+        matches!(
+            year,
+            1390 | 1392
+                | 1397
+                | 1399
+                | 1403
+                | 1405
+                | 1406
+                | 1411
+                | 1412
+                | 1414
+                | 1418
+                | 1420
+                | 1425
+                | 1426
+                | 1428
+                | 1433
+                | 1435
+                | 1439
+                | 1441
+                | 1443
+                | 1447
+                | 1448
+                | 1451
+                | 1454
+                | 1455
+                | 1457
+                | 1462
+                | 1463
+                | 1467
+                | 1469
+        )
+    } else {
+        isl_is_leap_year(year)
+    }
+}
+
 fn isl_days_before_year(year: i64) -> i64 {
     (year - 1) * 354 + (3 + 11 * year).div_euclid(30)
 }
@@ -1441,7 +1480,11 @@ fn cal_is_leap_year(calendar: &str, cal_y: i32) -> bool {
     if eth_epoch_day(calendar).is_some() {
         cal_y.rem_euclid(4) == 3
     } else if isl_epoch_day(calendar).is_some() {
-        isl_is_leap_year(cal_y)
+        if calendar == "islamic-umalqura" {
+            isl_umalqura_is_leap_year(cal_y)
+        } else {
+            isl_is_leap_year(cal_y)
+        }
     } else if calendar == "indian" {
         is_leap_year(cal_y + 78)
     } else if calendar == "persian" {
@@ -1476,7 +1519,12 @@ fn cal_days_in_month(calendar: &str, cal_y: i32, cal_m: u8) -> u8 {
         }
     } else if isl_epoch_day(calendar).is_some() {
         if cal_m == 12 {
-            if isl_is_leap_year(cal_y) { 30 } else { 29 }
+            let leap = if calendar == "islamic-umalqura" {
+                isl_umalqura_is_leap_year(cal_y)
+            } else {
+                isl_is_leap_year(cal_y)
+            };
+            if leap { 30 } else { 29 }
         } else if cal_m % 2 == 1 {
             30
         } else {
@@ -1504,7 +1552,12 @@ fn cal_days_in_year(calendar: &str, cal_y: i32) -> u16 {
     if eth_epoch_day(calendar).is_some() {
         if cal_y.rem_euclid(4) == 3 { 366 } else { 365 }
     } else if isl_epoch_day(calendar).is_some() {
-        if isl_is_leap_year(cal_y) { 355 } else { 354 }
+        let leap = if calendar == "islamic-umalqura" {
+            isl_umalqura_is_leap_year(cal_y)
+        } else {
+            isl_is_leap_year(cal_y)
+        };
+        if leap { 355 } else { 354 }
     } else if calendar == "indian" {
         if is_leap_year(cal_y + 78) { 366 } else { 365 }
     } else if calendar == "persian" {
@@ -3217,6 +3270,12 @@ fn difference_plain_date_rounded(
     opts: &DiffOptions,
     is_since: bool,
 ) -> EcmaResult<TemporalDurationData> {
+    if a.calendar != b.calendar {
+        return Err(EcmaError::RangeError(format!(
+            "Cannot compute difference between calendars {} and {}",
+            a.calendar, b.calendar
+        )));
+    }
     let neg_val = |v: f64| if v == 0.0 { 0.0 } else { -v };
     let a_days = epoch_days_from_ymd(a.year, a.month, a.day);
     let b_days = epoch_days_from_ymd(b.year, b.month, b.day);
@@ -5612,7 +5671,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         if is_blank {
             return alloc_with_data(vm, "Duration", TemporalDurationData::default());
         }
-        if let Some(rel) = rel_date
+        if let Some(rel) = &rel_date
             && (largest_rank >= 7 || smallest_rank >= 7)
         {
             let time_ns = duration_time_ns(&d, false);
@@ -5638,8 +5697,8 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     "largestUnit must equal smallestUnit when roundingIncrement is not 1 for calendar units".into(),
                 ));
             }
-            let end = add_date_duration(&rel, &date_part, "constrain")?;
-            let mut out = difference_calendar_date(&rel, &end, largest_unit)?;
+            let end = add_date_duration(rel, &date_part, "constrain")?;
+            let mut out = difference_calendar_date(rel, &end, largest_unit)?;
             if largest_unit == "week" && smallest_unit == "week" && r_inc != 1 {
                 let total_days = epoch_days_from_ymd(end.year, end.month, end.day)
                     - epoch_days_from_ymd(rel.year, rel.month, rel.day);
@@ -5697,12 +5756,12 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     }
                 };
                 set_field(&mut base, r1);
-                let d1 = add_date_duration(&rel, &base, "constrain")?;
+                let d1 = add_date_duration(rel, &base, "constrain")?;
                 let ns1 = i128::from(epoch_days_from_ymd(d1.year, d1.month, d1.day) - rel_days)
                     * NS_PER_DAY;
                 let mut next = base;
                 set_field(&mut next, r2);
-                let d2 = add_date_duration(&rel, &next, "constrain")?;
+                let d2 = add_date_duration(rel, &next, "constrain")?;
                 let ns2 = i128::from(epoch_days_from_ymd(d2.year, d2.month, d2.day) - rel_days)
                     * NS_PER_DAY;
                 let rem = (actual_ns - ns1).unsigned_abs();
@@ -5746,7 +5805,15 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let inc = smallest_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let total = round_i128_mode(duration_time_ns(&d, true), inc, r_mode);
+        let total_raw = duration_time_ns(&d, true);
+        if let Some(rel) = rel_date {
+            let rel_ns = i128::from(epoch_days_from_ymd(rel.year, rel.month, rel.day)) * NS_PER_DAY;
+            let end_ns = rel_ns.saturating_add(total_raw);
+            if end_ns.unsigned_abs() > (MAX_EPOCH_DAY as u128) * (NS_PER_DAY as u128) {
+                return Err(EcmaError::RangeError("Duration out of range".into()));
+            }
+        }
+        let total = round_i128_mode(total_raw, inc, r_mode);
         let out = balance_duration_from_ns(total, largest_ns);
         alloc_with_data(vm, "Duration", out)
     })?;

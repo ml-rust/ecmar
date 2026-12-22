@@ -494,10 +494,13 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
 
 fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
+    validate_inline_modifiers(source)?;
+    validate_duplicate_named_groups(source)?;
     if parsed.unicode_sets {
         validate_unicode_sets_char_classes(source)?;
     }
     if has_u_or_v {
+        validate_unicode_restrictions(source)?;
         validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
     }
     let annex_b = preprocess_annex_b_backrefs(source, has_u_or_v);
@@ -3669,6 +3672,280 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
     Err(EcmaError::SyntaxError(
         "Invalid RegExp: unterminated character class".into(),
     ))
+}
+
+/// Validates ES2025 inline modifier groups `(?ims-ims:...)` outside character classes.
+fn validate_inline_modifiers(pattern: &str) -> EcmaResult<()> {
+    if !pattern.contains("(?") {
+        return Ok(());
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+            }
+            '[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            ']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            '(' if !in_class && i + 2 < chars.len() && chars[i + 1] == '?' => match chars[i + 2] {
+                ':' | '=' | '!' => {
+                    i += 3;
+                }
+                '<' => {
+                    i += 3;
+                    if i < chars.len() && (chars[i] == '=' || chars[i] == '!') {
+                        i += 1;
+                    } else {
+                        while i < chars.len() && chars[i] != '>' {
+                            i += 1;
+                        }
+                        if i < chars.len() {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {
+                    let start = i + 2;
+                    let mut j = start;
+                    while j < chars.len() && chars[j] != ':' && chars[j] != ')' {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == ':' {
+                        let mut seen_flags = 0u8;
+                        let mut has_dash = false;
+                        for &ch in &chars[start..j] {
+                            if ch == '-' {
+                                if has_dash {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Invalid RegExp: duplicate '-' in modifier group".into(),
+                                    ));
+                                }
+                                has_dash = true;
+                                continue;
+                            }
+                            let bit = match ch {
+                                'i' => 1u8,
+                                'm' => 2u8,
+                                's' => 4u8,
+                                _ => {
+                                    return Err(EcmaError::SyntaxError(format!(
+                                        "Invalid RegExp: invalid modifier flag '{ch}'"
+                                    )));
+                                }
+                            };
+                            if (seen_flags & bit) != 0 {
+                                return Err(EcmaError::SyntaxError(format!(
+                                    "Invalid RegExp: duplicate modifier flag '{ch}'"
+                                )));
+                            }
+                            seen_flags |= bit;
+                        }
+                        if has_dash && seen_flags == 0 {
+                            return Err(EcmaError::SyntaxError(
+                                "Invalid RegExp: empty modifier group".into(),
+                            ));
+                        }
+                        i = j + 1;
+                    } else {
+                        i = start;
+                    }
+                }
+            },
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Validates that duplicate named capturing groups do not appear in the same alternative.
+fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
+    if !pattern.contains("(?<") {
+        return Ok(());
+    }
+    struct Scope {
+        current_alt: std::collections::HashSet<String>,
+        group_union: std::collections::HashSet<String>,
+    }
+    let mut stack = vec![Scope {
+        current_alt: std::collections::HashSet::new(),
+        group_union: std::collections::HashSet::new(),
+    }];
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+            }
+            '[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            ']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            '|' if !in_class => {
+                if let Some(top) = stack.last_mut() {
+                    top.group_union.extend(top.current_alt.drain());
+                }
+                i += 1;
+            }
+            '(' if !in_class => {
+                if i + 3 < chars.len()
+                    && chars[i + 1] == '?'
+                    && chars[i + 2] == '<'
+                    && chars[i + 3] != '='
+                    && chars[i + 3] != '!'
+                {
+                    let name_start = i + 3;
+                    let mut j = name_start;
+                    while j < chars.len() && chars[j] != '>' {
+                        j += 1;
+                    }
+                    if j < chars.len() && j > name_start {
+                        let name: String = chars[name_start..j].iter().collect();
+                        if stack.iter().any(|s| s.current_alt.contains(&name)) {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Invalid RegExp: duplicate capture group name '{name}'"
+                            )));
+                        }
+                        if let Some(top) = stack.last_mut() {
+                            top.current_alt.insert(name);
+                        }
+                        i = j + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                stack.push(Scope {
+                    current_alt: std::collections::HashSet::new(),
+                    group_union: std::collections::HashSet::new(),
+                });
+            }
+            ')' if !in_class => {
+                if stack.len() > 1
+                    && let Some(mut closed) = stack.pop()
+                {
+                    closed.group_union.extend(closed.current_alt.drain());
+                    if let Some(parent) = stack.last_mut() {
+                        for name in closed.group_union {
+                            if parent.current_alt.contains(&name) {
+                                return Err(EcmaError::SyntaxError(format!(
+                                    "Invalid RegExp: duplicate capture group name '{name}'"
+                                )));
+                            }
+                            parent.current_alt.insert(name);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn is_quantifier_start(chars: &[char], pos: usize) -> bool {
+    let Some(&ch) = chars.get(pos) else {
+        return false;
+    };
+    if matches!(ch, '*' | '+' | '?') {
+        return true;
+    }
+    if ch != '{' {
+        return false;
+    }
+    let mut j = pos + 1;
+    let start_digits = j;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == start_digits {
+        return false;
+    }
+    if j < chars.len() && chars[j] == ',' {
+        j += 1;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    j < chars.len() && chars[j] == '}'
+}
+
+/// Validates Unicode (`u`/`v`) early errors:
+/// - No octal/decimal escapes (`\1`..`\9`, `\00`..`\09`) inside character classes
+/// - No quantified assertions (`(?=...)`, `(?!...)`, `\A`, `\z`, `\Z`)
+fn validate_unicode_restrictions(pattern: &str) -> EcmaResult<()> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut group_is_assertion: Vec<bool> = Vec::new();
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() {
+                    let next = chars[i + 1];
+                    if in_class {
+                        if matches!(next, '1'..='9')
+                            || (next == '0' && chars.get(i + 2).is_some_and(char::is_ascii_digit))
+                        {
+                            return Err(EcmaError::SyntaxError(
+                                "Invalid RegExp: invalid escape in Unicode character class".into(),
+                            ));
+                        }
+                    } else if matches!(next, 'A' | 'z' | 'Z') && is_quantifier_start(&chars, i + 2)
+                    {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: nothing to repeat".into(),
+                        ));
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            ']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            '(' if !in_class => {
+                let is_assertion =
+                    i + 2 < chars.len() && chars[i + 1] == '?' && matches!(chars[i + 2], '=' | '!');
+                group_is_assertion.push(is_assertion);
+                i += 1;
+            }
+            ')' if !in_class => {
+                if let Some(is_assertion) = group_is_assertion.pop()
+                    && is_assertion
+                    && is_quantifier_start(&chars, i + 1)
+                {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: nothing to repeat".into(),
+                    ));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
 }
 
 /// Validates that no character class range in Unicode (`u`/`v`) mode uses a

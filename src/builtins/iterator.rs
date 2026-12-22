@@ -71,6 +71,32 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         define_proto_method(vm, proto, name, f, len)?;
     }
 
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        if let Ok(sym_iter) = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)
+            && !sym_iter.is_undefined()
+        {
+            let key = vm.to_property_key(sym_iter).into_owned();
+            let fn_val = vm.alloc_builtin(iter_symbol_iterator)?;
+            set_fn_meta(vm, fn_val, "[Symbol.iterator]", 0)?;
+            let desc = crate::property::PropertyDescriptor::data(attrs);
+            let _ = vm
+                .heap
+                .define_property(proto, &key, fn_val, desc, &mut vm.shapes)?;
+        }
+        if let Ok(sym_disp) = vm.get_prop_ic(sym_ctor, "dispose", u32::MAX, 0)
+            && !sym_disp.is_undefined()
+        {
+            let key = vm.to_property_key(sym_disp).into_owned();
+            let fn_val = vm.alloc_builtin(iter_symbol_dispose)?;
+            set_fn_meta(vm, fn_val, "[Symbol.dispose]", 0)?;
+            let desc = crate::property::PropertyDescriptor::data(attrs);
+            let _ = vm
+                .heap
+                .define_property(proto, &key, fn_val, desc, &mut vm.shapes)?;
+        }
+    }
+
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: iterator_ctor,
@@ -408,6 +434,11 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                 }
                 vm.call_value(next_fn, val, &[])?
             };
+            if !is_js_object(step) {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
             let done_val = vm.get_prop_ic(step, "done", u32::MAX, 0)?;
             if vm.is_truthy(done_val) {
                 Ok(None)
@@ -734,10 +765,12 @@ fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let proto = iterator_proto_handle(vm);
     let wrapper = vm.heap.alloc_object(proto)?;
     let next_fn = vm.alloc_builtin(iterator_concat_next)?;
+    set_fn_meta(vm, next_fn, "next", 0)?;
     let _ = vm
         .heap
         .set_property(wrapper, "next", next_fn, &mut vm.shapes)?;
     let return_fn = vm.alloc_builtin(iterator_concat_return)?;
+    set_fn_meta(vm, return_fn, "return", 0)?;
     let _ = vm
         .heap
         .set_property(wrapper, "return", return_fn, &mut vm.shapes)?;
@@ -768,6 +801,38 @@ fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     Ok(JsValue::from_handle(wrapper))
 }
 
+fn complete_iterator_concat(vm: &mut Vm, wh: Handle) {
+    let _ = vm
+        .heap
+        .set_property(wh, ITER_CONCAT_INNER, JsValue::undefined(), &mut vm.shapes);
+    let _ = vm
+        .heap
+        .set_property(wh, ITER_CONCAT_ITEMS, JsValue::undefined(), &mut vm.shapes);
+    let _ = vm.heap.set_property(
+        wh,
+        ITER_CONCAT_METHODS,
+        JsValue::undefined(),
+        &mut vm.shapes,
+    );
+}
+
+fn iter_symbol_iterator(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
+}
+
+fn iter_symbol_dispose(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let return_method = vm.get_prop_ic(this, "return", u32::MAX, 0)?;
+    if !return_method.is_nullish() {
+        if !Vm::is_callable_value(return_method) {
+            return Err(EcmaError::TypeError(
+                "Iterator return method is not a function".into(),
+            ));
+        }
+        let _ = vm.call_value(return_method, this, &[])?;
+    }
+    Ok(JsValue::undefined())
+}
+
 fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(wh) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
         return Err(EcmaError::TypeError(
@@ -785,14 +850,42 @@ fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     loop {
         let inner = vm.get_prop_ic(this, ITER_CONCAT_INNER, u32::MAX, 0)?;
         if !inner.is_undefined() {
-            let next_fn = vm.get_prop_ic(inner, "next", u32::MAX, 0)?;
-            let step = vm.call_value(next_fn, inner, &[])?;
-            let done = vm
-                .get_prop_ic(step, "done", u32::MAX, 0)
-                .map(|v| vm.is_truthy(v))
-                .unwrap_or(true);
-            if !done {
-                return Ok(step);
+            let next_fn = match vm.get_prop_ic(inner, "next", u32::MAX, 0) {
+                Ok(f) => f,
+                Err(e) => {
+                    complete_iterator_concat(vm, wh);
+                    return Err(e);
+                }
+            };
+            let step = match vm.call_value(next_fn, inner, &[]) {
+                Ok(s) => s,
+                Err(e) => {
+                    complete_iterator_concat(vm, wh);
+                    return Err(e);
+                }
+            };
+            if !is_js_object(step) {
+                complete_iterator_concat(vm, wh);
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
+            let done_val = match vm.get_prop_ic(step, "done", u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    complete_iterator_concat(vm, wh);
+                    return Err(e);
+                }
+            };
+            if !vm.is_truthy(done_val) {
+                let value = match vm.get_prop_ic(step, "value", u32::MAX, 0) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        complete_iterator_concat(vm, wh);
+                        return Err(e);
+                    }
+                };
+                return make_iter_result(vm, value, false);
             }
             let _ = vm.heap.set_property(
                 wh,
@@ -822,8 +915,15 @@ fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             JsValue::from_f64((idx + 1) as f64),
             &mut vm.shapes,
         )?;
-        let iter = vm.call_value(method, item, &[])?;
+        let iter = match vm.call_value(method, item, &[]) {
+            Ok(it) => it,
+            Err(e) => {
+                complete_iterator_concat(vm, wh);
+                return Err(e);
+            }
+        };
         if !is_js_object(iter) {
+            complete_iterator_concat(vm, wh);
             return Err(EcmaError::TypeError(
                 "Iterator result is not an object".into(),
             ));
@@ -835,7 +935,14 @@ fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 }
 
 fn iterator_close_abrupt<T>(vm: &mut Vm, target: JsValue, orig_err: EcmaError) -> EcmaResult<T> {
+    let saved_exc = vm.pending_exception.take();
+    let root_mark = vm.save_roots();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     let _ = iterator_close_value(vm, target);
+    vm.restore_roots(root_mark);
+    vm.pending_exception = saved_exc;
     Err(orig_err)
 }
 

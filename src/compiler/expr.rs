@@ -312,10 +312,16 @@ impl Compiler {
     fn emit_read_ident_lexical(&mut self, name: &str, dst: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
+            if self.is_local_tdz(frame_idx, reg) {
+                return self.emit_throw_tdz(name);
+            }
             if reg != dst {
                 self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
             }
             return Ok(());
+        }
+        if self.is_script_tdz(name) {
+            return self.emit_throw_tdz(name);
         }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
             self.cur_mut()?
@@ -394,6 +400,9 @@ impl Compiler {
     fn emit_assign_ident_lexical(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, is_const)) = self.resolve_local_at(frame_idx, name) {
+            if self.is_local_tdz(frame_idx, reg) {
+                return self.emit_throw_tdz(name);
+            }
             if is_const {
                 let msg_idx = self
                     .cur_mut()?
@@ -408,6 +417,9 @@ impl Compiler {
                 self.sync_module_export_if_needed(name, src)?;
             }
             return Ok(());
+        }
+        if self.is_script_tdz(name) {
+            return self.emit_throw_tdz(name);
         }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
             self.cur_mut()?
@@ -650,6 +662,9 @@ impl Compiler {
             if self.resolve_local_at(frame_idx, name).is_none()
                 && self.resolve_upvalue_at(frame_idx, name).is_none()
             {
+                if self.is_script_tdz(name) {
+                    return self.emit_throw_tdz(name);
+                }
                 let tmp = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(name)?;
                 self.cur_mut()?
@@ -1966,6 +1981,7 @@ impl Compiler {
             && *n == 1.0
             && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
             && !is_const
+            && !self.is_local_tdz(self.funcs.len() - 1, reg)
         {
             let tmp = self.alloc_temp()?;
             self.cur_mut()?.emit(OpCode::LoadSmi { dst: tmp, val: 1 });

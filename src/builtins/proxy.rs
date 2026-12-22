@@ -1147,9 +1147,37 @@ fn reflect_apply(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     vm.call_value(target, this_arg, &call_args)
 }
 
+fn is_constructor_val(vm: &Vm, val: JsValue) -> bool {
+    let mut cur = val;
+    for _ in 0..64 {
+        let Some(h) = cur.as_handle() else {
+            return false;
+        };
+        match vm.heap.get(h) {
+            Some(HeapObject::Function(f)) => {
+                return vm
+                    .protos
+                    .get(f.proto_id as usize)
+                    .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
+            }
+            Some(HeapObject::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
+                Some(
+                    crate::vm::NativeCallable::HostCtor { .. }
+                    | crate::vm::NativeCallable::BuiltinCtor { .. },
+                ) => return true,
+                Some(crate::vm::NativeCallable::Bound { target, .. }) => cur = *target,
+                _ => return false,
+            },
+            Some(HeapObject::Proxy(px)) if !px.revoked => cur = px.target,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if !is_callable(target) {
+    if !is_constructor_val(vm, target) {
         return Err(EcmaError::TypeError(
             "Reflect.construct target is not a constructor".into(),
         ));
@@ -1158,7 +1186,7 @@ fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let call_args = create_list_from_array_like(vm, arg_list)?;
     let new_target = args.get(2).copied().filter(|v| !v.is_undefined());
     if let Some(nt) = new_target
-        && !is_callable(nt)
+        && !is_constructor_val(vm, nt)
     {
         return Err(EcmaError::TypeError(
             "Reflect.construct newTarget is not a constructor".into(),

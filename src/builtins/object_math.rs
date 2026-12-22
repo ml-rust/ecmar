@@ -2651,7 +2651,22 @@ fn get_own_descriptor_for(
         return Ok(None);
     }
     match target_h.kind() {
-        HeapKind::Object => Ok(vm.heap.get_property_descriptor(target_h, key, &vm.shapes)),
+        HeapKind::Object => {
+            if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
+                return Ok(Some(found));
+            }
+            if Some(target_h) == vm.global_this.as_handle()
+                && let Some(&val) = vm.globals.get(key)
+            {
+                let attrs = if matches!(key, "NaN" | "Infinity" | "undefined") {
+                    PropertyAttributes::new(false, false, false)
+                } else {
+                    PropertyAttributes::new(true, false, true)
+                };
+                return Ok(Some((val, PropertyDescriptor::data(attrs))));
+            }
+            Ok(None)
+        }
         HeapKind::Array => {
             if key == "length" {
                 let (len, writable) = get_array_length_and_writable(vm, target_h);
@@ -3838,7 +3853,10 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
         return Ok(JsValue::from_bool(false));
     };
     let has = match h.kind() {
-        HeapKind::Object => vm.heap.get_own_property(h, &key, &vm.shapes).is_some(),
+        HeapKind::Object => {
+            vm.heap.get_own_property(h, &key, &vm.shapes).is_some()
+                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(&key))
+        }
         HeapKind::Array => {
             if key == "length" {
                 true
