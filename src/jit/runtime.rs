@@ -1286,11 +1286,18 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if !vm.heap.should_collect() {
+                let flat_str = |h: Handle| -> Option<&str> {
+                    match vm.heap.get(h) {
+                        Some(HeapObject::InlineStr(s)) => Some(s.as_str()),
+                        Some(HeapObject::String(s)) => Some(s.as_str()),
+                        _ => None,
+                    }
+                };
                 let inline_buf = if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
                     && ha.kind() == crate::value::HeapKind::String
                     && hb.kind() == crate::value::HeapKind::String
                 {
-                    if let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb)) {
+                    if let (Some(sa), Some(sb)) = (flat_str(ha), flat_str(hb)) {
                         let total = sa.len() + sb.len();
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
@@ -1308,7 +1315,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                 {
                     let mut num_buf = [0u8; 12];
                     let num_len = fmt_i32_to_stack(bi, &mut num_buf);
-                    vm.heap.as_str(va).and_then(|sa| {
+                    flat_str(ha).and_then(|sa| {
                         let total = sa.len() + num_len;
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
