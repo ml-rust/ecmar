@@ -53,6 +53,8 @@ pub struct TypedLoop {
     pub guard_i32_mask: u64,
     /// Registers in `f64_mask` that are live entering `header` and need a pre-header guard.
     pub guard_f64_mask: u64,
+    /// Subset of `modified_i32_mask` induction registers proven `< i32::MAX` before their sole `IncLocal`.
+    pub no_overflow_inc_mask: u64,
 }
 
 /// Maximum number of scalarized property/element slots per virtual allocation.
@@ -969,6 +971,142 @@ fn find_virtual_allocs(
     plan
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_no_overflow_inc_mask(
+    code: &[OpCode],
+    proto: &FunctionProto,
+    header: usize,
+    back_pc: usize,
+    i32_mask: u64,
+    modified_i32_mask: u64,
+    writes_all: u64,
+    wrapping_i32_ops: &[Option<WrappingFusion>],
+) -> u64 {
+    if modified_i32_mask == 0 || header >= back_pc {
+        return 0;
+    }
+
+    // Match loop header guard:
+    // - `header`: `LoadSmi { dst: lim, val }` (0 <= val <= i32::MAX) or
+    //   `LoadConst { dst: lim, idx }` (Constant::Number(n), 0.0 <= n <= i32::MAX as f64),
+    //   `header + 1`: `LessInt|Lt { dst: c, a: r, b: lim }`,
+    //   `header + 2`: `JumpIfFalse { cond: c, target: exit }` (exit > back_pc).
+    // - OR `header`: `LessInt|Lt { dst: c, a: r, b: lim }`,
+    //   `header + 1`: `JumpIfFalse { cond: c, target: exit }` (exit > back_pc)
+    //   where `lim` is loop-invariant and in `i32_mask`.
+    let (cond_pc, ind_reg, lim_reg, cond_reg) = match code[header] {
+        OpCode::LoadSmi { dst: lim, val } if val >= 0 && header + 2 <= back_pc => {
+            match (code[header + 1], code[header + 2]) {
+                (
+                    OpCode::LessInt { dst: c, a: r, b } | OpCode::Lt { dst: c, a: r, b },
+                    OpCode::JumpIfFalse { cond, target: exit },
+                ) if b == lim && cond == c && (exit as usize) > back_pc => (header + 2, r, lim, c),
+                _ => return 0,
+            }
+        }
+        OpCode::LoadConst { dst: lim, idx }
+            if header + 2 <= back_pc
+                && matches!(
+                    proto.constants.get(idx as usize),
+                    Some(Constant::Number(n))
+                        if n.is_finite() && (0.0..=i32::MAX as f64).contains(n)
+                ) =>
+        {
+            match (code[header + 1], code[header + 2]) {
+                (
+                    OpCode::LessInt { dst: c, a: r, b } | OpCode::Lt { dst: c, a: r, b },
+                    OpCode::JumpIfFalse { cond, target: exit },
+                ) if b == lim && cond == c && (exit as usize) > back_pc => (header + 2, r, lim, c),
+                _ => return 0,
+            }
+        }
+        OpCode::LessInt {
+            dst: c,
+            a: r,
+            b: lim,
+        }
+        | OpCode::Lt {
+            dst: c,
+            a: r,
+            b: lim,
+        } if header < back_pc
+            && (writes_all & reg_bit(lim)) == 0
+            && (i32_mask & reg_bit(lim)) != 0 =>
+        {
+            match code[header + 1] {
+                OpCode::JumpIfFalse { cond, target: exit }
+                    if cond == c && (exit as usize) > back_pc =>
+                {
+                    (header + 1, r, lim, c)
+                }
+                _ => return 0,
+            }
+        }
+        _ => return 0,
+    };
+
+    let ind_bit = reg_bit(ind_reg);
+    if ind_bit == 0
+        || (modified_i32_mask & ind_bit) == 0
+        || ind_reg == lim_reg
+        || ind_reg == cond_reg
+    {
+        return 0;
+    }
+
+    // Ensure `ind_reg` is modified ONLY by a single `IncLocal` strictly after the guard.
+    let mut inc_pc: Option<usize> = None;
+    let mut pc = header;
+    while pc <= back_pc {
+        if let Some(fusion) = wrapping_i32_ops.get(pc).copied().flatten()
+            && fusion.end_pc <= back_pc + 1
+        {
+            if fusion.dst == ind_reg {
+                return 0;
+            }
+            pc = fusion.end_pc;
+            continue;
+        }
+        match code[pc] {
+            OpCode::IncLocal { dst } if dst == ind_reg => {
+                if inc_pc.is_some() || pc <= cond_pc {
+                    return 0;
+                }
+                inc_pc = Some(pc);
+            }
+            other => {
+                if op_simple_def(other) == Some(ind_reg) {
+                    return 0;
+                }
+            }
+        }
+        pc += 1;
+    }
+
+    let Some(inc_pc) = inc_pc else {
+        return 0;
+    };
+
+    // Ensure no internal backward jump can re-enter `(cond_pc + 1)..=inc_pc` without
+    // re-executing the loop guard.
+    for (jpc, &op) in code.iter().enumerate().take(back_pc + 1).skip(header) {
+        let target = match op {
+            OpCode::Jump { target }
+            | OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. }
+            | OpCode::LoopBack { target } => target as usize,
+            _ => continue,
+        };
+        if target > header && target <= inc_pc && target <= jpc {
+            return 0;
+        }
+    }
+
+    ind_bit
+}
+
 /// Analyzes `proto` to detect wrapping `(a ± b) | 0` fusions, innermost call-free typed loops,
 /// and intra-block scalar-replaceable virtual allocations.
 pub fn analyze(
@@ -1179,6 +1317,16 @@ pub fn analyze(
 
         let guard_i32_mask = i32_mask & live_header;
         let guard_f64_mask = f64_mask & live_header;
+        let no_overflow_inc_mask = compute_no_overflow_inc_mask(
+            code,
+            proto,
+            header,
+            back_pc,
+            i32_mask,
+            modified_i32_mask,
+            writes_all,
+            &wrapping_i32_ops,
+        );
 
         any_i32_mask |= i32_mask;
         any_f64_mask |= f64_mask;
@@ -1191,6 +1339,7 @@ pub fn analyze(
             modified_f64_mask,
             guard_i32_mask,
             guard_f64_mask,
+            no_overflow_inc_mask,
         });
     }
 

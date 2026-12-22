@@ -769,6 +769,7 @@ struct IrState<'a> {
     active_f64_mask: Cell<u64>,
     active_mod_i32_mask: Cell<u64>,
     active_mod_f64_mask: Cell<u64>,
+    active_no_overflow_inc_mask: Cell<u64>,
     active_loop_range: Cell<Option<(usize, usize)>>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
@@ -937,6 +938,10 @@ impl<'a> IrState<'a> {
         } else {
             None
         }
+    }
+
+    fn active_no_overflow_inc_mask(&self) -> u64 {
+        self.active_no_overflow_inc_mask.get()
     }
 
     fn box_active_modified_to_val_vars(&self, builder: &mut FunctionBuilder<'_>) {
@@ -2039,6 +2044,7 @@ fn build_ir<'a>(
         active_f64_mask: Cell::new(0),
         active_mod_i32_mask: Cell::new(0),
         active_mod_f64_mask: Cell::new(0),
+        active_no_overflow_inc_mask: Cell::new(0),
         active_loop_range: Cell::new(None),
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
@@ -2186,12 +2192,16 @@ fn build_ir<'a>(
                 state.active_f64_mask.set(tl.f64_mask);
                 state.active_mod_i32_mask.set(tl.modified_i32_mask);
                 state.active_mod_f64_mask.set(tl.modified_f64_mask);
+                state
+                    .active_no_overflow_inc_mask
+                    .set(tl.no_overflow_inc_mask);
                 state.active_loop_range.set(Some((tl.header, tl.back_pc)));
             } else {
                 state.active_i32_mask.set(0);
                 state.active_f64_mask.set(0);
                 state.active_mod_i32_mask.set(0);
                 state.active_mod_f64_mask.set(0);
+                state.active_no_overflow_inc_mask.set(0);
                 state.active_loop_range.set(None);
             }
         }
@@ -6846,6 +6856,90 @@ fn emit_wrapping_fusion(
                 out_param
             }
         }
+    } else if let Some((unboxed_var, other_reg, unboxed_is_left)) = match (
+        state.active_i32_var(fusion.a),
+        state.active_i32_var(fusion.b),
+    ) {
+        (Some(av), None) => Some((av, fusion.b, true)),
+        (None, Some(bv)) => Some((bv, fusion.a, false)),
+        _ => None,
+    } {
+        let unboxed_i = builder.use_var(unboxed_var);
+        let other = state.read_reg(builder, other_reg, pc)?;
+        let other_is_int = state.is_int(builder, other);
+
+        let fast_blk = builder.create_block();
+        let num_blk = builder.create_block();
+        let float_blk = builder.create_block();
+        let deopt_blk = builder.create_block();
+        let done_blk = builder.create_block();
+        let out_param = builder.append_block_param(done_blk, types::I32);
+
+        builder
+            .ins()
+            .brif(other_is_int, fast_blk, &[], num_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        let other_i = builder.ins().ireduce(types::I32, other);
+        let (ai, bi) = if unboxed_is_left {
+            (unboxed_i, other_i)
+        } else {
+            (other_i, unboxed_i)
+        };
+        match fusion.op {
+            WrappingOp::Add => {
+                let res = builder.ins().iadd(ai, bi);
+                builder.ins().jump(done_blk, &[res.into()]);
+            }
+            WrappingOp::Sub => {
+                let res = builder.ins().isub(ai, bi);
+                builder.ins().jump(done_blk, &[res.into()]);
+            }
+            WrappingOp::Mul => {
+                let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
+                let ovf_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(overflow, ovf_blk, &[], done_blk, &[res_mul.into()]);
+
+                builder.switch_to_block(ovf_blk);
+                let fa = builder.ins().fcvt_from_sint(types::F64, ai);
+                let fb = builder.ins().fcvt_from_sint(types::F64, bi);
+                let rf = builder.ins().fmul(fa, fb);
+                let ri = state.f64_to_i32_untagged(builder, rf);
+                builder.ins().jump(done_blk, &[ri.into()]);
+            }
+        }
+
+        builder.switch_to_block(num_blk);
+        let other_is_f64 = state.is_f64(builder, other);
+        builder
+            .ins()
+            .brif(other_is_f64, float_blk, &[], deopt_blk, &[]);
+
+        builder.switch_to_block(float_blk);
+        let unboxed_f = builder.ins().fcvt_from_sint(types::F64, unboxed_i);
+        let other_f = builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), other);
+        let (fa, fb) = if unboxed_is_left {
+            (unboxed_f, other_f)
+        } else {
+            (other_f, unboxed_f)
+        };
+        let rf = match fusion.op {
+            WrappingOp::Add => builder.ins().fadd(fa, fb),
+            WrappingOp::Sub => builder.ins().fsub(fa, fb),
+            WrappingOp::Mul => builder.ins().fmul(fa, fb),
+        };
+        let ri = state.f64_to_i32_untagged(builder, rf);
+        builder.ins().jump(done_blk, &[ri.into()]);
+
+        builder.switch_to_block(deopt_blk);
+        state.jump_deopt(builder, pc);
+
+        builder.switch_to_block(done_blk);
+        out_param
     } else {
         let a = state.read_reg(builder, fusion.a, pc)?;
         let b = state.read_reg(builder, fusion.b, pc)?;
@@ -7128,6 +7222,11 @@ fn emit_inc_local(
     if let Some(dst_var) = state.active_i32_var(dst) {
         let ai = builder.use_var(dst_var);
         let one_i = builder.ins().iconst(types::I32, 1);
+        if (dst as usize) < 64 && (state.active_no_overflow_inc_mask() & (1u64 << dst)) != 0 {
+            let res_i = builder.ins().iadd(ai, one_i);
+            builder.def_var(dst_var, res_i);
+            return Some(false);
+        }
         let (res_i, overflow) = builder.ins().sadd_overflow(ai, one_i);
         let ok_blk = builder.create_block();
         let ovf_blk = builder.create_block();
