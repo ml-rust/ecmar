@@ -233,7 +233,7 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[], 0, true, true, true)
+        self.compile_with_boxed(proto, &[], &[], 0, true, true, true, None)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -248,6 +248,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {
             return None;
@@ -264,7 +265,10 @@ impl JitCompiler {
             optimize,
         )?;
         let code_size = code_bytes.len();
-        let mem = ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?;
+        let mem = match arena {
+            Some(arena) => arena.alloc(&code_bytes, proto.param_count as usize).ok()?,
+            None => ExecMem::from_code(&code_bytes, proto.param_count as usize).ok()?,
+        };
         Some(CompiledNativeFn {
             mem,
             code_size,
@@ -286,6 +290,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) || (entry_pc as usize) >= proto.code.len() {
             return None;
@@ -302,7 +307,10 @@ impl JitCompiler {
             optimize,
         )?;
         let code_size = code_bytes.len();
-        let mem = ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?;
+        let mem = match arena {
+            Some(arena) => arena.alloc(&code_bytes, proto.reg_count as usize).ok()?,
+            None => ExecMem::from_code(&code_bytes, proto.reg_count as usize).ok()?,
+        };
         Some(CompiledNativeFn {
             mem,
             code_size,

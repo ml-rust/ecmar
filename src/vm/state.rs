@@ -93,6 +93,8 @@ pub struct VmConfig {
     pub sync_tier2_budget_ns_per_sec: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
+    /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
+    pub max_jit_code_bytes: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
     pub watchdog: Option<Box<dyn Fn() -> bool>>,
 }
@@ -109,6 +111,7 @@ impl std::fmt::Debug for VmConfig {
                 &self.sync_tier2_budget_ns_per_sec,
             )
             .field("max_call_depth", &self.max_call_depth)
+            .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .field("has_watchdog", &self.watchdog.is_some())
             .finish()
     }
@@ -123,6 +126,7 @@ impl Default for VmConfig {
             jit_loop_free_threshold: DEFAULT_HOT_THRESHOLD * 16,
             sync_tier2_budget_ns_per_sec: 20_000_000,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_jit_code_bytes: 64 * 1024 * 1024,
             watchdog: None,
         }
     }
@@ -538,6 +542,9 @@ pub struct Vm {
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
+    /// Per-VM one-way sealed W^X executable code arena backing JIT-compiled functions.
+    #[cfg(feature = "jit")]
+    pub(crate) code_arena: crate::jit::CodeArena,
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
@@ -719,6 +726,8 @@ impl Vm {
             } else {
                 None
             },
+            #[cfg(feature = "jit")]
+            code_arena: crate::jit::CodeArena::new(config.max_jit_code_bytes),
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]

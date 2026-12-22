@@ -1710,6 +1710,7 @@ impl Vm {
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
                         false,
+                        Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new);
                 self.stats.jit_compile_ns = self
@@ -1752,6 +1753,7 @@ impl Vm {
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
                             true,
+                            Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1792,6 +1794,7 @@ impl Vm {
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
                             optimize,
+                            Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1869,6 +1872,7 @@ impl Vm {
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
                         false,
+                        Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new);
                 self.stats.jit_compile_ns = self
@@ -1910,6 +1914,7 @@ impl Vm {
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
                             true,
+                            Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -1952,6 +1957,7 @@ impl Vm {
                             virtual_alloc_clean,
                             self.fuel != u64::MAX,
                             optimize,
+                            Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new),
                     _ => None,
@@ -2254,6 +2260,7 @@ impl Vm {
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
                         optimize,
+                        Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new),
                 _ => None,
@@ -2307,6 +2314,7 @@ impl Vm {
                 virtual_alloc_clean,
                 self.fuel != u64::MAX,
                 optimize,
+                Some(&mut self.code_arena),
             )
             .map(std::sync::Arc::new);
         self.stats.jit_compile_ns = self
