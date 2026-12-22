@@ -10,6 +10,7 @@ use crate::bytecode::{
     Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I32, OpCode,
 };
 use crate::heap::{FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32};
+use crate::ic::{BuiltinId, CallTarget};
 
 /// Kind of wrapping `i32` binary operation fused with `| 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +409,35 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
     }
 }
 
-fn is_disallowed_loop_op(op: OpCode) -> bool {
+fn pure_math_call_builtin(op: OpCode, proto: &FunctionProto) -> Option<BuiltinId> {
+    let OpCode::CallMethod {
+        argc, call_ic_idx, ..
+    } = op
+    else {
+        return None;
+    };
+    let ic = proto.call_ics.get(call_ic_idx as usize)?;
+    let CallTarget::NativeBuiltin { id } = ic.target else {
+        return None;
+    };
+    match (id, argc) {
+        (
+            BuiltinId::MathAbs
+            | BuiltinId::MathFloor
+            | BuiltinId::MathSqrt
+            | BuiltinId::MathSin
+            | BuiltinId::MathCos,
+            1,
+        )
+        | (BuiltinId::MathMin | BuiltinId::MathMax | BuiltinId::MathImul, 2) => Some(id),
+        _ => None,
+    }
+}
+
+fn is_disallowed_loop_op(op: OpCode, proto: &FunctionProto) -> bool {
+    if pure_math_call_builtin(op, proto).is_some() {
+        return false;
+    }
     matches!(
         op,
         OpCode::Call { .. }
@@ -1182,10 +1211,10 @@ pub fn analyze(
         if has_external_jump_into_body(code, header, back_pc, osr_entry) {
             continue;
         }
-        // Call-free, exception-free, unboxed-closure-free body.
+        // Call-free (except pure Math.* builtins), exception-free, unboxed-closure-free body.
         if code[header..=back_pc]
             .iter()
-            .any(|inner| is_disallowed_loop_op(*inner))
+            .any(|inner| is_disallowed_loop_op(*inner, proto))
         {
             continue;
         }
@@ -1306,6 +1335,23 @@ pub fn analyze(
                         }
                         OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => {
                             ta_other_use |= reg_bit(val);
+                        }
+                        OpCode::GetGlobal { dst, .. } => {
+                            ta_other_use |= reg_bit(dst);
+                        }
+                        OpCode::CallMethod {
+                            dst,
+                            this_reg,
+                            callee,
+                            base,
+                            argc,
+                            ..
+                        } => {
+                            ta_written |= reg_bit(dst);
+                            ta_other_use |= reg_bit(dst) | reg_bit(this_reg) | reg_bit(callee);
+                            for i in 0..argc {
+                                ta_other_use |= reg_bit(base + i);
+                            }
                         }
                         OpCode::Return { src }
                         | OpCode::SetGlobal { src, .. }
@@ -1466,6 +1512,49 @@ pub fn analyze(
                         }
                     } else {
                         reads_other_ctx |= reg_bit(obj) | reg_bit(key) | reg_bit(val);
+                    }
+                }
+                OpCode::GetGlobal { dst, .. } => {
+                    writes_other |= reg_bit(dst);
+                }
+                op @ OpCode::CallMethod {
+                    dst,
+                    this_reg,
+                    callee,
+                    base,
+                    argc,
+                    ..
+                } => {
+                    if let Some(id) = pure_math_call_builtin(op, proto) {
+                        reads_other_ctx |= reg_bit(this_reg) | reg_bit(callee);
+                        match id {
+                            BuiltinId::MathSqrt
+                            | BuiltinId::MathSin
+                            | BuiltinId::MathCos
+                            | BuiltinId::MathMin
+                            | BuiltinId::MathMax
+                            | BuiltinId::MathAbs
+                            | BuiltinId::MathFloor => {
+                                writes_f64 |= reg_bit(dst);
+                                for i in 0..argc {
+                                    reads_f64_ctx |= reg_bit(base + i);
+                                }
+                            }
+                            BuiltinId::MathImul => {
+                                writes_i32 |= reg_bit(dst);
+                                for i in 0..argc {
+                                    reads_other_ctx |= reg_bit(base + i);
+                                }
+                            }
+                            _ => {
+                                writes_other |= reg_bit(dst);
+                                for i in 0..argc {
+                                    reads_other_ctx |= reg_bit(base + i);
+                                }
+                            }
+                        }
+                    } else {
+                        writes_other |= reg_bit(dst);
                     }
                 }
                 OpCode::Return { src }

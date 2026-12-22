@@ -3039,6 +3039,7 @@ fn emit_get_global(
         .call_indirect(state.sigs.get_global, fn_ptr, &[state.ctx_ptr, idx_v]);
     let slow_val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     builder.def_var(state.tmp_i64, slow_val);
     builder.ins().jump(done_block, &[]);
 
@@ -5852,16 +5853,6 @@ fn emit_call(
     argc: u16,
     call_ic_idx: u16,
 ) -> Option<bool> {
-    let callee_v = state.read_reg(builder, callee, pc)?;
-    let this_v = match this_reg {
-        Some(tr) => state.read_reg(builder, tr, pc)?,
-        None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
-    };
-    let mut arg_vals = Vec::with_capacity(argc as usize);
-    for i in 0..argc {
-        arg_vals.push(state.read_reg(builder, base + i, pc)?);
-    }
-
     let expected_builtin_id = if this_reg.is_some() {
         state
             .proto
@@ -5874,6 +5865,160 @@ fn emit_call(
     } else {
         None
     };
+
+    // Direct unboxed f64 fast paths for Math.{abs,sqrt,min,max} (no boxing/unboxing).
+    if let Some(builtin_id) = expected_builtin_id {
+        let is_unboxed_math = match (builtin_id, argc) {
+            (crate::ic::BuiltinId::MathAbs | crate::ic::BuiltinId::MathSqrt, 1) => {
+                state.active_f64_var(base).is_some() && state.active_f64_var(dst).is_some()
+            }
+            (crate::ic::BuiltinId::MathMin | crate::ic::BuiltinId::MathMax, 2) => {
+                state.active_f64_var(base).is_some()
+                    && state.active_f64_var(base + 1).is_some()
+                    && state.active_f64_var(dst).is_some()
+            }
+            _ => false,
+        };
+        if is_unboxed_math && let Some(dst_f64) = state.active_f64_var(dst) {
+            let callee_v = state.read_reg(builder, callee, pc)?;
+            let slow_blk = builder.create_block();
+            let fast_blk = builder.create_block();
+            let done_blk = builder.create_block();
+
+            // 1-instruction callee guard: `callee_v == ctx.builtin_fn_bits[id.index()] && != 0`.
+            let b_off = (offset_of!(JitContext, builtin_fn_bits) + builtin_id.index() * 8) as i32;
+            let expected_bits =
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), state.ctx_ptr, b_off);
+            let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_bits, 0);
+            let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_bits);
+            let callee_ok = builder.ins().band(nonzero, eq);
+            builder.ins().brif(callee_ok, fast_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(fast_blk);
+            match (builtin_id, argc) {
+                (crate::ic::BuiltinId::MathAbs, 1) => {
+                    if let Some(arg0_f64) = state.active_f64_var(base) {
+                        let x = builder.use_var(arg0_f64);
+                        let y = builder.ins().fabs(x);
+                        builder.def_var(dst_f64, y);
+                        builder.ins().jump(done_blk, &[]);
+                    }
+                }
+                (crate::ic::BuiltinId::MathSqrt, 1) => {
+                    if let Some(arg0_f64) = state.active_f64_var(base) {
+                        let x = builder.use_var(arg0_f64);
+                        let y = builder.ins().sqrt(x);
+                        builder.def_var(dst_f64, y);
+                        builder.ins().jump(done_blk, &[]);
+                    }
+                }
+                (crate::ic::BuiltinId::MathMin | crate::ic::BuiltinId::MathMax, 2) => {
+                    if let (Some(a_f64), Some(b_f64)) =
+                        (state.active_f64_var(base), state.active_f64_var(base + 1))
+                    {
+                        let is_min = builtin_id == crate::ic::BuiltinId::MathMin;
+                        let fa = builder.use_var(a_f64);
+                        let fb = builder.use_var(b_f64);
+
+                        let is_unord = builder.ins().fcmp(FloatCC::Unordered, fa, fb);
+                        let nan_blk = builder.create_block();
+                        let ord_blk = builder.create_block();
+                        builder.ins().brif(is_unord, nan_blk, &[], ord_blk, &[]);
+
+                        builder.switch_to_block(nan_blk);
+                        let nan_f = builder.ins().f64const(f64::NAN);
+                        builder.def_var(dst_f64, nan_f);
+                        builder.ins().jump(done_blk, &[]);
+
+                        builder.switch_to_block(ord_blk);
+                        let is_eq = builder.ins().fcmp(FloatCC::Equal, fa, fb);
+                        let eq_blk = builder.create_block();
+                        let neq_blk = builder.create_block();
+                        builder.ins().brif(is_eq, eq_blk, &[], neq_blk, &[]);
+
+                        builder.switch_to_block(eq_blk);
+                        let bits_a = builder.ins().bitcast(types::I64, MemFlagsData::new(), fa);
+                        let bits_b = builder.ins().bitcast(types::I64, MemFlagsData::new(), fb);
+                        let eq_bits = if is_min {
+                            builder.ins().bor(bits_a, bits_b)
+                        } else {
+                            builder.ins().band(bits_a, bits_b)
+                        };
+                        let eq_f = builder
+                            .ins()
+                            .bitcast(types::F64, MemFlagsData::new(), eq_bits);
+                        builder.def_var(dst_f64, eq_f);
+                        builder.ins().jump(done_blk, &[]);
+
+                        builder.switch_to_block(neq_blk);
+                        let fcc = if is_min {
+                            FloatCC::LessThan
+                        } else {
+                            FloatCC::GreaterThan
+                        };
+                        let fcond = builder.ins().fcmp(fcc, fa, fb);
+                        let res_f = builder.ins().select(fcond, fa, fb);
+                        builder.def_var(dst_f64, res_f);
+                        builder.ins().jump(done_blk, &[]);
+                    }
+                }
+                _ => {}
+            }
+
+            builder.switch_to_block(slow_blk);
+            let this_v = match this_reg {
+                Some(tr) => state.read_reg(builder, tr, pc)?,
+                None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+            };
+            let args_ptr = if argc > 0 {
+                let slot = state.args_slot?;
+                let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+                for i in 0..argc {
+                    let arg_v = state.read_reg(builder, base + i, pc)?;
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        arg_v,
+                        ptr,
+                        (i as usize * 8) as i32,
+                    );
+                }
+                ptr
+            } else {
+                builder.ins().iconst(state.ptr_ty, 0)
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error(builder, pc + 1);
+            state.write_reg(builder, dst, slow_ret, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            return Some(false);
+        }
+    }
+
+    let callee_v = state.read_reg(builder, callee, pc)?;
+    let this_v = match this_reg {
+        Some(tr) => state.read_reg(builder, tr, pc)?,
+        None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+    };
+    let mut arg_vals = Vec::with_capacity(argc as usize);
+    for i in 0..argc {
+        arg_vals.push(state.read_reg(builder, base + i, pc)?);
+    }
 
     if let Some(builtin_id) = expected_builtin_id {
         let supported = matches!(

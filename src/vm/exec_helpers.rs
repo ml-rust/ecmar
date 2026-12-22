@@ -3928,4 +3928,70 @@ mod jit_deopt_tests {
         assert_eq!(fallback.as_bool(), Some(true));
         Ok(())
     }
+
+    #[test]
+    fn jit_typed_loop_math_intrinsics_with_hoisted_float32_array() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig::default())?;
+        let ok = realm.eval(
+            r#"
+            function mathLoop(a, b, out, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const x = a[i];
+                    const y = b[i];
+                    const lo = Math.min(x, y);
+                    const hi = Math.max(x, y);
+                    const v = Math.sqrt(Math.abs(hi - lo));
+                    out[i] = v;
+                    s += v;
+                }
+                return s;
+            }
+            const a = new Float32Array(64);
+            const b = new Float32Array(64);
+            const out = new Float32Array(64);
+            for (let i = 0; i < 64; i++) {
+                a[i] = i - 16;
+                b[i] = i - 12;
+            }
+            let last = 0;
+            for (let iter = 0; iter < 500; iter++) {
+                last = mathLoop(a, b, out, 64);
+            }
+            last === 128 && out[0] === 2 && out[63] === 2
+            "#,
+        )?;
+        assert_eq!(ok.as_bool(), Some(true));
+
+        let edge_ok = realm.eval(
+            r#"
+            function minMaxNegZeroNan(a, b, out, n) {
+                for (let i = 0; i < n; i++) {
+                    out[i] = Math.min(a[i], b[i]) + Math.max(a[i], b[i]);
+                }
+            }
+            const ea = new Float32Array([-0.0, NaN, 1.0, 2.0]);
+            const eb = new Float32Array([+0.0, 3.0, NaN, 2.0]);
+            const eo = new Float32Array(4);
+            for (let iter = 0; iter < 500; iter++) {
+                minMaxNegZeroNan(ea, eb, eo, 4);
+            }
+            Object.is(eo[0], 0) && Number.isNaN(eo[1]) && Number.isNaN(eo[2]) && eo[3] === 4
+            "#,
+        )?;
+        assert_eq!(edge_ok.as_bool(), Some(true));
+
+        let patch_ok = realm.eval(
+            r#"
+            const origAbs = Math.abs;
+            let hit = 0;
+            Math.abs = function(x) { hit++; return origAbs(x) + 1; };
+            const res = mathLoop(a, b, out, 4);
+            Math.abs = origAbs;
+            hit === 4 && res === 4 * Math.sqrt(5)
+            "#,
+        )?;
+        assert_eq!(patch_ok.as_bool(), Some(true));
+        Ok(())
+    }
 }
