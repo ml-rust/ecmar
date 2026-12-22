@@ -1997,6 +1997,7 @@ impl Vm {
         &self,
         roots: &mut Vec<JsValue>,
         mut root_upvalues: Option<&mut Vec<UpvalueId>>,
+        include_proto_caches: bool,
     ) {
         roots.clear();
         roots.extend(self.globals.values().copied());
@@ -2177,18 +2178,20 @@ impl Vm {
         for proto in self.native_protos.values() {
             roots.push(JsValue::from_handle(*proto));
         }
-        for tpl in self.template_cache.values() {
-            roots.push(JsValue::from_handle(*tpl));
-        }
         for s in self.typeof_strings.iter().copied().flatten() {
             roots.push(JsValue::from_handle(s));
         }
         for s in self.ascii_chars.iter().copied().flatten() {
             roots.push(JsValue::from_handle(s));
         }
-        for proto_strs in &self.proto_str_cache {
-            for s in proto_strs.iter().copied().flatten() {
-                roots.push(JsValue::from_handle(s));
+        if include_proto_caches {
+            for tpl in self.template_cache.values() {
+                roots.push(JsValue::from_handle(*tpl));
+            }
+            for proto_strs in &self.proto_str_cache {
+                for s in proto_strs.iter().copied().flatten() {
+                    roots.push(JsValue::from_handle(s));
+                }
             }
         }
         if let Some(m) = &self.last_regexp_match {
@@ -2246,18 +2249,168 @@ impl Vm {
         self.bump_global_epoch();
     }
 
-    /// Collects all GC roots and runs a full major mark-sweep collection.
+    /// Hollows out unreachable `FunctionProto`s and drops their cached constant strings,
+    /// tagged template entries, global ICs, and JIT code entries.
+    fn reclaim_dead_protos(&mut self, live_protos: &[bool]) {
+        let mut reclaimed_any = false;
+        for (pid, &is_live) in live_protos.iter().enumerate() {
+            if is_live {
+                continue;
+            }
+            let Some(proto) = self.protos.get_mut(pid) else {
+                continue;
+            };
+            if !proto.is_dead() {
+                for site in &proto.template_sites {
+                    self.template_cache.remove(&site.site_id);
+                }
+                proto.clear_dead();
+                reclaimed_any = true;
+            }
+            if let Some(row) = self.proto_str_cache.get_mut(pid)
+                && (!row.is_empty() || row.capacity() > 0)
+            {
+                *row = Vec::new();
+            }
+            if let Some(row) = self.proto_global_ic.get_mut(pid)
+                && (!row.is_empty() || row.capacity() > 0)
+            {
+                *row = Vec::new();
+            }
+            #[cfg(feature = "jit")]
+            {
+                if let Some(slot) = self.jit_table.get_mut(pid)
+                    && let Some(entry) = slot.take()
+                    && let Some(code) = entry.compiled
+                    && self.jit_frames_len > 0
+                {
+                    self.jit_retired_code.push(code);
+                }
+                if let Some(target) = self.jit_direct_targets.get_mut(pid) {
+                    *target = crate::jit::runtime::DirectCallTarget::default();
+                }
+            }
+        }
+        self.template_cache
+            .retain(|_, h| self.heap.get(*h).is_some());
+        #[cfg(feature = "jit")]
+        {
+            if reclaimed_any {
+                let jit_active = self.jit_frames_len > 0;
+                let retired = &mut self.jit_retired_code;
+                self.osr_unboxed_cache.retain(|&(pid, _), entry| {
+                    let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
+                    if !keep
+                        && jit_active
+                        && let Some(code) = entry.compiled.take()
+                    {
+                        retired.push(code);
+                    }
+                    keep
+                });
+                self.osr_boxed_cache.retain(|&(pid, _, _), entry| {
+                    let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
+                    if !keep
+                        && jit_active
+                        && let Some(code) = entry.compiled.take()
+                    {
+                        retired.push(code);
+                    }
+                    keep
+                });
+            }
+            if self.jit_frames_len == 0 && !self.jit_retired_code.is_empty() {
+                self.jit_retired_code.clear();
+            }
+        }
+        let _ = reclaimed_any;
+    }
+
+    /// Collects all GC roots and runs a full major mark-sweep collection, also reclaiming
+    /// unreachable `FunctionProto`s, `proto_str_cache` rows, and `template_cache` entries.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
-        self.gather_gc_roots(&mut roots, Some(&mut root_upvalues));
-        let (reclaimed, pending_finalizers) =
-            self.heap
-                .collect_garbage_with_finalizers(&roots, &root_upvalues, &self.array_props);
+        self.gather_gc_roots(&mut roots, Some(&mut root_upvalues), false);
+        let mut live_protos = vec![false; self.protos.len()];
+        let protos = &self.protos;
+        let frames = &self.frames;
+        let async_continuations = &self.async_continuations;
+        let proto_str_cache = &self.proto_str_cache;
+        let template_cache = &self.template_cache;
+        let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_proto_roots(
+            &roots,
+            &root_upvalues,
+            &self.array_props,
+            |slots, marks, worklist| {
+                let mut proto_stack: Vec<u32> = Vec::new();
+                let mut mark_proto = |pid: u32| {
+                    let idx = pid as usize;
+                    if let Some(flag) = live_protos.get_mut(idx)
+                        && !*flag
+                    {
+                        *flag = true;
+                        proto_stack.push(pid);
+                    }
+                };
+                for frame in frames {
+                    mark_proto(frame.proto_id);
+                }
+                for cont in async_continuations.values() {
+                    mark_proto(cont.frame.proto_id);
+                }
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    if !marks.get(slot_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    match slot {
+                        Some(HeapObject::Function(f)) => mark_proto(f.proto_id),
+                        Some(HeapObject::Generator(g)) => mark_proto(g.proto_id),
+                        _ => {}
+                    }
+                }
+                drop(mark_proto);
+                // Transitive closure over nested `MakeClosure` references in live protos.
+                while let Some(pid) = proto_stack.pop() {
+                    if let Some(proto) = protos.get(pid as usize) {
+                        for op in proto.code.iter() {
+                            if let OpCode::MakeClosure {
+                                proto_id: child, ..
+                            } = *op
+                                && let Some(flag) = live_protos.get_mut(child as usize)
+                                && !*flag
+                            {
+                                *flag = true;
+                                proto_stack.push(child);
+                            }
+                        }
+                    }
+                }
+                // Root `proto_str_cache` and `template_cache` entries only for live protos.
+                for (pid, &is_live) in live_protos.iter().enumerate() {
+                    if !is_live {
+                        continue;
+                    }
+                    if let Some(row) = proto_str_cache.get(pid) {
+                        for h in row.iter().copied().flatten() {
+                            worklist.push(h);
+                        }
+                    }
+                    if let Some(proto) = protos.get(pid) {
+                        for site in &proto.template_sites {
+                            if let Some(&tpl_h) = template_cache.get(&site.site_id) {
+                                worklist.push(tpl_h);
+                            }
+                        }
+                    }
+                }
+            },
+        );
         roots.clear();
         root_upvalues.clear();
         self.gc_roots_scratch = roots;
         self.gc_upvalues_scratch = root_upvalues;
+        self.reclaim_dead_protos(&live_protos);
         self.finish_gc_sweep(pending_finalizers);
         reclaimed
     }
@@ -2266,7 +2419,7 @@ impl Vm {
     pub(crate) fn collect_garbage_auto(&mut self) -> usize {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
-            self.gather_gc_roots(&mut roots, None);
+            self.gather_gc_roots(&mut roots, None, true);
             let reclaimed = self.heap.collect_minor_garbage(&roots, &self.array_props);
             roots.clear();
             self.gc_roots_scratch = roots;
@@ -2825,6 +2978,115 @@ mod tests {
         );
         assert_eq!(call_poly.call_ics[0].call_count, 2);
         assert!(call_poly.ic_epoch >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn evict_modules_with_prefix_and_major_gc_reclaim_module_graph() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let _ = realm.eval_module(
+            "axp-frame://1/0|a.js",
+            r#"
+            const tag = (s) => s;
+            const tpl = tag`frame-1-a`;
+            const big = "x".repeat(4096);
+            export function readA() { return tpl[0] + ":" + big.length; }
+            "#,
+        )?;
+        let _ = realm.eval_module(
+            "axp-frame://1/0|b.js",
+            r#"
+            export const valB = "frame-1-b-const";
+            "#,
+        )?;
+        let keep_ns = realm.eval_module(
+            "axp-frame://2/0|keep.js",
+            r#"
+            const tag = (s) => s;
+            export function readKeep() { return tag`frame-2-keep`[0]; }
+            "#,
+        )?;
+        realm.vm_mut().globals.insert("keepNs".into(), keep_ns);
+        assert_eq!(realm.vm().modules.len(), 3);
+        let live_before = realm.live_bytes();
+
+        let evicted = realm.evict_modules_with_prefix("axp-frame://1/0|");
+        assert_eq!(evicted, 2);
+        assert_eq!(realm.vm().modules.len(), 1);
+        assert!(!realm.evict_module("axp-frame://1/0|a.js"));
+
+        let reclaimed = realm.collect_garbage();
+        assert!(
+            reclaimed > 4096,
+            "expected >4KiB reclaimed, got {reclaimed}"
+        );
+        assert!(realm.live_bytes() < live_before);
+        // Evicted module's tagged template should be removed; kept module's template survives.
+        let keep_val = realm.eval("keepNs.readKeep()")?;
+        assert_eq!(realm.format_value(keep_val), "frame-2-keep");
+        // Only the live kept module's template site remains cached after GC.
+        let _ = realm.collect_garbage();
+        assert_eq!(realm.vm().template_cache.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn major_gc_reclaims_unreachable_protos_str_cache_and_template_cache() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        // Keep one live closure with a nested child closure and a tagged template literal.
+        realm.eval(
+            r#"
+            function tag(s) { return s; }
+            var liveFn = function() {
+                const t = tag`keep-me`;
+                const child = () => "child-const";
+                return [t, child()];
+            };
+            var firstTpl = liveFn()[0];
+            "#,
+        )?;
+        let initial_templates = realm.vm().template_cache.len();
+        assert_eq!(initial_templates, 1);
+
+        // Repeatedly evaluate one-shot scripts with unique constants and tagged templates.
+        for i in 0..40 {
+            let src = format!(
+                r#"
+                (function() {{
+                    const tag = (s) => s;
+                    const t = tag`ephemeral-tpl-{i}`;
+                    const s = "ephemeral-const-string-{i}";
+                    return t[0].length + s.length;
+                }})();
+                "#
+            );
+            let _ = realm.eval(&src)?;
+        }
+        assert!(realm.vm().template_cache.len() > 20);
+        let proto_count = realm.vm().protos.len();
+
+        let _ = realm.collect_garbage();
+
+        // All 40 one-shot tagged template cache entries must be swept in the same Major GC.
+        assert_eq!(realm.vm().template_cache.len(), 1);
+        let dead_protos = realm.vm().protos.iter().filter(|p| p.is_dead()).count();
+        assert!(
+            dead_protos >= 40,
+            "expected >=40 dead protos reclaimed out of {proto_count}, got {dead_protos}"
+        );
+        // Dead protos must also have empty proto_str_cache rows.
+        for (pid, p) in realm.vm().protos.iter().enumerate() {
+            if p.is_dead()
+                && let Some(row) = realm.vm().proto_str_cache.get(pid)
+            {
+                assert!(row.is_empty(), "dead proto {pid} still had proto_str_cache");
+            }
+        }
+        // Live closure, its nested child closure, and its tagged template identity must survive.
+        let same_identity = realm.eval("liveFn()[0] === firstTpl")?;
+        assert_eq!(same_identity, JsValue::from_bool(true));
+        let child_val = realm.eval("liveFn()[1]")?;
+        assert_eq!(realm.format_value(child_val), "child-const");
         Ok(())
     }
 }

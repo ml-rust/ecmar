@@ -3399,6 +3399,22 @@ impl Heap {
         root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) -> (usize, Vec<(JsValue, JsValue)>) {
+        self.collect_garbage_with_proto_roots(roots, root_upvalues, array_props, |_, _, _| {})
+    }
+
+    /// Runs tracing mark-sweep collection with an optional post-mark hook that inspects
+    /// marked heap slots to enqueue dependent cache roots (e.g. live-proto string and
+    /// template caches) before weak-reference clearing and sweeping.
+    pub(crate) fn collect_garbage_with_proto_roots<F>(
+        &mut self,
+        roots: &[JsValue],
+        root_upvalues: &[UpvalueId],
+        array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+        extra_roots_from_marked: F,
+    ) -> (usize, Vec<(JsValue, JsValue)>)
+    where
+        F: FnOnce(&[Option<HeapObject>], &[bool], &mut Vec<Handle>),
+    {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
         for uv in root_upvalues {
@@ -3480,6 +3496,18 @@ impl Heap {
             if weak_maps.len() > prev_len {
                 weak_map_active.resize(weak_maps.len(), true);
             }
+        }
+
+        extra_roots_from_marked(&self.slots, &self.marks, &mut worklist);
+        if !worklist.is_empty() {
+            self.drain_mark_worklist(
+                &mut worklist,
+                &mut weak_maps,
+                &mut weak_sets,
+                &mut weak_refs,
+                &mut finalizers,
+                array_props,
+            );
         }
 
         // Clear dead weak entries and collect finalization jobs before sweeping.

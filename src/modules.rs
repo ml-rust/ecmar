@@ -33,6 +33,27 @@ impl Vm {
         self.module_loader = loader;
     }
 
+    /// Evicts a single cached ES module by its resolved URL so its namespace and closure
+    /// graph can be reclaimed on the next major GC. Returns `true` if the URL was present.
+    pub fn evict_module(&mut self, url: &str) -> bool {
+        self.modules.remove(url).is_some()
+    }
+
+    /// Evicts all cached ES modules whose resolved URL starts with `prefix` (e.g. a torn-down
+    /// iframe's `axp-frame://{slot}/{gen}|` prefix). Returns the number of evicted entries.
+    pub fn evict_modules_with_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.modules.len();
+        self.modules.retain(|url, _| !url.starts_with(prefix));
+        before - self.modules.len()
+    }
+
+    /// Clears all cached ES module namespaces from this VM. Returns the number of evicted entries.
+    pub fn clear_modules(&mut self) -> usize {
+        let count = self.modules.len();
+        self.modules.clear();
+        count
+    }
+
     /// Parses, links, and evaluates an ES module source string at `url`.
     ///
     /// Returns the module's live namespace object handle as a [`JsValue`].

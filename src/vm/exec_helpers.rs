@@ -1794,8 +1794,11 @@ impl Vm {
                 continue;
             }
             let pid = res.kind.proto_id();
-            let Some((param_count, reg_count, live_base)) =
-                self.protos.get(pid as usize).map(|p| {
+            let Some((param_count, reg_count, live_base)) = self
+                .protos
+                .get(pid as usize)
+                .filter(|p| !p.is_dead())
+                .map(|p| {
                     (
                         p.param_count as usize,
                         p.reg_count as usize,

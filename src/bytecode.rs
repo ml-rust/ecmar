@@ -943,6 +943,11 @@ pub struct FunctionProto {
     pub lazy_body: Option<Box<LazyFunctionBody>>,
 }
 
+static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
+static EMPTY_PROTO_CONSTANTS: std::sync::LazyLock<std::sync::Arc<Vec<Constant>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
+
 impl FunctionProto {
     /// Records an `IDX_FB_*` receiver-kind bit at `pc`.
     /// Returns `true` when a previously unseen bit was added.
@@ -960,5 +965,31 @@ impl FunctionProto {
             return true;
         }
         false
+    }
+
+    /// Returns `true` when this prototype has been hollowed out by GC reclamation.
+    #[inline]
+    pub fn is_dead(&self) -> bool {
+        self.code.is_empty()
+            && self.constants.is_empty()
+            && self.lazy_body.is_none()
+            && self.ics.is_empty()
+            && self.template_sites.is_empty()
+            && self.upvalues.is_empty()
+    }
+
+    /// Releases bytecode, constants, ICs, template sites, and deferred AST owned by an
+    /// unreachable prototype while preserving its slot index in `Vm::protos`.
+    pub fn clear_dead(&mut self) {
+        self.name = None;
+        self.code = std::sync::Arc::clone(&EMPTY_PROTO_CODE);
+        self.constants = std::sync::Arc::clone(&EMPTY_PROTO_CONSTANTS);
+        self.upvalues = Vec::new();
+        self.ics = Vec::new();
+        self.live_proto_ics = Box::new([]);
+        self.call_ics = Vec::new();
+        self.template_sites = Vec::new();
+        self.index_feedback = Vec::new();
+        self.lazy_body = None;
     }
 }

@@ -54,6 +54,22 @@ impl Realm {
         self.vm.set_module_loader(loader);
     }
 
+    /// Evicts a single cached ES module by its resolved URL. Returns `true` if it was present.
+    pub fn evict_module(&mut self, url: &str) -> bool {
+        self.vm.evict_module(url)
+    }
+
+    /// Evicts all cached ES modules whose resolved URL starts with `prefix`.
+    /// Returns the number of evicted entries.
+    pub fn evict_modules_with_prefix(&mut self, prefix: &str) -> usize {
+        self.vm.evict_modules_with_prefix(prefix)
+    }
+
+    /// Clears all cached ES module namespaces from this realm. Returns the number of evicted entries.
+    pub fn clear_modules(&mut self) -> usize {
+        self.vm.clear_modules()
+    }
+
     /// Parses, links, and evaluates an ES module source string at `url`.
     ///
     /// Returns the module's live namespace object.
