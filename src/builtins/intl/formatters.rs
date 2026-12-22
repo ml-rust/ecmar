@@ -13,12 +13,12 @@ use crate::builtins::temporal::{
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, NativeFnId};
 use crate::property::{HostData, PropertyAttributes};
-use crate::value::{Handle, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
 
 use super::{
-    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
-    make_part, require_ctor_instance, resolve_locale, set_fn_meta,
+    attach_methods_meta, check_options_arg, create_intl_ctor, ctor_instance, get_opt_bool,
+    get_opt_str, get_opt_usize, make_part, require_ctor_instance, resolve_locale, set_fn_meta,
 };
 
 /// Installs `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, and `RelativeTimeFormat`.
@@ -54,7 +54,7 @@ struct NumberFormatData {
     rounding_increment: usize,
     rounding_priority: String,
     trailing_zero_display: String,
-    use_grouping: bool,
+    use_grouping: Option<&'static str>,
     notation: String,
     compact_display: Option<String>,
     sign_display: String,
@@ -105,8 +105,30 @@ fn currency_info(code: &str) -> (&'static str, &'static str, usize) {
 }
 
 fn group_int_digits(digits: &str, sep: &str) -> String {
+    group_int_digits_region(digits, sep, None)
+}
+
+fn group_int_digits_region(digits: &str, sep: &str, region: Option<&str>) -> String {
     if digits.len() <= 3 {
         return digits.to_owned();
+    }
+    if region == Some("IN") {
+        // Indian numbering: last 3 digits, then groups of 2.
+        let rest_len = digits.len() - 3;
+        let mut out = String::with_capacity(digits.len() + (rest_len / 2 + 1) * sep.len());
+        let first = rest_len % 2;
+        if first > 0 {
+            out.push_str(&digits[..first]);
+            out.push_str(sep);
+        }
+        let mut i = first;
+        while i < rest_len {
+            out.push_str(&digits[i..i + 2]);
+            out.push_str(sep);
+            i += 2;
+        }
+        out.push_str(&digits[rest_len..]);
+        return out;
     }
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 * sep.len());
     let first = digits.len() % 3;
@@ -680,7 +702,12 @@ fn format_number_parts_dec(
         if cfg.sign_display == "always" {
             parts.push(("plusSign", "+".to_owned()));
         }
-        parts.push(("nan", "NaN".to_owned()));
+        let nan_str = if cfg.lang == "zh" && cfg.region.as_deref() == Some("TW") {
+            "\u{975e}\u{6578}\u{503c}"
+        } else {
+            "NaN"
+        };
+        parts.push(("nan", nan_str.to_owned()));
         return parts;
     }
     let negative = dec.negative;
@@ -698,8 +725,10 @@ fn format_number_parts_dec(
         "exceptZero" => negative && !is_input_zero,
         _ => negative,
     };
-    let accounting_wrap =
-        show_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
+    let accounting_wrap = show_minus
+        && cfg.style == "currency"
+        && cfg.currency_sign == "accounting"
+        && cfg.lang != "de";
 
     if dec.is_inf {
         if accounting_wrap {
@@ -721,8 +750,9 @@ fn format_number_parts_dec(
         dec.exp += 2;
     }
 
-    let mut suffix_unit: Option<&'static str> = None;
+    let mut suffix_unit: Option<(&'static str, &'static str)> = None;
     let mut exp_val: Option<i32> = None;
+    let is_compact_long = cfg.compact_display.as_deref() == Some("long");
 
     match cfg.notation.as_str() {
         "scientific" if !dec.is_zero() => {
@@ -738,26 +768,91 @@ fn format_number_parts_dec(
             if cfg.lang == "ja" {
                 if dec.exp >= 12 {
                     dec.exp -= 12;
-                    suffix_unit = Some("\u{5146}");
+                    suffix_unit = Some(("", "\u{5146}"));
                 } else if dec.exp >= 8 {
                     dec.exp -= 8;
-                    suffix_unit = Some("\u{5104}");
+                    suffix_unit = Some(("", "\u{5104}"));
                 } else if dec.exp >= 4 {
                     dec.exp -= 4;
-                    suffix_unit = Some("\u{4e07}");
+                    suffix_unit = Some(("", "\u{4e07}"));
+                }
+            } else if cfg.lang == "zh" {
+                let trad = matches!(cfg.region.as_deref(), Some("TW") | Some("HK") | Some("MO"));
+                if dec.exp >= 12 {
+                    dec.exp -= 12;
+                    suffix_unit = Some(("", "\u{5146}"));
+                } else if dec.exp >= 8 {
+                    dec.exp -= 8;
+                    suffix_unit = Some(("", if trad { "\u{5104}" } else { "\u{4ebf}" }));
+                } else if dec.exp >= 4 {
+                    dec.exp -= 4;
+                    suffix_unit = Some(("", if trad { "\u{842c}" } else { "\u{4e07}" }));
+                }
+            } else if cfg.lang == "ko" {
+                if dec.exp >= 12 {
+                    dec.exp -= 12;
+                    suffix_unit = Some(("", "\u{c870}"));
+                } else if dec.exp >= 8 {
+                    dec.exp -= 8;
+                    suffix_unit = Some(("", "\u{c5b5}"));
+                } else if dec.exp >= 4 {
+                    dec.exp -= 4;
+                    suffix_unit = Some(("", "\u{b9cc}"));
+                } else if dec.exp >= 3 {
+                    dec.exp -= 3;
+                    suffix_unit = Some(("", "\u{cc9c}"));
+                }
+            } else if cfg.lang == "de" {
+                if is_compact_long {
+                    if dec.exp >= 12 {
+                        dec.exp -= 12;
+                        suffix_unit = Some((" ", "Billionen"));
+                    } else if dec.exp >= 9 {
+                        dec.exp -= 9;
+                        suffix_unit = Some((" ", "Milliarden"));
+                    } else if dec.exp >= 6 {
+                        dec.exp -= 6;
+                        suffix_unit = Some((" ", "Millionen"));
+                    } else if dec.exp >= 3 {
+                        dec.exp -= 3;
+                        suffix_unit = Some((" ", "Tausend"));
+                    }
+                } else if dec.exp >= 12 {
+                    dec.exp -= 12;
+                    suffix_unit = Some(("\u{00a0}", "Bio."));
+                } else if dec.exp >= 9 {
+                    dec.exp -= 9;
+                    suffix_unit = Some(("\u{00a0}", "Mrd."));
+                } else if dec.exp >= 6 {
+                    dec.exp -= 6;
+                    suffix_unit = Some(("\u{00a0}", "Mio."));
+                }
+            } else if is_compact_long {
+                if dec.exp >= 12 {
+                    dec.exp -= 12;
+                    suffix_unit = Some((" ", "trillion"));
+                } else if dec.exp >= 9 {
+                    dec.exp -= 9;
+                    suffix_unit = Some((" ", "billion"));
+                } else if dec.exp >= 6 {
+                    dec.exp -= 6;
+                    suffix_unit = Some((" ", "million"));
+                } else if dec.exp >= 3 {
+                    dec.exp -= 3;
+                    suffix_unit = Some((" ", "thousand"));
                 }
             } else if dec.exp >= 12 {
                 dec.exp -= 12;
-                suffix_unit = Some("T");
+                suffix_unit = Some(("", "T"));
             } else if dec.exp >= 9 {
                 dec.exp -= 9;
-                suffix_unit = Some("B");
+                suffix_unit = Some(("", "B"));
             } else if dec.exp >= 6 {
                 dec.exp -= 6;
-                suffix_unit = Some("M");
+                suffix_unit = Some(("", "M"));
             } else if dec.exp >= 3 {
                 dec.exp -= 3;
-                suffix_unit = Some("K");
+                suffix_unit = Some(("", "K"));
             }
         }
         _ => {}
@@ -860,9 +955,11 @@ fn format_number_parts_dec(
             (r.0, r.1)
         }
         _ => {
-            let eff_max_frac = if cfg.notation == "compact" && cfg.lang == "ja" && cfg.min_frac == 0
-            {
-                if dec.exp >= 1 {
+            let eff_max_frac = if cfg.notation == "compact" && cfg.min_frac == 0 {
+                if suffix_unit.is_none() && dec.exp >= 3 {
+                    // Unscaled compact integer (e.g. de-DE 98765 -> 98.765, 9876 -> 9876).
+                    0
+                } else if dec.exp >= 1 {
                     0
                 } else if dec.exp >= 0 || dec.is_zero() {
                     1
@@ -895,8 +992,10 @@ fn format_number_parts_dec(
         "exceptZero" => !negative && !is_rounded_zero,
         _ => show_plus,
     };
-    let accounting_wrap =
-        emit_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
+    let accounting_wrap = emit_minus
+        && cfg.style == "currency"
+        && cfg.currency_sign == "accounting"
+        && cfg.lang != "de";
     if accounting_wrap {
         parts.insert(0, ("literal", "(".to_owned()));
     } else if emit_minus {
@@ -905,8 +1004,18 @@ fn format_number_parts_dec(
         parts.insert(0, ("plusSign", "+".to_owned()));
     }
 
-    if cfg.use_grouping && cfg.notation == "standard" {
-        let grouped = group_int_digits(&int_part, group_sep);
+    let should_group = match cfg.use_grouping {
+        None => false,
+        Some("min2") => {
+            matches!(cfg.notation.as_str(), "standard" | "compact") && int_part.len() >= 5
+        }
+        Some("auto") | Some("always") => {
+            matches!(cfg.notation.as_str(), "standard" | "compact")
+        }
+        Some(_) => cfg.notation == "standard",
+    };
+    if should_group && suffix_unit.is_none() {
+        let grouped = group_int_digits_region(&int_part, group_sep, cfg.region.as_deref());
         let chunks: Vec<&str> = grouped.split(group_sep).collect();
         for (idx, chunk) in chunks.iter().enumerate() {
             if idx > 0 {
@@ -932,7 +1041,10 @@ fn format_number_parts_dec(
         ));
     }
 
-    if let Some(u) = suffix_unit {
+    if let Some((sep, u)) = suffix_unit {
+        if !sep.is_empty() {
+            parts.push(("literal", sep.to_owned()));
+        }
         parts.push(("compact", u.to_owned()));
     }
     if let Some(e) = exp_val {
@@ -955,7 +1067,13 @@ fn format_number_parts_dec(
     } else if cfg.style == "unit"
         && let Some(unit) = &cfg.unit
     {
-        if cfg.unit_display != "narrow" {
+        let emit_space = match (cfg.lang.as_str(), cfg.unit_display.as_str()) {
+            ("de", "narrow") => true,
+            ("ko", "short" | "narrow") => false,
+            (_, "narrow") => false,
+            _ => true,
+        };
+        if emit_space {
             parts.push(("literal", " ".to_owned()));
         }
         parts.push((
@@ -979,6 +1097,8 @@ fn unit_label<'a>(unit: &'a str, display: &str, lang: &str, singular: bool) -> &
     }
     match display {
         "long" => match (unit, singular) {
+            ("kilometer-per-hour", true) => "kilometer per hour",
+            ("kilometer-per-hour", false) => "kilometers per hour",
             ("year", true) => "year",
             ("year", false) => "years",
             ("month", true) => "month",
@@ -1332,9 +1452,56 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             (None, None)
         };
 
-        let use_grouping = match get_opt_bool(vm, opts, "useGrouping")? {
-            Some(b) => b,
-            None => notation == "standard",
+        let ug_fallback = if notation == "compact" {
+            Some("min2")
+        } else {
+            Some("auto")
+        };
+        let use_grouping: Option<&'static str> = if check_options_arg(opts)? {
+            let val = vm.get_prop_ic(opts, "useGrouping", u32::MAX, 0)?;
+            if val.is_undefined() {
+                ug_fallback
+            } else if val.as_bool() == Some(true) {
+                Some("always")
+            } else if !vm.is_truthy(val) {
+                None
+            } else {
+                let prim = if val.as_handle().is_some_and(|h| {
+                    matches!(
+                        h.kind(),
+                        HeapKind::Object
+                            | HeapKind::Array
+                            | HeapKind::Function
+                            | HeapKind::NativeFn
+                    )
+                }) {
+                    vm.to_primitive_hint(val, "string")?
+                } else {
+                    val
+                };
+                if prim
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
+                let s = vm.format_value(prim);
+                match s.as_str() {
+                    "min2" => Some("min2"),
+                    "auto" => Some("auto"),
+                    "always" => Some("always"),
+                    "true" | "false" => ug_fallback,
+                    _ => {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid useGrouping value '{s}'"
+                        )));
+                    }
+                }
+            }
+        } else {
+            ug_fallback
         };
 
         let unit_display =
@@ -1669,10 +1836,9 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             &mut vm.shapes,
         )?;
     }
-    let ug_val = if use_grouping {
-        vm.heap.alloc_string("auto")?
-    } else {
-        JsValue::from_bool(false)
+    let ug_val = match use_grouping {
+        Some(s) => vm.heap.alloc_string(s)?,
+        None => JsValue::from_bool(false),
     };
     let _ = vm
         .heap

@@ -562,6 +562,87 @@ struct FromAsyncCtx {
     iter_val: JsValue,
     map_fn: Option<JsValue>,
     this_arg: JsValue,
+    is_async_iter: bool,
+}
+
+fn lookup_from_async_iterator(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<(JsValue, bool)>> {
+    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+        return Ok(None);
+    };
+    for (prop, is_async) in [("asyncIterator", true), ("iterator", false)] {
+        let sym = vm.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
+        if sym.is_undefined() {
+            continue;
+        }
+        let key = vm.to_property_key(sym).into_owned();
+        let method = vm.get_prop_ic(val, &key, u32::MAX, 0)?;
+        if method.is_nullish() {
+            continue;
+        }
+        if !Vm::is_callable_value(method) {
+            return Err(EcmaError::TypeError(format!(
+                "Symbol.{prop} is not a function"
+            )));
+        }
+        let iter = vm.call_value(method, val, &[])?;
+        return Ok(Some((iter, is_async)));
+    }
+    Ok(None)
+}
+
+fn schedule_from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, next_index: usize) -> EcmaResult<()> {
+    let tick = vm.heap.alloc_promise()?;
+    vm.fulfill_promise(tick, JsValue::undefined());
+    let on_ful = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, _args| {
+            from_async_step(vm, ctx, next_index)?;
+            Ok(JsValue::undefined())
+        }),
+        &ctx.roots(),
+    )?;
+    let _ = vm.promise_then(tick, Some(on_ful), None)?;
+    Ok(())
+}
+
+fn coerce_thenable_to_promise(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Handle>> {
+    let Some(h) = val.as_handle() else {
+        return Ok(None);
+    };
+    if h.kind() == HeapKind::Promise {
+        return Ok(Some(h));
+    }
+    if matches!(
+        h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(None);
+    }
+    let then_fn = vm.get_property(val, "then")?;
+    if !Vm::is_callable_value(then_fn) {
+        return Ok(None);
+    }
+    let p = vm.heap.alloc_promise()?;
+    let resolve = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let v = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.fulfill_promise(p, v);
+            Ok(JsValue::undefined())
+        }),
+        &[JsValue::from_handle(p)],
+    )?;
+    let reject = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, args| {
+            let r = args.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(p, r);
+            Ok(JsValue::undefined())
+        }),
+        &[JsValue::from_handle(p)],
+    )?;
+    if let Err(err) = vm.call_value(then_fn, val, &[resolve, reject]) {
+        let reason = take_error_value(vm, &err);
+        vm.reject_promise(p, reason);
+    }
+    Ok(Some(p))
 }
 
 impl FromAsyncCtx {
@@ -596,9 +677,15 @@ fn from_async_apply_map_and_push(
             return Ok(false);
         }
     };
-    if let Some(ph) = mapped.as_handle()
-        && ph.kind() == HeapKind::Promise
-    {
+    if let Some(ph) = match coerce_thenable_to_promise(vm, mapped) {
+        Ok(opt) => opt,
+        Err(err) => {
+            close_raw_iterator_silent(vm, ctx.iter_val);
+            let reason = take_error_value(vm, &err);
+            vm.reject_promise(ctx.promise, reason);
+            return Ok(false);
+        }
+    } {
         let state = match vm.heap.get(ph) {
             Some(HeapObject::Promise(p)) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
@@ -652,9 +739,18 @@ fn from_async_process_value(
     index: usize,
     val: JsValue,
 ) -> EcmaResult<bool> {
-    if let Some(ph) = val.as_handle()
-        && ph.kind() == HeapKind::Promise
-    {
+    if ctx.is_async_iter {
+        return from_async_apply_map_and_push(vm, ctx, index, val);
+    }
+    if let Some(ph) = match coerce_thenable_to_promise(vm, val) {
+        Ok(opt) => opt,
+        Err(err) => {
+            close_raw_iterator_silent(vm, ctx.iter_val);
+            let reason = take_error_value(vm, &err);
+            vm.reject_promise(ctx.promise, reason);
+            return Ok(false);
+        }
+    } {
         let state = match vm.heap.get(ph) {
             Some(HeapObject::Promise(p)) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
@@ -807,6 +903,10 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
             let cont = from_async_process_value(vm, ctx, index, next_val)?;
             vm.restore_roots(inner_mark);
             if !cont {
+                return Ok(());
+            }
+            if !ctx.is_async_iter {
+                schedule_from_async_step(vm, ctx, index + 1)?;
                 return Ok(());
             }
             index += 1;
@@ -1021,7 +1121,7 @@ fn array_from_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     }
 
     let out_arr = vm.heap.alloc_array(Vec::new())?;
-    let iter_opt = match vm.lookup_symbol_iterator(src, true) {
+    let iter_opt = match lookup_from_async_iterator(vm, src) {
         Ok(opt) => opt,
         Err(err) => {
             let reason = take_error_value(vm, &err);
@@ -1029,11 +1129,11 @@ fn array_from_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
             return Ok(JsValue::from_handle(promise));
         }
     };
-    let iter_val = if let Some(iter) = iter_opt {
-        Some(iter)
+    let iter_pair = if let Some(pair) = iter_opt {
+        Some(pair)
     } else {
         match src.as_handle().map(Handle::kind) {
-            Some(HeapKind::Generator | HeapKind::Iterator) => Some(src),
+            Some(HeapKind::Generator | HeapKind::Iterator) => Some((src, false)),
             Some(
                 HeapKind::Array
                 | HeapKind::TypedArray
@@ -1041,7 +1141,7 @@ fn array_from_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
                 | HeapKind::Map
                 | HeapKind::Set,
             ) => match make_iterator_handle(vm, src) {
-                Ok(ih) => Some(JsValue::from_handle(ih)),
+                Ok(ih) => Some((JsValue::from_handle(ih), false)),
                 Err(err) => {
                     let reason = take_error_value(vm, &err);
                     vm.reject_promise(promise, reason);
@@ -1052,13 +1152,14 @@ fn array_from_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         }
     };
 
-    if let Some(iv) = iter_val {
+    if let Some((iv, is_async_iter)) = iter_pair {
         let ctx = FromAsyncCtx {
             promise,
             out_arr,
             iter_val: iv,
             map_fn,
             this_arg,
+            is_async_iter,
         };
         from_async_step(vm, ctx, 0)?;
     } else {
@@ -2378,7 +2479,19 @@ fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    arr_join(vm, this, &[])
+    let array = to_object_value(vm, this)?;
+    let func = vm.get_property(array, "join")?;
+    if Vm::is_callable_value(func) {
+        return vm.call_value(func, array, &[]);
+    }
+    let obj_ctor = vm
+        .globals
+        .get("Object")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    let obj_proto = vm.get_property(obj_ctor, "prototype")?;
+    let fallback = vm.get_property(obj_proto, "toString")?;
+    vm.call_value(fallback, array, &[])
 }
 
 fn arr_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

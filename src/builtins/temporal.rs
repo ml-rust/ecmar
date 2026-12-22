@@ -2763,28 +2763,48 @@ fn format_iso_duration_with_options(
     let mo = d.months.abs() as u128;
     let w = d.weeks.abs() as u128;
     let dy = d.days.abs() as u128;
-    let raw_time_ns = (d.hours.abs() as i128) * NS_PER_HOUR
-        + (d.minutes.abs() as i128) * NS_PER_MIN
-        + (d.seconds.abs() as i128) * NS_PER_SEC
+    let raw_sub_min_ns = (d.seconds.abs() as i128) * NS_PER_SEC
         + (d.milliseconds.abs() as i128) * NS_PER_MS
         + (d.microseconds.abs() as i128) * NS_PER_US
         + (d.nanoseconds.abs() as i128);
+    let raw_time_ns = (d.hours.abs() as i128) * NS_PER_HOUR
+        + (d.minutes.abs() as i128) * NS_PER_MIN
+        + raw_sub_min_ns;
     let signed_ns = if s < 0 { -raw_time_ns } else { raw_time_ns };
-    let rounded_ns =
-        round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode).unsigned_abs();
+    let (h, mi, sec_ns, check_ns) = if opts.rounding_increment_ns < NS_PER_MIN {
+        let signed_sub = if s < 0 {
+            -raw_sub_min_ns
+        } else {
+            raw_sub_min_ns
+        };
+        let rounded_sub =
+            round_i128_mode(signed_sub, opts.rounding_increment_ns, opts.rounding_mode)
+                .unsigned_abs();
+        let h_u = d.hours.abs() as u128;
+        let mi_u = d.minutes.abs() as u128;
+        let total = h_u
+            .saturating_mul(NS_PER_HOUR as u128)
+            .saturating_add(mi_u.saturating_mul(NS_PER_MIN as u128))
+            .saturating_add(rounded_sub);
+        (h_u, mi_u, rounded_sub, total)
+    } else {
+        let rounded_ns = round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode)
+            .unsigned_abs();
+        let h_u = rounded_ns / (NS_PER_HOUR as u128);
+        let rem_h = rounded_ns % (NS_PER_HOUR as u128);
+        let mi_u = rem_h / (NS_PER_MIN as u128);
+        let sec_u = rem_h % (NS_PER_MIN as u128);
+        (h_u, mi_u, sec_u, rounded_ns)
+    };
     const MAX_TIME_NS: u128 = (1u128 << 53) * (NS_PER_SEC as u128);
     let total_ns = dy
         .checked_mul(NS_PER_DAY as u128)
-        .and_then(|d_ns| d_ns.checked_add(rounded_ns));
+        .and_then(|d_ns| d_ns.checked_add(check_ns));
     if total_ns.is_none_or(|t| t >= MAX_TIME_NS) {
         return Err(EcmaError::RangeError(
             "Rounded duration time fields out of range".into(),
         ));
     }
-    let h = rounded_ns / (NS_PER_HOUR as u128);
-    let rem_h = rounded_ns % (NS_PER_HOUR as u128);
-    let mi = rem_h / (NS_PER_MIN as u128);
-    let sec_ns = rem_h % (NS_PER_MIN as u128);
     let zero_precision = matches!(opts.precision, ToStringPrecision::Digits(_));
     if s == 0 && !zero_precision {
         return Ok("PT0S".to_string());
@@ -4011,6 +4031,7 @@ fn parse_diff_options(
             "largestUnit cannot be smaller than smallestUnit".into(),
         ));
     }
+    validate_duration_rounding_increment(r_inc, smallest_unit)?;
 
     Ok(DiffOptions {
         largest_unit,
@@ -5315,6 +5336,12 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
                 "Invalid unit for Instant.round".into(),
             ));
         }
+        let max_inc = NS_PER_DAY / unit_ns;
+        if r_inc > max_inc || max_inc % r_inc != 0 {
+            return Err(EcmaError::RangeError(format!(
+                "roundingIncrement {r_inc} is invalid for smallestUnit {unit}"
+            )));
+        }
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
@@ -6170,6 +6197,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
             let year_opt = opt_prop_f64(vm, like, "year")?;
             let mut era_year_resolved: Option<i32> = None;
+            let mut invalid_lunisolar_era = false;
             if lunisolar_tz_hours(&d.calendar).is_none() {
                 let era_opt = opt_prop_str(vm, like, "era")?;
                 let era_year_val = vm.get_property(like, "eraYear")?;
@@ -6184,6 +6212,12 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                         ));
                     }
                     (None, true) => {}
+                }
+            } else {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                if era_opt.is_some() || !era_year_val.is_undefined() {
+                    invalid_lunisolar_era = true;
                 }
             }
             if let Some(y) = year_opt {
@@ -6201,14 +6235,14 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(m), Some(mc)) => {
                     let mi = m.trunc() as i32;
                     let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
-                    let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    let mc_m = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                     if mi as u8 != mc_m {
                         return Err(EcmaError::RangeError(format!(
                             "month ({mi}) and monthCode ({mc}) do not match"
@@ -6225,11 +6259,22 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                     cm = mi.min(max_m) as u8;
                 }
                 (None, Some(mc)) => {
-                    cm = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    cm = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                 }
                 (None, None) => {}
             }
-            if let Some(day) = opt_prop_f64(vm, like, "day")? {
+            let day_opt = opt_prop_f64(vm, like, "day")?;
+            if invalid_lunisolar_era
+                && year_opt.is_none()
+                && month_opt.is_none()
+                && mc_opt.is_none()
+                && day_opt.is_none()
+            {
+                return Err(EcmaError::TypeError(
+                    "era and eraYear are invalid for this calendar".into(),
+                ));
+            }
+            if let Some(day) = day_opt {
                 let di = day.trunc() as i32;
                 if di < 1 {
                     return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
@@ -6611,6 +6656,9 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                 "Invalid unit for PlainTime.round".into(),
             ));
         }
+        if let Some((canon_unit, _)) = unit_rank(&unit) {
+            validate_duration_rounding_increment(r_inc, canon_unit)?;
+        }
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
@@ -6869,11 +6917,58 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         if is_arithmetic_calendar(&dt.date.calendar) {
             let (mut cy, mut cm, mut cd) =
                 iso_to_cal_ymd(&dt.date.calendar, dt.date.year, dt.date.month, dt.date.day);
-            if let Some(v) = opt_prop_f64(vm, like, "year")? {
-                cy = v.trunc() as i32;
+            let year_opt = opt_prop_f64(vm, like, "year")?;
+            let mut era_year_resolved: Option<i32> = None;
+            let mut invalid_lunisolar_era = false;
+            if lunisolar_tz_hours(&dt.date.calendar).is_none() {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                match (era_opt, era_year_val.is_undefined()) {
+                    (Some(era), false) => {
+                        let ey = req_i32(vm, era_year_val)?;
+                        era_year_resolved = Some(cal_year_from_era(&dt.date.calendar, &era, ey)?);
+                    }
+                    (Some(_), true) | (None, false) => {
+                        return Err(EcmaError::TypeError(
+                            "era and eraYear must both be provided".into(),
+                        ));
+                    }
+                    (None, true) => {}
+                }
+            } else {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                if era_opt.is_some() || !era_year_val.is_undefined() {
+                    invalid_lunisolar_era = true;
+                }
+            }
+            if let Some(v) = year_opt {
+                let yi = v.trunc() as i32;
+                if let Some(ey) = era_year_resolved
+                    && ey != yi
+                {
+                    return Err(EcmaError::RangeError(format!(
+                        "year ({yi}) does not match era/eraYear"
+                    )));
+                }
+                cy = yi;
+            } else if let Some(ey) = era_year_resolved {
+                cy = ey;
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
+            if invalid_lunisolar_era
+                && year_opt.is_none()
+                && month_opt.is_none()
+                && mc_opt.is_none()
+            {
+                let day_present = opt_prop_f64(vm, like, "day")?.is_some();
+                if !day_present {
+                    return Err(EcmaError::TypeError(
+                        "era and eraYear are invalid for this calendar".into(),
+                    ));
+                }
+            }
             let max_m = i32::from(cal_months_in_year(&dt.date.calendar, cy));
             match (month_opt, mc_opt) {
                 (Some(v), Some(mc)) => {
@@ -6922,8 +7017,38 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             dt.date.month = m;
             dt.date.day = day;
         } else {
-            if let Some(v) = opt_prop_f64(vm, like, "year")? {
-                dt.date.year = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
+            let year_opt = opt_prop_f64(vm, like, "year")?;
+            if dt.date.calendar != ISO_CALENDAR {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                let era_resolved = match (era_opt, era_year_val.is_undefined()) {
+                    (Some(era), false) => {
+                        let ey = req_i32(vm, era_year_val)?;
+                        Some(iso_year_from_era(&dt.date.calendar, &era, ey)?)
+                    }
+                    (Some(_), true) | (None, false) => {
+                        return Err(EcmaError::TypeError(
+                            "era and eraYear must both be provided".into(),
+                        ));
+                    }
+                    (None, true) => None,
+                };
+                if let Some(v) = year_opt {
+                    let yi = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
+                    if let Some(ey) = era_resolved
+                        && ey != yi
+                    {
+                        return Err(EcmaError::RangeError(format!(
+                            "year ({}) does not match era/eraYear",
+                            v.trunc() as i32
+                        )));
+                    }
+                    dt.date.year = yi;
+                } else if let Some(ey) = era_resolved {
+                    dt.date.year = ey;
+                }
+            } else if let Some(v) = year_opt {
+                dt.date.year = v.trunc() as i32;
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
@@ -7002,6 +7127,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         }
         validate_iso_date(dt.date.year, dt.date.month, dt.date.day)?;
         validate_iso_time(&dt.time)?;
+        validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&dt.date, &dt.time)?)?;
         alloc_with_data(vm, "PlainDateTime", dt)
     })?;
     define_method(vm, proto, "withPlainTime", 0, |vm, this, args| {
@@ -7012,6 +7138,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else {
             to_plain_time_data(vm, arg(args, 0))?
         };
+        validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&dt.date, &dt.time)?)?;
         alloc_with_data(vm, "PlainDateTime", dt)
     })?;
     define_method(vm, proto, "withCalendar", 1, |vm, this, args| {
@@ -7160,6 +7287,14 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
         let unit_ns = unit_to_ns(&unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        if let Some((canon_unit, _)) = unit_rank(&unit) {
+            if canon_unit == "day" && r_inc != 1 {
+                return Err(EcmaError::RangeError(format!(
+                    "roundingIncrement {r_inc} is invalid for smallestUnit day"
+                )));
+            }
+            validate_duration_rounding_increment(r_inc, canon_unit)?;
+        }
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
@@ -8402,10 +8537,23 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
         let unit_ns = unit_to_ns(&unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        if let Some((canon_unit, _)) = unit_rank(&unit) {
+            if canon_unit == "day" && r_inc != 1 {
+                return Err(EcmaError::RangeError(format!(
+                    "roundingIncrement {r_inc} is invalid for smallestUnit day"
+                )));
+            }
+            validate_duration_rounding_increment(r_inc, canon_unit)?;
+        }
         let inc = unit_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
         let rounded = round_i128_mode(z.epoch_ns, inc, r_mode);
+        if rounded.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError(
+                "ZonedDateTime rounded outside valid range".into(),
+            ));
+        }
         alloc_with_data(
             vm,
             "ZonedDateTime",

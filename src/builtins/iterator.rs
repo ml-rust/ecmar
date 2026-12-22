@@ -46,6 +46,69 @@ fn define_proto_method(
     Ok(())
 }
 
+const ARRAY_ITER_PROTO_KEY: &str = "\0[[ArrayIteratorPrototype]]";
+const STRING_ITER_PROTO_KEY: &str = "\0[[StringIteratorPrototype]]";
+const MAP_ITER_PROTO_KEY: &str = "\0[[MapIteratorPrototype]]";
+const SET_ITER_PROTO_KEY: &str = "\0[[SetIteratorPrototype]]";
+const ITER_HELPER_PROTO_KEY: &str = "\0[[IteratorHelperPrototype]]";
+
+fn alloc_iter_sub_proto(
+    vm: &mut Vm,
+    iter_proto: Handle,
+    slot_key: &str,
+    tag_name: &str,
+    to_string_tag_key: Option<&str>,
+) -> EcmaResult<()> {
+    let sub = vm.heap.alloc_object(Some(iter_proto))?;
+    vm.heap.mark_as_prototype(sub);
+    if let Some(key) = to_string_tag_key {
+        let tag_val = vm.heap.alloc_string(tag_name)?;
+        let desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm
+            .heap
+            .define_property(sub, key, tag_val, desc, &mut vm.shapes)?;
+    }
+    let slot_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, false),
+    );
+    let _ = vm.heap.define_property(
+        iter_proto,
+        slot_key,
+        JsValue::from_handle(sub),
+        slot_desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
+/// Returns the ECMAScript `[[Prototype]]` for a `HeapKind::Iterator` handle.
+pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    let key = match vm.heap.get(h) {
+        Some(HeapObject::Iterator(it)) => match it.source {
+            IteratorSource::Array { .. }
+            | IteratorSource::ArrayLike { .. }
+            | IteratorSource::TypedArray { .. } => ARRAY_ITER_PROTO_KEY,
+            IteratorSource::String { .. } => STRING_ITER_PROTO_KEY,
+            IteratorSource::Map { .. } => MAP_ITER_PROTO_KEY,
+            IteratorSource::Set { .. } => SET_ITER_PROTO_KEY,
+            IteratorSource::MapOp { .. }
+            | IteratorSource::FilterOp { .. }
+            | IteratorSource::TakeOp { .. }
+            | IteratorSource::DropOp { .. }
+            | IteratorSource::FlatMapOp { .. }
+            | IteratorSource::Wrapped(_) => ITER_HELPER_PROTO_KEY,
+        },
+        _ => return Some(iter_proto),
+    };
+    vm.heap
+        .get_own_property(iter_proto, key, &vm.shapes)
+        .and_then(|v| v.as_handle())
+        .or(Some(iter_proto))
+}
+
 /// Installs `Iterator` global, `Iterator.from`, and `Iterator.prototype` helpers.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let methods: [(&str, crate::vm::BuiltinFn, i32); 17] = [
@@ -96,6 +159,38 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 .define_property(proto, &key, fn_val, desc, &mut vm.shapes)?;
         }
     }
+
+    let to_string_tag_key = vm
+        .globals
+        .get("Symbol")
+        .copied()
+        .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.to_property_key(v).into_owned());
+    let tag_key_ref = to_string_tag_key.as_deref();
+    alloc_iter_sub_proto(
+        vm,
+        proto,
+        ARRAY_ITER_PROTO_KEY,
+        "Array Iterator",
+        tag_key_ref,
+    )?;
+    alloc_iter_sub_proto(
+        vm,
+        proto,
+        STRING_ITER_PROTO_KEY,
+        "String Iterator",
+        tag_key_ref,
+    )?;
+    alloc_iter_sub_proto(vm, proto, MAP_ITER_PROTO_KEY, "Map Iterator", tag_key_ref)?;
+    alloc_iter_sub_proto(vm, proto, SET_ITER_PROTO_KEY, "Set Iterator", tag_key_ref)?;
+    alloc_iter_sub_proto(
+        vm,
+        proto,
+        ITER_HELPER_PROTO_KEY,
+        "Iterator Helper",
+        tag_key_ref,
+    )?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {

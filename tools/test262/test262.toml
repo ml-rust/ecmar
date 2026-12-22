@@ -9,7 +9,6 @@ max_heap_bytes = 67_108_864
 unsupported_features = [
     "ShadowRealm",
     "decorators",
-    "Atomics.waitAsync",
     "source-phase-imports",
     "import-defer",
     "IsHTMLDDA",

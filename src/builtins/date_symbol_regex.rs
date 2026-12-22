@@ -1,6 +1,8 @@
 //! `Symbol` and `regexr`-backed `RegExp` built-ins.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -542,8 +544,13 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
         validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
     }
     let annex_b = preprocess_annex_b_backrefs(source, has_u_or_v);
+    let v_sets = if parsed.unicode_sets {
+        preprocess_unicode_sets_char_classes(&annex_b)?
+    } else {
+        Cow::Borrowed(annex_b.as_ref())
+    };
     let preprocessed =
-        preprocess_unicode_property_escapes(&annex_b, has_u_or_v, parsed.unicode_sets)?;
+        preprocess_unicode_property_escapes(&v_sets, has_u_or_v, parsed.unicode_sets)?;
     let effective = build_effective_pattern(
         &preprocessed,
         parsed.ignore_case,
@@ -4718,6 +4725,866 @@ fn preprocess_annex_b_backrefs(pattern: &str, has_u_or_v: bool) -> Cow<'_, str> 
     } else {
         Cow::Borrowed(pattern)
     }
+}
+
+fn v_normalize_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = out.last_mut()
+            && last.1.saturating_add(1) >= lo
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+            continue;
+        }
+        out.push((lo, hi));
+    }
+    out
+}
+
+fn v_ranges_intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+fn v_ranges_diff(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for &(alo, ahi) in a {
+        let mut cur = alo;
+        while j < b.len() && b[j].1 < cur {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 <= ahi {
+            if b[k].0 > cur {
+                out.push((cur, b[k].0 - 1));
+            }
+            if b[k].1 >= ahi {
+                cur = ahi.saturating_add(1);
+                break;
+            }
+            cur = b[k].1 + 1;
+            k += 1;
+        }
+        if cur <= ahi {
+            out.push((cur, ahi));
+        }
+    }
+    out
+}
+
+fn v_ranges_complement(a: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    const ALL_SCALARS: [(u32, u32); 2] = [(0x0000, 0xD7FF), (0xE000, 0x10FFFF)];
+    v_ranges_diff(&ALL_SCALARS, a)
+}
+
+fn v_js_whitespace_ranges() -> Vec<(u32, u32)> {
+    vec![
+        (0x0009, 0x000D), // \t \n \v \f \r
+        (0x0020, 0x0020),
+        (0x00A0, 0x00A0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x2028, 0x2029),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+        (0xFEFF, 0xFEFF),
+    ]
+}
+
+fn v_known_property_ranges(expr: &str) -> Option<Vec<(u32, u32)>> {
+    match expr {
+        "ASCII_Hex_Digit" | "AHex" => Some(vec![(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)]),
+        "Hex_Digit" | "Hex" => Some(vec![
+            (0x30, 0x39),
+            (0x41, 0x46),
+            (0x61, 0x66),
+            (0xFF10, 0xFF19),
+            (0xFF21, 0xFF26),
+            (0xFF41, 0xFF46),
+        ]),
+        "ASCII" => Some(vec![(0x00, 0x7F)]),
+        "Any" => Some(vec![(0x00, 0xD7FF), (0xE000, 0x10FFFF)]),
+        "Emoji_Modifier" | "EMod" => Some(vec![(0x1F3FB, 0x1F3FF)]),
+        _ => None,
+    }
+}
+
+fn v_property_of_strings(expr: &str) -> EcmaResult<BTreeSet<String>> {
+    if expr == "Emoji_Keycap_Sequence" {
+        let mut set = BTreeSet::new();
+        for base in ['#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
+            let mut s = String::with_capacity(7);
+            s.push(base);
+            s.push('\u{FE0F}');
+            s.push('\u{20E3}');
+            set.insert(s);
+        }
+        return Ok(set);
+    }
+    Err(EcmaError::SyntaxError(format!(
+        "Invalid RegExp: unsupported Unicode property of strings '{expr}'"
+    )))
+}
+
+fn v_emit_char_in_class(ch: char, out: &mut String) {
+    if matches!(ch, '\\' | '-' | '[' | ']' | '^' | '/') {
+        out.push('\\');
+        out.push(ch);
+    } else if ch.is_ascii_graphic() || ch == ' ' {
+        out.push(ch);
+    } else {
+        let _ = write!(out, "\\u{{{:X}}}", ch as u32);
+    }
+}
+
+fn v_emit_char_outside_class(ch: char, out: &mut String) {
+    if matches!(
+        ch,
+        '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '/'
+    ) {
+        out.push('\\');
+        out.push(ch);
+    } else if ch.is_ascii_graphic() || ch == ' ' {
+        out.push(ch);
+    } else {
+        let _ = write!(out, "\\u{{{:X}}}", ch as u32);
+    }
+}
+
+fn v_emit_escaped_string(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        v_emit_char_outside_class(ch, out);
+    }
+}
+
+fn v_emit_ranges_body(ranges: &[(u32, u32)], out: &mut String) {
+    for &(lo, hi) in ranges {
+        if lo <= 0xD7FF && hi >= 0xE000 {
+            v_emit_ranges_body(&[(lo, 0xD7FF), (0xE000, hi)], out);
+            continue;
+        }
+        let Some(c_lo) = char::from_u32(lo) else {
+            continue;
+        };
+        let Some(c_hi) = char::from_u32(hi) else {
+            continue;
+        };
+        if lo == hi {
+            v_emit_char_in_class(c_lo, out);
+        } else {
+            v_emit_char_in_class(c_lo, out);
+            out.push('-');
+            v_emit_char_in_class(c_hi, out);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VCharSetExpr {
+    Ranges(Vec<(u32, u32)>),
+    Prop { expr: String, negated: bool },
+    Union(Vec<VCharSetExpr>),
+    Intersect(Box<VCharSetExpr>, Box<VCharSetExpr>),
+    Diff(Box<VCharSetExpr>, Box<VCharSetExpr>),
+    Not(Box<VCharSetExpr>),
+}
+
+impl VCharSetExpr {
+    fn empty() -> Self {
+        Self::Ranges(Vec::new())
+    }
+
+    fn single(cp: u32) -> Self {
+        Self::Ranges(vec![(cp, cp)])
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Ranges(r) if r.is_empty())
+    }
+
+    fn is_simple_class_atom(&self) -> bool {
+        match self {
+            Self::Ranges(_) | Self::Prop { negated: false, .. } => true,
+            Self::Prop { expr, .. } => {
+                !expr.starts_with("Script_Extensions=") && !expr.starts_with("scx=")
+            }
+            _ => false,
+        }
+    }
+
+    fn union(a: Self, b: Self) -> Self {
+        if a.is_empty() {
+            return b;
+        }
+        if b.is_empty() {
+            return a;
+        }
+        let mut ranges = Vec::new();
+        let mut others: Vec<Self> = Vec::new();
+        for side in [a, b] {
+            match side {
+                Self::Ranges(r) => ranges.extend(r),
+                Self::Union(items) => {
+                    for item in items {
+                        if let Self::Ranges(r) = item {
+                            ranges.extend(r);
+                        } else if !others.contains(&item) {
+                            others.push(item);
+                        }
+                    }
+                }
+                other => {
+                    if !others.contains(&other) {
+                        others.push(other);
+                    }
+                }
+            }
+        }
+        let merged = v_normalize_ranges(ranges);
+        if others.is_empty() {
+            return Self::Ranges(merged);
+        }
+        if !merged.is_empty() {
+            others.insert(0, Self::Ranges(merged));
+        }
+        if others.len() == 1
+            && let Some(only) = others.pop()
+        {
+            return only;
+        }
+        Self::Union(others)
+    }
+
+    fn intersect(a: Self, b: Self) -> Self {
+        if a.is_empty() || b.is_empty() {
+            return Self::empty();
+        }
+        if a == b {
+            return a;
+        }
+        match (a, b) {
+            (Self::Ranges(ra), Self::Ranges(rb)) => Self::Ranges(v_ranges_intersect(&ra, &rb)),
+            (
+                Self::Prop {
+                    expr: ea,
+                    negated: na,
+                },
+                Self::Prop {
+                    expr: eb,
+                    negated: nb,
+                },
+            ) if ea == eb && na != nb => Self::empty(),
+            (lhs, rhs) => Self::Intersect(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+
+    fn diff(a: Self, b: Self) -> Self {
+        if a.is_empty() {
+            return Self::empty();
+        }
+        if b.is_empty() {
+            return a;
+        }
+        if a == b {
+            return Self::empty();
+        }
+        match (a, b) {
+            (Self::Ranges(ra), Self::Ranges(rb)) => Self::Ranges(v_ranges_diff(&ra, &rb)),
+            (
+                Self::Prop {
+                    expr: ref ea,
+                    negated: na,
+                },
+                Self::Prop {
+                    expr: ref eb,
+                    negated: nb,
+                },
+            ) if ea == eb && na != nb => Self::Prop {
+                expr: ea.clone(),
+                negated: na,
+            },
+            (lhs, rhs) => Self::Diff(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+
+    fn negate(a: Self) -> Self {
+        match a {
+            Self::Ranges(r) => Self::Ranges(v_ranges_complement(&r)),
+            Self::Prop { expr, negated } => Self::Prop {
+                expr,
+                negated: !negated,
+            },
+            Self::Not(inner) => *inner,
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    fn emit_class_item(&self, out: &mut String) {
+        match self {
+            Self::Ranges(r) => v_emit_ranges_body(r, out),
+            Self::Prop { expr, negated } => {
+                out.push_str(if *negated { "\\P{" } else { "\\p{" });
+                out.push_str(expr);
+                out.push('}');
+            }
+            _ => {}
+        }
+    }
+
+    fn emit(&self, out: &mut String) {
+        match self {
+            Self::Ranges(r) if r.is_empty() => {
+                out.push_str(r"(?:[^\u{0000}-\u{10FFFF}])");
+            }
+            Self::Ranges(r) => {
+                out.push('[');
+                v_emit_ranges_body(r, out);
+                out.push(']');
+            }
+            Self::Prop { expr, negated } => {
+                out.push_str(if *negated { "\\P{" } else { "\\p{" });
+                out.push_str(expr);
+                out.push('}');
+            }
+            Self::Union(items) => {
+                if items.iter().all(Self::is_simple_class_atom) {
+                    out.push('[');
+                    for item in items {
+                        item.emit_class_item(out);
+                    }
+                    out.push(']');
+                } else {
+                    out.push_str("(?:");
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            out.push('|');
+                        }
+                        item.emit(out);
+                    }
+                    out.push(')');
+                }
+            }
+            Self::Intersect(a, b) => {
+                out.push_str("(?:(?=");
+                a.emit(out);
+                out.push(')');
+                b.emit(out);
+                out.push(')');
+            }
+            Self::Diff(a, b) => {
+                out.push_str("(?:(?!");
+                b.emit(out);
+                out.push(')');
+                a.emit(out);
+                out.push(')');
+            }
+            Self::Not(inner) => match inner.as_ref() {
+                Self::Union(items) if items.iter().all(Self::is_simple_class_atom) => {
+                    out.push_str("[^");
+                    for item in items {
+                        item.emit_class_item(out);
+                    }
+                    out.push(']');
+                }
+                _ => {
+                    out.push_str("(?:(?!");
+                    inner.emit(out);
+                    out.push_str(r")[\u{0000}-\u{10FFFF}])");
+                }
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VUnicodeClassSet {
+    chars: VCharSetExpr,
+    strings: BTreeSet<String>,
+}
+
+impl VUnicodeClassSet {
+    fn empty() -> Self {
+        Self {
+            chars: VCharSetExpr::empty(),
+            strings: BTreeSet::new(),
+        }
+    }
+
+    fn from_chars(chars: VCharSetExpr) -> Self {
+        Self {
+            chars,
+            strings: BTreeSet::new(),
+        }
+    }
+
+    fn union(mut a: Self, b: Self) -> Self {
+        a.chars = VCharSetExpr::union(a.chars, b.chars);
+        a.strings.extend(b.strings);
+        a
+    }
+
+    fn intersect(a: Self, b: Self) -> Self {
+        let strings = a.strings.intersection(&b.strings).cloned().collect();
+        Self {
+            chars: VCharSetExpr::intersect(a.chars, b.chars),
+            strings,
+        }
+    }
+
+    fn diff(a: Self, b: Self) -> Self {
+        let strings = a.strings.difference(&b.strings).cloned().collect();
+        Self {
+            chars: VCharSetExpr::diff(a.chars, b.chars),
+            strings,
+        }
+    }
+
+    fn negate(self) -> EcmaResult<Self> {
+        if !self.strings.is_empty() {
+            return Err(EcmaError::SyntaxError(
+                "Invalid RegExp: negated character class cannot contain strings".into(),
+            ));
+        }
+        Ok(Self {
+            chars: VCharSetExpr::negate(self.chars),
+            strings: BTreeSet::new(),
+        })
+    }
+
+    fn emit(&self, out: &mut String) {
+        let has_chars = !self.chars.is_empty();
+        let has_strings = !self.strings.is_empty();
+        if !has_chars && !has_strings {
+            out.push_str(r"(?:[^\u{0000}-\u{10FFFF}])");
+            return;
+        }
+        if !has_strings {
+            self.chars.emit(out);
+            return;
+        }
+        let mut non_empty_strings: Vec<&str> = self
+            .strings
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        non_empty_strings.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+        let has_empty_string = self.strings.contains("");
+        let branch_count =
+            non_empty_strings.len() + usize::from(has_chars) + usize::from(has_empty_string);
+        if branch_count > 1 {
+            out.push_str("(?:");
+        }
+        let mut first = true;
+        for s in non_empty_strings {
+            if !first {
+                out.push('|');
+            }
+            first = false;
+            v_emit_escaped_string(s, out);
+        }
+        if has_chars {
+            if !first {
+                out.push('|');
+            }
+            first = false;
+            self.chars.emit(out);
+        }
+        if has_empty_string && !first {
+            out.push('|');
+        }
+        if branch_count > 1 {
+            out.push(')');
+        }
+    }
+}
+
+fn v_parse_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32> {
+    if start + count > chars.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &c in &chars[start..start + count] {
+        let d = c.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
+    // chars[*i] == '\\'
+    *i += 1;
+    let Some(&ch) = chars.get(*i) else {
+        return Err(EcmaError::SyntaxError(
+            "Invalid RegExp: unterminated escape in character class".into(),
+        ));
+    };
+    *i += 1;
+    match ch {
+        'n' => Ok('\n'),
+        'r' => Ok('\r'),
+        't' => Ok('\t'),
+        'f' => Ok('\x0C'),
+        'v' => Ok('\x0B'),
+        'b' => Ok('\x08'),
+        '0' => Ok('\0'),
+        'x' => {
+            let Some(cp) = v_parse_hex_digits(chars, *i, 2) else {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid RegExp: invalid \\x escape".into(),
+                ));
+            };
+            *i += 2;
+            char::from_u32(cp).ok_or_else(|| {
+                EcmaError::SyntaxError("Invalid RegExp: invalid code point in \\x escape".into())
+            })
+        }
+        'u' => {
+            if chars.get(*i) == Some(&'{') {
+                *i += 1;
+                let start = *i;
+                while *i < chars.len() && chars[*i] != '}' {
+                    *i += 1;
+                }
+                if *i >= chars.len() || *i == start {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: invalid \\u{...} escape".into(),
+                    ));
+                }
+                let mut cp = 0u32;
+                for &hc in &chars[start..*i] {
+                    let Some(d) = hc.to_digit(16) else {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid hex digit in \\u{...}".into(),
+                        ));
+                    };
+                    cp = cp
+                        .checked_mul(16)
+                        .and_then(|v| v.checked_add(d))
+                        .ok_or_else(|| {
+                            EcmaError::SyntaxError("Invalid RegExp: code point out of range".into())
+                        })?;
+                    if cp > 0x10FFFF {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: code point out of range".into(),
+                        ));
+                    }
+                }
+                *i += 1; // consume '}'
+                char::from_u32(cp).ok_or_else(|| {
+                    EcmaError::SyntaxError("Invalid RegExp: surrogate code point in \\u{}".into())
+                })
+            } else {
+                let Some(mut cp) = v_parse_hex_digits(chars, *i, 4) else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: invalid \\u escape".into(),
+                    ));
+                };
+                *i += 4;
+                if (0xD800..=0xDBFF).contains(&cp)
+                    && chars.get(*i) == Some(&'\\')
+                    && chars.get(*i + 1) == Some(&'u')
+                    && chars.get(*i + 2) != Some(&'{')
+                    && let Some(lo) = v_parse_hex_digits(chars, *i + 2, 4)
+                    && (0xDC00..=0xDFFF).contains(&lo)
+                {
+                    *i += 6;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                char::from_u32(cp).ok_or_else(|| {
+                    EcmaError::SyntaxError(
+                        "Invalid RegExp: invalid code point in \\u escape".into(),
+                    )
+                })
+            }
+        }
+        'c' => {
+            let Some(&ctrl) = chars.get(*i) else {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid RegExp: incomplete \\c escape".into(),
+                ));
+            };
+            if !ctrl.is_ascii_alphabetic() {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid RegExp: invalid \\c escape".into(),
+                ));
+            }
+            *i += 1;
+            char::from_u32((ctrl as u32) % 32)
+                .ok_or_else(|| EcmaError::SyntaxError("Invalid RegExp: invalid \\c escape".into()))
+        }
+        other => Ok(other),
+    }
+}
+
+fn v_parse_string_disjunction(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+    // Expects chars[*i..] to start with "\q{"
+    *i += 3;
+    let mut set = VUnicodeClassSet::empty();
+    let mut ranges = Vec::new();
+    let mut current = String::new();
+    loop {
+        let Some(&ch) = chars.get(*i) else {
+            return Err(EcmaError::SyntaxError(
+                "Invalid RegExp: unterminated \\q{...} escape".into(),
+            ));
+        };
+        match ch {
+            '}' | '|' => {
+                let mut iter = current.chars();
+                if let (Some(only), None) = (iter.next(), iter.next()) {
+                    let cp = only as u32;
+                    ranges.push((cp, cp));
+                } else {
+                    set.strings.insert(std::mem::take(&mut current));
+                }
+                current.clear();
+                *i += 1;
+                if ch == '}' {
+                    break;
+                }
+            }
+            '\\' => {
+                let esc = v_parse_escape_char(chars, i)?;
+                current.push(esc);
+            }
+            _ => {
+                current.push(ch);
+                *i += 1;
+            }
+        }
+    }
+    set.chars = VCharSetExpr::Ranges(v_normalize_ranges(ranges));
+    Ok(set)
+}
+
+fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+    let ch = chars[*i];
+    if ch == '[' {
+        return v_parse_class_set(chars, i);
+    }
+    if ch == '\\' {
+        let Some(&next) = chars.get(*i + 1) else {
+            return Err(EcmaError::SyntaxError(
+                "Invalid RegExp: unterminated escape in character class".into(),
+            ));
+        };
+        match next {
+            'd' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(vec![(
+                    0x30, 0x39,
+                )])));
+            }
+            'D' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
+                    v_ranges_complement(&[(0x30, 0x39)]),
+                )));
+            }
+            'w' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(vec![
+                    (0x30, 0x39),
+                    (0x41, 0x5A),
+                    (0x5F, 0x5F),
+                    (0x61, 0x7A),
+                ])));
+            }
+            'W' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
+                    v_ranges_complement(&[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)]),
+                )));
+            }
+            's' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
+                    v_js_whitespace_ranges(),
+                )));
+            }
+            'S' => {
+                *i += 2;
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
+                    v_ranges_complement(&v_js_whitespace_ranges()),
+                )));
+            }
+            'q' if chars.get(*i + 2) == Some(&'{') => {
+                return v_parse_string_disjunction(chars, i);
+            }
+            'p' | 'P' if chars.get(*i + 2) == Some(&'{') => {
+                let negated = next == 'P';
+                let start = *i + 3;
+                let mut j = start;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: unterminated Unicode property escape".into(),
+                    ));
+                }
+                let expr: String = chars[start..j].iter().collect();
+                *i = j + 1;
+                if is_unicode_property_of_strings(&expr) {
+                    if negated {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: cannot negate Unicode property of strings '{expr}' with \\P"
+                        )));
+                    }
+                    let strings = v_property_of_strings(&expr)?;
+                    return Ok(VUnicodeClassSet {
+                        chars: VCharSetExpr::empty(),
+                        strings,
+                    });
+                }
+                if let Some(ranges) = v_known_property_ranges(&expr) {
+                    let final_ranges = if negated {
+                        v_ranges_complement(&ranges)
+                    } else {
+                        ranges
+                    };
+                    return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
+                        final_ranges,
+                    )));
+                }
+                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Prop {
+                    expr,
+                    negated,
+                }));
+            }
+            _ => {}
+        }
+    }
+    let first = if ch == '\\' {
+        v_parse_escape_char(chars, i)?
+    } else {
+        *i += 1;
+        ch
+    };
+    if chars.get(*i) == Some(&'-') && chars.get(*i + 1) != Some(&'-') {
+        *i += 1;
+        let second = if chars.get(*i) == Some(&'\\') {
+            v_parse_escape_char(chars, i)?
+        } else if let Some(&c2) = chars.get(*i) {
+            *i += 1;
+            c2
+        } else {
+            return Err(EcmaError::SyntaxError(
+                "Invalid RegExp: invalid character class range".into(),
+            ));
+        };
+        let lo = first as u32;
+        let hi = second as u32;
+        if lo > hi {
+            return Err(EcmaError::SyntaxError(
+                "Invalid RegExp: range out of order in character class".into(),
+            ));
+        }
+        return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(vec![(
+            lo, hi,
+        )])));
+    }
+    Ok(VUnicodeClassSet::from_chars(VCharSetExpr::single(
+        first as u32,
+    )))
+}
+
+fn v_parse_class_set(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+    *i += 1; // consume '['
+    let negated = if chars.get(*i) == Some(&'^') {
+        *i += 1;
+        true
+    } else {
+        false
+    };
+    let mut acc: Option<VUnicodeClassSet> = None;
+    let mut pending_op: Option<char> = None; // '&' or '-'
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if ch == ']' {
+            *i += 1;
+            let result = acc.unwrap_or_else(VUnicodeClassSet::empty);
+            return if negated { result.negate() } else { Ok(result) };
+        }
+        if ch == '&' && chars.get(*i + 1) == Some(&'&') {
+            pending_op = Some('&');
+            *i += 2;
+            continue;
+        }
+        if ch == '-' && chars.get(*i + 1) == Some(&'-') {
+            pending_op = Some('-');
+            *i += 2;
+            continue;
+        }
+        let operand = v_parse_class_operand(chars, i)?;
+        acc = Some(match (acc, pending_op.take()) {
+            (None, _) => operand,
+            (Some(lhs), Some('&')) => VUnicodeClassSet::intersect(lhs, operand),
+            (Some(lhs), Some('-')) => VUnicodeClassSet::diff(lhs, operand),
+            (Some(lhs), _) => VUnicodeClassSet::union(lhs, operand),
+        });
+    }
+    Err(EcmaError::SyntaxError(
+        "Invalid RegExp: unterminated character class".into(),
+    ))
+}
+
+fn preprocess_unicode_sets_char_classes(pattern: &str) -> EcmaResult<Cow<'_, str>> {
+    if !pattern.contains('[') {
+        return Ok(Cow::Borrowed(pattern));
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                out.push('\\');
+                if let Some(&next) = chars.get(i + 1) {
+                    out.push(next);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '[' => {
+                let set = v_parse_class_set(&chars, &mut i)?;
+                set.emit(&mut out);
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    Ok(Cow::Owned(out))
 }
 
 fn preprocess_unicode_property_escapes(

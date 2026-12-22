@@ -14,10 +14,6 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         false, false, true,
     ));
-    let name_val = vm.heap.alloc_string(name)?;
-    let _ = vm
-        .heap
-        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
     let _ = vm.heap.define_property(
         bag,
         "length",
@@ -25,6 +21,10 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
         desc,
         &mut vm.shapes,
     )?;
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
     Ok(())
 }
 
@@ -151,6 +151,7 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
         }),
         &[JsValue::from_handle(proxy_h)],
     )?;
+    set_fn_meta(vm, revoke_fn, "", 0)?;
     let out = vm.heap.alloc_object(vm.object_proto)?;
     let _ = vm
         .heap
@@ -218,6 +219,72 @@ fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
     vm.heap.alloc_string(s)
 }
 
+fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
+    if let (Some(sa), Some(sb)) = (
+        a.as_handle().and_then(|h| vm.heap.get_string(h)),
+        b.as_handle().and_then(|h| vm.heap.get_string(h)),
+    ) {
+        sa == sb
+    } else {
+        a.to_bits() == b.to_bits()
+            || (a.as_f64().is_some_and(f64::is_nan) && b.as_f64().is_some_and(f64::is_nan))
+    }
+}
+
+fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue) -> EcmaResult<()> {
+    let key_str = vm.to_property_key(key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, &key_str) else {
+        return Ok(());
+    };
+    if td.attrs.configurable {
+        return Ok(());
+    }
+    match td.kind {
+        PropertyKind::Data => {
+            if !td.attrs.writable && !same_value(vm, result, target_val) {
+                return Err(EcmaError::TypeError(
+                    "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value".into(),
+                ));
+            }
+        }
+        PropertyKind::Accessor { getter, .. } => {
+            if getter.is_none() && !result.is_undefined() {
+                return Err(EcmaError::TypeError(
+                    "'get' on proxy: property is a non-configurable accessor property without a getter on the proxy target and the proxy did not return undefined".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_set_invariants(vm: &Vm, target: JsValue, key: JsValue, value: JsValue) -> EcmaResult<()> {
+    let key_str = vm.to_property_key(key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, &key_str) else {
+        return Ok(());
+    };
+    if td.attrs.configurable {
+        return Ok(());
+    }
+    match td.kind {
+        PropertyKind::Data => {
+            if !td.attrs.writable && !same_value(vm, value, target_val) {
+                return Err(EcmaError::TypeError(
+                    "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable data property with a different value".into(),
+                ));
+            }
+        }
+        PropertyKind::Accessor { setter, .. } => {
+            if setter.is_none() {
+                return Err(EcmaError::TypeError(
+                    "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable accessor property without a setter".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Dispatches `Proxy` `get` trap or forwards to `target`.
 pub(crate) fn proxy_get(
     vm: &mut Vm,
@@ -229,7 +296,9 @@ pub(crate) fn proxy_get(
         let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
-            return vm.call_value(trap, handler, &[target, key, receiver]);
+            let result = vm.call_value(trap, handler, &[target, key, receiver])?;
+            check_get_invariants(vm, target, key, result)?;
+            return Ok(result);
         }
         if let Some(th) = target.as_handle()
             && th.kind() == HeapKind::Proxy
@@ -252,7 +321,9 @@ pub(crate) fn proxy_get_with_handle(
         let key = JsValue::from_handle(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
-            return vm.call_value(trap, handler, &[target, key, receiver]);
+            let result = vm.call_value(trap, handler, &[target, key, receiver])?;
+            check_get_invariants(vm, target, key, result)?;
+            return Ok(result);
         }
         if let Some(th) = target.as_handle()
             && th.kind() == HeapKind::Proxy
@@ -276,7 +347,11 @@ pub(crate) fn proxy_set(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if result {
+                check_set_invariants(vm, target, key, value)?;
+            }
+            return Ok(result);
         }
         if let Some(th) = target.as_handle()
             && th.kind() == HeapKind::Proxy
@@ -302,7 +377,11 @@ pub(crate) fn proxy_set_with_handle(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if result {
+                check_set_invariants(vm, target, key, value)?;
+            }
+            return Ok(result);
         }
         if let Some(th) = target.as_handle()
             && th.kind() == HeapKind::Proxy
@@ -679,6 +758,7 @@ pub(crate) fn proxy_define_property(
     desc: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        let key = to_proxy_key(vm, key)?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "defineProperty")? {
             let out = vm.call_value(trap, handler, &[target, key, desc])?;
@@ -732,21 +812,7 @@ pub(crate) fn proxy_define_property(
                                     let value_key = vm.heap.alloc_string("value")?;
                                     if vm.has_property(desc, value_key) {
                                         let desc_val = vm.get_property(desc, "value")?;
-                                        let same = if let (Some(a), Some(b)) = (
-                                            target_val
-                                                .as_handle()
-                                                .and_then(|h| vm.heap.get_string(h)),
-                                            desc_val
-                                                .as_handle()
-                                                .and_then(|h| vm.heap.get_string(h)),
-                                        ) {
-                                            a == b
-                                        } else {
-                                            target_val.to_bits() == desc_val.to_bits()
-                                                || (target_val.as_f64().is_some_and(f64::is_nan)
-                                                    && desc_val.as_f64().is_some_and(f64::is_nan))
-                                        };
-                                        if !same {
+                                        if !same_value(vm, target_val, desc_val) {
                                             return Err(EcmaError::TypeError(
                                                 "'defineProperty' on proxy: trap returned truish for changing value of non-configurable non-writable property".into(),
                                             ));
@@ -763,6 +829,11 @@ pub(crate) fn proxy_define_property(
                 }
             }
             return Ok(result);
+        }
+        if let Some(th) = target.as_handle()
+            && th.kind() == HeapKind::Proxy
+        {
+            return proxy_define_property(vm, th, key, desc);
         }
         let res = reflect_define_property(vm, JsValue::undefined(), &[target, key, desc])?;
         Ok(vm.is_truthy(res))
@@ -1022,7 +1093,8 @@ fn set_data_on_receiver(
 
 fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "get")?;
-    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_proxy_key(vm, raw_key)?;
     let receiver = args.get(2).copied().unwrap_or(target);
     if let Some(h) = target.as_handle() {
         if h.kind() == HeapKind::Proxy {
@@ -1085,7 +1157,8 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "has")?;
-    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_proxy_key(vm, raw_key)?;
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {
@@ -1123,7 +1196,8 @@ fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec
 
 fn reflect_delete_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "deleteProperty")?;
-    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_proxy_key(vm, raw_key)?;
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {
@@ -1234,8 +1308,14 @@ fn reflect_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
 
 fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "defineProperty")?;
-    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_proxy_key(vm, raw_key)?;
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    if !is_object_like(desc) {
+        return Err(EcmaError::TypeError(
+            "Property description must be an object".into(),
+        ));
+    }
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {

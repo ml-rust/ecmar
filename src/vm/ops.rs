@@ -1839,6 +1839,15 @@ impl Vm {
     }
 
     pub(crate) fn get_index(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<JsValue> {
+        let key = if let Some(kh) = key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj], |vm| vm.to_primitive_hint(key, "string"))?
+        } else {
+            key
+        };
         let Some(handle) = obj.as_handle() else {
             if obj.is_number() {
                 let name = self.to_property_key(key).into_owned();
@@ -2033,6 +2042,15 @@ impl Vm {
         key: JsValue,
         val: JsValue,
     ) -> EcmaResult<()> {
+        let key = if let Some(kh) = key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj, val], |vm| vm.to_primitive_hint(key, "string"))?
+        } else {
+            key
+        };
         if let Some(handle) = obj.as_handle()
             && handle.kind() == HeapKind::Object
         {
@@ -2114,6 +2132,15 @@ impl Vm {
         self.set_index(obj, key, val)
     }
     pub(crate) fn set_index(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> EcmaResult<()> {
+        let key = if let Some(kh) = key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj, val], |vm| vm.to_primitive_hint(key, "string"))?
+        } else {
+            key
+        };
         let Some(handle) = obj.as_handle() else {
             if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
                 return Err(EcmaError::TypeError(format!(
@@ -2572,6 +2599,300 @@ impl Vm {
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    /// Collects all own non-symbol string keys of an `Object` handle together with
+    /// their `[[Enumerable]]` attribute (used by `for_in_keys` for shadowing).
+    fn collect_object_own_keys_with_enum(&self, handle: Handle) -> Vec<(String, bool)> {
+        let Some(HeapObject::Object(o)) = self.heap.get(handle) else {
+            return Vec::new();
+        };
+        if let Some(dict) = o.dict.as_ref() {
+            dict.entries
+                .iter()
+                .filter(|(k, _, _)| !k.starts_with(SYMBOL_KEY_PREFIX))
+                .map(|(k, _, desc)| (k.clone(), desc.is_none_or(|d| d.attrs.enumerable)))
+                .collect()
+        } else {
+            self.shapes
+                .keys(o.shape)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| !k.starts_with(SYMBOL_KEY_PREFIX))
+                .map(|(idx, k)| {
+                    let is_enum = o
+                        .descriptors
+                        .as_ref()
+                        .and_then(|d| d.get(&(idx as u32)))
+                        .is_none_or(|desc| desc.attrs.enumerable);
+                    (k.to_string(), is_enum)
+                })
+                .collect()
+        }
+    }
+
+    /// Returns the immediate prototype handle of a non-proxy object handle for `for..in`.
+    fn direct_proto_handle(&self, handle: Handle) -> Option<Handle> {
+        match self.heap.get(handle) {
+            Some(HeapObject::Object(o)) => o.proto,
+            Some(HeapObject::Array(_)) => self.effective_builtin_proto(handle, self.array_proto),
+            Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
+            Some(HeapObject::NativeFn(id)) => self
+                .native_protos
+                .get(&id.0)
+                .copied()
+                .or(self.function_proto),
+            Some(HeapObject::TypedArray(ta)) => self.effective_builtin_proto(
+                handle,
+                self.typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(self.typed_array_proto),
+            ),
+            Some(HeapObject::Promise(_)) => {
+                self.effective_builtin_proto(handle, self.promise_proto)
+            }
+            Some(HeapObject::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
+            Some(HeapObject::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
+            Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(handle, self.regexp_proto),
+            Some(HeapObject::ArrayBuffer(_)) => {
+                self.effective_builtin_proto(handle, self.array_buffer_proto.or(self.object_proto))
+            }
+            Some(HeapObject::SharedArrayBuffer(_)) => self.effective_builtin_proto(
+                handle,
+                self.shared_array_buffer_proto.or(self.object_proto),
+            ),
+            Some(HeapObject::DataView(_)) => {
+                self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `[[GetPrototypeOf]]` for a `Proxy` handle during `for..in` enumeration.
+    fn proxy_proto_for_for_in(
+        &mut self,
+        proxy_h: Handle,
+        depth: usize,
+    ) -> EcmaResult<Option<Handle>> {
+        if depth >= 64 {
+            return Ok(None);
+        }
+        let (target, handler) = match self.heap.get(proxy_h) {
+            Some(HeapObject::Proxy(px)) if !px.revoked => (px.target, px.handler),
+            Some(HeapObject::Proxy(_)) => {
+                return Err(EcmaError::TypeError(
+                    "Cannot perform operation on a proxy that has been revoked".into(),
+                ));
+            }
+            _ => return Ok(None),
+        };
+        let trap = self.get_property(handler, "getPrototypeOf")?;
+        if !trap.is_nullish() {
+            if !Self::is_callable_value(trap) {
+                return Err(EcmaError::TypeError(
+                    "'getPrototypeOf' on proxy: trap is not a function".into(),
+                ));
+            }
+            let handler_proto = self.call_value(trap, handler, &[target])?;
+            let is_obj_or_null = handler_proto.is_null()
+                || handler_proto.as_handle().is_some_and(|h| {
+                    !matches!(
+                        h.kind(),
+                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                    )
+                });
+            if !is_obj_or_null {
+                return Err(EcmaError::TypeError(
+                    "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
+                ));
+            }
+            if !crate::builtins::is_extensible_value(self, target)? {
+                let target_proto = match target.as_handle() {
+                    Some(th) if th.kind() == HeapKind::Proxy => {
+                        self.proxy_proto_for_for_in(th, depth + 1)?
+                    }
+                    Some(th) => self.direct_proto_handle(th),
+                    None => None,
+                };
+                if handler_proto.as_handle() != target_proto {
+                    return Err(EcmaError::TypeError(
+                        "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype".into(),
+                    ));
+                }
+            }
+            return Ok(handler_proto.as_handle());
+        }
+        match target.as_handle() {
+            Some(th) if th.kind() == HeapKind::Proxy => self.proxy_proto_for_for_in(th, depth + 1),
+            Some(th) => Ok(self.direct_proto_handle(th)),
+            None => Ok(None),
+        }
+    }
+
+    /// ES2024 `EnumerateObjectProperties(O)`: collects enumerable string keys along
+    /// the prototype chain while tracking all seen own string keys (including
+    /// non-enumerable ones) so they shadow inherited enumerable keys.
+    pub(crate) fn for_in_keys(&mut self, val: JsValue) -> EcmaResult<Vec<String>> {
+        const MAX_PROTO_DEPTH: usize = 64;
+        if val.is_null() || val.is_undefined() {
+            return Ok(Vec::new());
+        }
+        let mut visited = crate::fxhash::FxHashSet::default();
+        let mut out = Vec::new();
+        let mut cur: Option<Handle> = if let Some(handle) = val.as_handle() {
+            match handle.kind() {
+                HeapKind::String => {
+                    let utf16_len = match self.heap.flatten_string_info(handle) {
+                        Some((s, true)) => s.len(),
+                        Some((s, false)) => s.encode_utf16().count(),
+                        None => 0,
+                    };
+                    for i in 0..utf16_len {
+                        let k = i.to_string();
+                        if visited.insert(k.clone()) {
+                            out.push(k);
+                        }
+                    }
+                    self.string_proto.or(self.object_proto)
+                }
+                HeapKind::Symbol | HeapKind::BigInt => return Ok(Vec::new()),
+                _ => Some(handle),
+            }
+        } else if val.as_bool().is_some() {
+            self.bool_proto.or(self.object_proto)
+        } else if val.is_number() {
+            self.number_proto.or(self.object_proto)
+        } else {
+            return Ok(Vec::new());
+        };
+
+        for _ in 0..MAX_PROTO_DEPTH {
+            let Some(h) = cur else {
+                break;
+            };
+            if h.kind() == HeapKind::Proxy {
+                let raw_keys = crate::builtins::proxy_own_keys(self, h)?;
+                for key in raw_keys {
+                    if Self::is_symbol_key(&key) || visited.contains(&key) {
+                        continue;
+                    }
+                    let key_val = self.heap.alloc_string(key.clone())?;
+                    let desc = crate::builtins::proxy_get_own_descriptor(self, h, key_val)?;
+                    if !desc.is_undefined() {
+                        let enumerable = self.get_property(desc, "enumerable")?;
+                        let is_enum = self.is_truthy(enumerable);
+                        visited.insert(key.clone());
+                        if is_enum {
+                            out.push(key);
+                        }
+                    }
+                }
+                cur = self.proxy_proto_for_for_in(h, 0)?;
+                continue;
+            }
+            let next = self.direct_proto_handle(h);
+            match self.heap.get(h) {
+                Some(HeapObject::Object(_)) => {
+                    for (k, is_enum) in self.collect_object_own_keys_with_enum(h) {
+                        if visited.insert(k.clone()) && is_enum {
+                            out.push(k);
+                        }
+                    }
+                }
+                Some(HeapObject::Array(a)) => {
+                    let bag = if self.array_props_len > 0 {
+                        match self.array_props.get(&h).copied() {
+                            Some(ArrayPropBag::Obj(bag)) => Some(bag),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut indices = Vec::new();
+                    for (i, v) in a.iter().enumerate() {
+                        if v.is_empty() {
+                            continue;
+                        }
+                        let k = i.to_string();
+                        let is_enum = bag.is_none_or(|b| {
+                            self.heap
+                                .get_property_descriptor(b, &k, &self.shapes)
+                                .is_none_or(|(_, d)| d.attrs.enumerable)
+                        });
+                        indices.push((k, is_enum));
+                    }
+                    for (k, is_enum) in indices {
+                        if visited.insert(k.clone()) && is_enum {
+                            out.push(k);
+                        }
+                    }
+                    if let Some(b) = bag {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(b) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                    visited.insert("length".to_string());
+                }
+                Some(HeapObject::Function(f)) => {
+                    if let Some(p) = f.props {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(p) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                    visited.insert("length".to_string());
+                    visited.insert("name".to_string());
+                }
+                Some(HeapObject::NativeFn(id)) => {
+                    if let Some(p) = self.native_props.get(&id.0).copied() {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(p) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                    visited.insert("length".to_string());
+                    visited.insert("name".to_string());
+                }
+                Some(HeapObject::TypedArray(ta)) => {
+                    let len = typed_array_current_length(&self.heap, *ta).unwrap_or(0);
+                    for i in 0..len {
+                        let k = i.to_string();
+                        if visited.insert(k.clone()) {
+                            out.push(k);
+                        }
+                    }
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                    {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(bag) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                }
+                Some(HeapObject::Promise(_)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                    {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(bag) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cur = next;
+        }
+        Ok(out)
     }
 
     /// Checks whether `key` exists on `obj` or its prototype chain (`in` operator).

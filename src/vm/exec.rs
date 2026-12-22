@@ -2823,7 +2823,7 @@ impl Vm {
                 {
                     crate::builtins::proxy_enumerable_own_keys(self, h)?
                 } else {
-                    self.own_keys(o)
+                    self.for_in_keys(o)?
                 };
                 let mut vals = Vec::with_capacity(keys.len());
                 for k in keys {

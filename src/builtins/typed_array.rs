@@ -776,7 +776,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     vm.globals.insert("DataView".into(), dv_ctor);
 
     let atomics = vm.heap.alloc_object(Some(object_proto))?;
-    let a_methods: [(&str, crate::vm::BuiltinFn, i32); 12] = [
+    let a_methods: [(&str, crate::vm::BuiltinFn, i32); 13] = [
         ("load", atomics_load, 2),
         ("store", atomics_store, 3),
         ("add", |vm, _, a| atomics_rmw(vm, a, 0), 3),
@@ -789,6 +789,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         ("isLockFree", atomics_is_lock_free, 1),
         ("notify", atomics_notify, 3),
         ("wait", atomics_wait, 4),
+        ("waitAsync", atomics_wait_async, 4),
     ];
     for (name, f, len) in a_methods {
         let val = vm.alloc_builtin(f)?;
@@ -3477,6 +3478,70 @@ fn atomics_wait(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     };
     let status = if matches { "timed-out" } else { "not-equal" };
     vm.heap.alloc_string(status)
+}
+
+fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let (h, ta, len) = require_waitable_atomics_ta(vm, ta_val)?;
+    if !matches!(
+        vm.heap.get(ta.buffer),
+        Some(HeapObject::SharedArrayBuffer(_))
+    ) {
+        return Err(EcmaError::TypeError(
+            "Atomics.waitAsync requires a SharedArrayBuffer".into(),
+        ));
+    }
+    let idx = parse_byte_length(vm, args.get(1).copied())?;
+    if idx >= len {
+        return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
+    }
+    let val_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    let is_bigint = ta.kind == TypedArrayKind::BigInt64;
+    let (expected_i32, expected_i64) = if is_bigint {
+        (0, to_bigint_strict(vm, val_arg)? as i64)
+    } else {
+        (to_int32(to_number_checked(vm, val_arg)?), 0)
+    };
+    let timeout_arg = args.get(3).copied().unwrap_or_else(JsValue::undefined);
+    let q = to_number_checked(vm, timeout_arg)?;
+    let t = if q.is_nan() {
+        f64::INFINITY
+    } else {
+        q.max(0.0)
+    };
+    let cur = typed_array_get_mut(&mut vm.heap, h, idx)
+        .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))?;
+    let matches = if is_bigint {
+        to_bigint_value(vm, cur)? as i64 == expected_i64
+    } else {
+        to_int32(vm.to_number(cur)) == expected_i32
+    };
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    if !matches {
+        let s = vm.heap.alloc_string("not-equal")?;
+        let _ = vm
+            .heap
+            .set_property(obj, "async", JsValue::from_bool(false), &mut vm.shapes);
+        let _ = vm.heap.set_property(obj, "value", s, &mut vm.shapes);
+    } else if t == 0.0 {
+        let s = vm.heap.alloc_string("timed-out")?;
+        let _ = vm
+            .heap
+            .set_property(obj, "async", JsValue::from_bool(false), &mut vm.shapes);
+        let _ = vm.heap.set_property(obj, "value", s, &mut vm.shapes);
+    } else {
+        let ph = vm.heap.alloc_promise()?;
+        let p = JsValue::from_handle(ph);
+        if t.is_finite() {
+            let s = vm.heap.alloc_string("timed-out")?;
+            vm.fulfill_promise(ph, s);
+        }
+        let _ = vm
+            .heap
+            .set_property(obj, "async", JsValue::from_bool(true), &mut vm.shapes);
+        let _ = vm.heap.set_property(obj, "value", p, &mut vm.shapes);
+    }
+    Ok(JsValue::from_handle(obj))
 }
 
 fn to_uint8(num: f64) -> u8 {

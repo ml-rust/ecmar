@@ -985,6 +985,14 @@ impl Compiler {
 
     pub(super) fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
         let name = func.name.clone().unwrap_or_default();
+        if self.cur()?.is_script && self.cur()?.scope_depth > 0 && self.cur()?.is_strict {
+            let reg = match self.lookup_local_in_scope(&name) {
+                Some((existing, _)) => existing,
+                None => self.declare_local(&name, false)?,
+            };
+            self.compile_func_value(func, reg)?;
+            return Ok(());
+        }
         if self.cur()?.is_script {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;

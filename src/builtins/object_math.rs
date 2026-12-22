@@ -289,6 +289,12 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let Some(h) = this.as_handle() else {
         return vm.heap.alloc_string("[object Object]");
     };
+    if h.kind() == HeapKind::Iterator
+        && let Some(sub_proto) = crate::builtins::iterator::iterator_instance_proto(vm, h)
+        && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(sub_proto))
+    {
+        return vm.heap.alloc_string(format!("[object {custom}]"));
+    }
     if let Some(custom) = lookup_to_string_tag(vm, this) {
         return vm.heap.alloc_string(format!("[object {custom}]"));
     }
@@ -872,7 +878,7 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::WeakRef => vm.weak_ref_proto,
         HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
         HeapKind::BigInt => vm.bigint_proto,
-        HeapKind::Iterator => vm.iterator_proto,
+        HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
         HeapKind::Function => match vm.heap.get(h) {
             Some(HeapObject::Function(f)) => f
                 .proto
@@ -2488,14 +2494,14 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                 dict.entries
                     .iter()
                     .map(|(k, _, _)| k)
-                    .filter(|k| !Vm::is_symbol_key(k))
+                    .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
                     .cloned()
                     .collect()
             } else {
                 vm.shapes
                     .keys(o.shape)
                     .iter()
-                    .filter(|k| !Vm::is_symbol_key(k))
+                    .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
                     .map(|k| k.to_string())
                     .collect()
             }

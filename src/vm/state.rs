@@ -2900,27 +2900,27 @@ impl Vm {
         }
     }
 
-    /// Coerces `val` to a string, invoking a callable `toString()` method on non-string objects.
+    /// Coerces `val` to a string using ES2024 `ToString` (delegating objects to
+    /// `ToPrimitive(val, "string")` and rejecting `Symbol` with a `TypeError`).
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_js_string(&mut self, val: JsValue) -> EcmaResult<String> {
-        if let Some(h) = val.as_handle()
+        let prim = if let Some(h) = val.as_handle()
             && !matches!(
                 h.kind(),
                 HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-            )
+            ) {
+            self.to_primitive_hint(val, "string")?
+        } else {
+            val
+        };
+        if let Some(h) = prim.as_handle()
+            && h.kind() == HeapKind::Symbol
         {
-            let to_str = self.get_property(val, "toString")?;
-            if let Some(fn_h) = to_str.as_handle()
-                && matches!(
-                    self.heap.get(fn_h),
-                    Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
-                )
-            {
-                let res = self.call_value(to_str, val, &[])?;
-                return Ok(self.format_value(res));
-            }
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
         }
-        Ok(self.format_value(val))
+        Ok(self.format_value(prim))
     }
 
     /// Returns a cached GC-rooted 1-character string for ASCII byte `byte` (`< 128`),
