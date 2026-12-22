@@ -4891,194 +4891,242 @@ fn emit_get_index(
     let obj_v = state.read_reg(builder, obj, pc)?;
     let key_v = state.read_reg(builder, key, pc)?;
 
+    let fb = state
+        .proto
+        .index_feedback
+        .get(pc as usize)
+        .copied()
+        .unwrap_or(0);
+    let emit_arr = fb == 0 || (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
+    let emit_f32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F32) != 0;
+    let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
+    let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
+    let emit_ta = emit_f32 || emit_i32 || emit_f64;
+
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
 
-    let shift_32 = builder.ins().iconst(types::I64, 32);
-    let key_prefix = builder.ins().ushr(key_v, shift_32);
-    let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
-    let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
-    let key_i32 = builder.ins().ireduce(types::I32, key_v);
-    let is_non_neg = builder
-        .ins()
-        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
-    let key_ok = builder.ins().band(is_int_key, is_non_neg);
-
-    let prefix_check = builder.create_block();
-    builder
-        .ins()
-        .brif(key_ok, prefix_check, &[], slow_block, &[]);
-
-    builder.switch_to_block(prefix_check);
-    let obj_prefix = builder.ins().ushr(obj_v, shift_32);
-    let want_arr = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
-    let is_arr_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_arr);
-    let arr_check = builder.create_block();
-    let ta_prefix_check = builder.create_block();
-    builder
-        .ins()
-        .brif(is_arr_prefix, arr_check, &[], ta_prefix_check, &[]);
-
-    builder.switch_to_block(arr_check);
-    let (entry_ptr, tag, arr_len) =
-        emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
-    let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-    let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
-    let in_arr = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
-    let fast_ok = builder.ins().band(is_arr, in_arr);
-
-    let hit_block = builder.create_block();
-    builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
-
-    builder.switch_to_block(hit_block);
-    let data_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        entry_ptr,
-        offset_of!(FastSlotMeta, data_ptr) as i32,
-    );
-    let key_ptr = if state.ptr_ty == types::I32 {
-        key_i32
+    if !emit_arr && !emit_ta {
+        builder.ins().jump(slow_block, &[]);
     } else {
-        builder.ins().uextend(state.ptr_ty, key_i32)
-    };
-    let eight = builder.ins().iconst(state.ptr_ty, 8);
-    let byte_off = builder.ins().imul(key_ptr, eight);
-    let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
-    let val = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
-    let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
-    let not_hole = builder.ins().icmp(IntCC::NotEqual, val, hole);
-    let fast_store = builder.create_block();
-    builder
-        .ins()
-        .brif(not_hole, fast_store, &[], slow_block, &[]);
+        let shift_32 = builder.ins().iconst(types::I64, 32);
+        let key_prefix = builder.ins().ushr(key_v, shift_32);
+        let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
+        let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
+        let key_i32 = builder.ins().ireduce(types::I32, key_v);
+        let is_non_neg = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
+        let key_ok = builder.ins().band(is_int_key, is_non_neg);
 
-    builder.switch_to_block(fast_store);
-    builder.def_var(state.tmp_i64, val);
-    builder.ins().jump(done_block, &[]);
+        let prefix_check = builder.create_block();
+        builder
+            .ins()
+            .brif(key_ok, prefix_check, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_prefix_check);
-    let want_ta = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
-    let is_ta_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_ta);
-    let ta_bounds = builder.create_block();
-    builder
-        .ins()
-        .brif(is_ta_prefix, ta_bounds, &[], slow_block, &[]);
+        builder.switch_to_block(prefix_check);
+        let obj_prefix = builder.ins().ushr(obj_v, shift_32);
+        let ta_prefix_check = if emit_ta {
+            Some(builder.create_block())
+        } else {
+            None
+        };
 
-    builder.switch_to_block(ta_bounds);
-    let ta_slot_i32 = builder.ins().ireduce(types::I32, obj_v);
-    let ta_slot_idx = if state.ptr_ty == types::I32 {
-        ta_slot_i32
-    } else {
-        builder.ins().uextend(state.ptr_ty, ta_slot_i32)
-    };
-    let ta_meta_ptr = builder.use_var(state.fast_meta_ptr_var);
-    let ta_meta_len = builder.use_var(state.fast_meta_len_var);
-    let ta_slot_ok = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThan, ta_slot_idx, ta_meta_len);
-    let ta_load = builder.create_block();
-    builder
-        .ins()
-        .brif(ta_slot_ok, ta_load, &[], slow_block, &[]);
+        if emit_arr {
+            let want_arr = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
+            let is_arr_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_arr);
+            let arr_check = builder.create_block();
+            let else_blk = ta_prefix_check.unwrap_or(slow_block);
+            builder
+                .ins()
+                .brif(is_arr_prefix, arr_check, &[], else_blk, &[]);
 
-    builder.switch_to_block(ta_load);
-    let ta_stride = builder
-        .ins()
-        .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
-    let ta_entry_off = builder.ins().imul(ta_slot_idx, ta_stride);
-    let ta_entry_ptr = builder.ins().iadd(ta_meta_ptr, ta_entry_off);
-    let ta_tag = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, shape_or_tag) as i32,
-    );
-    let ta_len = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, len) as i32,
-    );
-    let ta_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, key_i32, ta_len);
-    let ta_hit = builder.create_block();
-    builder
-        .ins()
-        .brif(ta_in_bounds, ta_hit, &[], slow_block, &[]);
+            builder.switch_to_block(arr_check);
+            let (entry_ptr, tag, arr_len) =
+                emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
+            let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+            let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+            let in_arr = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
+            let fast_ok = builder.ins().band(is_arr, in_arr);
 
-    builder.switch_to_block(ta_hit);
-    let ta_data_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, data_ptr) as i32,
-    );
-    let ta_key_ptr = if state.ptr_ty == types::I32 {
-        key_i32
-    } else {
-        builder.ins().uextend(state.ptr_ty, key_i32)
-    };
+            let hit_block = builder.create_block();
+            builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
 
-    let ta_f32_blk = builder.create_block();
-    let ta_chk_i32 = builder.create_block();
-    let ta_i32_blk = builder.create_block();
-    let ta_chk_f64 = builder.create_block();
-    let ta_f64_blk = builder.create_block();
+            builder.switch_to_block(hit_block);
+            let data_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                entry_ptr,
+                offset_of!(FastSlotMeta, data_ptr) as i32,
+            );
+            let key_ptr = if state.ptr_ty == types::I32 {
+                key_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, key_i32)
+            };
+            let eight = builder.ins().iconst(state.ptr_ty, 8);
+            let byte_off = builder.ins().imul(key_ptr, eight);
+            let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
+            let val = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+            let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
+            let not_hole = builder.ins().icmp(IntCC::NotEqual, val, hole);
+            let fast_store = builder.create_block();
+            builder
+                .ins()
+                .brif(not_hole, fast_store, &[], slow_block, &[]);
 
-    let tag_f32 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F32));
-    let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
-    builder.ins().brif(is_f32, ta_f32_blk, &[], ta_chk_i32, &[]);
+            builder.switch_to_block(fast_store);
+            builder.def_var(state.tmp_i64, val);
+            builder.ins().jump(done_block, &[]);
+        } else if let Some(ta_blk) = ta_prefix_check {
+            builder.ins().jump(ta_blk, &[]);
+        }
 
-    builder.switch_to_block(ta_f32_blk);
-    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
-    let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
-    let val_f32 = builder
-        .ins()
-        .load(types::F32, MemFlagsData::trusted(), ptr_f32, 0);
-    let val_f64 = builder.ins().fpromote(types::F64, val_f32);
-    let boxed_f32 = state.box_f64(builder, val_f64);
-    builder.def_var(state.tmp_i64, boxed_f32);
-    builder.ins().jump(done_block, &[]);
+        if let Some(ta_prefix_check) = ta_prefix_check {
+            builder.switch_to_block(ta_prefix_check);
+            let want_ta = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
+            let is_ta_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_ta);
+            let ta_bounds = builder.create_block();
+            builder
+                .ins()
+                .brif(is_ta_prefix, ta_bounds, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_chk_i32);
-    let tag_i32 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_I32));
-    let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
-    builder.ins().brif(is_i32, ta_i32_blk, &[], ta_chk_f64, &[]);
+            builder.switch_to_block(ta_bounds);
+            let ta_slot_i32 = builder.ins().ireduce(types::I32, obj_v);
+            let ta_slot_idx = if state.ptr_ty == types::I32 {
+                ta_slot_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, ta_slot_i32)
+            };
+            let ta_meta_ptr = builder.use_var(state.fast_meta_ptr_var);
+            let ta_meta_len = builder.use_var(state.fast_meta_len_var);
+            let ta_slot_ok = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, ta_slot_idx, ta_meta_len);
+            let ta_load = builder.create_block();
+            builder
+                .ins()
+                .brif(ta_slot_ok, ta_load, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_i32_blk);
-    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
-    let ptr_i32 = builder.ins().iadd(ta_data_ptr, off_4);
-    let val_i32 = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), ptr_i32, 0);
-    let boxed_i32 = state.box_i32(builder, val_i32);
-    builder.def_var(state.tmp_i64, boxed_i32);
-    builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(ta_load);
+            let ta_stride = builder
+                .ins()
+                .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
+            let ta_entry_off = builder.ins().imul(ta_slot_idx, ta_stride);
+            let ta_entry_ptr = builder.ins().iadd(ta_meta_ptr, ta_entry_off);
+            let ta_tag = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, shape_or_tag) as i32,
+            );
+            let ta_len = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, len) as i32,
+            );
+            let ta_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, key_i32, ta_len);
+            let ta_hit = builder.create_block();
+            builder
+                .ins()
+                .brif(ta_in_bounds, ta_hit, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_chk_f64);
-    let tag_f64 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F64));
-    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
-    builder.ins().brif(is_f64, ta_f64_blk, &[], slow_block, &[]);
+            builder.switch_to_block(ta_hit);
+            let ta_data_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, data_ptr) as i32,
+            );
+            let ta_key_ptr = if state.ptr_ty == types::I32 {
+                key_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, key_i32)
+            };
 
-    builder.switch_to_block(ta_f64_blk);
-    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
-    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
-    let val_f64 = builder
-        .ins()
-        .load(types::F64, MemFlagsData::trusted(), ptr_f64, 0);
-    let boxed_f64 = state.box_f64(builder, val_f64);
-    builder.def_var(state.tmp_i64, boxed_f64);
-    builder.ins().jump(done_block, &[]);
+            let mut next_chk: Option<cranelift_codegen::ir::Block> = None;
+            if emit_f32 {
+                let ta_f32_blk = builder.create_block();
+                let else_blk = if emit_i32 || emit_f64 {
+                    let b = builder.create_block();
+                    next_chk = Some(b);
+                    b
+                } else {
+                    slow_block
+                };
+                let tag_f32 = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_F32));
+                let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
+                builder.ins().brif(is_f32, ta_f32_blk, &[], else_blk, &[]);
+
+                builder.switch_to_block(ta_f32_blk);
+                let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
+                let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
+                let val_f32 = builder
+                    .ins()
+                    .load(types::F32, MemFlagsData::trusted(), ptr_f32, 0);
+                let val_f64 = builder.ins().fpromote(types::F64, val_f32);
+                let boxed_f32 = state.box_f64(builder, val_f64);
+                builder.def_var(state.tmp_i64, boxed_f32);
+                builder.ins().jump(done_block, &[]);
+            }
+            if emit_i32 {
+                if let Some(chk) = next_chk.take() {
+                    builder.switch_to_block(chk);
+                }
+                let ta_i32_blk = builder.create_block();
+                let else_blk = if emit_f64 {
+                    let b = builder.create_block();
+                    next_chk = Some(b);
+                    b
+                } else {
+                    slow_block
+                };
+                let tag_i32 = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_I32));
+                let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
+                builder.ins().brif(is_i32, ta_i32_blk, &[], else_blk, &[]);
+
+                builder.switch_to_block(ta_i32_blk);
+                let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
+                let ptr_i32 = builder.ins().iadd(ta_data_ptr, off_4);
+                let val_i32 = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), ptr_i32, 0);
+                let boxed_i32 = state.box_i32(builder, val_i32);
+                builder.def_var(state.tmp_i64, boxed_i32);
+                builder.ins().jump(done_block, &[]);
+            }
+            if emit_f64 {
+                if let Some(chk) = next_chk.take() {
+                    builder.switch_to_block(chk);
+                }
+                let ta_f64_blk = builder.create_block();
+                let tag_f64 = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_F64));
+                let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
+                builder.ins().brif(is_f64, ta_f64_blk, &[], slow_block, &[]);
+
+                builder.switch_to_block(ta_f64_blk);
+                let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
+                let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
+                let val_f64 = builder
+                    .ins()
+                    .load(types::F64, MemFlagsData::trusted(), ptr_f64, 0);
+                let boxed_f64 = state.box_f64(builder, val_f64);
+                builder.def_var(state.tmp_i64, boxed_f64);
+                builder.ins().jump(done_block, &[]);
+            }
+        }
+    }
 
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));
@@ -5113,229 +5161,299 @@ fn emit_set_index(
     let key_v = state.read_reg(builder, key, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
 
+    let fb = state
+        .proto
+        .index_feedback
+        .get(pc as usize)
+        .copied()
+        .unwrap_or(0);
+    let emit_arr = fb == 0 || (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
+    let emit_f32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F32) != 0;
+    let emit_i32 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
+    let emit_f64 = fb == 0 || (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
+    let emit_ta = emit_f32 || emit_i32 || emit_f64;
+
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
 
-    let shift_32 = builder.ins().iconst(types::I64, 32);
-    let key_prefix = builder.ins().ushr(key_v, shift_32);
-    let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
-    let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
-    let key_i32 = builder.ins().ireduce(types::I32, key_v);
-    let is_non_neg = builder
-        .ins()
-        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
-    let key_ok = builder.ins().band(is_int_key, is_non_neg);
-
-    let prefix_check = builder.create_block();
-    builder
-        .ins()
-        .brif(key_ok, prefix_check, &[], slow_block, &[]);
-
-    builder.switch_to_block(prefix_check);
-    let obj_prefix = builder.ins().ushr(obj_v, shift_32);
-    let want_arr = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
-    let is_arr_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_arr);
-    let arr_check = builder.create_block();
-    let ta_prefix_check = builder.create_block();
-    builder
-        .ins()
-        .brif(is_arr_prefix, arr_check, &[], ta_prefix_check, &[]);
-
-    builder.switch_to_block(arr_check);
-    let (entry_ptr, tag, arr_len) =
-        emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
-    let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-    let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
-    let in_arr = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
-    let fast_ok = builder.ins().band(is_arr, in_arr);
-
-    let hit_block = builder.create_block();
-    builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
-
-    builder.switch_to_block(hit_block);
-    let data_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        entry_ptr,
-        offset_of!(FastSlotMeta, data_ptr) as i32,
-    );
-    let key_ptr = if state.ptr_ty == types::I32 {
-        key_i32
+    if !emit_arr && !emit_ta {
+        builder.ins().jump(slow_block, &[]);
     } else {
-        builder.ins().uextend(state.ptr_ty, key_i32)
-    };
-    let eight = builder.ins().iconst(state.ptr_ty, 8);
-    let byte_off = builder.ins().imul(key_ptr, eight);
-    let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), val_v, elem_ptr, 0);
-    let obj_idx = emit_obj_idx_from_val(builder, state, obj_v);
-    emit_write_barrier(builder, state, obj_idx, val_v);
-    builder.ins().jump(done_block, &[]);
+        let shift_32 = builder.ins().iconst(types::I64, 32);
+        let key_prefix = builder.ins().ushr(key_v, shift_32);
+        let int_prefix = builder.ins().iconst(types::I64, INT_TAG_PREFIX);
+        let is_int_key = builder.ins().icmp(IntCC::Equal, key_prefix, int_prefix);
+        let key_i32 = builder.ins().ireduce(types::I32, key_v);
+        let is_non_neg = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
+        let key_ok = builder.ins().band(is_int_key, is_non_neg);
 
-    builder.switch_to_block(ta_prefix_check);
-    let want_ta = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
-    let is_ta_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_ta);
-    let ta_bounds = builder.create_block();
-    builder
-        .ins()
-        .brif(is_ta_prefix, ta_bounds, &[], slow_block, &[]);
-
-    builder.switch_to_block(ta_bounds);
-    let ta_slot_i32 = builder.ins().ireduce(types::I32, obj_v);
-    let ta_slot_idx = if state.ptr_ty == types::I32 {
-        ta_slot_i32
-    } else {
-        builder.ins().uextend(state.ptr_ty, ta_slot_i32)
-    };
-    let ta_meta_ptr = builder.use_var(state.fast_meta_ptr_var);
-    let ta_meta_len = builder.use_var(state.fast_meta_len_var);
-    let ta_slot_ok = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThan, ta_slot_idx, ta_meta_len);
-    let ta_load = builder.create_block();
-    builder
-        .ins()
-        .brif(ta_slot_ok, ta_load, &[], slow_block, &[]);
-
-    builder.switch_to_block(ta_load);
-    let ta_stride = builder
-        .ins()
-        .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
-    let ta_entry_off = builder.ins().imul(ta_slot_idx, ta_stride);
-    let ta_entry_ptr = builder.ins().iadd(ta_meta_ptr, ta_entry_off);
-    let ta_tag = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, shape_or_tag) as i32,
-    );
-    let ta_len = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, len) as i32,
-    );
-    let ta_writable = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, proto_index) as i32,
-    );
-    let ta_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, key_i32, ta_len);
-    let ta_is_dirty = builder.ins().icmp_imm_s(IntCC::NotEqual, ta_writable, 0);
-    let ta_can_write = builder.ins().band(ta_in_bounds, ta_is_dirty);
-    let ta_hit = builder.create_block();
-    builder
-        .ins()
-        .brif(ta_can_write, ta_hit, &[], slow_block, &[]);
-
-    builder.switch_to_block(ta_hit);
-    let ta_data_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        ta_entry_ptr,
-        offset_of!(FastSlotMeta, data_ptr) as i32,
-    );
-    let ta_key_ptr = if state.ptr_ty == types::I32 {
-        key_i32
-    } else {
-        builder.ins().uextend(state.ptr_ty, key_i32)
-    };
-    let val_tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
-    let val_masked = builder.ins().band(val_v, val_tag_mask);
-    let val_is_int = builder.ins().icmp_imm_s(IntCC::Equal, val_masked, TAG_INT);
-
-    let ta_float_blk = builder.create_block();
-    let ta_chk_i32 = builder.create_block();
-    let ta_i32_blk = builder.create_block();
-
-    let tag_f32 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F32));
-    let tag_f64 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_F64));
-    let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
-    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
-    let is_float = builder.ins().bor(is_f32, is_f64);
-    builder
-        .ins()
-        .brif(is_float, ta_float_blk, &[], ta_chk_i32, &[]);
-
-    // Share one is_number + F64 unbox path for both F32 and F64.
-    builder.switch_to_block(ta_float_blk);
-    let i_blk = builder.create_block();
-    let not_i_blk = builder.create_block();
-    let f_blk = builder.create_block();
-    let float_join = builder.create_block();
-    let _ = builder.append_block_param(float_join, types::F64);
-    builder.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
-    builder.switch_to_block(i_blk);
-    let low = builder.ins().ireduce(types::I32, val_v);
-    let fi = builder.ins().fcvt_from_sint(types::F64, low);
-    builder
-        .ins()
-        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
-    builder.switch_to_block(not_i_blk);
-    let is_non_num =
+        let prefix_check = builder.create_block();
         builder
             .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, val_masked, TAG_INT);
-    builder.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
-    builder.switch_to_block(f_blk);
-    let ff = builder
-        .ins()
-        .bitcast(types::F64, MemFlagsData::new(), val_v);
-    builder
-        .ins()
-        .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
-    builder.switch_to_block(float_join);
-    let unboxed_f64 = builder.block_params(float_join)[0];
-    let ta_f32_store = builder.create_block();
-    let ta_f64_store = builder.create_block();
-    builder
-        .ins()
-        .brif(is_f32, ta_f32_store, &[], ta_f64_store, &[]);
+            .brif(key_ok, prefix_check, &[], slow_block, &[]);
 
-    builder.switch_to_block(ta_f32_store);
-    let f32_val = builder.ins().fdemote(types::F32, unboxed_f64);
-    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
-    let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), f32_val, ptr_f32, 0);
-    builder.ins().jump(done_block, &[]);
+        builder.switch_to_block(prefix_check);
+        let obj_prefix = builder.ins().ushr(obj_v, shift_32);
+        let ta_prefix_check = if emit_ta {
+            Some(builder.create_block())
+        } else {
+            None
+        };
 
-    builder.switch_to_block(ta_f64_store);
-    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
-    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), unboxed_f64, ptr_f64, 0);
-    builder.ins().jump(done_block, &[]);
+        if emit_arr {
+            let want_arr = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
+            let is_arr_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_arr);
+            let arr_check = builder.create_block();
+            let else_blk = ta_prefix_check.unwrap_or(slow_block);
+            builder
+                .ins()
+                .brif(is_arr_prefix, arr_check, &[], else_blk, &[]);
 
-    builder.switch_to_block(ta_chk_i32);
-    let tag_i32 = builder
-        .ins()
-        .iconst(types::I32, i64::from(FAST_META_TA_I32));
-    let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
-    let is_i32_store = builder.ins().band(is_i32, val_is_int);
-    builder
-        .ins()
-        .brif(is_i32_store, ta_i32_blk, &[], slow_block, &[]);
+            builder.switch_to_block(arr_check);
+            let (entry_ptr, tag, arr_len) =
+                emit_load_fast_meta_entry(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
+            let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+            let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+            let in_arr = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
+            let fast_ok = builder.ins().band(is_arr, in_arr);
 
-    builder.switch_to_block(ta_i32_blk);
-    let v_i32 = builder.ins().ireduce(types::I32, val_v);
-    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
-    let ptr_32 = builder.ins().iadd(ta_data_ptr, off_4);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), v_i32, ptr_32, 0);
-    builder.ins().jump(done_block, &[]);
+            let hit_block = builder.create_block();
+            builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
+
+            builder.switch_to_block(hit_block);
+            let data_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                entry_ptr,
+                offset_of!(FastSlotMeta, data_ptr) as i32,
+            );
+            let key_ptr = if state.ptr_ty == types::I32 {
+                key_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, key_i32)
+            };
+            let eight = builder.ins().iconst(state.ptr_ty, 8);
+            let byte_off = builder.ins().imul(key_ptr, eight);
+            let elem_ptr = builder.ins().iadd(data_ptr, byte_off);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val_v, elem_ptr, 0);
+            let obj_idx = emit_obj_idx_from_val(builder, state, obj_v);
+            emit_write_barrier(builder, state, obj_idx, val_v);
+            builder.ins().jump(done_block, &[]);
+        } else if let Some(ta_blk) = ta_prefix_check {
+            builder.ins().jump(ta_blk, &[]);
+        }
+
+        if let Some(ta_prefix_check) = ta_prefix_check {
+            builder.switch_to_block(ta_prefix_check);
+            let want_ta = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
+            let is_ta_prefix = builder.ins().icmp(IntCC::Equal, obj_prefix, want_ta);
+            let ta_bounds = builder.create_block();
+            builder
+                .ins()
+                .brif(is_ta_prefix, ta_bounds, &[], slow_block, &[]);
+
+            builder.switch_to_block(ta_bounds);
+            let ta_slot_i32 = builder.ins().ireduce(types::I32, obj_v);
+            let ta_slot_idx = if state.ptr_ty == types::I32 {
+                ta_slot_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, ta_slot_i32)
+            };
+            let ta_meta_ptr = builder.use_var(state.fast_meta_ptr_var);
+            let ta_meta_len = builder.use_var(state.fast_meta_len_var);
+            let ta_slot_ok = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, ta_slot_idx, ta_meta_len);
+            let ta_load = builder.create_block();
+            builder
+                .ins()
+                .brif(ta_slot_ok, ta_load, &[], slow_block, &[]);
+
+            builder.switch_to_block(ta_load);
+            let ta_stride = builder
+                .ins()
+                .iconst(state.ptr_ty, std::mem::size_of::<FastSlotMeta>() as i64);
+            let ta_entry_off = builder.ins().imul(ta_slot_idx, ta_stride);
+            let ta_entry_ptr = builder.ins().iadd(ta_meta_ptr, ta_entry_off);
+            let ta_tag = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, shape_or_tag) as i32,
+            );
+            let ta_len = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, len) as i32,
+            );
+            let ta_writable = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, proto_index) as i32,
+            );
+            let ta_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, key_i32, ta_len);
+            let ta_is_dirty = builder.ins().icmp_imm_s(IntCC::NotEqual, ta_writable, 0);
+            let ta_can_write = builder.ins().band(ta_in_bounds, ta_is_dirty);
+            let ta_hit = builder.create_block();
+            builder
+                .ins()
+                .brif(ta_can_write, ta_hit, &[], slow_block, &[]);
+
+            builder.switch_to_block(ta_hit);
+            let ta_data_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                ta_entry_ptr,
+                offset_of!(FastSlotMeta, data_ptr) as i32,
+            );
+            let ta_key_ptr = if state.ptr_ty == types::I32 {
+                key_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, key_i32)
+            };
+            let val_tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+            let val_masked = builder.ins().band(val_v, val_tag_mask);
+            let val_is_int = builder.ins().icmp_imm_s(IntCC::Equal, val_masked, TAG_INT);
+
+            let ta_chk_i32 = if emit_i32 {
+                Some(builder.create_block())
+            } else {
+                None
+            };
+
+            if emit_f32 || emit_f64 {
+                let ta_float_blk = builder.create_block();
+                let else_blk = ta_chk_i32.unwrap_or(slow_block);
+                let (is_f32_opt, is_float) = if emit_f32 && emit_f64 {
+                    let tag_f32 = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(FAST_META_TA_F32));
+                    let tag_f64 = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(FAST_META_TA_F64));
+                    let is_f32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32);
+                    let is_f64 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64);
+                    (Some(is_f32), builder.ins().bor(is_f32, is_f64))
+                } else if emit_f32 {
+                    let tag_f32 = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(FAST_META_TA_F32));
+                    (None, builder.ins().icmp(IntCC::Equal, ta_tag, tag_f32))
+                } else {
+                    let tag_f64 = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(FAST_META_TA_F64));
+                    (None, builder.ins().icmp(IntCC::Equal, ta_tag, tag_f64))
+                };
+                builder
+                    .ins()
+                    .brif(is_float, ta_float_blk, &[], else_blk, &[]);
+
+                // Share one is_number + F64 unbox path for F32/F64.
+                builder.switch_to_block(ta_float_blk);
+                let i_blk = builder.create_block();
+                let not_i_blk = builder.create_block();
+                let f_blk = builder.create_block();
+                let float_join = builder.create_block();
+                let _ = builder.append_block_param(float_join, types::F64);
+                builder.ins().brif(val_is_int, i_blk, &[], not_i_blk, &[]);
+                builder.switch_to_block(i_blk);
+                let low = builder.ins().ireduce(types::I32, val_v);
+                let fi = builder.ins().fcvt_from_sint(types::F64, low);
+                builder
+                    .ins()
+                    .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(fi)]);
+                builder.switch_to_block(not_i_blk);
+                let is_non_num = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    val_masked,
+                    TAG_INT,
+                );
+                builder.ins().brif(is_non_num, slow_block, &[], f_blk, &[]);
+                builder.switch_to_block(f_blk);
+                let ff = builder
+                    .ins()
+                    .bitcast(types::F64, MemFlagsData::new(), val_v);
+                builder
+                    .ins()
+                    .jump(float_join, &[cranelift_codegen::ir::BlockArg::Value(ff)]);
+                builder.switch_to_block(float_join);
+                let unboxed_f64 = builder.block_params(float_join)[0];
+
+                if let Some(is_f32) = is_f32_opt {
+                    let ta_f32_store = builder.create_block();
+                    let ta_f64_store = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(is_f32, ta_f32_store, &[], ta_f64_store, &[]);
+
+                    builder.switch_to_block(ta_f32_store);
+                    let f32_val = builder.ins().fdemote(types::F32, unboxed_f64);
+                    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
+                    let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), f32_val, ptr_f32, 0);
+                    builder.ins().jump(done_block, &[]);
+
+                    builder.switch_to_block(ta_f64_store);
+                    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
+                    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), unboxed_f64, ptr_f64, 0);
+                    builder.ins().jump(done_block, &[]);
+                } else if emit_f32 {
+                    let f32_val = builder.ins().fdemote(types::F32, unboxed_f64);
+                    let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
+                    let ptr_f32 = builder.ins().iadd(ta_data_ptr, off_4);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), f32_val, ptr_f32, 0);
+                    builder.ins().jump(done_block, &[]);
+                } else {
+                    let off_8 = builder.ins().ishl_imm_s(ta_key_ptr, 3);
+                    let ptr_f64 = builder.ins().iadd(ta_data_ptr, off_8);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), unboxed_f64, ptr_f64, 0);
+                    builder.ins().jump(done_block, &[]);
+                }
+            } else if let Some(chk) = ta_chk_i32 {
+                builder.ins().jump(chk, &[]);
+            }
+
+            if let Some(ta_chk_i32) = ta_chk_i32 {
+                builder.switch_to_block(ta_chk_i32);
+                let ta_i32_blk = builder.create_block();
+                let tag_i32 = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_I32));
+                let is_i32 = builder.ins().icmp(IntCC::Equal, ta_tag, tag_i32);
+                let is_i32_store = builder.ins().band(is_i32, val_is_int);
+                builder
+                    .ins()
+                    .brif(is_i32_store, ta_i32_blk, &[], slow_block, &[]);
+
+                builder.switch_to_block(ta_i32_blk);
+                let v_i32 = builder.ins().ireduce(types::I32, val_v);
+                let off_4 = builder.ins().ishl_imm_s(ta_key_ptr, 2);
+                let ptr_32 = builder.ins().iadd(ta_data_ptr, off_4);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), v_i32, ptr_32, 0);
+                builder.ins().jump(done_block, &[]);
+            }
+        }
+    }
 
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));
@@ -7729,6 +7847,7 @@ mod tests {
             tier: Tier::Tier0,
             hotness: 0,
             ic_epoch: 0,
+            index_feedback: Vec::new(),
         }
     }
 

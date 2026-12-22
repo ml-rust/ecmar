@@ -206,6 +206,7 @@ mod tests {
             tier: Tier::Tier0,
             hotness: 0,
             ic_epoch: 0,
+            index_feedback: Vec::new(),
         }
     }
 

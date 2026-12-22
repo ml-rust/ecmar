@@ -548,6 +548,31 @@ impl Vm {
             })
     }
 
+    pub(crate) fn record_index_fb(&mut self, proto_id: u32, pc: usize, obj: JsValue) {
+        let bit = if let Some(oh) = obj.as_handle() {
+            match oh.kind() {
+                HeapKind::Array => crate::bytecode::IDX_FB_ARRAY,
+                HeapKind::TypedArray => match self.heap.get(oh) {
+                    Some(HeapObject::TypedArray(ta)) => match ta.kind {
+                        crate::heap::TypedArrayKind::Float32 => crate::bytecode::IDX_FB_TA_F32,
+                        crate::heap::TypedArrayKind::Int32 => crate::bytecode::IDX_FB_TA_I32,
+                        crate::heap::TypedArrayKind::Float64 => crate::bytecode::IDX_FB_TA_F64,
+                        _ => crate::bytecode::IDX_FB_OTHER,
+                    },
+                    _ => crate::bytecode::IDX_FB_OTHER,
+                },
+                _ => crate::bytecode::IDX_FB_OTHER,
+            }
+        } else {
+            crate::bytecode::IDX_FB_OTHER
+        };
+        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            && proto.record_index_feedback(pc, bit)
+        {
+            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+        }
+    }
+
     pub(super) fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<FrameExit> {
         let mut last_gc_inst = self.stats.instructions_executed;
         let mut gc_interval: u64 = 1024;
@@ -924,6 +949,7 @@ impl Vm {
                     } else {
                         (self.read_reg(frame_idx, obj), self.read_reg(frame_idx, key))
                     };
+                    self.record_index_fb(proto_id, cur_ip, o);
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
                         && let Some(idx_i32) = k.as_int()
@@ -982,6 +1008,7 @@ impl Vm {
                             self.read_reg(frame_idx, val),
                         )
                     };
+                    self.record_index_fb(proto_id, cur_ip, o);
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
                         && let Some(idx_i32) = k.as_int()

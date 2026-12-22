@@ -866,6 +866,17 @@ pub enum OpCode {
     Nop,
 }
 
+/// Index feedback bit: `Array` object observed at this PC.
+pub const IDX_FB_ARRAY: u8 = 1 << 0;
+/// Index feedback bit: `Float32Array` observed at this PC.
+pub const IDX_FB_TA_F32: u8 = 1 << 1;
+/// Index feedback bit: `Int32Array` observed at this PC.
+pub const IDX_FB_TA_I32: u8 = 1 << 2;
+/// Index feedback bit: `Float64Array` observed at this PC.
+pub const IDX_FB_TA_F64: u8 = 1 << 3;
+/// Index feedback bit: other object/primitive observed at this PC.
+pub const IDX_FB_OTHER: u8 = 1 << 4;
+
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
 pub struct FunctionProto {
@@ -905,4 +916,26 @@ pub struct FunctionProto {
     pub hotness: u32,
     /// Monotonic counter bumped whenever an inline cache on this prototype changes.
     pub ic_epoch: u32,
+    /// Per-PC `GetIndex`/`SetIndex` receiver-kind bitmask (`IDX_FB_*`), lazily allocated.
+    pub index_feedback: Vec<u8>,
+}
+
+impl FunctionProto {
+    /// Records an `IDX_FB_*` receiver-kind bit at `pc`.
+    /// Returns `true` when a previously unseen bit was added.
+    pub fn record_index_feedback(&mut self, pc: usize, bit: u8) -> bool {
+        if pc >= self.code.len() {
+            return false;
+        }
+        if self.index_feedback.len() < self.code.len() {
+            self.index_feedback.resize(self.code.len(), 0);
+        }
+        let prev = self.index_feedback[pc];
+        let next = prev | bit;
+        if next != prev {
+            self.index_feedback[pc] = next;
+            return true;
+        }
+        false
+    }
 }
