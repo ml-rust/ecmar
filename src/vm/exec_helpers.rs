@@ -3096,4 +3096,78 @@ mod jit_deopt_tests {
         assert_eq!(val.as_number(), Some(111_222.0));
         Ok(())
     }
+
+    #[test]
+    fn jit_wrapping_fusion_overflow_and_mul_no_deopt() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        })?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let b14_val = realm.eval(
+            r#"
+                function run() {
+                    var acc = 0;
+                    for (var i = 0; i < 100000; i++) {
+                        var pt = { x: i, y: (i * 3) | 0, z: (i ^ 7) | 0 };
+                        var pair = [pt.x, pt.y];
+                        acc = (acc + pair[0] + pair[1] + pt.z) | 0;
+                    }
+                    return acc;
+                }
+                run();
+            "#,
+        )?;
+        assert_eq!(b14_val.as_number(), Some(-770_053_776.0));
+        assert_eq!(realm.stats().gc_runs, 0);
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts for B14 wrapping fusion under 2 MiB heap"
+        );
+
+        realm.eval(
+            r#"
+                function testMul(a, b) {
+                    let s = 0;
+                    for (let i = 0; i < 2000; i++) {
+                        s = (a * b) | 0;
+                    }
+                    return s;
+                }
+            "#,
+        )?;
+        let r1 = realm.eval("testMul(1000000003, 1000000007)")?;
+        let r2 = realm.eval("testMul(1000000000, 1000000000)")?;
+        assert_eq!(r1.as_number(), Some(-76_553_216.0));
+        assert_eq!(r2.as_number(), Some(-1_486_618_624.0));
+        let vm = realm.vm();
+        let any_mul_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_mul_deopt,
+            "expected zero deopts for overflowing WrappingOp::Mul"
+        );
+        Ok(())
+    }
 }

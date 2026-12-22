@@ -5911,31 +5911,127 @@ fn emit_wrapping_fusion(
     pc: u32,
     fusion: WrappingFusion,
 ) -> Option<bool> {
-    let (ai, bi) = if let (Some(av), Some(bv)) = (
+    let res_i = if let (Some(av), Some(bv)) = (
         state.active_i32_var(fusion.a),
         state.active_i32_var(fusion.b),
     ) {
-        (builder.use_var(av), builder.use_var(bv))
+        let ai = builder.use_var(av);
+        let bi = builder.use_var(bv);
+        match fusion.op {
+            WrappingOp::Add => builder.ins().iadd(ai, bi),
+            WrappingOp::Sub => builder.ins().isub(ai, bi),
+            WrappingOp::Mul => {
+                // On i32 overflow, fall back to exact IEEE-754 f64 multiply + ToInt32
+                // because `f64` rounds products above 2^53 differently from `i32::wrapping_mul`.
+                let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
+                let ovf_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I32);
+                builder
+                    .ins()
+                    .brif(overflow, ovf_blk, &[], done_blk, &[res_mul.into()]);
+
+                builder.switch_to_block(ovf_blk);
+                let fa = builder.ins().fcvt_from_sint(types::F64, ai);
+                let fb = builder.ins().fcvt_from_sint(types::F64, bi);
+                let rf = builder.ins().fmul(fa, fb);
+                let ri = state.f64_to_i32_untagged(builder, rf);
+                builder.ins().jump(done_blk, &[ri.into()]);
+
+                builder.switch_to_block(done_blk);
+                out_param
+            }
+        }
     } else {
         let a = state.read_reg(builder, fusion.a, pc)?;
         let b = state.read_reg(builder, fusion.b, pc)?;
         let ia = state.is_int(builder, a);
         let ib = state.is_int(builder, b);
         let both_int = builder.ins().band(ia, ib);
+
         let fast_blk = builder.create_block();
+        let num_blk = builder.create_block();
+        let unbox_blk = builder.create_block();
+        let float_blk = builder.create_block();
+        let fa_param = builder.append_block_param(float_blk, types::F64);
+        let fb_param = builder.append_block_param(float_blk, types::F64);
         let deopt_blk = builder.create_block();
-        builder.ins().brif(both_int, fast_blk, &[], deopt_blk, &[]);
+        let done_blk = builder.create_block();
+        let out_param = builder.append_block_param(done_blk, types::I32);
+
+        builder.ins().brif(both_int, fast_blk, &[], num_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        let ai = builder.ins().ireduce(types::I32, a);
+        let bi = builder.ins().ireduce(types::I32, b);
+        match fusion.op {
+            WrappingOp::Add => {
+                let res = builder.ins().iadd(ai, bi);
+                builder.ins().jump(done_blk, &[res.into()]);
+            }
+            WrappingOp::Sub => {
+                let res = builder.ins().isub(ai, bi);
+                builder.ins().jump(done_blk, &[res.into()]);
+            }
+            WrappingOp::Mul => {
+                let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
+                let ovf_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(overflow, ovf_blk, &[], done_blk, &[res_mul.into()]);
+
+                builder.switch_to_block(ovf_blk);
+                let fa = builder.ins().fcvt_from_sint(types::F64, ai);
+                let fb = builder.ins().fcvt_from_sint(types::F64, bi);
+                builder.ins().jump(float_blk, &[fa.into(), fb.into()]);
+            }
+        }
+
+        builder.switch_to_block(num_blk);
+        let na = state.is_number(builder, a);
+        let nb = state.is_number(builder, b);
+        let both_num = builder.ins().band(na, nb);
+        builder.ins().brif(both_num, unbox_blk, &[], deopt_blk, &[]);
+
+        builder.switch_to_block(unbox_blk);
+        let unbox_known_num = |builder: &mut FunctionBuilder<'_>, v: Value| -> Value {
+            let is_i = state.is_int(builder, v);
+            let int_blk = builder.create_block();
+            let f64_blk = builder.create_block();
+            let cont_blk = builder.create_block();
+            let out = builder.append_block_param(cont_blk, types::F64);
+            builder.ins().brif(is_i, int_blk, &[], f64_blk, &[]);
+
+            builder.switch_to_block(int_blk);
+            let i32_val = builder.ins().ireduce(types::I32, v);
+            let as_f64 = builder.ins().fcvt_from_sint(types::F64, i32_val);
+            builder.ins().jump(cont_blk, &[as_f64.into()]);
+
+            builder.switch_to_block(f64_blk);
+            let raw_f64 = builder.ins().bitcast(types::F64, MemFlagsData::new(), v);
+            builder.ins().jump(cont_blk, &[raw_f64.into()]);
+
+            builder.switch_to_block(cont_blk);
+            out
+        };
+        let fa = unbox_known_num(builder, a);
+        let fb = unbox_known_num(builder, b);
+        builder.ins().jump(float_blk, &[fa.into(), fb.into()]);
+
+        builder.switch_to_block(float_blk);
+        let rf = match fusion.op {
+            WrappingOp::Add => builder.ins().fadd(fa_param, fb_param),
+            WrappingOp::Sub => builder.ins().fsub(fa_param, fb_param),
+            WrappingOp::Mul => builder.ins().fmul(fa_param, fb_param),
+        };
+        let ri = state.f64_to_i32_untagged(builder, rf);
+        builder.ins().jump(done_blk, &[ri.into()]);
+
         builder.switch_to_block(deopt_blk);
         state.jump_deopt(builder, pc);
-        builder.switch_to_block(fast_blk);
-        (
-            builder.ins().ireduce(types::I32, a),
-            builder.ins().ireduce(types::I32, b),
-        )
-    };
-    let res_i = match fusion.op {
-        WrappingOp::Add => builder.ins().iadd(ai, bi),
-        WrappingOp::Sub => builder.ins().isub(ai, bi),
+
+        builder.switch_to_block(done_blk);
+        out_param
     };
     if let Some(dst_var) = state.active_i32_var(fusion.dst) {
         builder.def_var(dst_var, res_i);

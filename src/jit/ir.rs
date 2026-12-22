@@ -15,18 +15,20 @@ pub enum WrappingOp {
     Add,
     /// Two's-complement wrapping `i32` subtraction.
     Sub,
+    /// Wrapping `i32` multiplication with `f64` `ToInt32` semantics on overflow.
+    Mul,
 }
 
-/// Describes a fused `(a ± b) | 0` bytecode sequence starting at `pc`.
+/// Describes a fused `(a ± b) | 0` or `(a * b) | 0` bytecode sequence starting at `pc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WrappingFusion {
-    /// Wrapping operation (`Add` or `Sub`).
+    /// Wrapping operation (`Add`, `Sub`, or `Mul`).
     pub op: WrappingOp,
     /// Destination register of the final `BitOr`.
     pub dst: u16,
-    /// Left operand register of the `Add`/`Sub`.
+    /// Left operand register of the `Add`/`Sub`/`Mul`.
     pub a: u16,
-    /// Right operand register of the `Add`/`Sub`.
+    /// Right operand register of the `Add`/`Sub`/`Mul`.
     pub b: u16,
     /// Exclusive end PC (`bitor_pc + 1`); instructions in `(pc + 1)..end_pc` are skipped.
     pub end_pc: usize,
@@ -181,11 +183,11 @@ fn is_boxed(boxed_mask: &[bool], reg: u16) -> bool {
     boxed_mask.get(reg as usize).copied().unwrap_or(false)
 }
 
-/// Scans `proto.code` for sole-consumer `(a ± b) | 0` patterns using `live_at`.
+/// Scans `proto.code` for sole-consumer `(a ± b) | 0` and `(a * b) | 0` patterns using `live_at`.
 ///
 /// Matches:
-/// 1. 3-op: `Add|AddInt|Sub { dst: tmp, a, b }; LoadSmi { dst: z, val: 0 }; BitOr { dst, tmp, z }`
-/// 2. 2-op: `Add|AddInt|Sub { dst: tmp, a, b }; BitOr { dst, tmp, z }` where `z` is a known zero
+/// 1. 3-op: `Add|AddInt|Sub|Mul { dst: tmp, a, b }; LoadSmi { dst: z, val: 0 }; BitOr { dst, tmp, z }`
+/// 2. 2-op: `Add|AddInt|Sub|Mul { dst: tmp, a, b }; BitOr { dst, tmp, z }` where `z` is a known zero
 ///    register set by an earlier `LoadSmi { dst: z, val: 0 }` in the same straight-line run.
 fn find_wrapping_fusions(
     code: &[OpCode],
@@ -203,21 +205,22 @@ fn find_wrapping_fusions(
             known_zero = 0;
         }
         let op = code[pc];
-        let add_sub = match op {
+        let arith = match op {
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                 Some((WrappingOp::Add, dst, a, b))
             }
             OpCode::Sub { dst, a, b } => Some((WrappingOp::Sub, dst, a, b)),
+            OpCode::Mul { dst, a, b } => Some((WrappingOp::Mul, dst, a, b)),
             _ => None,
         };
 
-        if let Some((wop, tmp, a, b)) = add_sub
+        if let Some((wop, tmp, a, b)) = arith
             && tmp < 64
             && a < 64
             && b < 64
             && !is_boxed(boxed_mask, tmp)
         {
-            // Try 3-op pattern: Add/Sub; LoadSmi 0; BitOr
+            // Try 3-op pattern: Add/Sub/Mul; LoadSmi 0; BitOr
             if pc + 2 < n
                 && !jump_targets.contains(&(pc + 1))
                 && !jump_targets.contains(&(pc + 2))
@@ -251,7 +254,7 @@ fn find_wrapping_fusions(
                 }
             }
 
-            // Try 2-op pattern: Add/Sub; BitOr with known-zero reg
+            // Try 2-op pattern: Add/Sub/Mul; BitOr with known-zero reg
             if pc + 1 < n
                 && !jump_targets.contains(&(pc + 1))
                 && let OpCode::BitOr { dst, a: oa, b: ob } = code[pc + 1]
