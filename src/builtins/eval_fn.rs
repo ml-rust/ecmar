@@ -1,10 +1,10 @@
 //! Global `eval` and `Function` dynamic compilation builtins.
 
-use crate::error::EcmaResult;
+use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
-use crate::value::JsValue;
-use crate::vm::Vm;
+use crate::value::{HeapKind, JsValue};
+use crate::vm::{NativeCallable, Vm};
 
 /// Installs global `eval` and `Function` onto `vm`.
 pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
@@ -27,9 +27,114 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
             non_enum,
             &mut vm.shapes,
         )?;
+        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            && let Ok(has_inst_sym) = vm.get_property(sym_ctor, "hasInstance")
+        {
+            let has_inst_key = vm.to_property_key(has_inst_sym).into_owned();
+            let has_inst_fn = vm.alloc_builtin(function_has_instance)?;
+            if let Some(fh) = has_inst_fn.as_handle() {
+                let bag = vm.resolve_prop_target(fh)?;
+                let meta_desc =
+                    PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+                let name_val = vm.heap.alloc_string("[Symbol.hasInstance]")?;
+                let _ =
+                    vm.heap
+                        .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+                let _ = vm.heap.define_property(
+                    bag,
+                    "length",
+                    JsValue::from_int(1),
+                    meta_desc,
+                    &mut vm.shapes,
+                )?;
+            }
+            let non_all = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = vm.heap.define_property(
+                fn_proto,
+                &has_inst_key,
+                has_inst_fn,
+                non_all,
+                &mut vm.shapes,
+            )?;
+        }
     }
     vm.globals.insert("Function".into(), func_ctor);
     Ok(())
+}
+
+/// Implements `Function.prototype[Symbol.hasInstance](V)` (ES2024 §20.2.3.6).
+fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let v = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let mut c = this;
+    for _ in 0..64 {
+        if !Vm::is_callable_value(c) {
+            return Ok(JsValue::from_bool(false));
+        }
+        let next = c.as_handle().and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
+                Some(NativeCallable::Bound { target, .. }) => Some(*target),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let Some(target) = next {
+            c = target;
+        } else {
+            break;
+        }
+    }
+    let Some(mut cur_h) = v.as_handle() else {
+        return Ok(JsValue::from_bool(false));
+    };
+    if matches!(
+        cur_h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(JsValue::from_bool(false));
+    }
+    let proto_val = vm.get_property(c, "prototype")?;
+    let Some(target_proto) = proto_val.as_handle().filter(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) else {
+        return Err(EcmaError::TypeError(
+            "Function has non-object prototype in instanceof check".into(),
+        ));
+    };
+    for _ in 0..256 {
+        let next = match vm.heap.get(cur_h) {
+            Some(HeapObject::Object(o)) => o.proto,
+            Some(HeapObject::Array(_)) => vm.array_proto,
+            Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto),
+            Some(HeapObject::NativeFn(id)) => {
+                vm.native_protos.get(&id.0).copied().or(vm.function_proto)
+            }
+            Some(HeapObject::Map(_)) => vm.map_proto,
+            Some(HeapObject::Set(_)) => vm.set_proto,
+            Some(HeapObject::RegExp(_)) => vm.regexp_proto,
+            Some(HeapObject::Promise(_)) => vm.promise_proto,
+            Some(HeapObject::ArrayBuffer(_)) => vm.array_buffer_proto,
+            Some(HeapObject::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
+            Some(HeapObject::DataView(_)) => vm.data_view_proto,
+            Some(HeapObject::TypedArray(ta)) => vm
+                .typed_array_protos
+                .get(ta.kind as usize)
+                .copied()
+                .flatten()
+                .or(vm.typed_array_proto),
+            _ => None,
+        };
+        let Some(p) = next else {
+            return Ok(JsValue::from_bool(false));
+        };
+        if p == target_proto {
+            return Ok(JsValue::from_bool(true));
+        }
+        cur_h = p;
+    }
+    Ok(JsValue::from_bool(false))
 }
 
 /// Implements global `eval(source)`.
@@ -50,6 +155,133 @@ fn to_js_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     vm.to_js_string(val)
 }
 
+/// Skips leading ECMAScript whitespace and comments starting at `pos`.
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => pos += 1,
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' => {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'*' => {
+                pos += 2;
+                while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(bytes.len());
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+/// Returns `true` if `body` begins with a `"use strict"` or `'use strict'` directive prologue.
+fn body_has_use_strict(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    loop {
+        pos = skip_ws_and_comments(bytes, pos);
+        let Some(&quote) = bytes.get(pos) else {
+            return false;
+        };
+        if quote != b'"' && quote != b'\'' {
+            return false;
+        }
+        let start = pos + 1;
+        let mut end = start;
+        let mut has_escape = false;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'\\' {
+                has_escape = true;
+                end = (end + 2).min(bytes.len());
+                continue;
+            }
+            if b == quote {
+                break;
+            }
+            if b == b'\n' || b == b'\r' {
+                return false;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return false;
+        }
+        let is_use_strict = !has_escape && &bytes[start..end] == b"use strict";
+        let after = skip_ws_and_comments(bytes, end + 1);
+        let is_stmt_end = match bytes.get(after) {
+            None | Some(b';') | Some(b'}') => true,
+            _ => bytes[end + 1..after]
+                .iter()
+                .any(|&b| b == b'\n' || b == b'\r'),
+        };
+        if is_use_strict && is_stmt_end {
+            return true;
+        }
+        if !is_stmt_end {
+            return false;
+        }
+        pos = if bytes.get(after) == Some(&b';') {
+            after + 1
+        } else {
+            after
+        };
+    }
+}
+
+/// Validates simple formal parameter names in strict mode (no `eval`, `arguments`, or duplicates).
+fn validate_strict_params(params: &str) -> EcmaResult<()> {
+    let bytes = params.as_bytes();
+    let mut pos = 0;
+    let mut seen: Vec<&str> = Vec::new();
+    while pos < bytes.len() {
+        pos = skip_ws_and_comments(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        if params[pos..].starts_with("...") {
+            pos = skip_ws_and_comments(bytes, pos + 3);
+        }
+        let start = pos;
+        while pos < bytes.len()
+            && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$')
+        {
+            pos += 1;
+        }
+        if pos == start {
+            // Non-simple parameter syntax (destructuring, etc.); let the parser handle it.
+            break;
+        }
+        let ident = &params[start..pos];
+        if ident == "eval" || ident == "arguments" {
+            return Err(EcmaError::SyntaxError(
+                "Unexpected eval or arguments in strict mode".into(),
+            ));
+        }
+        if seen.contains(&ident) {
+            return Err(EcmaError::SyntaxError(
+                "Duplicate parameter name not allowed in this context".into(),
+            ));
+        }
+        seen.push(ident);
+        pos = skip_ws_and_comments(bytes, pos);
+        if pos < bytes.len() && bytes[pos] != b',' {
+            // Default initializer or other non-simple parameter syntax; stop simple scan.
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Implements `Function(...params, body)` and `new Function(...params, body)`.
 fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (params, body) = if args.is_empty() {
@@ -63,6 +295,9 @@ fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         let body_str = to_js_string(vm, args[last])?;
         (param_parts.join(","), body_str)
     };
+    if body_has_use_strict(&body) {
+        validate_strict_params(&params)?;
+    }
     let source = format!("(function({params}) {{\n{body}\n}})");
     vm.eval_source(&source)
 }

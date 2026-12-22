@@ -1,0 +1,4856 @@
+//! TC39 `Temporal` namespace object and Phase 1 built-in types.
+//!
+//! Provides pure-Rust ISO 8601 proleptic Gregorian calendar math and installs:
+//! - `Temporal.Now`
+//! - `Temporal.Instant`
+//! - `Temporal.Duration`
+//! - `Temporal.PlainDate`
+//! - `Temporal.PlainTime`
+//! - `Temporal.PlainDateTime`
+//! - `Temporal.PlainYearMonth`
+//! - `Temporal.PlainMonthDay`
+//! - `Temporal.ZonedDateTime`
+
+use std::any::Any;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{EcmaError, EcmaResult};
+use crate::heap::{HeapObject, NativeFnId};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
+use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::{BuiltinFn, NativeCallable, Vm};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Nanoseconds per microsecond.
+const NS_PER_US: i128 = 1_000;
+/// Nanoseconds per millisecond.
+const NS_PER_MS: i128 = 1_000_000;
+/// Nanoseconds per second.
+const NS_PER_SEC: i128 = 1_000_000_000;
+/// Nanoseconds per minute.
+const NS_PER_MIN: i128 = 60 * NS_PER_SEC;
+/// Nanoseconds per hour.
+const NS_PER_HOUR: i128 = 3_600 * NS_PER_SEC;
+/// Nanoseconds per standard 24-hour day.
+const NS_PER_DAY: i128 = 86_400 * NS_PER_SEC;
+/// Maximum valid `Temporal.Instant` epochNanoseconds magnitude (`±8.64e21`).
+const MAX_INSTANT_NS: i128 = 8_640_000_000_000_000_000_000;
+/// Minimum valid ISO epoch day (`-271821-04-19`).
+const MIN_EPOCH_DAY: i64 = -100_000_001;
+/// Maximum valid ISO epoch day (`+275760-09-13`).
+const MAX_EPOCH_DAY: i64 = 100_000_000;
+/// Default calendar identifier.
+const ISO_CALENDAR: &str = "iso8601";
+/// Default time zone identifier (UTC).
+const UTC_TZ: &str = "UTC";
+
+// ---------------------------------------------------------------------------
+// HostData types
+// ---------------------------------------------------------------------------
+
+/// Internal slot data for `Temporal.Instant`.
+pub(crate) struct TemporalInstantData {
+    /// Nanoseconds since Unix epoch (`1970-01-01T00:00:00Z`).
+    pub(crate) epoch_ns: i128,
+}
+
+impl HostData for TemporalInstantData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.Duration`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TemporalDurationData {
+    /// Years component.
+    pub(crate) years: f64,
+    /// Months component.
+    pub(crate) months: f64,
+    /// Weeks component.
+    pub(crate) weeks: f64,
+    /// Days component.
+    pub(crate) days: f64,
+    /// Hours component.
+    pub(crate) hours: f64,
+    /// Minutes component.
+    pub(crate) minutes: f64,
+    /// Seconds component.
+    pub(crate) seconds: f64,
+    /// Milliseconds component.
+    pub(crate) milliseconds: f64,
+    /// Microseconds component.
+    pub(crate) microseconds: f64,
+    /// Nanoseconds component.
+    pub(crate) nanoseconds: f64,
+}
+
+impl HostData for TemporalDurationData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.PlainDate`.
+#[derive(Clone)]
+pub(crate) struct TemporalPlainDateData {
+    /// ISO year.
+    pub(crate) year: i32,
+    /// ISO month (`1..=12`).
+    pub(crate) month: u8,
+    /// ISO day (`1..=31`).
+    pub(crate) day: u8,
+    /// Calendar identifier (e.g. `"iso8601"`).
+    pub(crate) calendar: String,
+}
+
+impl HostData for TemporalPlainDateData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.PlainTime`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TemporalPlainTimeData {
+    /// Hour (`0..=23`).
+    pub(crate) hour: u8,
+    /// Minute (`0..=59`).
+    pub(crate) minute: u8,
+    /// Second (`0..=59`).
+    pub(crate) second: u8,
+    /// Millisecond (`0..=999`).
+    pub(crate) millisecond: u16,
+    /// Microsecond (`0..=999`).
+    pub(crate) microsecond: u16,
+    /// Nanosecond (`0..=999`).
+    pub(crate) nanosecond: u16,
+}
+
+impl HostData for TemporalPlainTimeData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.PlainDateTime`.
+#[derive(Clone)]
+pub(crate) struct TemporalPlainDateTimeData {
+    /// Date component.
+    pub(crate) date: TemporalPlainDateData,
+    /// Time component.
+    pub(crate) time: TemporalPlainTimeData,
+}
+
+impl HostData for TemporalPlainDateTimeData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.PlainYearMonth`.
+#[derive(Clone)]
+pub(crate) struct TemporalPlainYearMonthData {
+    /// ISO year.
+    pub(crate) year: i32,
+    /// ISO month (`1..=12`).
+    pub(crate) month: u8,
+    /// Reference ISO day (`1..=31`).
+    #[allow(dead_code)]
+    pub(crate) ref_day: u8,
+    /// Calendar identifier.
+    pub(crate) calendar: String,
+}
+
+impl HostData for TemporalPlainYearMonthData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.PlainMonthDay`.
+#[derive(Clone)]
+pub(crate) struct TemporalPlainMonthDayData {
+    /// ISO month (`1..=12`).
+    pub(crate) month: u8,
+    /// ISO day (`1..=31`).
+    pub(crate) day: u8,
+    /// Reference ISO year.
+    pub(crate) ref_year: i32,
+    /// Calendar identifier.
+    pub(crate) calendar: String,
+}
+
+impl HostData for TemporalPlainMonthDayData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Internal slot data for `Temporal.ZonedDateTime`.
+#[derive(Clone)]
+pub(crate) struct TemporalZonedDateTimeData {
+    /// Nanoseconds since Unix epoch (`1970-01-01T00:00:00Z`).
+    pub(crate) epoch_ns: i128,
+    /// Time zone identifier (e.g. `"UTC"` or `"+05:30"`).
+    pub(crate) time_zone: String,
+    /// Calendar identifier.
+    pub(crate) calendar: String,
+}
+
+impl HostData for TemporalZonedDateTimeData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust ISO 8601 proleptic Gregorian calendar math
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `year` is a leap year in the proleptic Gregorian calendar.
+fn is_leap_year(year: i32) -> bool {
+    let y = i64::from(year);
+    (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0) || y.rem_euclid(400) == 0
+}
+
+/// Returns the number of days in `month` (`1..=12`) for `year`.
+fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Returns the number of days in `year` (`365` or `366`).
+fn days_in_year(year: i32) -> u16 {
+    if is_leap_year(year) { 366 } else { 365 }
+}
+
+/// Converts `(year, month 1..=12, day 1..=31)` to days since `1970-01-01`.
+/// Uses Howard Hinnant's exact civil-to-days algorithm (O(1), handles negative years).
+fn epoch_days_from_ymd(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = m + if m > 2 { -3 } else { 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since `1970-01-01` to `(year, month 1..=12, day 1..=31)`.
+/// Uses Howard Hinnant's exact days-to-civil algorithm (O(1), handles negative years).
+fn ymd_from_epoch_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = mp + if mp < 10 { 3 } else { -9 }; // [1, 12]
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u8, d as u8)
+}
+
+/// Returns the ISO 8601 day of week (`1 = Monday ..= 7 = Sunday`).
+fn day_of_week(year: i32, month: u8, day: u8) -> u8 {
+    let days = epoch_days_from_ymd(year, month, day);
+    // 1970-01-01 was Thursday (4).
+    ((days + 3).rem_euclid(7) + 1) as u8
+}
+
+/// Returns the 1-based ordinal day of the year (`1..=366`).
+fn day_of_year(year: i32, month: u8, day: u8) -> u16 {
+    let mut sum = u16::from(day);
+    for m in 1..month {
+        sum += u16::from(days_in_month(year, m));
+    }
+    sum
+}
+
+/// Returns the ISO 8601 week-based `(week_of_year 1..=53, year_of_week)`.
+fn iso_week_of_year(year: i32, month: u8, day: u8) -> (u8, i32) {
+    let doy = i32::from(day_of_year(year, month, day));
+    let dow = i32::from(day_of_week(year, month, day));
+    let mut w = (doy - dow + 10) / 7;
+    if w < 1 {
+        let prev_year = year - 1;
+        let dec31_dow = i32::from(day_of_week(prev_year, 12, 31));
+        let prev_weeks = if dec31_dow == 4 || (is_leap_year(prev_year) && dec31_dow == 5) {
+            53
+        } else {
+            52
+        };
+        (prev_weeks, prev_year)
+    } else if w == 53 {
+        let dec31_dow = i32::from(day_of_week(year, 12, 31));
+        if dec31_dow == 4 || (is_leap_year(year) && dec31_dow == 5) {
+            (53, year)
+        } else {
+            w = 1;
+            (w as u8, year + 1)
+        }
+    } else {
+        (w as u8, year)
+    }
+}
+
+/// Validates calendar month/day fields without checking `MIN_EPOCH_DAY..=MAX_EPOCH_DAY`.
+fn validate_iso_date_fields(year: i32, month: u8, day: u8) -> EcmaResult<()> {
+    if !(1..=12).contains(&month) {
+        return Err(EcmaError::RangeError(format!("Invalid month: {month}")));
+    }
+    let max_d = days_in_month(year, month);
+    if day < 1 || day > max_d {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid day {day} for {year}-{month:02}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `Ok(())` if `(year, month, day)` is a valid ISO calendar date within Temporal bounds.
+fn validate_iso_date(year: i32, month: u8, day: u8) -> EcmaResult<()> {
+    validate_iso_date_fields(year, month, day)?;
+    let ep = epoch_days_from_ymd(year, month, day);
+    if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&ep) {
+        return Err(EcmaError::RangeError("ISO date out of range".into()));
+    }
+    Ok(())
+}
+
+/// Validates ISO time fields.
+fn validate_iso_time(t: &TemporalPlainTimeData) -> EcmaResult<()> {
+    if t.hour > 23 {
+        return Err(EcmaError::RangeError(format!("Invalid hour: {}", t.hour)));
+    }
+    if t.minute > 59 {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid minute: {}",
+            t.minute
+        )));
+    }
+    if t.second > 59 {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid second: {}",
+            t.second
+        )));
+    }
+    if t.millisecond > 999 {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid millisecond: {}",
+            t.millisecond
+        )));
+    }
+    if t.microsecond > 999 {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid microsecond: {}",
+            t.microsecond
+        )));
+    }
+    if t.nanosecond > 999 {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid nanosecond: {}",
+            t.nanosecond
+        )));
+    }
+    Ok(())
+}
+
+/// Converts a `TemporalPlainTimeData` to nanoseconds since midnight (`0..NS_PER_DAY`).
+fn time_to_ns(t: &TemporalPlainTimeData) -> i128 {
+    i128::from(t.hour) * NS_PER_HOUR
+        + i128::from(t.minute) * NS_PER_MIN
+        + i128::from(t.second) * NS_PER_SEC
+        + i128::from(t.millisecond) * NS_PER_MS
+        + i128::from(t.microsecond) * NS_PER_US
+        + i128::from(t.nanosecond)
+}
+
+/// Converts nanoseconds since midnight (wrapped modulo `NS_PER_DAY`) into `TemporalPlainTimeData`.
+fn ns_to_time(ns: i128) -> TemporalPlainTimeData {
+    let mut rem = ns.rem_euclid(NS_PER_DAY);
+    let hour = (rem / NS_PER_HOUR) as u8;
+    rem %= NS_PER_HOUR;
+    let minute = (rem / NS_PER_MIN) as u8;
+    rem %= NS_PER_MIN;
+    let second = (rem / NS_PER_SEC) as u8;
+    rem %= NS_PER_SEC;
+    let millisecond = (rem / NS_PER_MS) as u16;
+    rem %= NS_PER_MS;
+    let microsecond = (rem / NS_PER_US) as u16;
+    let nanosecond = (rem % NS_PER_US) as u16;
+    TemporalPlainTimeData {
+        hour,
+        minute,
+        second,
+        millisecond,
+        microsecond,
+        nanosecond,
+    }
+}
+
+/// Combines date, time, and UTC offset nanoseconds into epoch nanoseconds.
+fn ymd_time_to_epoch_ns(
+    date: &TemporalPlainDateData,
+    time: &TemporalPlainTimeData,
+    offset_ns: i128,
+) -> EcmaResult<i128> {
+    let days = i128::from(epoch_days_from_ymd(date.year, date.month, date.day));
+    let total = days
+        .checked_mul(NS_PER_DAY)
+        .and_then(|d| d.checked_add(time_to_ns(time)))
+        .and_then(|t| t.checked_sub(offset_ns))
+        .ok_or_else(|| EcmaError::RangeError("Epoch nanoseconds overflow".into()))?;
+    if total.abs() > MAX_INSTANT_NS {
+        return Err(EcmaError::RangeError(
+            "Instant is outside the representable range".into(),
+        ));
+    }
+    Ok(total)
+}
+
+/// Splits epoch nanoseconds (adjusted by `offset_ns`) into `(PlainDate, PlainTime)`.
+fn epoch_ns_to_date_time(
+    epoch_ns: i128,
+    offset_ns: i128,
+    calendar: &str,
+) -> (TemporalPlainDateData, TemporalPlainTimeData) {
+    let local = epoch_ns.saturating_add(offset_ns);
+    let days = local.div_euclid(NS_PER_DAY) as i64;
+    let tod = local.rem_euclid(NS_PER_DAY);
+    let (year, month, day) = ymd_from_epoch_days(days);
+    (
+        TemporalPlainDateData {
+            year,
+            month,
+            day,
+            calendar: calendar.to_string(),
+        },
+        ns_to_time(tod),
+    )
+}
+
+/// Returns the current system time in nanoseconds since the Unix epoch.
+fn system_now_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Time zone offset helpers (UTC & fixed ±HH:MM[:SS])
+// ---------------------------------------------------------------------------
+
+/// Parses a time zone identifier into a fixed UTC offset in nanoseconds.
+/// Supports `"UTC"`, `"Z"`, `"z"`, `"Etc/UTC"`, `"GMT"`, and `"±HH:MM[:SS]"` / `"±HHMM"`.
+fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
+    let t = tz.trim();
+    if t.eq_ignore_ascii_case("UTC")
+        || t.eq_ignore_ascii_case("Z")
+        || t.eq_ignore_ascii_case("Etc/UTC")
+        || t.eq_ignore_ascii_case("GMT")
+    {
+        return Ok(0);
+    }
+    if let Some(rest) = t.strip_prefix('+').or_else(|| t.strip_prefix('-')) {
+        let sign: i128 = if t.starts_with('-') { -1 } else { 1 };
+        let (hms_part, frac_part) = match rest.split_once(['.', ',']) {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        let clean: String = hms_part.chars().filter(|c| *c != ':').collect();
+        let (h, m, s) = match clean.len() {
+            2 => (parse_digits(&clean)?, 0u64, 0u64),
+            4 => (
+                parse_digits(&clean[0..2])?,
+                parse_digits(&clean[2..4])?,
+                0u64,
+            ),
+            6 => (
+                parse_digits(&clean[0..2])?,
+                parse_digits(&clean[2..4])?,
+                parse_digits(&clean[4..6])?,
+            ),
+            _ => {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid time zone offset: {tz}"
+                )));
+            }
+        };
+        if h > 23 || m > 59 || s > 59 {
+            return Err(EcmaError::RangeError(format!(
+                "Time zone offset out of range: {tz}"
+            )));
+        }
+        let sub_ns: i128 = if let Some(f) = frac_part {
+            if clean.len() != 6
+                || f.is_empty()
+                || f.len() > 9
+                || !f.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid time zone offset fraction: {tz}"
+                )));
+            }
+            let mut padded = f.to_string();
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            i128::from(parse_digits(&padded)?)
+        } else {
+            0
+        };
+        let mag = i128::from(h) * NS_PER_HOUR
+            + i128::from(m) * NS_PER_MIN
+            + i128::from(s) * NS_PER_SEC
+            + sub_ns;
+        return Ok(sign * mag);
+    }
+    // Accept any IANA-like identifier as UTC in Phase 1.
+    if t.contains('/')
+        || t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Ok(0);
+    }
+    Err(EcmaError::RangeError(format!("Invalid time zone: {tz}")))
+}
+
+/// Formats an offset in nanoseconds as `±HH:MM` (or `±HH:MM:SS` if seconds are non-zero).
+fn format_offset_ns(offset_ns: i128) -> String {
+    let sign = if offset_ns < 0 { '-' } else { '+' };
+    let abs = offset_ns.unsigned_abs();
+    let h = abs / (NS_PER_HOUR as u128);
+    let m = (abs % (NS_PER_HOUR as u128)) / (NS_PER_MIN as u128);
+    let s = (abs % (NS_PER_MIN as u128)) / (NS_PER_SEC as u128);
+    if s == 0 {
+        format!("{sign}{h:02}:{m:02}")
+    } else {
+        format!("{sign}{h:02}:{m:02}:{s:02}")
+    }
+}
+
+/// Normalizes a calendar identifier (only `"iso8601"` is supported in Phase 1).
+fn normalize_calendar(raw: Option<&str>) -> EcmaResult<String> {
+    match raw {
+        None => Ok(ISO_CALENDAR.to_string()),
+        Some(s) if s.eq_ignore_ascii_case(ISO_CALENDAR) => Ok(ISO_CALENDAR.to_string()),
+        Some(s) if s.eq_ignore_ascii_case("gregory") => Ok("gregory".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("buddhist") => Ok("buddhist".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("roc") => Ok("roc".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("japanese") => Ok("japanese".to_string()),
+        Some(s) => Err(EcmaError::RangeError(format!(
+            "Unsupported calendar identifier: {s}"
+        ))),
+    }
+}
+
+/// Converts an ISO year to the display year in the given calendar.
+fn calendar_display_year(calendar: &str, iso_year: i32) -> i32 {
+    match calendar {
+        "buddhist" => iso_year + 543,
+        "roc" => iso_year - 1911,
+        _ => iso_year,
+    }
+}
+
+/// Converts a calendar year to the corresponding ISO year.
+fn iso_year_from_calendar_year(calendar: &str, cal_year: i32) -> i32 {
+    match calendar {
+        "buddhist" => cal_year - 543,
+        "roc" => cal_year + 1911,
+        _ => cal_year,
+    }
+}
+
+/// Returns `(era, eraYear)` for Gregorian-derived calendars, or `None` for `"iso8601"`.
+fn calendar_era_and_year(
+    calendar: &str,
+    year: i32,
+    month: u8,
+    day: u8,
+) -> Option<(&'static str, i32)> {
+    match calendar {
+        "gregory" => {
+            if year >= 1 {
+                Some(("ce", year))
+            } else {
+                Some(("bce", 1 - year))
+            }
+        }
+        "buddhist" => Some(("be", year + 543)),
+        "roc" => {
+            if year >= 1912 {
+                Some(("roc", year - 1911))
+            } else {
+                Some(("broc", 1912 - year))
+            }
+        }
+        "japanese" => {
+            let ymd = (year, month, day);
+            if ymd >= (2019, 5, 1) {
+                Some(("reiwa", year - 2018))
+            } else if ymd >= (1989, 1, 8) {
+                Some(("heisei", year - 1988))
+            } else if ymd >= (1926, 12, 25) {
+                Some(("showa", year - 1925))
+            } else if ymd >= (1912, 7, 30) {
+                Some(("taisho", year - 1911))
+            } else if ymd >= (1868, 10, 23) {
+                Some(("meiji", year - 1867))
+            } else if year >= 1 {
+                Some(("ce", year))
+            } else {
+                Some(("bce", 1 - year))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Converts `(calendar, era, eraYear)` to an ISO year. Era matching is case-sensitive.
+fn iso_year_from_era(calendar: &str, era: &str, era_year: i32) -> EcmaResult<i32> {
+    match (calendar, era) {
+        ("gregory", "ce" | "ad") => Ok(era_year),
+        ("gregory", "bce" | "bc") => Ok(1 - era_year),
+        ("buddhist", "be") => Ok(era_year - 543),
+        ("roc", "roc" | "minguo") => Ok(era_year + 1911),
+        ("roc", "broc" | "before-roc") => Ok(1912 - era_year),
+        ("japanese", "reiwa") => Ok(era_year + 2018),
+        ("japanese", "heisei") => Ok(era_year + 1988),
+        ("japanese", "showa") => Ok(era_year + 1925),
+        ("japanese", "taisho") => Ok(era_year + 1911),
+        ("japanese", "meiji") => Ok(era_year + 1867),
+        ("japanese", "ce" | "ad") => Ok(era_year),
+        ("japanese", "bce" | "bc") => Ok(1 - era_year),
+        _ => Err(EcmaError::RangeError(format!(
+            "Invalid era '{era}' for calendar '{calendar}'"
+        ))),
+    }
+}
+
+/// Resolves an ISO year from a property bag supporting `year` and/or `era` + `eraYear`.
+fn resolve_year_from_bag(vm: &mut Vm, val: JsValue, calendar: &str) -> EcmaResult<i32> {
+    let yv = vm.get_property(val, "year")?;
+    if calendar == ISO_CALENDAR {
+        return req_i32(vm, yv);
+    }
+    let era_opt = opt_prop_str(vm, val, "era")?;
+    let era_year_val = vm.get_property(val, "eraYear")?;
+    let era_iso = match (era_opt, era_year_val.is_undefined()) {
+        (Some(era), false) => {
+            let ey = req_i32(vm, era_year_val)?;
+            Some(iso_year_from_era(calendar, &era, ey)?)
+        }
+        (Some(_), true) | (None, false) => {
+            return Err(EcmaError::TypeError(
+                "era and eraYear must both be provided".into(),
+            ));
+        }
+        (None, true) => None,
+    };
+    if !yv.is_undefined() {
+        let cal_y = req_i32(vm, yv)?;
+        let y_iso = iso_year_from_calendar_year(calendar, cal_y);
+        if let Some(ey) = era_iso
+            && ey != y_iso
+        {
+            return Err(EcmaError::RangeError(format!(
+                "year ({cal_y}) does not match era/eraYear"
+            )));
+        }
+        return Ok(y_iso);
+    }
+    if let Some(ey) = era_iso {
+        return Ok(ey);
+    }
+    Err(EcmaError::TypeError(
+        "Missing year or era/eraYear property".into(),
+    ))
+}
+
+/// Normalizes a calendar property value, accepting `"iso8601"` (ASCII case-insensitive)
+/// or an ISO date-time string carrying an optional `[u-ca=...]` annotation.
+fn normalize_calendar_or_iso(raw: Option<&str>) -> EcmaResult<String> {
+    match raw {
+        None => Ok(ISO_CALENDAR.to_string()),
+        Some(s) => {
+            if let Ok(cal) = normalize_calendar(Some(s)) {
+                return Ok(cal);
+            }
+            let trimmed = s.trim();
+            if trimmed.contains('[') {
+                let (core, _, cal_ann) = strip_annotations(trimmed);
+                if parse_iso_datetime_full_inner(core, true).is_ok()
+                    || parse_iso_date_core_inner(core, true).is_ok()
+                {
+                    return normalize_calendar(cal_ann.as_deref());
+                }
+            }
+            if parse_iso_datetime_full_inner(trimmed, true).is_ok() {
+                return Ok(ISO_CALENDAR.to_string());
+            }
+            Err(EcmaError::RangeError(format!(
+                "Unsupported calendar identifier: {s}"
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO 8601 string parsing & formatting
+// ---------------------------------------------------------------------------
+
+fn parse_digits(s: &str) -> EcmaResult<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(EcmaError::RangeError(format!("Invalid numeric field: {s}")));
+    }
+    s.parse::<u64>()
+        .map_err(|_| EcmaError::RangeError(format!("Numeric field overflow: {s}")))
+}
+
+/// Strips trailing `[...]` bracket annotations, returning `(core, tz_annotation, calendar_annotation)`.
+fn strip_annotations(input: &str) -> (&str, Option<String>, Option<String>) {
+    let mut rest = input;
+    let mut tz = None;
+    let mut cal = None;
+    while rest.ends_with(']') {
+        let Some(open) = rest.rfind('[') else {
+            break;
+        };
+        let inner = &rest[open + 1..rest.len() - 1];
+        let inner = inner.strip_prefix('!').unwrap_or(inner);
+        if let Some(ca) = inner.strip_prefix("u-ca=") {
+            // Scanning right-to-left: overwrite so the leftmost calendar annotation wins.
+            cal = Some(ca.to_string());
+        } else if tz.is_none() {
+            tz = Some(inner.to_string());
+        }
+        rest = &rest[..open];
+    }
+    (rest, tz, cal)
+}
+
+/// Formats an ISO year with 4 digits for `0..=9999`, or `±YYYYYY` outside that range.
+fn format_iso_year(year: i32) -> String {
+    if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else if year < 0 {
+        format!("-{:06}", year.unsigned_abs())
+    } else {
+        format!("+{year:06}")
+    }
+}
+
+/// Formats a `TemporalPlainDateData` as `YYYY-MM-DD`.
+fn format_iso_date(d: &TemporalPlainDateData) -> String {
+    format!("{}-{:02}-{:02}", format_iso_year(d.year), d.month, d.day)
+}
+
+/// Precision mode for Temporal `toString` formatting.
+#[derive(Clone, Copy)]
+enum ToStringPrecision {
+    /// Minimal fractional digits (default `"auto"`).
+    Auto,
+    /// Omit seconds (`smallestUnit: "minute"`).
+    Minute,
+    /// Fixed number of fractional second digits (`0..=9`).
+    Digits(u8),
+}
+
+/// Validated options for Temporal `toString`.
+#[derive(Clone, Copy)]
+struct ToStringOptions {
+    precision: ToStringPrecision,
+    rounding_increment_ns: i128,
+    rounding_mode: &'static str,
+}
+
+impl Default for ToStringOptions {
+    fn default() -> Self {
+        Self {
+            precision: ToStringPrecision::Auto,
+            rounding_increment_ns: 1,
+            rounding_mode: "trunc",
+        }
+    }
+}
+
+/// Parses and validates `fractionalSecondDigits`, `smallestUnit`, and `roundingMode` for `toString`.
+fn parse_to_string_options(vm: &mut Vm, opt: JsValue) -> EcmaResult<ToStringOptions> {
+    ensure_options_object(opt)?;
+    if opt.is_undefined() {
+        return Ok(ToStringOptions::default());
+    }
+    let mut precision = ToStringPrecision::Auto;
+    let fsd_val = vm.get_property(opt, "fractionalSecondDigits")?;
+    if !fsd_val.is_undefined() {
+        if let Some(n) = fsd_val.as_number() {
+            if !n.is_finite() || !(0.0..=9.0).contains(&n) {
+                return Err(EcmaError::RangeError(
+                    "fractionalSecondDigits must be between 0 and 9".into(),
+                ));
+            }
+            precision = ToStringPrecision::Digits(n.floor() as u8);
+        } else if fsd_val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        } else {
+            let s = vm.to_js_string(fsd_val)?;
+            if s != "auto" {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid fractionalSecondDigits: {s}"
+                )));
+            }
+        }
+    }
+    let rounding_mode = parse_rounding_mode_default(vm, opt, "trunc")?;
+    let rounding_increment_ns = if let Some(su) = opt_prop_str(vm, opt, "smallestUnit")? {
+        match su.as_str() {
+            "minute" | "minutes" => {
+                precision = ToStringPrecision::Minute;
+                NS_PER_MIN
+            }
+            "second" | "seconds" => {
+                precision = ToStringPrecision::Digits(0);
+                NS_PER_SEC
+            }
+            "millisecond" | "milliseconds" => {
+                precision = ToStringPrecision::Digits(3);
+                NS_PER_MS
+            }
+            "microsecond" | "microseconds" => {
+                precision = ToStringPrecision::Digits(6);
+                NS_PER_US
+            }
+            "nanosecond" | "nanoseconds" => {
+                precision = ToStringPrecision::Digits(9);
+                1
+            }
+            _ => {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid smallestUnit for toString: {su}"
+                )));
+            }
+        }
+    } else {
+        match precision {
+            ToStringPrecision::Auto => 1,
+            ToStringPrecision::Minute => NS_PER_MIN,
+            ToStringPrecision::Digits(d) => 10i128.pow(9 - u32::from(d)),
+        }
+    };
+    Ok(ToStringOptions {
+        precision,
+        rounding_increment_ns,
+        rounding_mode,
+    })
+}
+
+/// Formats a `TemporalPlainTimeData` according to `ToStringPrecision`.
+fn format_iso_time_with_precision(
+    t: &TemporalPlainTimeData,
+    precision: ToStringPrecision,
+) -> String {
+    match precision {
+        ToStringPrecision::Minute => format!("{:02}:{:02}", t.hour, t.minute),
+        ToStringPrecision::Digits(0) => format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
+        ToStringPrecision::Digits(d) => {
+            let frac = format!(
+                "{:03}{:03}{:03}",
+                t.millisecond, t.microsecond, t.nanosecond
+            );
+            format!(
+                "{:02}:{:02}:{:02}.{}",
+                t.hour,
+                t.minute,
+                t.second,
+                &frac[..usize::from(d)]
+            )
+        }
+        ToStringPrecision::Auto => format_iso_time(t),
+    }
+}
+
+/// Formats a `TemporalPlainTimeData` as `HH:MM:SS` with minimal fractional digits.
+fn format_iso_time(t: &TemporalPlainTimeData) -> String {
+    let frac = format!(
+        "{:03}{:03}{:03}",
+        t.millisecond, t.microsecond, t.nanosecond
+    );
+    let trimmed = frac.trim_end_matches('0');
+    if trimmed.is_empty() {
+        format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+    } else {
+        format!("{:02}:{:02}:{:02}.{trimmed}", t.hour, t.minute, t.second)
+    }
+}
+
+/// Formats a `TemporalPlainDateTimeData` as `YYYY-MM-DDTHH:MM:SS[.frac]`.
+fn format_iso_date_time(dt: &TemporalPlainDateTimeData) -> String {
+    format!(
+        "{}T{}",
+        format_iso_date(&dt.date),
+        format_iso_time(&dt.time)
+    )
+}
+
+/// Parses an ISO date string `YYYY-MM-DD` (or `±YYYYYY-MM-DD`).
+fn parse_iso_date_core_inner(s: &str, check_date_bounds: bool) -> EcmaResult<(i32, u8, u8)> {
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1i32, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1i32, r)
+    } else {
+        (1i32, s)
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts.len() != 3 {
+        return Err(EcmaError::RangeError(format!("Invalid ISO date: {s}")));
+    }
+    let y_mag = parse_digits(parts[0])?;
+    if sign < 0 && y_mag == 0 {
+        return Err(EcmaError::RangeError(
+            "Negative zero extended year is invalid".into(),
+        ));
+    }
+    if y_mag > i32::MAX as u64 {
+        return Err(EcmaError::RangeError("Year out of range".into()));
+    }
+    let year = sign * (y_mag as i32);
+    let month = parse_digits(parts[1])? as u8;
+    let day = parse_digits(parts[2])? as u8;
+    if check_date_bounds {
+        validate_iso_date(year, month, day)?;
+    } else {
+        validate_iso_date_fields(year, month, day)?;
+        let ep = epoch_days_from_ymd(year, month, day);
+        if !((MIN_EPOCH_DAY - 1)..=(MAX_EPOCH_DAY + 1)).contains(&ep) {
+            return Err(EcmaError::RangeError("ISO date out of range".into()));
+        }
+    }
+    Ok((year, month, day))
+}
+
+/// Parses an ISO date string `YYYY-MM-DD` (or `±YYYYYY-MM-DD`) within `MIN_EPOCH_DAY..=MAX_EPOCH_DAY`.
+#[allow(dead_code)]
+fn parse_iso_date_core(s: &str) -> EcmaResult<(i32, u8, u8)> {
+    parse_iso_date_core_inner(s, true)
+}
+
+/// Parses an ISO time string `HH:MM[:SS[.nnnnnnnnn]]`.
+fn parse_iso_time_core(s: &str) -> EcmaResult<TemporalPlainTimeData> {
+    let (hms, frac) = match s.split_once(['.', ',']) {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
+    }
+    let hour = parse_digits(parts[0])? as u8;
+    let minute = parse_digits(parts[1])? as u8;
+    let mut second = if parts.len() == 3 {
+        parse_digits(parts[2])? as u8
+    } else {
+        0
+    };
+    // Per TC39 Temporal spec, leap second `:60` in ISO strings clamps to `:59`.
+    if second == 60 {
+        second = 59;
+    }
+    let (millisecond, microsecond, nanosecond) = if let Some(f) = frac {
+        if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid fractional seconds: {f}"
+            )));
+        }
+        let mut padded = f.to_string();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        let ms = parse_digits(&padded[0..3])? as u16;
+        let us = parse_digits(&padded[3..6])? as u16;
+        let ns = parse_digits(&padded[6..9])? as u16;
+        (ms, us, ns)
+    } else {
+        (0, 0, 0)
+    };
+    let t = TemporalPlainTimeData {
+        hour,
+        minute,
+        second,
+        millisecond,
+        microsecond,
+        nanosecond,
+    };
+    validate_iso_time(&t)?;
+    Ok(t)
+}
+
+/// Parses a full ISO date-time string with optional offset, time zone, and calendar annotations.
+fn parse_iso_datetime_full_inner(
+    raw: &str,
+    check_date_bounds: bool,
+) -> EcmaResult<(
+    TemporalPlainDateData,
+    TemporalPlainTimeData,
+    Option<i128>,
+    Option<String>,
+)> {
+    let (core, tz_ann, cal_ann) = strip_annotations(raw.trim());
+    let calendar = normalize_calendar(cal_ann.as_deref())?;
+    let (date_str, time_and_off) = match core.find(['T', 't', ' ']) {
+        Some(idx) => (&core[..idx], Some(&core[idx + 1..])),
+        None => (core, None),
+    };
+    let (year, month, day) = parse_iso_date_core_inner(date_str, check_date_bounds)?;
+    let date = TemporalPlainDateData {
+        year,
+        month,
+        day,
+        calendar,
+    };
+    let Some(to) = time_and_off else {
+        return Ok((date, TemporalPlainTimeData::default(), None, tz_ann));
+    };
+    let (time_str, offset_ns) =
+        if let Some(stripped) = to.strip_suffix('Z').or_else(|| to.strip_suffix('z')) {
+            (stripped, Some(0i128))
+        } else if let Some(idx) = to.rfind(['+', '-']) {
+            let off = parse_tz_offset_ns(&to[idx..])?;
+            (&to[..idx], Some(off))
+        } else {
+            (to, None)
+        };
+    let time = parse_iso_time_core(time_str)?;
+    Ok((date, time, offset_ns, tz_ann))
+}
+
+/// Parses a full ISO date-time string with standard PlainDate bounds checking.
+fn parse_iso_datetime_full(
+    raw: &str,
+) -> EcmaResult<(
+    TemporalPlainDateData,
+    TemporalPlainTimeData,
+    Option<i128>,
+    Option<String>,
+)> {
+    parse_iso_datetime_full_inner(raw, true)
+}
+
+/// Parses an ISO 8601 duration string `±PnYnMnWnDTnHnMnSn`.
+fn parse_iso_duration(raw: &str) -> EcmaResult<TemporalDurationData> {
+    let s = raw.trim();
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1.0, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1.0, r)
+    } else {
+        (1.0, s)
+    };
+    let rest = rest
+        .strip_prefix('P')
+        .or_else(|| rest.strip_prefix('p'))
+        .ok_or_else(|| EcmaError::RangeError(format!("Invalid ISO duration: {raw}")))?;
+    if rest.is_empty() {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid ISO duration: {raw}"
+        )));
+    }
+    let (date_part, time_part) = match rest.split_once(['T', 't']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    let mut dur = TemporalDurationData::default();
+    let mut num_buf = String::new();
+    let mut saw_any = false;
+    for ch in date_part.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else {
+            let val = num_buf
+                .parse::<f64>()
+                .map_err(|_| EcmaError::RangeError(format!("Invalid ISO duration: {raw}")))?;
+            num_buf.clear();
+            saw_any = true;
+            match ch {
+                'Y' | 'y' => dur.years = val * sign,
+                'M' | 'm' => dur.months = val * sign,
+                'W' | 'w' => dur.weeks = val * sign,
+                'D' | 'd' => dur.days = val * sign,
+                _ => {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid duration designator '{ch}'"
+                    )));
+                }
+            }
+        }
+    }
+    if !num_buf.is_empty() {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid ISO duration: {raw}"
+        )));
+    }
+    if let Some(tp) = time_part {
+        if tp.is_empty() {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid ISO duration: {raw}"
+            )));
+        }
+        let apply_sign = |v: i128| -> f64 { if v == 0 { 0.0 } else { (v as f64) * sign } };
+        let mut saw_fraction = false;
+        for ch in tp.chars() {
+            if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+                num_buf.push(if ch == ',' { '.' } else { ch });
+            } else {
+                if saw_fraction {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid ISO duration: {raw}"
+                    )));
+                }
+                let (int_str, frac_str) = match num_buf.split_once('.') {
+                    Some((i, f)) => {
+                        if i.is_empty()
+                            || f.is_empty()
+                            || f.len() > 9
+                            || !f.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return Err(EcmaError::RangeError(format!(
+                                "Invalid ISO duration: {raw}"
+                            )));
+                        }
+                        saw_fraction = true;
+                        (i, Some(f))
+                    }
+                    None => (num_buf.as_str(), None),
+                };
+                if int_str.is_empty() || !int_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid ISO duration: {raw}"
+                    )));
+                }
+                let whole = int_str
+                    .parse::<i128>()
+                    .map_err(|_| EcmaError::RangeError(format!("Invalid ISO duration: {raw}")))?;
+                let frac_scaled: i128 = if let Some(f) = frac_str {
+                    let mut padded = f.to_string();
+                    while padded.len() < 9 {
+                        padded.push('0');
+                    }
+                    padded.parse::<i128>().map_err(|_| {
+                        EcmaError::RangeError(format!("Invalid ISO duration: {raw}"))
+                    })?
+                } else {
+                    0
+                };
+                num_buf.clear();
+                saw_any = true;
+                match ch {
+                    'H' | 'h' => {
+                        dur.hours = apply_sign(whole);
+                        if frac_scaled != 0 {
+                            let rem_ns = frac_scaled * 3_600;
+                            let mins = rem_ns / NS_PER_MIN;
+                            let rem_ns = rem_ns % NS_PER_MIN;
+                            let secs = rem_ns / NS_PER_SEC;
+                            let rem_ns = rem_ns % NS_PER_SEC;
+                            let ms = rem_ns / NS_PER_MS;
+                            let rem_ns = rem_ns % NS_PER_MS;
+                            let us = rem_ns / NS_PER_US;
+                            let ns = rem_ns % NS_PER_US;
+                            dur.minutes = apply_sign(mins);
+                            dur.seconds = apply_sign(secs);
+                            dur.milliseconds = apply_sign(ms);
+                            dur.microseconds = apply_sign(us);
+                            dur.nanoseconds = apply_sign(ns);
+                        }
+                    }
+                    'M' | 'm' => {
+                        dur.minutes = apply_sign(whole);
+                        if frac_scaled != 0 {
+                            let rem_ns = frac_scaled * 60;
+                            let secs = rem_ns / NS_PER_SEC;
+                            let rem_ns = rem_ns % NS_PER_SEC;
+                            let ms = rem_ns / NS_PER_MS;
+                            let rem_ns = rem_ns % NS_PER_MS;
+                            let us = rem_ns / NS_PER_US;
+                            let ns = rem_ns % NS_PER_US;
+                            dur.seconds = apply_sign(secs);
+                            dur.milliseconds = apply_sign(ms);
+                            dur.microseconds = apply_sign(us);
+                            dur.nanoseconds = apply_sign(ns);
+                        }
+                    }
+                    'S' | 's' => {
+                        let ms = frac_scaled / NS_PER_MS;
+                        let rem_ns = frac_scaled % NS_PER_MS;
+                        let us = rem_ns / NS_PER_US;
+                        let ns = rem_ns % NS_PER_US;
+                        dur.seconds = apply_sign(whole);
+                        dur.milliseconds = apply_sign(ms);
+                        dur.microseconds = apply_sign(us);
+                        dur.nanoseconds = apply_sign(ns);
+                    }
+                    _ => {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid duration designator '{ch}'"
+                        )));
+                    }
+                }
+            }
+        }
+        if !num_buf.is_empty() {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid ISO duration: {raw}"
+            )));
+        }
+    }
+    if !saw_any {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid ISO duration: {raw}"
+        )));
+    }
+    normalize_duration(&mut dur)?;
+    Ok(dur)
+}
+
+/// Validates that all duration fields are finite integers and share a consistent sign.
+fn normalize_duration(d: &mut TemporalDurationData) -> EcmaResult<()> {
+    let fields = [
+        &mut d.years,
+        &mut d.months,
+        &mut d.weeks,
+        &mut d.days,
+        &mut d.hours,
+        &mut d.minutes,
+        &mut d.seconds,
+        &mut d.milliseconds,
+        &mut d.microseconds,
+        &mut d.nanoseconds,
+    ];
+    let mut sign = 0i32;
+    for f in fields {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return Err(EcmaError::RangeError(
+                "Duration fields must be finite integers".into(),
+            ));
+        }
+        if *f == 0.0 {
+            *f = 0.0;
+        } else {
+            let s = if *f < 0.0 { -1 } else { 1 };
+            if sign == 0 {
+                sign = s;
+            } else if sign != s {
+                return Err(EcmaError::RangeError(
+                    "Duration fields must not have mixed signs".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the overall sign of a duration (`-1`, `0`, or `1`).
+fn duration_sign(d: &TemporalDurationData) -> i32 {
+    for v in [
+        d.years,
+        d.months,
+        d.weeks,
+        d.days,
+        d.hours,
+        d.minutes,
+        d.seconds,
+        d.milliseconds,
+        d.microseconds,
+        d.nanoseconds,
+    ] {
+        if v < 0.0 {
+            return -1;
+        }
+        if v > 0.0 {
+            return 1;
+        }
+    }
+    0
+}
+
+/// Converts a duration's time (and optional days) fields to total nanoseconds.
+fn duration_time_ns(d: &TemporalDurationData, include_days: bool) -> i128 {
+    let days = if include_days { d.days as i128 } else { 0 };
+    days * NS_PER_DAY
+        + (d.hours as i128) * NS_PER_HOUR
+        + (d.minutes as i128) * NS_PER_MIN
+        + (d.seconds as i128) * NS_PER_SEC
+        + (d.milliseconds as i128) * NS_PER_MS
+        + (d.microseconds as i128) * NS_PER_US
+        + (d.nanoseconds as i128)
+}
+
+/// Formats a `TemporalDurationData` using validated `ToStringOptions`.
+fn format_iso_duration_with_options(d: &TemporalDurationData, opts: &ToStringOptions) -> String {
+    let s = duration_sign(d);
+    let y = d.years.abs() as u128;
+    let mo = d.months.abs() as u128;
+    let w = d.weeks.abs() as u128;
+    let dy = d.days.abs() as u128;
+    let raw_time_ns = (d.hours.abs() as i128) * NS_PER_HOUR
+        + (d.minutes.abs() as i128) * NS_PER_MIN
+        + (d.seconds.abs() as i128) * NS_PER_SEC
+        + (d.milliseconds.abs() as i128) * NS_PER_MS
+        + (d.microseconds.abs() as i128) * NS_PER_US
+        + (d.nanoseconds.abs() as i128);
+    let signed_ns = if s < 0 { -raw_time_ns } else { raw_time_ns };
+    let rounded_ns =
+        round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode).unsigned_abs();
+    let h = rounded_ns / (NS_PER_HOUR as u128);
+    let rem_h = rounded_ns % (NS_PER_HOUR as u128);
+    let mi = rem_h / (NS_PER_MIN as u128);
+    let sec_ns = rem_h % (NS_PER_MIN as u128);
+    let zero_precision = matches!(opts.precision, ToStringPrecision::Digits(_));
+    if s == 0 && !zero_precision {
+        return "PT0S".to_string();
+    }
+    let mut out = String::new();
+    if s < 0 && (y != 0 || mo != 0 || w != 0 || dy != 0 || h != 0 || mi != 0 || sec_ns != 0) {
+        out.push('-');
+    }
+    out.push('P');
+    if y != 0 {
+        out.push_str(&format!("{y}Y"));
+    }
+    if mo != 0 {
+        out.push_str(&format!("{mo}M"));
+    }
+    if w != 0 {
+        out.push_str(&format!("{w}W"));
+    }
+    if dy != 0 {
+        out.push_str(&format!("{dy}D"));
+    }
+    if h != 0 || mi != 0 || sec_ns != 0 || (y == 0 && mo == 0 && w == 0 && dy == 0) {
+        out.push('T');
+        if h != 0 {
+            out.push_str(&format!("{h}H"));
+        }
+        if mi != 0 {
+            out.push_str(&format!("{mi}M"));
+        }
+        let whole = sec_ns / (NS_PER_SEC as u128);
+        let frac = sec_ns % (NS_PER_SEC as u128);
+        match opts.precision {
+            ToStringPrecision::Minute => {
+                if h == 0 && mi == 0 {
+                    out.push_str("0S");
+                }
+            }
+            ToStringPrecision::Digits(0) => {
+                if whole != 0 || (h == 0 && mi == 0) {
+                    out.push_str(&format!("{whole}S"));
+                }
+            }
+            ToStringPrecision::Digits(dig) => {
+                let frac_s = format!("{frac:09}");
+                out.push_str(&format!("{whole}.{}S", &frac_s[..usize::from(dig)]));
+            }
+            ToStringPrecision::Auto => {
+                if sec_ns != 0 || (h == 0 && mi == 0) {
+                    if frac == 0 {
+                        out.push_str(&format!("{whole}S"));
+                    } else {
+                        let frac_s = format!("{frac:09}");
+                        let trimmed = frac_s.trim_end_matches('0');
+                        out.push_str(&format!("{whole}.{trimmed}S"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Formats a `TemporalDurationData` as an ISO 8601 duration string.
+fn format_iso_duration(d: &TemporalDurationData) -> String {
+    let s = duration_sign(d);
+    if s == 0 {
+        return "PT0S".to_string();
+    }
+    let mut out = String::new();
+    if s < 0 {
+        out.push('-');
+    }
+    out.push('P');
+    let y = d.years.abs() as u128;
+    let mo = d.months.abs() as u128;
+    let w = d.weeks.abs() as u128;
+    let dy = d.days.abs() as u128;
+    if y != 0 {
+        out.push_str(&format!("{y}Y"));
+    }
+    if mo != 0 {
+        out.push_str(&format!("{mo}M"));
+    }
+    if w != 0 {
+        out.push_str(&format!("{w}W"));
+    }
+    if dy != 0 {
+        out.push_str(&format!("{dy}D"));
+    }
+    let h = d.hours.abs() as u128;
+    let mi = d.minutes.abs() as u128;
+    let sec_ns = (d.seconds.abs() as u128) * (NS_PER_SEC as u128)
+        + (d.milliseconds.abs() as u128) * (NS_PER_MS as u128)
+        + (d.microseconds.abs() as u128) * (NS_PER_US as u128)
+        + (d.nanoseconds.abs() as u128);
+    if h != 0 || mi != 0 || sec_ns != 0 {
+        out.push('T');
+        if h != 0 {
+            out.push_str(&format!("{h}H"));
+        }
+        if mi != 0 {
+            out.push_str(&format!("{mi}M"));
+        }
+        if sec_ns != 0 {
+            let whole = sec_ns / (NS_PER_SEC as u128);
+            let frac = sec_ns % (NS_PER_SEC as u128);
+            if frac == 0 {
+                out.push_str(&format!("{whole}S"));
+            } else {
+                let frac_s = format!("{frac:09}");
+                let trimmed = frac_s.trim_end_matches('0');
+                out.push_str(&format!("{whole}.{trimmed}S"));
+            }
+        }
+    }
+    out
+}
+
+/// Adds years, months, weeks, and days to an ISO date.
+fn add_date_duration(
+    date: &TemporalPlainDateData,
+    d: &TemporalDurationData,
+) -> EcmaResult<TemporalPlainDateData> {
+    let total_months = i64::from(date.year) * 12
+        + i64::from(date.month - 1)
+        + (d.years as i64) * 12
+        + (d.months as i64);
+    let new_year = total_months.div_euclid(12) as i32;
+    let new_month = (total_months.rem_euclid(12) + 1) as u8;
+    let clamped_day = date.day.min(days_in_month(new_year, new_month));
+    let days = epoch_days_from_ymd(new_year, new_month, clamped_day)
+        + (d.weeks as i64) * 7
+        + (d.days as i64);
+    if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&days) {
+        return Err(EcmaError::RangeError("Resulting date out of range".into()));
+    }
+    let (year, month, day) = ymd_from_epoch_days(days);
+    Ok(TemporalPlainDateData {
+        year,
+        month,
+        day,
+        calendar: date.calendar.clone(),
+    })
+}
+
+/// Rounds `ns` to the nearest multiple of `increment` using the given TC39 rounding mode.
+fn round_i128_mode(ns: i128, increment: i128, mode: &str) -> i128 {
+    if increment <= 1 {
+        return ns;
+    }
+    let neg = ns < 0;
+    let abs = ns.unsigned_abs();
+    let inc = increment as u128;
+    let quot = abs / inc;
+    let rem = abs % inc;
+    if rem == 0 {
+        return ns;
+    }
+    let two_rem = rem.saturating_mul(2);
+    let round_up_mag = match mode {
+        "trunc" => false,
+        "expand" => true,
+        "ceil" => !neg,
+        "floor" => neg,
+        "halfTrunc" => two_rem > inc,
+        "halfExpand" => two_rem >= inc,
+        "halfCeil" => {
+            if two_rem == inc {
+                !neg
+            } else {
+                two_rem > inc
+            }
+        }
+        "halfFloor" => {
+            if two_rem == inc {
+                neg
+            } else {
+                two_rem > inc
+            }
+        }
+        "halfEven" => {
+            if two_rem == inc {
+                !quot.is_multiple_of(2)
+            } else {
+                two_rem > inc
+            }
+        }
+        _ => two_rem >= inc,
+    };
+    let rounded_quot = if round_up_mag { quot + 1 } else { quot };
+    let mag = (rounded_quot * inc) as i128;
+    if neg { -mag } else { mag }
+}
+
+/// Validates and returns a Temporal `roundingMode` option string with the given default.
+fn parse_rounding_mode_default(
+    vm: &mut Vm,
+    opt: JsValue,
+    default: &'static str,
+) -> EcmaResult<&'static str> {
+    if opt.is_undefined() || vm.heap.as_str(opt).is_some() {
+        return Ok(default);
+    }
+    let Some(raw) = opt_prop_str(vm, opt, "roundingMode")? else {
+        return Ok(default);
+    };
+    match raw.as_str() {
+        "ceil" => Ok("ceil"),
+        "floor" => Ok("floor"),
+        "expand" => Ok("expand"),
+        "trunc" => Ok("trunc"),
+        "halfCeil" => Ok("halfCeil"),
+        "halfFloor" => Ok("halfFloor"),
+        "halfExpand" => Ok("halfExpand"),
+        "halfTrunc" => Ok("halfTrunc"),
+        "halfEven" => Ok("halfEven"),
+        _ => Err(EcmaError::RangeError(format!(
+            "Invalid roundingMode: {raw}"
+        ))),
+    }
+}
+
+/// Validates and returns a Temporal `roundingMode` option string (defaults to `"halfExpand"`).
+fn parse_rounding_mode(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
+    parse_rounding_mode_default(vm, opt, "halfExpand")
+}
+
+/// Validates and returns a Temporal `roundingIncrement` option value (`1..=1_000_000_000`).
+fn parse_rounding_increment(vm: &mut Vm, opt: JsValue) -> EcmaResult<i128> {
+    if opt.is_undefined() || vm.heap.as_str(opt).is_some() {
+        return Ok(1);
+    }
+    let v = vm.get_property(opt, "roundingIncrement")?;
+    if v.is_undefined() {
+        return Ok(1);
+    }
+    let n = vm.to_number_checked(v)?;
+    if !n.is_finite() {
+        return Err(EcmaError::RangeError(
+            "roundingIncrement must be a finite number".into(),
+        ));
+    }
+    let inc = n.trunc();
+    if !(1.0..=1_000_000_000.0).contains(&inc) {
+        return Err(EcmaError::RangeError(
+            "roundingIncrement must be between 1 and 1e9".into(),
+        ));
+    }
+    Ok(inc as i128)
+}
+
+/// Ensures `options` is either `undefined` or an Object per ES2024 `GetOptionsObject`.
+fn ensure_options_object(opt: JsValue) -> EcmaResult<()> {
+    if opt.is_undefined() {
+        return Ok(());
+    }
+    if opt.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) {
+        return Ok(());
+    }
+    Err(EcmaError::TypeError(
+        "Options must be an object or undefined".into(),
+    ))
+}
+
+/// Parses an ISO 8601 `monthCode` (`"M01"`..`"M12"`).
+fn parse_month_code(mc: &str) -> EcmaResult<u8> {
+    let bytes = mc.as_bytes();
+    if bytes.len() != 3
+        || bytes[0] != b'M'
+        || !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+    {
+        return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+    }
+    let month = (bytes[1] - b'0') * 10 + (bytes[2] - b'0');
+    if !(1..=12).contains(&month) {
+        return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+    }
+    Ok(month)
+}
+
+/// Resolves `month` from a Temporal property bag supporting `month` and/or `monthCode`.
+fn resolve_month_from_bag(vm: &mut Vm, val: JsValue) -> EcmaResult<u8> {
+    let mv = vm.get_property(val, "month")?;
+    let month_opt = if mv.is_undefined() {
+        None
+    } else {
+        let m = req_i32(vm, mv)?;
+        if !(1..=12).contains(&m) {
+            return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+        }
+        Some(m as u8)
+    };
+    let mc_opt = opt_prop_str(vm, val, "monthCode")?;
+    match (month_opt, mc_opt) {
+        (None, None) => Err(EcmaError::TypeError(
+            "Missing month or monthCode property".into(),
+        )),
+        (Some(m), None) => Ok(m),
+        (None, Some(mc)) => parse_month_code(&mc),
+        (Some(m), Some(mc)) => {
+            let mc_m = parse_month_code(&mc)?;
+            if m != mc_m {
+                return Err(EcmaError::RangeError(format!(
+                    "month ({m}) and monthCode ({mc}) do not match"
+                )));
+            }
+            Ok(m)
+        }
+    }
+}
+
+/// Parses `(smallest_unit_ns, largest_unit_opt, rounding_increment, rounding_mode)` from round options.
+fn parse_round_options(
+    vm: &mut Vm,
+    opt: JsValue,
+) -> EcmaResult<(Option<String>, Option<String>, i128, &'static str)> {
+    if opt.is_undefined() {
+        return Ok((None, None, 1, "halfExpand"));
+    }
+    if let Some(s) = vm.heap.as_str(opt) {
+        return Ok((Some(s.into_owned()), None, 1, "halfExpand"));
+    }
+    ensure_options_object(opt)?;
+    let smallest = opt_prop_str(vm, opt, "smallestUnit")?;
+    let largest = opt_prop_str(vm, opt, "largestUnit")?;
+    let inc = parse_rounding_increment(vm, opt)?;
+    let mode = parse_rounding_mode(vm, opt)?;
+    Ok((smallest, largest, inc, mode))
+}
+
+/// Returns the default largest unit in nanoseconds for a time/day duration.
+fn default_largest_unit_ns(d: &TemporalDurationData) -> i128 {
+    if d.days != 0.0 {
+        NS_PER_DAY
+    } else if d.hours != 0.0 {
+        NS_PER_HOUR
+    } else if d.minutes != 0.0 {
+        NS_PER_MIN
+    } else if d.seconds != 0.0 {
+        NS_PER_SEC
+    } else if d.milliseconds != 0.0 {
+        NS_PER_MS
+    } else if d.microseconds != 0.0 {
+        NS_PER_US
+    } else {
+        1
+    }
+}
+
+/// Balances a signed nanosecond duration up to `largest_ns` (no `-0.0` fields).
+fn balance_duration_from_ns(ns: i128, largest_ns: i128) -> TemporalDurationData {
+    let signed = |v: u128, neg: bool| -> f64 {
+        if v == 0 {
+            0.0
+        } else if neg {
+            -(v as f64)
+        } else {
+            v as f64
+        }
+    };
+    let neg = ns < 0;
+    let mut rem = ns.unsigned_abs();
+    let days = if largest_ns >= NS_PER_DAY {
+        let v = rem / (NS_PER_DAY as u128);
+        rem %= NS_PER_DAY as u128;
+        v
+    } else {
+        0
+    };
+    let hours = if largest_ns >= NS_PER_HOUR {
+        let v = rem / (NS_PER_HOUR as u128);
+        rem %= NS_PER_HOUR as u128;
+        v
+    } else {
+        0
+    };
+    let minutes = if largest_ns >= NS_PER_MIN {
+        let v = rem / (NS_PER_MIN as u128);
+        rem %= NS_PER_MIN as u128;
+        v
+    } else {
+        0
+    };
+    let seconds = if largest_ns >= NS_PER_SEC {
+        let v = rem / (NS_PER_SEC as u128);
+        rem %= NS_PER_SEC as u128;
+        v
+    } else {
+        0
+    };
+    let milliseconds = if largest_ns >= NS_PER_MS {
+        let v = rem / (NS_PER_MS as u128);
+        rem %= NS_PER_MS as u128;
+        v
+    } else {
+        0
+    };
+    let microseconds = if largest_ns >= NS_PER_US {
+        let v = rem / (NS_PER_US as u128);
+        rem %= NS_PER_US as u128;
+        v
+    } else {
+        0
+    };
+    let nanoseconds = rem;
+    TemporalDurationData {
+        years: 0.0,
+        months: 0.0,
+        weeks: 0.0,
+        days: signed(days, neg),
+        hours: signed(hours, neg),
+        minutes: signed(minutes, neg),
+        seconds: signed(seconds, neg),
+        milliseconds: signed(milliseconds, neg),
+        microseconds: signed(microseconds, neg),
+        nanoseconds: signed(nanoseconds, neg),
+    }
+}
+
+/// Returns the nanosecond size of a unit name (case-sensitive TC39 singular/plural names).
+fn unit_to_ns(unit: &str) -> Option<i128> {
+    match unit {
+        "nanosecond" | "nanoseconds" => Some(1),
+        "microsecond" | "microseconds" => Some(NS_PER_US),
+        "millisecond" | "milliseconds" => Some(NS_PER_MS),
+        "second" | "seconds" => Some(NS_PER_SEC),
+        "minute" | "minutes" => Some(NS_PER_MIN),
+        "hour" | "hours" => Some(NS_PER_HOUR),
+        "day" | "days" => Some(NS_PER_DAY),
+        _ => None,
+    }
+}
+
+/// Canonicalizes a Temporal unit name to singular form with an ordering rank (0 = ns .. 9 = year).
+fn unit_rank(unit: &str) -> Option<(&'static str, u8)> {
+    match unit {
+        "nanosecond" | "nanoseconds" => Some(("nanosecond", 0)),
+        "microsecond" | "microseconds" => Some(("microsecond", 1)),
+        "millisecond" | "milliseconds" => Some(("millisecond", 2)),
+        "second" | "seconds" => Some(("second", 3)),
+        "minute" | "minutes" => Some(("minute", 4)),
+        "hour" | "hours" => Some(("hour", 5)),
+        "day" | "days" => Some(("day", 6)),
+        "week" | "weeks" => Some(("week", 7)),
+        "month" | "months" => Some(("month", 8)),
+        "year" | "years" => Some(("year", 9)),
+        _ => None,
+    }
+}
+
+/// Parsed difference options for `since` / `until`.
+struct DiffOptions {
+    largest_unit: &'static str,
+    smallest_unit: &'static str,
+    rounding_increment: i128,
+    rounding_mode: &'static str,
+}
+
+/// Parses and validates `GetTemporalDifferenceSettings` options in spec alphabetical order.
+fn parse_diff_options(
+    vm: &mut Vm,
+    opt: JsValue,
+    default_largest: &'static str,
+    default_smallest: &'static str,
+    min_rank: u8,
+    max_rank: u8,
+) -> EcmaResult<DiffOptions> {
+    if opt.is_undefined() {
+        return Ok(DiffOptions {
+            largest_unit: default_largest,
+            smallest_unit: default_smallest,
+            rounding_increment: 1,
+            rounding_mode: "trunc",
+        });
+    }
+    ensure_options_object(opt)?;
+    let largest_raw = opt_prop_str(vm, opt, "largestUnit")?;
+    let r_inc = parse_rounding_increment(vm, opt)?;
+    let r_mode = parse_rounding_mode_default(vm, opt, "trunc")?;
+    let smallest_raw = opt_prop_str(vm, opt, "smallestUnit")?;
+
+    let (smallest_unit, smallest_rank) = match smallest_raw.as_deref() {
+        None => unit_rank(default_smallest)
+            .ok_or_else(|| EcmaError::RangeError("Invalid default smallestUnit".into()))?,
+        Some(u) => {
+            let pair = unit_rank(u)
+                .ok_or_else(|| EcmaError::RangeError(format!("Invalid smallestUnit: {u}")))?;
+            if pair.1 < min_rank || pair.1 > max_rank {
+                return Err(EcmaError::RangeError(format!(
+                    "smallestUnit '{u}' is not allowed"
+                )));
+            }
+            pair
+        }
+    };
+
+    let (default_largest_unit, default_largest_rank) = unit_rank(default_largest)
+        .ok_or_else(|| EcmaError::RangeError("Invalid default largestUnit".into()))?;
+
+    let (largest_unit, largest_rank) = match largest_raw.as_deref() {
+        None | Some("auto") => {
+            if smallest_rank >= default_largest_rank {
+                (smallest_unit, smallest_rank)
+            } else {
+                (default_largest_unit, default_largest_rank)
+            }
+        }
+        Some(u) => {
+            let pair = unit_rank(u)
+                .ok_or_else(|| EcmaError::RangeError(format!("Invalid largestUnit: {u}")))?;
+            if pair.1 < min_rank || pair.1 > max_rank {
+                return Err(EcmaError::RangeError(format!(
+                    "largestUnit '{u}' is not allowed"
+                )));
+            }
+            pair
+        }
+    };
+
+    if largest_rank < smallest_rank {
+        return Err(EcmaError::RangeError(
+            "largestUnit cannot be smaller than smallestUnit".into(),
+        ));
+    }
+
+    Ok(DiffOptions {
+        largest_unit,
+        smallest_unit,
+        rounding_increment: r_inc,
+        rounding_mode: r_mode,
+    })
+}
+
+/// Parses and validates the `calendarName` option for `toString`.
+fn parse_calendar_name(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
+    if opt.is_undefined() {
+        return Ok("auto");
+    }
+    ensure_options_object(opt)?;
+    match opt_prop_str(vm, opt, "calendarName")?.as_deref() {
+        None | Some("auto") => Ok("auto"),
+        Some("always") => Ok("always"),
+        Some("never") => Ok("never"),
+        Some("critical") => Ok("critical"),
+        Some(other) => Err(EcmaError::RangeError(format!(
+            "Invalid calendarName: {other}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VM & descriptor helpers
+// ---------------------------------------------------------------------------
+
+fn set_meta(vm: &mut Vm, fn_val: JsValue, name: &str, len: i32) -> EcmaResult<()> {
+    let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    if let Some(fh) = fn_val.as_handle() {
+        let bag = vm.resolve_prop_target(fh)?;
+        let name_val = vm.heap.alloc_string(name)?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(len),
+            meta_desc,
+            &mut vm.shapes,
+        )?;
+    }
+    Ok(())
+}
+
+fn set_to_string_tag(vm: &mut Vm, obj: Handle, tag: &str) -> EcmaResult<()> {
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+        && tag_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(tag_sym).into_owned();
+        let val = vm.heap.alloc_string(tag)?;
+        let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let _ = vm
+            .heap
+            .define_property(obj, &key, val, desc, &mut vm.shapes)?;
+    }
+    Ok(())
+}
+
+fn define_method(
+    vm: &mut Vm,
+    target: Handle,
+    name: &str,
+    len: i32,
+    f: BuiltinFn,
+) -> EcmaResult<()> {
+    let fn_val = vm.alloc_builtin(f)?;
+    set_meta(vm, fn_val, name, len)?;
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm
+        .heap
+        .define_property(target, name, fn_val, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
+fn define_getter(vm: &mut Vm, proto: Handle, name: &str, f: BuiltinFn) -> EcmaResult<()> {
+    let getter = vm.alloc_builtin(f)?;
+    set_meta(vm, getter, &format!("get {name}"), 0)?;
+    let attrs = PropertyAttributes::new(false, false, true);
+    vm.define_accessor(proto, name, Some(getter), None, attrs)
+}
+
+fn lookup_proto(vm: &mut Vm, type_name: &str) -> EcmaResult<Handle> {
+    let temporal = vm
+        .globals
+        .get("Temporal")
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Temporal namespace not installed".into()))?;
+    let ctor = vm.get_property(temporal, type_name)?;
+    let proto = vm.get_property(ctor, "prototype")?;
+    proto
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError(format!("Temporal.{type_name}.prototype missing")))
+}
+
+fn alloc_with_data<T: HostData>(vm: &mut Vm, type_name: &str, data: T) -> EcmaResult<JsValue> {
+    let proto = lookup_proto(vm, type_name)?;
+    let h = vm.heap.alloc_object(Some(proto))?;
+    vm.set_host_data(h, Box::new(data))?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn ctor_target(vm: &mut Vm, this: JsValue, type_name: &str) -> EcmaResult<Handle> {
+    let proto = lookup_proto(vm, type_name)?;
+    if let Some(h) = this.as_handle()
+        && let Some(HeapObject::Object(o)) = vm.heap.get(h)
+        && o.proto == Some(proto)
+    {
+        return Ok(h);
+    }
+    vm.heap.alloc_object(Some(proto))
+}
+
+fn get_host<'a, T: HostData>(vm: &'a Vm, val: JsValue, expected: &str) -> EcmaResult<&'a T> {
+    let h = val
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError(format!("Expected {expected} object")))?;
+    vm.host_data::<T>(h)
+        .ok_or_else(|| EcmaError::TypeError(format!("Expected {expected} object")))
+}
+
+fn value_of_throws(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(EcmaError::TypeError(
+        "Use compare() or equals() to compare Temporal objects".into(),
+    ))
+}
+
+fn arg(args: &[JsValue], idx: usize) -> JsValue {
+    args.get(idx).copied().unwrap_or_else(JsValue::undefined)
+}
+
+fn opt_num(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<f64>> {
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    Ok(Some(vm.to_number_checked(val)?))
+}
+
+fn req_i32(vm: &mut Vm, val: JsValue) -> EcmaResult<i32> {
+    let n = vm.to_number_checked(val)?;
+    if !n.is_finite() {
+        return Err(EcmaError::RangeError("Expected finite integer".into()));
+    }
+    Ok(n.trunc() as i32)
+}
+
+fn opt_i32(vm: &mut Vm, val: JsValue, default: i32) -> EcmaResult<i32> {
+    if val.is_undefined() {
+        return Ok(default);
+    }
+    req_i32(vm, val)
+}
+
+fn opt_prop_f64(vm: &mut Vm, obj: JsValue, key: &str) -> EcmaResult<Option<f64>> {
+    let v = vm.get_property(obj, key)?;
+    opt_num(vm, v)
+}
+
+fn opt_prop_str(vm: &mut Vm, obj: JsValue, key: &str) -> EcmaResult<Option<String>> {
+    if obj.is_undefined() || obj.is_null() {
+        return Ok(None);
+    }
+    let v = vm.get_property(obj, key)?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol) {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    Ok(Some(vm.to_js_string(v)?))
+}
+
+fn to_calendar_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
+    if val.is_undefined() {
+        return Ok(ISO_CALENDAR.to_string());
+    }
+    let s = vm.format_value(val);
+    normalize_calendar_or_iso(Some(&s))
+}
+
+/// Implements `GetTemporalCalendarWithISODefault(item)` for property bags.
+fn resolve_calendar_property(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    let cal_val = vm.get_property(val, "calendar")?;
+    if cal_val.is_undefined() {
+        return Ok(ISO_CALENDAR.to_string());
+    }
+    if let Some(h) = cal_val.as_handle() {
+        if let Some(d) = vm.host_data::<TemporalPlainDateData>(h) {
+            return Ok(d.calendar.clone());
+        }
+        if let Some(dt) = vm.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(dt.date.calendar.clone());
+        }
+        if let Some(ym) = vm.host_data::<TemporalPlainYearMonthData>(h) {
+            return Ok(ym.calendar.clone());
+        }
+        if let Some(md) = vm.host_data::<TemporalPlainMonthDayData>(h) {
+            return Ok(md.calendar.clone());
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            return Ok(z.calendar.clone());
+        }
+    }
+    if let Some(s) = vm.heap.as_str(cal_val) {
+        return normalize_calendar_or_iso(Some(&s));
+    }
+    Err(EcmaError::TypeError("Invalid calendar value".into()))
+}
+
+/// Converts a JS value to `TemporalDurationData` (accepts Duration, string, or object).
+fn to_duration_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalDurationData> {
+    if let Some(h) = val.as_handle()
+        && let Some(d) = vm.host_data::<TemporalDurationData>(h)
+    {
+        return Ok(*d);
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        return parse_iso_duration(&s);
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid duration value".into()));
+    }
+    let mut d = TemporalDurationData {
+        years: opt_prop_f64(vm, val, "years")?.unwrap_or(0.0),
+        months: opt_prop_f64(vm, val, "months")?.unwrap_or(0.0),
+        weeks: opt_prop_f64(vm, val, "weeks")?.unwrap_or(0.0),
+        days: opt_prop_f64(vm, val, "days")?.unwrap_or(0.0),
+        hours: opt_prop_f64(vm, val, "hours")?.unwrap_or(0.0),
+        minutes: opt_prop_f64(vm, val, "minutes")?.unwrap_or(0.0),
+        seconds: opt_prop_f64(vm, val, "seconds")?.unwrap_or(0.0),
+        milliseconds: opt_prop_f64(vm, val, "milliseconds")?.unwrap_or(0.0),
+        microseconds: opt_prop_f64(vm, val, "microseconds")?.unwrap_or(0.0),
+        nanoseconds: opt_prop_f64(vm, val, "nanoseconds")?.unwrap_or(0.0),
+    };
+    normalize_duration(&mut d)?;
+    Ok(d)
+}
+
+/// Converts a JS value to `TemporalInstantData`.
+fn to_instant_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalInstantData> {
+    if let Some(h) = val.as_handle() {
+        if let Some(d) = vm.host_data::<TemporalInstantData>(h) {
+            return Ok(TemporalInstantData {
+                epoch_ns: d.epoch_ns,
+            });
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            return Ok(TemporalInstantData {
+                epoch_ns: z.epoch_ns,
+            });
+        }
+    }
+    let raw = if let Some(s) = vm.heap.as_str(val) {
+        s.into_owned()
+    } else if val.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) {
+        let prim = vm.to_primitive_hint(val, "string")?;
+        if let Some(s) = vm.heap.as_str(prim) {
+            s.into_owned()
+        } else {
+            return Err(EcmaError::TypeError(
+                "Instant argument must convert to a string".into(),
+            ));
+        }
+    } else {
+        return Err(EcmaError::TypeError(
+            "Instant argument must be an Instant, ZonedDateTime, string, or object".into(),
+        ));
+    };
+    let (date, time, offset_ns, _) = parse_iso_datetime_full_inner(&raw, false)?;
+    let off = offset_ns
+        .ok_or_else(|| EcmaError::RangeError("Instant string must include UTC offset".into()))?;
+    let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+    Ok(TemporalInstantData { epoch_ns })
+}
+
+/// Converts a JS value to `TemporalPlainDateData`.
+fn to_plain_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDateData> {
+    if let Some(h) = val.as_handle() {
+        if let Some(d) = vm.host_data::<TemporalPlainDateData>(h) {
+            return Ok(d.clone());
+        }
+        if let Some(dt) = vm.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(dt.date.clone());
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            let off = parse_tz_offset_ns(&z.time_zone)?;
+            let (d, _) = epoch_ns_to_date_time(z.epoch_ns, off, &z.calendar);
+            return Ok(d);
+        }
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let (d, _, _, _) = parse_iso_datetime_full(&s)?;
+        return Ok(d);
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid PlainDate value".into()));
+    }
+    let calendar = resolve_calendar_property(vm, val)?;
+    let year = resolve_year_from_bag(vm, val, &calendar)?;
+    let month = resolve_month_from_bag(vm, val)?;
+    let dv = vm.get_property(val, "day")?;
+    let day = req_i32(vm, dv)? as u8;
+    validate_iso_date(year, month, day)?;
+    Ok(TemporalPlainDateData {
+        year,
+        month,
+        day,
+        calendar,
+    })
+}
+
+/// Converts a JS value to `TemporalPlainTimeData`.
+fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTimeData> {
+    if let Some(h) = val.as_handle() {
+        if let Some(t) = vm.host_data::<TemporalPlainTimeData>(h) {
+            return Ok(*t);
+        }
+        if let Some(dt) = vm.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(dt.time);
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            let off = parse_tz_offset_ns(&z.time_zone)?;
+            let (_, t) = epoch_ns_to_date_time(z.epoch_ns, off, &z.calendar);
+            return Ok(t);
+        }
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let s = s.trim();
+        let (core, _, _) = strip_annotations(s);
+        let time_part = if let Some(rest) = core.strip_prefix(['T', 't']) {
+            rest
+        } else if let Some(idx) = core.find(['T', 't', ' ']) {
+            let _ = parse_iso_date_core_inner(&core[..idx], true)?;
+            &core[idx + 1..]
+        } else {
+            core
+        };
+        let time_str = if let Some(stripped) = time_part
+            .strip_suffix('Z')
+            .or_else(|| time_part.strip_suffix('z'))
+        {
+            stripped
+        } else if let Some(idx) = time_part.rfind(['+', '-']) {
+            let _ = parse_tz_offset_ns(&time_part[idx..])?;
+            &time_part[..idx]
+        } else {
+            time_part
+        };
+        return parse_iso_time_core(time_str);
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid PlainTime value".into()));
+    }
+    let t = TemporalPlainTimeData {
+        hour: opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8,
+        minute: opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8,
+        second: opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8,
+        millisecond: opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16,
+        microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
+        nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
+    };
+    validate_iso_time(&t)?;
+    Ok(t)
+}
+
+/// Converts a JS value to `TemporalPlainDateTimeData`.
+fn to_plain_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDateTimeData> {
+    if let Some(h) = val.as_handle() {
+        if let Some(dt) = vm.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(dt.clone());
+        }
+        if let Some(d) = vm.host_data::<TemporalPlainDateData>(h) {
+            return Ok(TemporalPlainDateTimeData {
+                date: d.clone(),
+                time: TemporalPlainTimeData::default(),
+            });
+        }
+        if let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h) {
+            let off = parse_tz_offset_ns(&z.time_zone)?;
+            let (date, time) = epoch_ns_to_date_time(z.epoch_ns, off, &z.calendar);
+            return Ok(TemporalPlainDateTimeData { date, time });
+        }
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let (date, time, _, _) = parse_iso_datetime_full(&s)?;
+        return Ok(TemporalPlainDateTimeData { date, time });
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid PlainDateTime value".into()));
+    }
+    let date = to_plain_date_data(vm, val)?;
+    let time = TemporalPlainTimeData {
+        hour: opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8,
+        minute: opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8,
+        second: opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8,
+        millisecond: opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16,
+        microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
+        nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
+    };
+    validate_iso_time(&time)?;
+    Ok(TemporalPlainDateTimeData { date, time })
+}
+
+/// Converts a JS value to `TemporalPlainYearMonthData`.
+fn to_plain_year_month_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainYearMonthData> {
+    if let Some(h) = val.as_handle()
+        && let Some(ym) = vm.host_data::<TemporalPlainYearMonthData>(h)
+    {
+        return Ok(ym.clone());
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let (core, _, cal_ann) = strip_annotations(s.trim());
+        let calendar = normalize_calendar(cal_ann.as_deref())?;
+        let parts: Vec<&str> = core.split('-').collect();
+        let (sign, y_str, m_str) = if core.starts_with('-') && parts.len() >= 3 {
+            (-1i32, parts[1], parts[2])
+        } else if core.starts_with('+') && parts.len() >= 2 {
+            (1i32, parts[0].trim_start_matches('+'), parts[1])
+        } else if parts.len() >= 2 {
+            (1i32, parts[0], parts[1])
+        } else {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid PlainYearMonth string: {s}"
+            )));
+        };
+        let y_mag = parse_digits(y_str)?;
+        if sign < 0 && y_mag == 0 {
+            return Err(EcmaError::RangeError(
+                "Negative zero extended year is invalid".into(),
+            ));
+        }
+        let year = sign * (y_mag as i32);
+        let month = parse_digits(m_str)? as u8;
+        validate_iso_date(year, month, 1)?;
+        return Ok(TemporalPlainYearMonthData {
+            year,
+            month,
+            ref_day: 1,
+            calendar,
+        });
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid PlainYearMonth value".into()));
+    }
+    let calendar = resolve_calendar_property(vm, val)?;
+    let year = resolve_year_from_bag(vm, val, &calendar)?;
+    let month = resolve_month_from_bag(vm, val)?;
+    validate_iso_date(year, month, 1)?;
+    Ok(TemporalPlainYearMonthData {
+        year,
+        month,
+        ref_day: 1,
+        calendar,
+    })
+}
+
+/// Converts a JS value to `TemporalPlainMonthDayData`.
+fn to_plain_month_day_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainMonthDayData> {
+    if let Some(h) = val.as_handle()
+        && let Some(md) = vm.host_data::<TemporalPlainMonthDayData>(h)
+    {
+        return Ok(md.clone());
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let (core, _, cal_ann) = strip_annotations(s.trim());
+        let calendar = normalize_calendar(cal_ann.as_deref())?;
+        let trimmed = core.strip_prefix("--").unwrap_or(core);
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        let (month, day) = match parts.len() {
+            2 => (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8),
+            3 => (parse_digits(parts[1])? as u8, parse_digits(parts[2])? as u8),
+            _ => {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid PlainMonthDay string: {s}"
+                )));
+            }
+        };
+        validate_iso_date(1972, month, day)?;
+        return Ok(TemporalPlainMonthDayData {
+            month,
+            day,
+            ref_year: 1972,
+            calendar,
+        });
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid PlainMonthDay value".into()));
+    }
+    let month = resolve_month_from_bag(vm, val)?;
+    let dv = vm.get_property(val, "day")?;
+    let day = req_i32(vm, dv)? as u8;
+    let calendar = resolve_calendar_property(vm, val)?;
+    validate_iso_date(1972, month, day)?;
+    Ok(TemporalPlainMonthDayData {
+        month,
+        day,
+        ref_year: 1972,
+        calendar,
+    })
+}
+
+/// Converts a JS value to `TemporalZonedDateTimeData`.
+fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZonedDateTimeData> {
+    if let Some(h) = val.as_handle()
+        && let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h)
+    {
+        return Ok(z.clone());
+    }
+    if let Some(s) = vm.heap.as_str(val) {
+        let (date, time, offset_ns, tz_ann) = parse_iso_datetime_full(&s)?;
+        let time_zone = tz_ann.ok_or_else(|| {
+            EcmaError::RangeError("ZonedDateTime string must include [TimeZone]".into())
+        })?;
+        let off = match offset_ns {
+            Some(o) => o,
+            None => parse_tz_offset_ns(&time_zone)?,
+        };
+        let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+        return Ok(TemporalZonedDateTimeData {
+            epoch_ns,
+            time_zone,
+            calendar: date.calendar,
+        });
+    }
+    if val.as_handle().is_none() {
+        return Err(EcmaError::TypeError("Invalid ZonedDateTime value".into()));
+    }
+    let date = to_plain_date_data(vm, val)?;
+    let time = TemporalPlainTimeData {
+        hour: opt_prop_f64(vm, val, "hour")?.unwrap_or(0.0).trunc() as u8,
+        minute: opt_prop_f64(vm, val, "minute")?.unwrap_or(0.0).trunc() as u8,
+        second: opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8,
+        millisecond: opt_prop_f64(vm, val, "millisecond")?.unwrap_or(0.0).trunc() as u16,
+        microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
+        nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
+    };
+    let time_zone = opt_prop_str(vm, val, "timeZone")?
+        .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
+    let off = parse_tz_offset_ns(&time_zone)?;
+    let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+    Ok(TemporalZonedDateTimeData {
+        epoch_ns,
+        time_zone,
+        calendar: date.calendar,
+    })
+}
+
+fn duration_from_ns(ns: i128) -> TemporalDurationData {
+    balance_duration_from_ns(ns, NS_PER_HOUR)
+}
+
+fn register_temporal_ctor(
+    vm: &mut Vm,
+    temporal: Handle,
+    name: &str,
+    ctor_len: i32,
+    proto: Handle,
+    ctor_fn: BuiltinFn,
+) -> EcmaResult<u32> {
+    let id = NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::HostCtor {
+        ctor: Box::new(ctor_fn),
+        prototype: proto,
+    });
+    let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    let ctor_val = JsValue::from_handle(ctor_h);
+    set_meta(vm, ctor_val, name, ctor_len)?;
+    vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor_val, non_enum, &mut vm.shapes)?;
+    set_to_string_tag(vm, proto, &format!("Temporal.{name}"))?;
+    let _ = vm
+        .heap
+        .define_property(temporal, name, ctor_val, non_enum, &mut vm.shapes)?;
+    Ok(id.0)
+}
+
+fn define_static(vm: &mut Vm, ctor_id: u32, name: &str, len: i32, f: BuiltinFn) -> EcmaResult<()> {
+    let fn_val = vm.alloc_builtin(f)?;
+    set_meta(vm, fn_val, name, len)?;
+    vm.set_native_prop(ctor_id, name, fn_val)
+}
+
+// ---------------------------------------------------------------------------
+// Public installer
+// ---------------------------------------------------------------------------
+
+/// Installs the global `Temporal` namespace object and all Phase 1 constructors.
+pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
+    let object_proto = vm
+        .object_proto
+        .ok_or_else(|| EcmaError::TypeError("Object.prototype not initialized".into()))?;
+    let temporal = vm.heap.alloc_object(Some(object_proto))?;
+    set_to_string_tag(vm, temporal, "Temporal")?;
+    vm.globals
+        .insert("Temporal".into(), JsValue::from_handle(temporal));
+
+    install_now(vm, temporal, object_proto)?;
+    install_instant(vm, temporal, object_proto)?;
+    install_duration(vm, temporal, object_proto)?;
+    install_plain_date(vm, temporal, object_proto)?;
+    install_plain_time(vm, temporal, object_proto)?;
+    install_plain_date_time(vm, temporal, object_proto)?;
+    install_plain_year_month(vm, temporal, object_proto)?;
+    install_plain_month_day(vm, temporal, object_proto)?;
+    install_zoned_date_time(vm, temporal, object_proto)?;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.Now
+// ---------------------------------------------------------------------------
+
+fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let now = vm.heap.alloc_object(Some(object_proto))?;
+    set_to_string_tag(vm, now, "Temporal.Now")?;
+    define_method(vm, now, "instant", 0, |vm, _, _| {
+        alloc_with_data(
+            vm,
+            "Instant",
+            TemporalInstantData {
+                epoch_ns: system_now_ns(),
+            },
+        )
+    })?;
+    define_method(vm, now, "timeZoneId", 0, |vm, _, _| {
+        vm.heap.alloc_string(UTC_TZ)
+    })?;
+    define_method(vm, now, "plainDateISO", 0, |vm, _, args| {
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            UTC_TZ.to_string()
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let off = parse_tz_offset_ns(&tz)?;
+        let (date, _) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
+        alloc_with_data(vm, "PlainDate", date)
+    })?;
+    define_method(vm, now, "plainTimeISO", 0, |vm, _, args| {
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            UTC_TZ.to_string()
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let off = parse_tz_offset_ns(&tz)?;
+        let (_, time) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
+        alloc_with_data(vm, "PlainTime", time)
+    })?;
+    define_method(vm, now, "plainDateTimeISO", 0, |vm, _, args| {
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            UTC_TZ.to_string()
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let off = parse_tz_offset_ns(&tz)?;
+        let (date, time) = epoch_ns_to_date_time(system_now_ns(), off, ISO_CALENDAR);
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, now, "zonedDateTimeISO", 0, |vm, _, args| {
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            UTC_TZ.to_string()
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let _ = parse_tz_offset_ns(&tz)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns: system_now_ns(),
+                time_zone: tz,
+                calendar: ISO_CALENDAR.to_string(),
+            },
+        )
+    })?;
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm.heap.define_property(
+        temporal,
+        "Now",
+        JsValue::from_handle(now),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.Instant
+// ---------------------------------------------------------------------------
+
+fn instant_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = arg(args, 0);
+    let epoch_ns = vm
+        .heap
+        .as_bigint(val)
+        .ok_or_else(|| EcmaError::TypeError("Temporal.Instant expects a BigInt".into()))?;
+    if epoch_ns.abs() > MAX_INSTANT_NS {
+        return Err(EcmaError::RangeError(
+            "Instant epochNanoseconds out of range".into(),
+        ));
+    }
+    let h = ctor_target(vm, this, "Instant")?;
+    vm.set_host_data(h, Box::new(TemporalInstantData { epoch_ns }))?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn format_instant_iso(epoch_ns: i128, offset_ns: i128) -> String {
+    let (date, time) = epoch_ns_to_date_time(epoch_ns, offset_ns, ISO_CALENDAR);
+    let suffix = if offset_ns == 0 {
+        "Z".to_string()
+    } else {
+        format_offset_ns(offset_ns)
+    };
+    format!(
+        "{}T{}{suffix}",
+        format_iso_date(&date),
+        format_iso_time(&time)
+    )
+}
+
+fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(vm, temporal, "Instant", 1, proto, instant_ctor)?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let d = to_instant_data(vm, arg(args, 0))?;
+        alloc_with_data(vm, "Instant", d)
+    })?;
+    define_static(vm, cid, "fromEpochMilliseconds", 1, |vm, _, args| {
+        let ms = vm.to_number_checked(arg(args, 0))?;
+        if !ms.is_finite() || ms.fract() != 0.0 {
+            return Err(EcmaError::RangeError("Expected finite integer ms".into()));
+        }
+        let epoch_ns = (ms as i128)
+            .checked_mul(NS_PER_MS)
+            .ok_or_else(|| EcmaError::RangeError("Instant out of range".into()))?;
+        if epoch_ns.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("Instant out of range".into()));
+        }
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns })
+    })?;
+    define_static(vm, cid, "fromEpochNanoseconds", 1, |vm, _, args| {
+        let epoch_ns = vm
+            .heap
+            .as_bigint(arg(args, 0))
+            .ok_or_else(|| EcmaError::TypeError("Expected BigInt".into()))?;
+        if epoch_ns.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("Instant out of range".into()));
+        }
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns })
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_instant_data(vm, arg(args, 0))?;
+        let b = to_instant_data(vm, arg(args, 1))?;
+        Ok(JsValue::from_int(a.epoch_ns.cmp(&b.epoch_ns) as i32))
+    })?;
+
+    define_getter(vm, proto, "epochMilliseconds", |vm, this, _| {
+        let d = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?;
+        Ok(Vm::number_to_value(d.epoch_ns.div_euclid(NS_PER_MS) as f64))
+    })?;
+    define_getter(vm, proto, "epochNanoseconds", |vm, this, _| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        vm.heap.alloc_bigint(ns)
+    })?;
+
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        if dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0 || dur.days != 0.0 {
+            return Err(EcmaError::RangeError(
+                "Instant.add does not accept years, months, weeks, or days".into(),
+            ));
+        }
+        let next = ns
+            .checked_add(duration_time_ns(&dur, false))
+            .ok_or_else(|| EcmaError::RangeError("Instant out of range".into()))?;
+        if next.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("Instant out of range".into()));
+        }
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns: next })
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        if dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0 || dur.days != 0.0 {
+            return Err(EcmaError::RangeError(
+                "Instant.subtract does not accept years, months, weeks, or days".into(),
+            ));
+        }
+        let next = ns
+            .checked_sub(duration_time_ns(&dur, false))
+            .ok_or_else(|| EcmaError::RangeError("Instant out of range".into()))?;
+        if next.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("Instant out of range".into()));
+        }
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns: next })
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let b = to_instant_data(vm, arg(args, 0))?.epoch_ns;
+        let opts = parse_diff_options(vm, arg(args, 1), "second", "nanosecond", 0, 5)?;
+        let smallest_ns = unit_to_ns(opts.smallest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid smallestUnit".into()))?;
+        let largest_ns = unit_to_ns(opts.largest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid largestUnit".into()))?;
+        let inc = smallest_ns
+            .checked_mul(opts.rounding_increment)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let diff = round_i128_mode(b - a, inc, opts.rounding_mode);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let b = to_instant_data(vm, arg(args, 0))?.epoch_ns;
+        let opts = parse_diff_options(vm, arg(args, 1), "second", "nanosecond", 0, 5)?;
+        let smallest_ns = unit_to_ns(opts.smallest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid smallestUnit".into()))?;
+        let largest_ns = unit_to_ns(opts.largest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid largestUnit".into()))?;
+        let inc = smallest_ns
+            .checked_mul(opts.rounding_increment)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let diff = round_i128_mode(a - b, inc, opts.rounding_mode);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "round", 1, |vm, this, args| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let (smallest, _, r_inc, r_mode) = parse_round_options(vm, arg(args, 0))?;
+        let unit =
+            smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
+        let unit_ns = unit_to_ns(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        if unit_ns > NS_PER_DAY {
+            return Err(EcmaError::RangeError(
+                "Invalid unit for Instant.round".into(),
+            ));
+        }
+        let inc = unit_ns
+            .checked_mul(r_inc)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let rounded = round_i128_mode(ns, inc, r_mode);
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns: rounded })
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let b = to_instant_data(vm, arg(args, 0))?.epoch_ns;
+        Ok(JsValue::from_bool(a == b))
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let opt = arg(args, 0);
+        let opts = parse_to_string_options(vm, opt)?;
+        let tz = opt_prop_str(vm, opt, "timeZone")?;
+        let off = match tz.as_deref() {
+            Some(t) => parse_tz_offset_ns(t)?,
+            None => 0,
+        };
+        let rounded = round_i128_mode(ns, opts.rounding_increment_ns, opts.rounding_mode);
+        let (date, time) = epoch_ns_to_date_time(rounded, off, ISO_CALENDAR);
+        let suffix = if off == 0 {
+            "Z".to_string()
+        } else {
+            format_offset_ns(off)
+        };
+        vm.heap.alloc_string(format!(
+            "{}T{}{suffix}",
+            format_iso_date(&date),
+            format_iso_time_with_precision(&time, opts.precision)
+        ))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        vm.heap.alloc_string(format_instant_iso(ns, 0))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        vm.heap.alloc_string(format_instant_iso(ns, 0))
+    })?;
+    define_method(vm, proto, "toZonedDateTimeISO", 1, |vm, this, args| {
+        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            return Err(EcmaError::TypeError("timeZone is required".into()));
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let _ = parse_tz_offset_ns(&tz)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns: ns,
+                time_zone: tz,
+                calendar: ISO_CALENDAR.to_string(),
+            },
+        )
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.Duration
+// ---------------------------------------------------------------------------
+
+fn duration_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mut d = TemporalDurationData {
+        years: opt_num(vm, arg(args, 0))?.unwrap_or(0.0),
+        months: opt_num(vm, arg(args, 1))?.unwrap_or(0.0),
+        weeks: opt_num(vm, arg(args, 2))?.unwrap_or(0.0),
+        days: opt_num(vm, arg(args, 3))?.unwrap_or(0.0),
+        hours: opt_num(vm, arg(args, 4))?.unwrap_or(0.0),
+        minutes: opt_num(vm, arg(args, 5))?.unwrap_or(0.0),
+        seconds: opt_num(vm, arg(args, 6))?.unwrap_or(0.0),
+        milliseconds: opt_num(vm, arg(args, 7))?.unwrap_or(0.0),
+        microseconds: opt_num(vm, arg(args, 8))?.unwrap_or(0.0),
+        nanoseconds: opt_num(vm, arg(args, 9))?.unwrap_or(0.0),
+    };
+    normalize_duration(&mut d)?;
+    let h = ctor_target(vm, this, "Duration")?;
+    vm.set_host_data(h, Box::new(d))?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(vm, temporal, "Duration", 0, proto, duration_ctor)?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let d = to_duration_data(vm, arg(args, 0))?;
+        alloc_with_data(vm, "Duration", d)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_duration_data(vm, arg(args, 0))?;
+        let b = to_duration_data(vm, arg(args, 1))?;
+        ensure_options_object(arg(args, 2))?;
+        if a.years != 0.0
+            || b.years != 0.0
+            || a.months != 0.0
+            || b.months != 0.0
+            || a.weeks != 0.0
+            || b.weeks != 0.0
+        {
+            return Err(EcmaError::RangeError(
+                "relativeTo is required to compare calendar durations".into(),
+            ));
+        }
+        let na = duration_time_ns(&a, true);
+        let nb = duration_time_ns(&b, true);
+        Ok(JsValue::from_int(na.cmp(&nb) as i32))
+    })?;
+
+    define_getter(vm, proto, "years", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.years,
+        ))
+    })?;
+    define_getter(vm, proto, "months", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.months,
+        ))
+    })?;
+    define_getter(vm, proto, "weeks", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.weeks,
+        ))
+    })?;
+    define_getter(vm, proto, "days", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.days,
+        ))
+    })?;
+    define_getter(vm, proto, "hours", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.hours,
+        ))
+    })?;
+    define_getter(vm, proto, "minutes", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.minutes,
+        ))
+    })?;
+    define_getter(vm, proto, "seconds", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.seconds,
+        ))
+    })?;
+    define_getter(vm, proto, "milliseconds", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.milliseconds,
+        ))
+    })?;
+    define_getter(vm, proto, "microseconds", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.microseconds,
+        ))
+    })?;
+    define_getter(vm, proto, "nanoseconds", |vm, t, _| {
+        Ok(Vm::number_to_value(
+            get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?.nanoseconds,
+        ))
+    })?;
+    define_getter(vm, proto, "sign", |vm, t, _| {
+        let d = get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?;
+        Ok(JsValue::from_int(duration_sign(d)))
+    })?;
+    define_getter(vm, proto, "blank", |vm, t, _| {
+        let d = get_host::<TemporalDurationData>(vm, t, "Temporal.Duration")?;
+        Ok(JsValue::from_bool(duration_sign(d) == 0))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let like = arg(args, 0);
+        if let Some(v) = opt_prop_f64(vm, like, "years")? {
+            d.years = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "months")? {
+            d.months = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "weeks")? {
+            d.weeks = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "days")? {
+            d.days = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "hours")? {
+            d.hours = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "minutes")? {
+            d.minutes = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "seconds")? {
+            d.seconds = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "milliseconds")? {
+            d.milliseconds = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "microseconds")? {
+            d.microseconds = v;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "nanoseconds")? {
+            d.nanoseconds = v;
+        }
+        normalize_duration(&mut d)?;
+        alloc_with_data(vm, "Duration", d)
+    })?;
+    define_method(vm, proto, "negated", 0, |vm, this, _| {
+        let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let neg = |v: f64| if v == 0.0 { 0.0 } else { -v };
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                years: neg(d.years),
+                months: neg(d.months),
+                weeks: neg(d.weeks),
+                days: neg(d.days),
+                hours: neg(d.hours),
+                minutes: neg(d.minutes),
+                seconds: neg(d.seconds),
+                milliseconds: neg(d.milliseconds),
+                microseconds: neg(d.microseconds),
+                nanoseconds: neg(d.nanoseconds),
+            },
+        )
+    })?;
+    define_method(vm, proto, "abs", 0, |vm, this, _| {
+        let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                years: d.years.abs(),
+                months: d.months.abs(),
+                weeks: d.weeks.abs(),
+                days: d.days.abs(),
+                hours: d.hours.abs(),
+                minutes: d.minutes.abs(),
+                seconds: d.seconds.abs(),
+                milliseconds: d.milliseconds.abs(),
+                microseconds: d.microseconds.abs(),
+                nanoseconds: d.nanoseconds.abs(),
+            },
+        )
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let a = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let b = to_duration_data(vm, arg(args, 0))?;
+        let total = duration_time_ns(&a, true) + duration_time_ns(&b, true);
+        let days = total / NS_PER_DAY;
+        let rem = total - days * NS_PER_DAY;
+        let mut out = duration_from_ns(rem);
+        out.days = days as f64;
+        alloc_with_data(vm, "Duration", out)
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let a = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let b = to_duration_data(vm, arg(args, 0))?;
+        let total = duration_time_ns(&a, true) - duration_time_ns(&b, true);
+        let days = total / NS_PER_DAY;
+        let rem = total - days * NS_PER_DAY;
+        let mut out = duration_from_ns(rem);
+        out.days = days as f64;
+        alloc_with_data(vm, "Duration", out)
+    })?;
+    define_method(vm, proto, "round", 1, |vm, this, args| {
+        let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let opt = arg(args, 0);
+        if !opt.is_undefined() && vm.heap.as_str(opt).is_none() {
+            ensure_options_object(opt)?;
+            let rel_v = vm.get_property(opt, "relativeTo")?;
+            if !rel_v.is_undefined() {
+                let _ = to_plain_date_data(vm, rel_v)?;
+            }
+        }
+        let (smallest, largest, r_inc, r_mode) = parse_round_options(vm, opt)?;
+        if smallest.is_none() && largest.is_none() {
+            return Err(EcmaError::RangeError(
+                "smallestUnit or largestUnit is required".into(),
+            ));
+        }
+        let smallest_ns = match smallest.as_deref() {
+            Some(u) => unit_to_ns(u)
+                .ok_or_else(|| EcmaError::RangeError(format!("Invalid smallestUnit: {u}")))?,
+            None => 1,
+        };
+        let largest_ns = match largest.as_deref() {
+            Some("auto") | None => default_largest_unit_ns(&d).max(smallest_ns),
+            Some(u) => unit_to_ns(u)
+                .ok_or_else(|| EcmaError::RangeError(format!("Invalid largestUnit: {u}")))?,
+        };
+        if smallest_ns > largest_ns {
+            return Err(EcmaError::RangeError(
+                "smallestUnit cannot be larger than largestUnit".into(),
+            ));
+        }
+        let inc = smallest_ns
+            .checked_mul(r_inc)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let total = round_i128_mode(duration_time_ns(&d, true), inc, r_mode);
+        let out = balance_duration_from_ns(total, largest_ns);
+        alloc_with_data(vm, "Duration", out)
+    })?;
+    define_method(vm, proto, "total", 1, |vm, this, args| {
+        let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let opt = arg(args, 0);
+        let unit = if let Some(s) = vm.heap.as_str(opt) {
+            s.into_owned()
+        } else {
+            ensure_options_object(opt)?;
+            let rel_v = vm.get_property(opt, "relativeTo")?;
+            if !rel_v.is_undefined() {
+                let _ = to_plain_date_data(vm, rel_v)?;
+            }
+            opt_prop_str(vm, opt, "unit")?
+                .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?
+        };
+        let div = unit_to_ns(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        let total = duration_time_ns(&d, true);
+        Ok(Vm::number_to_value((total as f64) / (div as f64)))
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        let opts = parse_to_string_options(vm, arg(args, 0))?;
+        vm.heap
+            .alloc_string(format_iso_duration_with_options(&d, &opts))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let d = get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        vm.heap.alloc_string(format_iso_duration(d))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let d = get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+        vm.heap.alloc_string(format_iso_duration(d))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.PlainDate
+// ---------------------------------------------------------------------------
+
+fn plain_date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let year = req_i32(vm, arg(args, 0))?;
+    let month = req_i32(vm, arg(args, 1))? as u8;
+    let day = req_i32(vm, arg(args, 2))? as u8;
+    let calendar = to_calendar_arg(vm, arg(args, 3))?;
+    validate_iso_date(year, month, day)?;
+    let h = ctor_target(vm, this, "PlainDate")?;
+    vm.set_host_data(
+        h,
+        Box::new(TemporalPlainDateData {
+            year,
+            month,
+            day,
+            calendar,
+        }),
+    )?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(vm, temporal, "PlainDate", 3, proto, plain_date_ctor)?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let d = to_plain_date_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "PlainDate", d)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_plain_date_data(vm, arg(args, 0))?;
+        let b = to_plain_date_data(vm, arg(args, 1))?;
+        let da = epoch_days_from_ymd(a.year, a.month, a.day);
+        let db = epoch_days_from_ymd(b.year, b.month, b.day);
+        Ok(JsValue::from_int(da.cmp(&db) as i32))
+    })?;
+
+    define_getter(vm, proto, "calendarId", |vm, t, _| {
+        let c = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?
+            .calendar
+            .clone();
+        vm.heap.alloc_string(c)
+    })?;
+    define_getter(vm, proto, "era", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((era, _)) => vm.heap.alloc_string(era),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "eraYear", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((_, ey)) => Ok(JsValue::from_int(ey)),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "year", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(calendar_display_year(
+            &d.calendar,
+            d.year,
+        )))
+    })?;
+    define_getter(vm, proto, "month", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(d.month)))
+    })?;
+    define_getter(vm, proto, "monthCode", |vm, t, _| {
+        let m = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?.month;
+        vm.heap.alloc_string(format!("M{m:02}"))
+    })?;
+    define_getter(vm, proto, "day", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(d.day)))
+    })?;
+    define_getter(vm, proto, "dayOfWeek", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(day_of_week(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "dayOfYear", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(day_of_year(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "weekOfYear", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(
+            iso_week_of_year(d.year, d.month, d.day).0,
+        )))
+    })?;
+    define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(
+            iso_week_of_year(d.year, d.month, d.day).1,
+        ))
+    })?;
+    define_getter(vm, proto, "daysInWeek", |vm, t, _| {
+        let _ = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(7))
+    })?;
+    define_getter(vm, proto, "daysInMonth", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(days_in_month(d.year, d.month))))
+    })?;
+    define_getter(vm, proto, "daysInYear", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(i32::from(days_in_year(d.year))))
+    })?;
+    define_getter(vm, proto, "monthsInYear", |vm, t, _| {
+        let _ = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_int(12))
+    })?;
+    define_getter(vm, proto, "inLeapYear", |vm, t, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, t, "Temporal.PlainDate")?;
+        Ok(JsValue::from_bool(is_leap_year(d.year)))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(y) = opt_prop_f64(vm, like, "year")? {
+            d.year = y.trunc() as i32;
+        }
+        if let Some(m) = opt_prop_f64(vm, like, "month")? {
+            d.month = m.trunc() as u8;
+        }
+        if let Some(day) = opt_prop_f64(vm, like, "day")? {
+            d.day = day.trunc() as u8;
+        }
+        let max_d = days_in_month(d.year, d.month);
+        if d.day > max_d && max_d > 0 {
+            d.day = max_d;
+        }
+        validate_iso_date(d.year, d.month, d.day)?;
+        alloc_with_data(vm, "PlainDate", d)
+    })?;
+    define_method(vm, proto, "withCalendar", 1, |vm, this, args| {
+        let mut d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        d.calendar = to_calendar_arg(vm, arg(args, 0))?;
+        alloc_with_data(vm, "PlainDate", d)
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let next = add_date_duration(&d, &dur)?;
+        alloc_with_data(vm, "PlainDate", next)
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let neg = TemporalDurationData {
+            years: -dur.years,
+            months: -dur.months,
+            weeks: -dur.weeks,
+            days: -dur.days,
+            ..Default::default()
+        };
+        let next = add_date_duration(&d, &neg)?;
+        alloc_with_data(vm, "PlainDate", next)
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let b = to_plain_date_data(vm, arg(args, 0))?;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "day", 6, 9)?;
+        let diff = epoch_days_from_ymd(b.year, b.month, b.day)
+            - epoch_days_from_ymd(a.year, a.month, a.day);
+        let rounded_days = if opts.smallest_unit == "day" && opts.rounding_increment > 1 {
+            round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            ) as i64
+        } else {
+            diff
+        };
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                days: rounded_days as f64,
+                ..Default::default()
+            },
+        )
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let b = to_plain_date_data(vm, arg(args, 0))?;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "day", 6, 9)?;
+        let diff = epoch_days_from_ymd(a.year, a.month, a.day)
+            - epoch_days_from_ymd(b.year, b.month, b.day);
+        let rounded_days = if opts.smallest_unit == "day" && opts.rounding_increment > 1 {
+            round_i128_mode(
+                i128::from(diff),
+                opts.rounding_increment,
+                opts.rounding_mode,
+            ) as i64
+        } else {
+            diff
+        };
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                days: rounded_days as f64,
+                ..Default::default()
+            },
+        )
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let b = to_plain_date_data(vm, arg(args, 0))?;
+        Ok(JsValue::from_bool(
+            a.year == b.year && a.month == b.month && a.day == b.day && a.calendar == b.calendar,
+        ))
+    })?;
+    define_method(vm, proto, "toPlainDateTime", 0, |vm, this, args| {
+        let date = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let time = if args.is_empty() || arg(args, 0).is_undefined() {
+            TemporalPlainTimeData::default()
+        } else {
+            to_plain_time_data(vm, arg(args, 0))?
+        };
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, proto, "toPlainYearMonth", 0, |vm, this, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        alloc_with_data(
+            vm,
+            "PlainYearMonth",
+            TemporalPlainYearMonthData {
+                year: d.year,
+                month: d.month,
+                ref_day: 1,
+                calendar: d.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toPlainMonthDay", 0, |vm, this, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        alloc_with_data(
+            vm,
+            "PlainMonthDay",
+            TemporalPlainMonthDayData {
+                month: d.month,
+                day: d.day,
+                ref_year: 1972,
+                calendar: d.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toZonedDateTime", 1, |vm, this, args| {
+        let date = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        let a = arg(args, 0);
+        let (tz, time) = if let Some(s) = vm.heap.as_str(a) {
+            (s.into_owned(), TemporalPlainTimeData::default())
+        } else {
+            let tz = opt_prop_str(vm, a, "timeZone")?
+                .ok_or_else(|| EcmaError::TypeError("timeZone is required".into()))?;
+            let pt = vm.get_property(a, "plainTime")?;
+            let time = if pt.is_undefined() {
+                TemporalPlainTimeData::default()
+            } else {
+                to_plain_time_data(vm, pt)?
+            };
+            (tz, time)
+        };
+        let off = parse_tz_offset_ns(&tz)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: tz,
+                calendar: date.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
+        ensure_options_object(arg(args, 0))?;
+        vm.heap.alloc_string(format_iso_date(d))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
+        vm.heap.alloc_string(format_iso_date(d))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
+        vm.heap.alloc_string(format_iso_date(d))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.PlainTime
+// ---------------------------------------------------------------------------
+
+fn plain_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let t = TemporalPlainTimeData {
+        hour: opt_i32(vm, arg(args, 0), 0)? as u8,
+        minute: opt_i32(vm, arg(args, 1), 0)? as u8,
+        second: opt_i32(vm, arg(args, 2), 0)? as u8,
+        millisecond: opt_i32(vm, arg(args, 3), 0)? as u16,
+        microsecond: opt_i32(vm, arg(args, 4), 0)? as u16,
+        nanosecond: opt_i32(vm, arg(args, 5), 0)? as u16,
+    };
+    validate_iso_time(&t)?;
+    let h = ctor_target(vm, this, "PlainTime")?;
+    vm.set_host_data(h, Box::new(t))?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(vm, temporal, "PlainTime", 0, proto, plain_time_ctor)?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let t = to_plain_time_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "PlainTime", t)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = time_to_ns(&to_plain_time_data(vm, arg(args, 0))?);
+        let b = time_to_ns(&to_plain_time_data(vm, arg(args, 1))?);
+        Ok(JsValue::from_int(a.cmp(&b) as i32))
+    })?;
+
+    define_getter(vm, proto, "hour", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.hour,
+        )))
+    })?;
+    define_getter(vm, proto, "minute", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.minute,
+        )))
+    })?;
+    define_getter(vm, proto, "second", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.second,
+        )))
+    })?;
+    define_getter(vm, proto, "millisecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.millisecond,
+        )))
+    })?;
+    define_getter(vm, proto, "microsecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.microsecond,
+        )))
+    })?;
+    define_getter(vm, proto, "nanosecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainTimeData>(vm, t, "Temporal.PlainTime")?.nanosecond,
+        )))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(v) = opt_prop_f64(vm, like, "hour")? {
+            t.hour = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "minute")? {
+            t.minute = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "second")? {
+            t.second = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
+            t.millisecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
+            t.microsecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
+            t.nanosecond = v.trunc() as u16;
+        }
+        validate_iso_time(&t)?;
+        alloc_with_data(vm, "PlainTime", t)
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        let next = ns_to_time(time_to_ns(&t) + duration_time_ns(&dur, false));
+        alloc_with_data(vm, "PlainTime", next)
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        let next = ns_to_time(time_to_ns(&t) - duration_time_ns(&dur, false));
+        alloc_with_data(vm, "PlainTime", next)
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a = time_to_ns(get_host::<TemporalPlainTimeData>(
+            vm,
+            this,
+            "Temporal.PlainTime",
+        )?);
+        let b = time_to_ns(&to_plain_time_data(vm, arg(args, 0))?);
+        let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 5)?;
+        let smallest_ns = unit_to_ns(opts.smallest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid smallestUnit".into()))?;
+        let largest_ns = unit_to_ns(opts.largest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid largestUnit".into()))?;
+        let inc = smallest_ns
+            .checked_mul(opts.rounding_increment)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let diff = round_i128_mode(b - a, inc, opts.rounding_mode);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a = time_to_ns(get_host::<TemporalPlainTimeData>(
+            vm,
+            this,
+            "Temporal.PlainTime",
+        )?);
+        let b = time_to_ns(&to_plain_time_data(vm, arg(args, 0))?);
+        let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 5)?;
+        let smallest_ns = unit_to_ns(opts.smallest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid smallestUnit".into()))?;
+        let largest_ns = unit_to_ns(opts.largest_unit)
+            .ok_or_else(|| EcmaError::RangeError("Invalid largestUnit".into()))?;
+        let inc = smallest_ns
+            .checked_mul(opts.rounding_increment)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let diff = round_i128_mode(a - b, inc, opts.rounding_mode);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "round", 1, |vm, this, args| {
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let (smallest, _, r_inc, r_mode) = parse_round_options(vm, arg(args, 0))?;
+        let unit =
+            smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
+        let unit_ns = unit_to_ns(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        if unit_ns >= NS_PER_DAY {
+            return Err(EcmaError::RangeError(
+                "Invalid unit for PlainTime.round".into(),
+            ));
+        }
+        let inc = unit_ns
+            .checked_mul(r_inc)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        alloc_with_data(
+            vm,
+            "PlainTime",
+            ns_to_time(round_i128_mode(time_to_ns(&t), inc, r_mode)),
+        )
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = time_to_ns(get_host::<TemporalPlainTimeData>(
+            vm,
+            this,
+            "Temporal.PlainTime",
+        )?);
+        let b = time_to_ns(&to_plain_time_data(vm, arg(args, 0))?);
+        Ok(JsValue::from_bool(a == b))
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let opts = parse_to_string_options(vm, arg(args, 0))?;
+        let rounded = round_i128_mode(
+            time_to_ns(&t),
+            opts.rounding_increment_ns,
+            opts.rounding_mode,
+        );
+        let rt = ns_to_time(rounded);
+        vm.heap
+            .alloc_string(format_iso_time_with_precision(&rt, opts.precision))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let t = get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        vm.heap.alloc_string(format_iso_time(t))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let t = get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        vm.heap.alloc_string(format_iso_time(t))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.PlainDateTime
+// ---------------------------------------------------------------------------
+
+fn plain_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let year = req_i32(vm, arg(args, 0))?;
+    let month = req_i32(vm, arg(args, 1))? as u8;
+    let day = req_i32(vm, arg(args, 2))? as u8;
+    let time = TemporalPlainTimeData {
+        hour: opt_i32(vm, arg(args, 3), 0)? as u8,
+        minute: opt_i32(vm, arg(args, 4), 0)? as u8,
+        second: opt_i32(vm, arg(args, 5), 0)? as u8,
+        millisecond: opt_i32(vm, arg(args, 6), 0)? as u16,
+        microsecond: opt_i32(vm, arg(args, 7), 0)? as u16,
+        nanosecond: opt_i32(vm, arg(args, 8), 0)? as u16,
+    };
+    let calendar = to_calendar_arg(vm, arg(args, 9))?;
+    validate_iso_date(year, month, day)?;
+    validate_iso_time(&time)?;
+    let h = ctor_target(vm, this, "PlainDateTime")?;
+    vm.set_host_data(
+        h,
+        Box::new(TemporalPlainDateTimeData {
+            date: TemporalPlainDateData {
+                year,
+                month,
+                day,
+                calendar,
+            },
+            time,
+        }),
+    )?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(
+        vm,
+        temporal,
+        "PlainDateTime",
+        3,
+        proto,
+        plain_date_time_ctor,
+    )?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let dt = to_plain_date_time_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "PlainDateTime", dt)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_plain_date_time_data(vm, arg(args, 0))?;
+        let b = to_plain_date_time_data(vm, arg(args, 1))?;
+        let da = epoch_days_from_ymd(a.date.year, a.date.month, a.date.day);
+        let db = epoch_days_from_ymd(b.date.year, b.date.month, b.date.day);
+        let ord = da
+            .cmp(&db)
+            .then_with(|| time_to_ns(&a.time).cmp(&time_to_ns(&b.time)));
+        Ok(JsValue::from_int(ord as i32))
+    })?;
+
+    define_getter(vm, proto, "calendarId", |vm, t, _| {
+        let c = get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+            .date
+            .calendar
+            .clone();
+        vm.heap.alloc_string(c)
+    })?;
+    define_getter(vm, proto, "era", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((era, _)) => vm.heap.alloc_string(era),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "eraYear", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((_, ey)) => Ok(JsValue::from_int(ey)),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "year", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(calendar_display_year(
+            &d.calendar,
+            d.year,
+        )))
+    })?;
+    define_getter(vm, proto, "month", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .date
+                .month,
+        )))
+    })?;
+    define_getter(vm, proto, "monthCode", |vm, t, _| {
+        let m = get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+            .date
+            .month;
+        vm.heap.alloc_string(format!("M{m:02}"))
+    })?;
+    define_getter(vm, proto, "day", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .date
+                .day,
+        )))
+    })?;
+    define_getter(vm, proto, "hour", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .hour,
+        )))
+    })?;
+    define_getter(vm, proto, "minute", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .minute,
+        )))
+    })?;
+    define_getter(vm, proto, "second", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .second,
+        )))
+    })?;
+    define_getter(vm, proto, "millisecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .millisecond,
+        )))
+    })?;
+    define_getter(vm, proto, "microsecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .microsecond,
+        )))
+    })?;
+    define_getter(vm, proto, "nanosecond", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?
+                .time
+                .nanosecond,
+        )))
+    })?;
+    define_getter(vm, proto, "dayOfWeek", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(i32::from(day_of_week(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "dayOfYear", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(i32::from(day_of_year(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "weekOfYear", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(i32::from(
+            iso_week_of_year(d.year, d.month, d.day).0,
+        )))
+    })?;
+    define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(
+            iso_week_of_year(d.year, d.month, d.day).1,
+        ))
+    })?;
+    define_getter(vm, proto, "daysInWeek", |vm, t, _| {
+        let _ = get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?;
+        Ok(JsValue::from_int(7))
+    })?;
+    define_getter(vm, proto, "daysInMonth", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(i32::from(days_in_month(d.year, d.month))))
+    })?;
+    define_getter(vm, proto, "daysInYear", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_int(i32::from(days_in_year(d.year))))
+    })?;
+    define_getter(vm, proto, "monthsInYear", |vm, t, _| {
+        let _ = get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?;
+        Ok(JsValue::from_int(12))
+    })?;
+    define_getter(vm, proto, "inLeapYear", |vm, t, _| {
+        let d = &get_host::<TemporalPlainDateTimeData>(vm, t, "Temporal.PlainDateTime")?.date;
+        Ok(JsValue::from_bool(is_leap_year(d.year)))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut dt =
+            get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(v) = opt_prop_f64(vm, like, "year")? {
+            dt.date.year = v.trunc() as i32;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "month")? {
+            dt.date.month = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "day")? {
+            dt.date.day = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "hour")? {
+            dt.time.hour = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "minute")? {
+            dt.time.minute = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "second")? {
+            dt.time.second = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
+            dt.time.millisecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
+            dt.time.microsecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
+            dt.time.nanosecond = v.trunc() as u16;
+        }
+        validate_iso_date(dt.date.year, dt.date.month, dt.date.day)?;
+        validate_iso_time(&dt.time)?;
+        alloc_with_data(vm, "PlainDateTime", dt)
+    })?;
+    define_method(vm, proto, "withPlainTime", 0, |vm, this, args| {
+        let mut dt =
+            get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        dt.time = if args.is_empty() || arg(args, 0).is_undefined() {
+            TemporalPlainTimeData::default()
+        } else {
+            to_plain_time_data(vm, arg(args, 0))?
+        };
+        alloc_with_data(vm, "PlainDateTime", dt)
+    })?;
+    define_method(vm, proto, "withCalendar", 1, |vm, this, args| {
+        let mut dt =
+            get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        dt.date.calendar = to_calendar_arg(vm, arg(args, 0))?;
+        alloc_with_data(vm, "PlainDateTime", dt)
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let d_added = add_date_duration(&dt.date, &dur)?;
+        let ns = ymd_time_to_epoch_ns(&d_added, &dt.time, 0)? + duration_time_ns(&dur, false);
+        let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let neg = TemporalDurationData {
+            years: -dur.years,
+            months: -dur.months,
+            weeks: -dur.weeks,
+            days: -dur.days,
+            ..Default::default()
+        };
+        let d_sub = add_date_duration(&dt.date, &neg)?;
+        let ns = ymd_time_to_epoch_ns(&d_sub, &dt.time, 0)? - duration_time_ns(&dur, false);
+        let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let b = to_plain_date_time_data(vm, arg(args, 0))?;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let mut diff =
+            ymd_time_to_epoch_ns(&b.date, &b.time, 0)? - ymd_time_to_epoch_ns(&a.date, &a.time, 0)?;
+        if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
+            let inc = smallest_ns
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            diff = round_i128_mode(diff, inc, opts.rounding_mode);
+        }
+        let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let b = to_plain_date_time_data(vm, arg(args, 0))?;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let mut diff =
+            ymd_time_to_epoch_ns(&a.date, &a.time, 0)? - ymd_time_to_epoch_ns(&b.date, &b.time, 0)?;
+        if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
+            let inc = smallest_ns
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            diff = round_i128_mode(diff, inc, opts.rounding_mode);
+        }
+        let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "round", 1, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let (smallest, _, r_inc, r_mode) = parse_round_options(vm, arg(args, 0))?;
+        let unit =
+            smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
+        let unit_ns = unit_to_ns(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        let inc = unit_ns
+            .checked_mul(r_inc)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let ns = round_i128_mode(ymd_time_to_epoch_ns(&dt.date, &dt.time, 0)?, inc, r_mode);
+        let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let b = to_plain_date_time_data(vm, arg(args, 0))?;
+        Ok(JsValue::from_bool(
+            a.date.year == b.date.year
+                && a.date.month == b.date.month
+                && a.date.day == b.date.day
+                && a.date.calendar == b.date.calendar
+                && time_to_ns(&a.time) == time_to_ns(&b.time),
+        ))
+    })?;
+    define_method(vm, proto, "toPlainDate", 0, |vm, this, _| {
+        let date = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?
+            .date
+            .clone();
+        alloc_with_data(vm, "PlainDate", date)
+    })?;
+    define_method(vm, proto, "toPlainTime", 0, |vm, this, _| {
+        let time = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.time;
+        alloc_with_data(vm, "PlainTime", time)
+    })?;
+    define_method(vm, proto, "toZonedDateTime", 1, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+            return Err(EcmaError::TypeError("timeZone is required".into()));
+        } else {
+            vm.format_value(arg(args, 0))
+        };
+        let off = parse_tz_offset_ns(&tz)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&dt.date, &dt.time, off)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: tz,
+                calendar: dt.date.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        let opts = parse_to_string_options(vm, arg(args, 0))?;
+        let rounded_t = round_i128_mode(
+            time_to_ns(&dt.time),
+            opts.rounding_increment_ns,
+            opts.rounding_mode,
+        );
+        let day_carry = rounded_t.div_euclid(NS_PER_DAY) as i64;
+        let time_ns = rounded_t.rem_euclid(NS_PER_DAY);
+        let (year, month, day) = if day_carry != 0 {
+            ymd_from_epoch_days(
+                epoch_days_from_ymd(dt.date.year, dt.date.month, dt.date.day) + day_carry,
+            )
+        } else {
+            (dt.date.year, dt.date.month, dt.date.day)
+        };
+        let rdate = TemporalPlainDateData {
+            year,
+            month,
+            day,
+            calendar: dt.date.calendar,
+        };
+        let rtime = ns_to_time(time_ns);
+        vm.heap.alloc_string(format!(
+            "{}T{}",
+            format_iso_date(&rdate),
+            format_iso_time_with_precision(&rtime, opts.precision)
+        ))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?;
+        vm.heap.alloc_string(format_iso_date_time(dt))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?;
+        vm.heap.alloc_string(format_iso_date_time(dt))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.PlainYearMonth
+// ---------------------------------------------------------------------------
+
+fn plain_year_month_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let year = req_i32(vm, arg(args, 0))?;
+    let month = req_i32(vm, arg(args, 1))? as u8;
+    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let ref_day = opt_i32(vm, arg(args, 3), 1)? as u8;
+    validate_iso_date(year, month, ref_day)?;
+    let h = ctor_target(vm, this, "PlainYearMonth")?;
+    vm.set_host_data(
+        h,
+        Box::new(TemporalPlainYearMonthData {
+            year,
+            month,
+            ref_day,
+            calendar,
+        }),
+    )?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn format_ym(ym: &TemporalPlainYearMonthData) -> String {
+    format!("{}-{:02}", format_iso_year(ym.year), ym.month)
+}
+
+fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(
+        vm,
+        temporal,
+        "PlainYearMonth",
+        2,
+        proto,
+        plain_year_month_ctor,
+    )?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let ym = to_plain_year_month_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "PlainYearMonth", ym)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_plain_year_month_data(vm, arg(args, 0))?;
+        let b = to_plain_year_month_data(vm, arg(args, 1))?;
+        let ord = a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month));
+        Ok(JsValue::from_int(ord as i32))
+    })?;
+
+    define_getter(vm, proto, "calendarId", |vm, t, _| {
+        let c = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?
+            .calendar
+            .clone();
+        vm.heap.alloc_string(c)
+    })?;
+    define_getter(vm, proto, "era", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        match calendar_era_and_year(&ym.calendar, ym.year, ym.month, ym.ref_day) {
+            Some((era, _)) => vm.heap.alloc_string(era),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "eraYear", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        match calendar_era_and_year(&ym.calendar, ym.year, ym.month, ym.ref_day) {
+            Some((_, ey)) => Ok(JsValue::from_int(ey)),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "year", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        Ok(JsValue::from_int(calendar_display_year(
+            &ym.calendar,
+            ym.year,
+        )))
+    })?;
+    define_getter(vm, proto, "month", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?.month,
+        )))
+    })?;
+    define_getter(vm, proto, "monthCode", |vm, t, _| {
+        let m = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?.month;
+        vm.heap.alloc_string(format!("M{m:02}"))
+    })?;
+    define_getter(vm, proto, "daysInMonth", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        Ok(JsValue::from_int(i32::from(days_in_month(
+            ym.year, ym.month,
+        ))))
+    })?;
+    define_getter(vm, proto, "daysInYear", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        Ok(JsValue::from_int(i32::from(days_in_year(ym.year))))
+    })?;
+    define_getter(vm, proto, "monthsInYear", |vm, t, _| {
+        let _ = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        Ok(JsValue::from_int(12))
+    })?;
+    define_getter(vm, proto, "inLeapYear", |vm, t, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, t, "Temporal.PlainYearMonth")?;
+        Ok(JsValue::from_bool(is_leap_year(ym.year)))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(y) = opt_prop_f64(vm, like, "year")? {
+            ym.year = y.trunc() as i32;
+        }
+        if let Some(m) = opt_prop_f64(vm, like, "month")? {
+            ym.month = m.trunc() as u8;
+        }
+        validate_iso_date(ym.year, ym.month, 1)?;
+        alloc_with_data(vm, "PlainYearMonth", ym)
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let total = i64::from(ym.year) * 12
+            + i64::from(ym.month - 1)
+            + (dur.years as i64) * 12
+            + (dur.months as i64);
+        let year = total.div_euclid(12) as i32;
+        let month = (total.rem_euclid(12) + 1) as u8;
+        validate_iso_date(year, month, 1)?;
+        alloc_with_data(
+            vm,
+            "PlainYearMonth",
+            TemporalPlainYearMonthData {
+                year,
+                month,
+                ref_day: 1,
+                calendar: ym.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let total = i64::from(ym.year) * 12 + i64::from(ym.month - 1)
+            - (dur.years as i64) * 12
+            - (dur.months as i64);
+        let year = total.div_euclid(12) as i32;
+        let month = (total.rem_euclid(12) + 1) as u8;
+        validate_iso_date(year, month, 1)?;
+        alloc_with_data(
+            vm,
+            "PlainYearMonth",
+            TemporalPlainYearMonthData {
+                year,
+                month,
+                ref_day: 1,
+                calendar: ym.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let b = to_plain_year_month_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let diff = (i64::from(b.year) * 12 + i64::from(b.month))
+            - (i64::from(a.year) * 12 + i64::from(a.month));
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                years: (diff / 12) as f64,
+                months: (diff % 12) as f64,
+                ..Default::default()
+            },
+        )
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let b = to_plain_year_month_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let diff = (i64::from(a.year) * 12 + i64::from(a.month))
+            - (i64::from(b.year) * 12 + i64::from(b.month));
+        alloc_with_data(
+            vm,
+            "Duration",
+            TemporalDurationData {
+                years: (diff / 12) as f64,
+                months: (diff % 12) as f64,
+                ..Default::default()
+            },
+        )
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let b = to_plain_year_month_data(vm, arg(args, 0))?;
+        Ok(JsValue::from_bool(
+            a.year == b.year && a.month == b.month && a.calendar == b.calendar,
+        ))
+    })?;
+    define_method(vm, proto, "toPlainDate", 1, |vm, this, args| {
+        let ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let dv = vm.get_property(arg(args, 0), "day")?;
+        let day = req_i32(vm, dv)? as u8;
+        validate_iso_date(ym.year, ym.month, day)?;
+        alloc_with_data(
+            vm,
+            "PlainDate",
+            TemporalPlainDateData {
+                year: ym.year,
+                month: ym.month,
+                day,
+                calendar: ym.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        let calendar_name = parse_calendar_name(vm, arg(args, 0))?;
+        let base = if ym.calendar != ISO_CALENDAR
+            || calendar_name == "always"
+            || calendar_name == "critical"
+        {
+            format!(
+                "{}-{:02}-{:02}",
+                format_iso_year(ym.year),
+                ym.month,
+                ym.ref_day
+            )
+        } else {
+            format_ym(&ym)
+        };
+        let out = match calendar_name {
+            "always" => format!("{base}[u-ca={}]", ym.calendar),
+            "critical" => format!("{base}[!u-ca={}]", ym.calendar),
+            "auto" if ym.calendar != ISO_CALENDAR => format!("{base}[u-ca={}]", ym.calendar),
+            _ => base,
+        };
+        vm.heap.alloc_string(out)
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?;
+        vm.heap.alloc_string(format_ym(ym))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let ym = get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?;
+        vm.heap.alloc_string(format_ym(ym))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.PlainMonthDay
+// ---------------------------------------------------------------------------
+
+fn plain_month_day_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let month = req_i32(vm, arg(args, 0))? as u8;
+    let day = req_i32(vm, arg(args, 1))? as u8;
+    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let ref_year = opt_i32(vm, arg(args, 3), 1972)?;
+    validate_iso_date(ref_year, month, day)?;
+    let h = ctor_target(vm, this, "PlainMonthDay")?;
+    vm.set_host_data(
+        h,
+        Box::new(TemporalPlainMonthDayData {
+            month,
+            day,
+            ref_year,
+            calendar,
+        }),
+    )?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn format_md(md: &TemporalPlainMonthDayData) -> String {
+    format!("{:02}-{:02}", md.month, md.day)
+}
+
+fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(
+        vm,
+        temporal,
+        "PlainMonthDay",
+        2,
+        proto,
+        plain_month_day_ctor,
+    )?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let md = to_plain_month_day_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "PlainMonthDay", md)
+    })?;
+
+    define_getter(vm, proto, "calendarId", |vm, t, _| {
+        let c = get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?
+            .calendar
+            .clone();
+        vm.heap.alloc_string(c)
+    })?;
+    define_getter(vm, proto, "monthCode", |vm, t, _| {
+        let m = get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?.month;
+        vm.heap.alloc_string(format!("M{m:02}"))
+    })?;
+    define_getter(vm, proto, "day", |vm, t, _| {
+        Ok(JsValue::from_int(i32::from(
+            get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?.day,
+        )))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let mut md =
+            get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(m) = opt_prop_f64(vm, like, "month")? {
+            md.month = m.trunc() as u8;
+        }
+        if let Some(d) = opt_prop_f64(vm, like, "day")? {
+            md.day = d.trunc() as u8;
+        }
+        validate_iso_date(md.ref_year, md.month, md.day)?;
+        alloc_with_data(vm, "PlainMonthDay", md)
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
+        let b = to_plain_month_day_data(vm, arg(args, 0))?;
+        Ok(JsValue::from_bool(
+            a.month == b.month && a.day == b.day && a.calendar == b.calendar,
+        ))
+    })?;
+    define_method(vm, proto, "toPlainDate", 1, |vm, this, args| {
+        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
+        let yv = vm.get_property(arg(args, 0), "year")?;
+        let year = req_i32(vm, yv)?;
+        validate_iso_date(year, md.month, md.day)?;
+        alloc_with_data(
+            vm,
+            "PlainDate",
+            TemporalPlainDateData {
+                year,
+                month: md.month,
+                day: md.day,
+                calendar: md.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
+        ensure_options_object(arg(args, 0))?;
+        vm.heap.alloc_string(format_md(md))
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
+        vm.heap.alloc_string(format_md(md))
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
+        vm.heap.alloc_string(format_md(md))
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Temporal.ZonedDateTime
+// ---------------------------------------------------------------------------
+
+fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let epoch_ns = vm
+        .heap
+        .as_bigint(arg(args, 0))
+        .ok_or_else(|| EcmaError::TypeError("ZonedDateTime expects a BigInt".into()))?;
+    if epoch_ns.abs() > MAX_INSTANT_NS {
+        return Err(EcmaError::RangeError(
+            "epochNanoseconds out of range".into(),
+        ));
+    }
+    let tz_val = arg(args, 1);
+    if tz_val.is_undefined() {
+        return Err(EcmaError::TypeError("timeZone is required".into()));
+    }
+    let time_zone = vm.format_value(tz_val);
+    let _ = parse_tz_offset_ns(&time_zone)?;
+    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let h = ctor_target(vm, this, "ZonedDateTime")?;
+    vm.set_host_data(
+        h,
+        Box::new(TemporalZonedDateTimeData {
+            epoch_ns,
+            time_zone,
+            calendar,
+        }),
+    )?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn zdt_parts(
+    z: &TemporalZonedDateTimeData,
+) -> EcmaResult<(TemporalPlainDateData, TemporalPlainTimeData, i128)> {
+    let off = parse_tz_offset_ns(&z.time_zone)?;
+    let (d, t) = epoch_ns_to_date_time(z.epoch_ns, off, &z.calendar);
+    Ok((d, t, off))
+}
+
+fn format_zdt_iso(z: &TemporalZonedDateTimeData) -> EcmaResult<String> {
+    let (d, t, off) = zdt_parts(z)?;
+    Ok(format!(
+        "{}T{}{}[{}]",
+        format_iso_date(&d),
+        format_iso_time(&t),
+        format_offset_ns(off),
+        z.time_zone
+    ))
+}
+
+fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    let cid = register_temporal_ctor(
+        vm,
+        temporal,
+        "ZonedDateTime",
+        2,
+        proto,
+        zoned_date_time_ctor,
+    )?;
+
+    define_static(vm, cid, "from", 1, |vm, _, args| {
+        let z = to_zoned_date_time_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        alloc_with_data(vm, "ZonedDateTime", z)
+    })?;
+    define_static(vm, cid, "compare", 2, |vm, _, args| {
+        let a = to_zoned_date_time_data(vm, arg(args, 0))?;
+        let b = to_zoned_date_time_data(vm, arg(args, 1))?;
+        Ok(JsValue::from_int(a.epoch_ns.cmp(&b.epoch_ns) as i32))
+    })?;
+
+    define_getter(vm, proto, "calendarId", |vm, t, _| {
+        let c = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?
+            .calendar
+            .clone();
+        vm.heap.alloc_string(c)
+    })?;
+    define_getter(vm, proto, "timeZoneId", |vm, t, _| {
+        let tz = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?
+            .time_zone
+            .clone();
+        vm.heap.alloc_string(tz)
+    })?;
+    define_getter(vm, proto, "epochMilliseconds", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(Vm::number_to_value(z.epoch_ns.div_euclid(NS_PER_MS) as f64))
+    })?;
+    define_getter(vm, proto, "epochNanoseconds", |vm, t, _| {
+        let ns = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?.epoch_ns;
+        vm.heap.alloc_bigint(ns)
+    })?;
+    define_getter(vm, proto, "offset", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let off = parse_tz_offset_ns(&z.time_zone)?;
+        vm.heap.alloc_string(format_offset_ns(off))
+    })?;
+    define_getter(vm, proto, "offsetNanoseconds", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let off = parse_tz_offset_ns(&z.time_zone)?;
+        Ok(Vm::number_to_value(off as f64))
+    })?;
+    define_getter(vm, proto, "era", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((era, _)) => vm.heap.alloc_string(era),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "eraYear", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        match calendar_era_and_year(&d.calendar, d.year, d.month, d.day) {
+            Some((_, ey)) => Ok(JsValue::from_int(ey)),
+            None => Ok(JsValue::undefined()),
+        }
+    })?;
+    define_getter(vm, proto, "year", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(calendar_display_year(
+            &d.calendar,
+            d.year,
+        )))
+    })?;
+    define_getter(vm, proto, "month", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.0.month)))
+    })?;
+    define_getter(vm, proto, "monthCode", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let m = zdt_parts(z)?.0.month;
+        vm.heap.alloc_string(format!("M{m:02}"))
+    })?;
+    define_getter(vm, proto, "day", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.0.day)))
+    })?;
+    define_getter(vm, proto, "hour", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.hour)))
+    })?;
+    define_getter(vm, proto, "minute", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.minute)))
+    })?;
+    define_getter(vm, proto, "second", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.second)))
+    })?;
+    define_getter(vm, proto, "millisecond", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.millisecond)))
+    })?;
+    define_getter(vm, proto, "microsecond", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.microsecond)))
+    })?;
+    define_getter(vm, proto, "nanosecond", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(i32::from(zdt_parts(z)?.1.nanosecond)))
+    })?;
+    define_getter(vm, proto, "dayOfWeek", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(i32::from(day_of_week(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "dayOfYear", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(i32::from(day_of_year(
+            d.year, d.month, d.day,
+        ))))
+    })?;
+    define_getter(vm, proto, "weekOfYear", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(i32::from(
+            iso_week_of_year(d.year, d.month, d.day).0,
+        )))
+    })?;
+    define_getter(vm, proto, "yearOfWeek", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(
+            iso_week_of_year(d.year, d.month, d.day).1,
+        ))
+    })?;
+    define_getter(vm, proto, "daysInWeek", |vm, t, _| {
+        let _ = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(7))
+    })?;
+    define_getter(vm, proto, "daysInMonth", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(i32::from(days_in_month(d.year, d.month))))
+    })?;
+    define_getter(vm, proto, "daysInYear", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_int(i32::from(days_in_year(d.year))))
+    })?;
+    define_getter(vm, proto, "monthsInYear", |vm, t, _| {
+        let _ = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(12))
+    })?;
+    define_getter(vm, proto, "inLeapYear", |vm, t, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        let d = zdt_parts(z)?.0;
+        Ok(JsValue::from_bool(is_leap_year(d.year)))
+    })?;
+    define_getter(vm, proto, "hoursInDay", |vm, t, _| {
+        let _ = get_host::<TemporalZonedDateTimeData>(vm, t, "Temporal.ZonedDateTime")?;
+        Ok(JsValue::from_int(24))
+    })?;
+
+    define_method(vm, proto, "with", 1, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let (mut d, mut time, off) = zdt_parts(&z)?;
+        let like = arg(args, 0);
+        ensure_options_object(arg(args, 1))?;
+        if let Some(v) = opt_prop_f64(vm, like, "year")? {
+            d.year = v.trunc() as i32;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "month")? {
+            d.month = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "day")? {
+            d.day = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "hour")? {
+            time.hour = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "minute")? {
+            time.minute = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "second")? {
+            time.second = v.trunc() as u8;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
+            time.millisecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
+            time.microsecond = v.trunc() as u16;
+        }
+        if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
+            time.nanosecond = v.trunc() as u16;
+        }
+        validate_iso_date(d.year, d.month, d.day)?;
+        validate_iso_time(&time)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&d, &time, off)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "withPlainTime", 0, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let (d, _, off) = zdt_parts(&z)?;
+        let time = if args.is_empty() || arg(args, 0).is_undefined() {
+            TemporalPlainTimeData::default()
+        } else {
+            to_plain_time_data(vm, arg(args, 0))?
+        };
+        let epoch_ns = ymd_time_to_epoch_ns(&d, &time, off)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "withTimeZone", 1, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let tz = vm.format_value(arg(args, 0));
+        let _ = parse_tz_offset_ns(&tz)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns: z.epoch_ns,
+                time_zone: tz,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "withCalendar", 1, |vm, this, args| {
+        let mut z =
+            get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        z.calendar = to_calendar_arg(vm, arg(args, 0))?;
+        alloc_with_data(vm, "ZonedDateTime", z)
+    })?;
+    define_method(vm, proto, "add", 1, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let (d, time, off) = zdt_parts(&z)?;
+        let d_next = add_date_duration(&d, &dur)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&d_next, &time, off)? + duration_time_ns(&dur, false);
+        if epoch_ns.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("ZonedDateTime out of range".into()));
+        }
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "subtract", 1, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let dur = to_duration_data(vm, arg(args, 0))?;
+        ensure_options_object(arg(args, 1))?;
+        let (d, time, off) = zdt_parts(&z)?;
+        let neg = TemporalDurationData {
+            years: -dur.years,
+            months: -dur.months,
+            weeks: -dur.weeks,
+            days: -dur.days,
+            ..Default::default()
+        };
+        let d_next = add_date_duration(&d, &neg)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&d_next, &time, off)? - duration_time_ns(&dur, false);
+        if epoch_ns.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError("ZonedDateTime out of range".into()));
+        }
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "until", 1, |vm, this, args| {
+        let a = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.epoch_ns;
+        let b = to_zoned_date_time_data(vm, arg(args, 0))?.epoch_ns;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let mut diff = b - a;
+        if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
+            let inc = smallest_ns
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            diff = round_i128_mode(diff, inc, opts.rounding_mode);
+        }
+        let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "since", 1, |vm, this, args| {
+        let a = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.epoch_ns;
+        let b = to_zoned_date_time_data(vm, arg(args, 0))?.epoch_ns;
+        let opts = parse_diff_options(vm, arg(args, 1), "day", "nanosecond", 0, 9)?;
+        let mut diff = a - b;
+        if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
+            let inc = smallest_ns
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            diff = round_i128_mode(diff, inc, opts.rounding_mode);
+        }
+        let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
+        alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
+    })?;
+    define_method(vm, proto, "round", 1, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let (smallest, _, r_inc, r_mode) = parse_round_options(vm, arg(args, 0))?;
+        let unit =
+            smallest.ok_or_else(|| EcmaError::RangeError("smallestUnit is required".into()))?;
+        let unit_ns = unit_to_ns(&unit)
+            .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+        let inc = unit_ns
+            .checked_mul(r_inc)
+            .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+        let rounded = round_i128_mode(z.epoch_ns, inc, r_mode);
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns: rounded,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "equals", 1, |vm, this, args| {
+        let a = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let b = to_zoned_date_time_data(vm, arg(args, 0))?;
+        Ok(JsValue::from_bool(
+            a.epoch_ns == b.epoch_ns && a.time_zone == b.time_zone && a.calendar == b.calendar,
+        ))
+    })?;
+    define_method(vm, proto, "toInstant", 0, |vm, this, _| {
+        let ns =
+            get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.epoch_ns;
+        alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns: ns })
+    })?;
+    define_method(vm, proto, "toPlainDate", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        alloc_with_data(vm, "PlainDate", zdt_parts(z)?.0)
+    })?;
+    define_method(vm, proto, "toPlainTime", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        alloc_with_data(vm, "PlainTime", zdt_parts(z)?.1)
+    })?;
+    define_method(vm, proto, "toPlainDateTime", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        let (date, time, _) = zdt_parts(z)?;
+        alloc_with_data(
+            vm,
+            "PlainDateTime",
+            TemporalPlainDateTimeData { date, time },
+        )
+    })?;
+    define_method(vm, proto, "startOfDay", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let (date, _, off) = zdt_parts(&z)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&date, &TemporalPlainTimeData::default(), off)?;
+        alloc_with_data(
+            vm,
+            "ZonedDateTime",
+            TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: z.time_zone,
+                calendar: z.calendar,
+            },
+        )
+    })?;
+    define_method(vm, proto, "toString", 0, |vm, this, args| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+        let opts = parse_to_string_options(vm, arg(args, 0))?;
+        let rounded_ns =
+            round_i128_mode(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
+        let off = parse_tz_offset_ns(&z.time_zone)?;
+        let (d, t) = epoch_ns_to_date_time(rounded_ns, off, &z.calendar);
+        let s = format!(
+            "{}T{}{}[{}]",
+            format_iso_date(&d),
+            format_iso_time_with_precision(&t, opts.precision),
+            format_offset_ns(off),
+            z.time_zone
+        );
+        vm.heap.alloc_string(s)
+    })?;
+    define_method(vm, proto, "toJSON", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        let s = format_zdt_iso(z)?;
+        vm.heap.alloc_string(s)
+    })?;
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        let s = format_zdt_iso(z)?;
+        vm.heap.alloc_string(s)
+    })?;
+    define_method(vm, proto, "valueOf", 0, value_of_throws)?;
+    Ok(())
+}

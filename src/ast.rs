@@ -122,6 +122,8 @@ pub struct ClassMethod {
 pub struct ClassField {
     /// Field name (includes leading `#` for private fields).
     pub name: String,
+    /// Optional computed key expression (`[expr] = init`).
+    pub computed_key: Option<Expr>,
     /// Optional initializer expression.
     pub init: Option<Expr>,
     /// Whether the field is marked `static`.
@@ -501,6 +503,8 @@ pub enum ArrayElem {
     Value(Expr),
     /// Spread element `...expr`.
     Spread(Expr),
+    /// Elided sparse hole (e.g. `[, 1]`).
+    Hole,
 }
 
 /// Argument entry in a call or `new` expression.

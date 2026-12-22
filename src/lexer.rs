@@ -288,6 +288,8 @@ pub struct Lexer<'a> {
     line_start: bool,
     /// Whether lexing an ES module (disables Annex B HTML comments and octal escapes).
     is_module: bool,
+    /// Whether the immediately preceding token was `.` or `?.`.
+    after_dot: bool,
     _src: &'a str,
 }
 
@@ -303,6 +305,7 @@ impl<'a> Lexer<'a> {
             regex_allowed: true,
             line_start: true,
             is_module: false,
+            after_dot: false,
             _src: src,
         }
     }
@@ -357,6 +360,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_trivia(&mut self) -> EcmaResult<()> {
+        if self.pos == 0 && self.peek() == Some('#') && self.peek_at(1) == Some('!') {
+            while let Some(c) = self.advance() {
+                if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    break;
+                }
+            }
+        }
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
                 self.advance();
@@ -417,6 +427,38 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    fn next_non_ws_char(&self) -> Option<char> {
+        let mut i = self.pos;
+        while let Some(&c) = self.chars.get(i) {
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == '/' && self.chars.get(i + 1) == Some(&'/') {
+                while let Some(&lc) = self.chars.get(i) {
+                    i += 1;
+                    if matches!(lc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '/' && self.chars.get(i + 1) == Some(&'*') {
+                i += 2;
+                while let Some(&bc) = self.chars.get(i) {
+                    i += 1;
+                    if bc == '*' && self.chars.get(i) == Some(&'/') {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            return Some(c);
+        }
+        None
+    }
+
     fn next_token(&mut self) -> EcmaResult<Token> {
         self.skip_trivia()?;
         let span = self.span();
@@ -435,12 +477,14 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 let kind = self.read_template_chunk(false)?;
                 self.regex_allowed = token_allows_regex(&kind);
+                self.after_dot = false;
                 return Ok(Token { kind, span });
             }
             *depth -= 1;
             self.advance();
             let kind = TokenKind::RBrace;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
@@ -451,6 +495,7 @@ impl<'a> Lexer<'a> {
             self.advance();
             let kind = TokenKind::LBrace;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
@@ -458,6 +503,7 @@ impl<'a> Lexer<'a> {
             self.advance();
             let kind = self.read_template_chunk(true)?;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
@@ -465,12 +511,14 @@ impl<'a> Lexer<'a> {
             let s = self.read_string(ch)?;
             let kind = TokenKind::String(s);
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
         if ch == '/' && self.regex_allowed && !matches!(self.peek_at(1), Some('/' | '*')) {
             let kind = self.read_regexp()?;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
@@ -494,6 +542,7 @@ impl<'a> Lexer<'a> {
             }
             let kind = TokenKind::PrivateIdent(s);
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
@@ -501,17 +550,20 @@ impl<'a> Lexer<'a> {
         {
             let kind = self.read_number_or_bigint()?;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
         if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
             let kind = self.read_ident_or_keyword()?;
             self.regex_allowed = token_allows_regex(&kind);
+            self.after_dot = false;
             return Ok(Token { kind, span });
         }
 
         let kind = self.read_punct_or_op()?;
         self.regex_allowed = token_allows_regex(&kind);
+        self.after_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
         Ok(Token { kind, span })
     }
 
@@ -568,6 +620,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        crate::builtins::validate_regexp_literal(&pattern, &flags)?;
         Ok(TokenKind::RegExp { pattern, flags })
     }
 
@@ -625,11 +678,18 @@ impl<'a> Lexer<'a> {
         let hex = if is_braced {
             self.advance();
             let mut s = String::new();
+            let mut closed = false;
             while let Some(c) = self.advance() {
                 if c == '}' {
+                    closed = true;
                     break;
                 }
                 s.push(c);
+            }
+            if !closed {
+                return Err(EcmaError::SyntaxError(
+                    "Unterminated unicode escape sequence".into(),
+                ));
             }
             s
         } else {
@@ -642,6 +702,11 @@ impl<'a> Lexer<'a> {
             }
             s
         };
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Invalid unicode escape: {hex}"
+            )));
+        }
         let code = u32::from_str_radix(&hex, 16)
             .map_err(|_| EcmaError::SyntaxError(format!("Invalid unicode escape: {hex}")))?;
         if (0xD800..=0xDBFF).contains(&code) {
@@ -719,6 +784,15 @@ impl<'a> Lexer<'a> {
                 return Ok(TokenKind::TemplateMiddle { cooked, raw });
             }
             if ch == '\\' {
+                if let Some(esc) = self.peek() {
+                    let is_invalid_decimal_esc = matches!(esc, '1'..='9')
+                        || (esc == '0' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()));
+                    if is_invalid_decimal_esc {
+                        return Err(EcmaError::SyntaxError(
+                            "Octal escape sequences are not allowed in template strings".into(),
+                        ));
+                    }
+                }
                 raw.push('\\');
                 let esc_start = self.pos;
                 cooked.push(self.read_escape()?);
@@ -733,6 +807,43 @@ impl<'a> Lexer<'a> {
         Err(EcmaError::SyntaxError(
             "Unterminated template literal".into(),
         ))
+    }
+
+    fn read_digits_with_separators(&mut self, radix: u32) -> EcmaResult<(String, bool)> {
+        let mut s = String::new();
+        let mut has_digit = false;
+        let mut prev_sep = false;
+        let mut has_sep = false;
+        while let Some(c) = self.peek() {
+            if c.is_digit(radix) {
+                s.push(c);
+                has_digit = true;
+                prev_sep = false;
+                self.advance();
+            } else if c == '_' {
+                if !has_digit {
+                    return Err(EcmaError::SyntaxError(
+                        "Numeric separator is not allowed at start of digits".into(),
+                    ));
+                }
+                if prev_sep {
+                    return Err(EcmaError::SyntaxError(
+                        "Only one underscore is allowed as numeric separator".into(),
+                    ));
+                }
+                prev_sep = true;
+                has_sep = true;
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if prev_sep {
+            return Err(EcmaError::SyntaxError(
+                "Numeric separator is not allowed at end of digits".into(),
+            ));
+        }
+        Ok((s, has_sep))
     }
 
     fn read_number_or_bigint(&mut self) -> EcmaResult<TokenKind> {
@@ -753,19 +864,24 @@ impl<'a> Lexer<'a> {
                 return self.read_radix_number_or_bigint(8);
             }
         }
-        let mut s = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                s.push(c);
-                self.advance();
-            } else if c == '_' {
-                self.advance();
-            } else {
-                break;
-            }
+        let (mut s, int_has_sep) = self.read_digits_with_separators(10)?;
+        if int_has_sep && s.len() > 1 && s.starts_with('0') {
+            return Err(EcmaError::SyntaxError(
+                "Numeric separator is not allowed in leading-zero decimal literal".into(),
+            ));
         }
         if self.peek() == Some('n') {
             self.advance();
+            if s.len() > 1 && s.starts_with('0') {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid BigInt literal: leading zero".into(),
+                ));
+            }
+            if matches!(self.peek(), Some(c) if is_ident_start(c) || c == '\\') {
+                return Err(EcmaError::SyntaxError(
+                    "Identifier directly after BigInt literal".into(),
+                ));
+            }
             let val = s
                 .parse::<i128>()
                 .map_err(|_| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
@@ -774,16 +890,8 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('.') {
             s.push('.');
             self.advance();
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    s.push(c);
-                    self.advance();
-                } else if c == '_' {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            let (frac, _) = self.read_digits_with_separators(10)?;
+            s.push_str(&frac);
         }
         if matches!(self.peek(), Some('e' | 'E')) {
             s.push('e');
@@ -792,16 +900,18 @@ impl<'a> Lexer<'a> {
                 s.push(sign);
                 self.advance();
             }
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    s.push(c);
-                    self.advance();
-                } else if c == '_' {
-                    self.advance();
-                } else {
-                    break;
-                }
+            let (exp, _) = self.read_digits_with_separators(10)?;
+            if exp.is_empty() {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid exponent in number literal".into(),
+                ));
             }
+            s.push_str(&exp);
+        }
+        if matches!(self.peek(), Some(c) if is_ident_start(c) || c == '\\') {
+            return Err(EcmaError::SyntaxError(
+                "Identifier directly after numeric literal".into(),
+            ));
         }
         let n = s
             .parse::<f64>()
@@ -810,23 +920,23 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_radix_number_or_bigint(&mut self, radix: u32) -> EcmaResult<TokenKind> {
-        let mut s = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_digit(radix) {
-                s.push(c);
-                self.advance();
-            } else if c == '_' {
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        let (s, _) = self.read_digits_with_separators(radix)?;
         if self.peek() == Some('n') {
             self.advance();
+            if matches!(self.peek(), Some(c) if is_ident_start(c) || c == '\\') {
+                return Err(EcmaError::SyntaxError(
+                    "Identifier directly after BigInt literal".into(),
+                ));
+            }
             let val = i128::from_str_radix(&s, radix).map_err(|_| {
                 EcmaError::SyntaxError(format!("Invalid base-{radix} BigInt literal: {s}n"))
             })?;
             return Ok(TokenKind::BigInt(val));
+        }
+        if matches!(self.peek(), Some(c) if is_ident_start(c) || c == '\\') {
+            return Err(EcmaError::SyntaxError(
+                "Identifier directly after numeric literal".into(),
+            ));
         }
         let val = u64::from_str_radix(&s, radix)
             .map_err(|_| EcmaError::SyntaxError(format!("Invalid base-{radix} literal: {s}")))?;
@@ -850,6 +960,14 @@ impl<'a> Lexer<'a> {
             }
         }
         if has_escape {
+            if is_reserved_word(s.as_str())
+                && !self.after_dot
+                && !matches!(self.next_non_ws_char(), Some(':' | '('))
+            {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Keyword must not contain escaped characters: {s}"
+                )));
+            }
             return Ok(TokenKind::Ident(s));
         }
         Ok(match s.as_str() {
@@ -1082,12 +1200,64 @@ impl<'a> Lexer<'a> {
     }
 }
 
+fn is_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
+}
+
 fn is_ident_start(ch: char) -> bool {
-    ch.is_alphabetic() || ch == '_' || ch == '$'
+    ch.is_alphabetic()
+        || matches!(
+            ch,
+            '_' | '$' | '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+        )
 }
 
 fn is_ident_part(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$'
+    is_ident_start(ch)
+        || ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '\u{00B7}' | '\u{0387}' | '\u{1369}'
+                ..='\u{1371}' | '\u{19DA}' | '\u{200C}' | '\u{200D}'
+        )
 }
 
 fn token_allows_regex(kind: &TokenKind) -> bool {

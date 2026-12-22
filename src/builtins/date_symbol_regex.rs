@@ -1,5 +1,6 @@
 //! `Symbol` and `regexr`-backed `RegExp` built-ins.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +18,7 @@ static NEXT_SYMBOL_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_PATTERN_BYTES: usize = 16 * 1024;
 
 /// Maximum allowed `RegExp` input haystack length in bytes.
-const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum expanded HIR node count passed to `regexr::RegexBuilder::size_limit`.
 const REGEX_SIZE_LIMIT: u32 = 65_536;
@@ -43,7 +44,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
-        let well_known: [(&str, &str); 9] = [
+        let well_known: [(&str, &str); 14] = [
             ("iterator", "Symbol.iterator"),
             ("asyncIterator", "Symbol.asyncIterator"),
             ("toStringTag", "Symbol.toStringTag"),
@@ -51,8 +52,13 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             ("species", "Symbol.species"),
             ("hasInstance", "Symbol.hasInstance"),
             ("replace", "Symbol.replace"),
+            ("match", "Symbol.match"),
+            ("matchAll", "Symbol.matchAll"),
+            ("search", "Symbol.search"),
+            ("split", "Symbol.split"),
             ("dispose", "Symbol.dispose"),
             ("asyncDispose", "Symbol.asyncDispose"),
+            ("unscopables", "Symbol.unscopables"),
         ];
         for (prop, desc) in well_known {
             let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -155,6 +161,40 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .set_property(proto, "exec", exec_fn, &mut vm.shapes)?;
 
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let compile_fn = vm.alloc_builtin(regexp_compile)?;
+    set_fn_meta(vm, compile_fn, "compile", 2)?;
+    let _ = vm
+        .heap
+        .define_property(proto, "compile", compile_fn, method_desc, &mut vm.shapes)?;
+
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+        type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+        let sym_methods: [(&str, &str, MethodFn, i32); 5] = [
+            ("match", "[Symbol.match]", regexp_symbol_match, 1),
+            ("matchAll", "[Symbol.matchAll]", regexp_symbol_match_all, 1),
+            ("replace", "[Symbol.replace]", regexp_symbol_replace, 2),
+            ("search", "[Symbol.search]", regexp_symbol_search, 1),
+            ("split", "[Symbol.split]", regexp_symbol_split, 2),
+        ];
+        for (sym_name, fn_name, fn_ptr, len) in sym_methods {
+            if let Ok(sym) = vm.get_property(sym_ctor, sym_name)
+                && sym
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+            {
+                let key = vm.to_property_key(sym).into_owned();
+                let func = vm.alloc_builtin(fn_ptr)?;
+                set_fn_meta(vm, func, fn_name, len)?;
+                let _ = vm
+                    .heap
+                    .define_property(proto, &key, func, method_desc, &mut vm.shapes)?;
+            }
+        }
+    }
+
     let ctor = vm.alloc_builtin(regexp_ctor)?;
     let ctor_nid = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
@@ -165,10 +205,29 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.set_native_prop(nid, "escape", esc_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    let getter_attrs = crate::property::PropertyAttributes::new(false, false, true);
+    type GetterFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let proto_getters: [(&str, GetterFn); 10] = [
+        ("flags", regexp_get_flags),
+        ("source", regexp_get_source),
+        ("global", regexp_get_global),
+        ("ignoreCase", regexp_get_ignore_case),
+        ("multiline", regexp_get_multiline),
+        ("dotAll", regexp_get_dot_all),
+        ("unicode", regexp_get_unicode),
+        ("unicodeSets", regexp_get_unicode_sets),
+        ("sticky", regexp_get_sticky),
+        ("hasIndices", regexp_get_has_indices),
+    ];
+    for (name, getter_fn) in proto_getters {
+        let getter = vm.alloc_builtin(getter_fn)?;
+        set_getter_meta(vm, getter, &format!("get {name}"))?;
+        vm.define_accessor(proto, name, Some(getter), None, getter_attrs)?;
+    }
+
     if let Some(ctor_h) = ctor.as_handle() {
-        let attrs = crate::property::PropertyAttributes::new(false, false, true);
-        type StaticGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-        let getters: [(&str, StaticGetter); 19] = [
+        let attrs = getter_attrs;
+        let getters: [(&str, GetterFn); 19] = [
             ("lastMatch", regexp_static_last_match),
             ("$&", regexp_static_last_match),
             ("leftContext", regexp_static_left_context),
@@ -193,6 +252,17 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             let getter = vm.alloc_builtin(getter_fn)?;
             vm.define_accessor(ctor_h, name, Some(getter), None, attrs)?;
         }
+        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
+            && species_sym
+                .as_handle()
+                .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+        {
+            let species_key = vm.to_property_key(species_sym).into_owned();
+            let species_getter = vm.alloc_builtin(regexp_get_species)?;
+            set_getter_meta(vm, species_getter, "get [Symbol.species]")?;
+            vm.define_accessor(ctor_h, &species_key, Some(species_getter), None, attrs)?;
+        }
     }
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
@@ -204,39 +274,164 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-/// Allocates a compiled `RegExp` object from pattern source and raw flags.
-pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<JsValue> {
+fn set_fn_meta(vm: &mut Vm, func: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = func.as_handle() else {
+        return Ok(());
+    };
+    let bag = vm.resolve_prop_target(h)?;
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        false, false, true,
+    ));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
+fn set_getter_meta(vm: &mut Vm, getter: JsValue, name: &str) -> EcmaResult<()> {
+    set_fn_meta(vm, getter, name, 0)
+}
+
+fn regexp_get_species(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
+}
+
+fn is_regexp_proto(vm: &Vm, h: Handle) -> bool {
+    vm.regexp_proto == Some(h)
+}
+
+fn require_object_this(this: JsValue, prop: &str) -> EcmaResult<Handle> {
+    let Some(h) = this.as_handle().filter(|h| {
+        !matches!(
+            h.kind(),
+            crate::value::HeapKind::String
+                | crate::value::HeapKind::Symbol
+                | crate::value::HeapKind::BigInt
+        )
+    }) else {
+        return Err(EcmaError::TypeError(format!(
+            "get RegExp.prototype.{prop} called on non-object"
+        )));
+    };
+    Ok(h)
+}
+
+fn regexp_get_flags(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = require_object_this(this, "flags")?;
+    let mut out = String::with_capacity(8);
+    let checks: [(&str, char); 8] = [
+        ("hasIndices", 'd'),
+        ("global", 'g'),
+        ("ignoreCase", 'i'),
+        ("multiline", 'm'),
+        ("dotAll", 's'),
+        ("unicode", 'u'),
+        ("unicodeSets", 'v'),
+        ("sticky", 'y'),
+    ];
+    for (prop, ch) in checks {
+        let val = vm.get_property(this, prop)?;
+        if vm.is_truthy(val) {
+            out.push(ch);
+        }
+    }
+    vm.heap.alloc_string(&out)
+}
+
+fn regexp_get_source(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_object_this(this, "source")?;
+    let src = match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => {
+            if re.source.is_empty() {
+                "(?:)".to_owned()
+            } else {
+                re.source.clone()
+            }
+        }
+        _ if is_regexp_proto(vm, h) => "(?:)".to_owned(),
+        _ => {
+            return Err(EcmaError::TypeError(
+                "get RegExp.prototype.source called on incompatible receiver".into(),
+            ));
+        }
+    };
+    vm.heap.alloc_string(&src)
+}
+
+fn regexp_flag_getter(
+    vm: &Vm,
+    this: JsValue,
+    prop: &str,
+    extract: fn(&JsRegExp) -> bool,
+) -> EcmaResult<JsValue> {
+    let h = require_object_this(this, prop)?;
+    match vm.heap.get(h) {
+        Some(HeapObject::RegExp(re)) => Ok(JsValue::from_bool(extract(re))),
+        _ if is_regexp_proto(vm, h) => Ok(JsValue::undefined()),
+        _ => Err(EcmaError::TypeError(format!(
+            "get RegExp.prototype.{prop} called on incompatible receiver"
+        ))),
+    }
+}
+
+fn regexp_get_global(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "global", |re| re.global)
+}
+
+fn regexp_get_ignore_case(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "ignoreCase", |re| re.ignore_case)
+}
+
+fn regexp_get_multiline(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "multiline", |re| re.multiline)
+}
+
+fn regexp_get_dot_all(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "dotAll", |re| re.dot_all)
+}
+
+fn regexp_get_unicode(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "unicode", |re| re.flags.contains('u'))
+}
+
+fn regexp_get_unicode_sets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "unicodeSets", |re| re.flags.contains('v'))
+}
+
+fn regexp_get_sticky(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "sticky", |re| re.sticky)
+}
+
+fn regexp_get_has_indices(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    regexp_flag_getter(vm, this, "hasIndices", |re| re.flags.contains('d'))
+}
+
+fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<JsRegExp> {
     if source.len() > MAX_PATTERN_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp pattern exceeds maximum allowed length".into(),
         ));
     }
-    let (ignore_case, multiline, dot_all, global, sticky) = parse_flags(raw_flags)?;
-    let flags = format_flags(global, ignore_case, multiline, dot_all, sticky);
+    let parsed = parse_flags(raw_flags)?;
+    let flags = format_flags(&parsed);
+    let ignore_case = parsed.ignore_case;
+    let multiline = parsed.multiline;
+    let dot_all = parsed.dot_all;
+    let global = parsed.global;
+    let sticky = parsed.sticky;
     let cache_key = (source.to_owned(), flags.clone());
     let regex = if let Some(cached) = vm.regex_cache.get(&cache_key) {
         Arc::clone(cached)
     } else {
-        let effective = build_effective_pattern(source, ignore_case, multiline, dot_all);
-        let compiled = RegexBuilder::new(&effective)
-            .size_limit(REGEX_SIZE_LIMIT)
-            .nest_limit(REGEX_NEST_LIMIT)
-            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-            .jit(true)
-            .build()
-            .or_else(|err| {
-                let msg = err.to_string();
-                if msg.contains("JIT") || msg.contains("jit") || msg.contains("unsupported") {
-                    RegexBuilder::new(&effective)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .nest_limit(REGEX_NEST_LIMIT)
-                        .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-                        .build()
-                } else {
-                    Err(err)
-                }
-            })
-            .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
+        let compiled = compile_regex_pattern(source, &parsed)?;
         let arc = Arc::new(compiled);
         if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
             vm.regex_cache.insert(cache_key.clone(), Arc::clone(&arc));
@@ -244,7 +439,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         arc
     };
 
-    let h = vm.heap.alloc(HeapObject::RegExp(Box::new(JsRegExp {
+    Ok(JsRegExp {
         source: cache_key.0,
         flags,
         ignore_case,
@@ -254,7 +449,55 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
         sticky,
         last_index: 0,
         regex,
-    })))?;
+    })
+}
+
+fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
+    let has_u_or_v = parsed.unicode || parsed.unicode_sets;
+    let preprocessed = preprocess_unicode_property_escapes(source, has_u_or_v)?;
+    let effective = build_effective_pattern(
+        &preprocessed,
+        parsed.ignore_case,
+        parsed.multiline,
+        parsed.dot_all,
+    );
+    RegexBuilder::new(&effective)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .nest_limit(REGEX_NEST_LIMIT)
+        .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+        .jit(true)
+        .build()
+        .or_else(|err| {
+            let msg = err.to_string();
+            if msg.contains("JIT") || msg.contains("jit") || msg.contains("unsupported") {
+                RegexBuilder::new(&effective)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .nest_limit(REGEX_NEST_LIMIT)
+                    .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+                    .build()
+            } else {
+                Err(err)
+            }
+        })
+        .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))
+}
+
+/// Validates a RegExp literal pattern and flags at parse time.
+pub(crate) fn validate_regexp_literal(source: &str, raw_flags: &str) -> EcmaResult<()> {
+    if source.len() > MAX_PATTERN_BYTES {
+        return Err(EcmaError::SyntaxError(
+            "RegExp pattern exceeds maximum allowed length".into(),
+        ));
+    }
+    let parsed = parse_flags(raw_flags)?;
+    let _ = compile_regex_pattern(source, &parsed)?;
+    Ok(())
+}
+
+/// Allocates a compiled `RegExp` object from pattern source and raw flags.
+pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<JsValue> {
+    let re = compile_js_regexp(vm, source, raw_flags)?;
+    let h = vm.heap.alloc(HeapObject::RegExp(Box::new(re)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -313,26 +556,830 @@ fn regexp_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     vm.heap.alloc_string(out)
 }
 
+fn is_object_value(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            crate::value::HeapKind::String
+                | crate::value::HeapKind::Symbol
+                | crate::value::HeapKind::BigInt
+        )
+    })
+}
+
+fn well_known_symbol_key(vm: &mut Vm, name: &str) -> Option<String> {
+    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let sym = vm.get_property(sym_ctor, name).ok()?;
+    sym.as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+        .then(|| vm.to_property_key(sym).into_owned())
+}
+
+fn is_regexp_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
+    if !is_object_value(val) {
+        return Ok(false);
+    }
+    if let Some(match_key) = well_known_symbol_key(vm, "match") {
+        let matcher = vm.get_property(val, &match_key)?;
+        if !matcher.is_undefined() {
+            return Ok(vm.is_truthy(matcher));
+        }
+    }
+    Ok(val
+        .as_handle()
+        .and_then(|h| vm.heap.get(h))
+        .is_some_and(|o| matches!(o, HeapObject::RegExp(_))))
+}
+
 fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let source = match args.first().copied().filter(|v| !v.is_undefined()) {
-        Some(v) => vm.to_js_string(v)?,
-        None => String::new(),
-    };
-    let raw_flags = match args.get(1).copied().filter(|v| !v.is_undefined()) {
-        Some(v) => vm.to_js_string(v)?,
-        None => String::new(),
+    let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let pattern_is_re = is_regexp_value(vm, pattern)?;
+    let (source, raw_flags) = if pattern_is_re {
+        let src = match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
+            Some(HeapObject::RegExp(re)) => re.source.clone(),
+            _ => {
+                let s = vm.get_property(pattern, "source")?;
+                vm.to_js_string(s)?
+            }
+        };
+        let fl = if !flags_arg.is_undefined() {
+            vm.to_js_string(flags_arg)?
+        } else {
+            match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
+                Some(HeapObject::RegExp(re)) => re.flags.clone(),
+                _ => {
+                    let f = vm.get_property(pattern, "flags")?;
+                    vm.to_js_string(f)?
+                }
+            }
+        };
+        (src, fl)
+    } else {
+        let src = if pattern.is_undefined() {
+            String::new()
+        } else {
+            vm.to_js_string(pattern)?
+        };
+        let fl = if flags_arg.is_undefined() {
+            String::new()
+        } else {
+            vm.to_js_string(flags_arg)?
+        };
+        (src, fl)
     };
     alloc_regexp(vm, &source, &raw_flags)
 }
 
-fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool, bool)> {
+fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this
+        .as_handle()
+        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::RegExp(_))))
+    else {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.compile called on incompatible receiver".into(),
+        ));
+    };
+    let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let (source, raw_flags) = if let Some(ph) = pattern.as_handle()
+        && let Some(HeapObject::RegExp(re)) = vm.heap.get(ph)
+    {
+        if !flags_arg.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Cannot supply flags when constructing one RegExp from another".into(),
+            ));
+        }
+        (re.source.clone(), re.flags.clone())
+    } else {
+        let src = if pattern.is_undefined() {
+            String::new()
+        } else {
+            vm.to_js_string(pattern)?
+        };
+        let fl = if flags_arg.is_undefined() {
+            String::new()
+        } else {
+            vm.to_js_string(flags_arg)?
+        };
+        (src, fl)
+    };
+    let compiled = compile_js_regexp(vm, &source, &raw_flags)?;
+    vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
+    if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(h) {
+        **re = compiled;
+    }
+    Ok(this)
+}
+
+fn advance_string_index(s: &str, index: usize, unicode: bool) -> usize {
+    if !unicode {
+        return index.saturating_add(1);
+    }
+    let mut u16_pos = 0_usize;
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if u16_pos == index {
+            return index.saturating_add(len);
+        }
+        if u16_pos > index {
+            break;
+        }
+        u16_pos += len;
+    }
+    index.saturating_add(1)
+}
+
+fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> &str {
+    if start_u16 >= end_u16 {
+        return "";
+    }
+    let start_b = crate::builtins::string::utf16_offset_to_byte_ceil(s, start_u16);
+    let end_b = crate::builtins::string::utf16_offset_to_byte_ceil(s, end_u16);
+    if start_b >= end_b || start_b >= s.len() {
+        ""
+    } else {
+        &s[start_b..end_b.min(s.len())]
+    }
+}
+
+fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
+    if let Some(h) = val.as_handle() {
+        match h.kind() {
+            crate::value::HeapKind::Symbol => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a number".into(),
+                ));
+            }
+            crate::value::HeapKind::BigInt => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a BigInt value to a number".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(vm.to_number(val))
+}
+
+fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    if !is_object_value(val) {
+        return to_number_primitive(vm, val);
+    }
+    if let Some(key) = well_known_symbol_key(vm, "toPrimitive") {
+        let method = vm.get_property(val, &key)?;
+        if !method.is_undefined() && !method.is_null() {
+            if !Vm::is_callable_value(method) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.toPrimitive is not a function".into(),
+                ));
+            }
+            let hint = vm.heap.alloc_string("number")?;
+            let res = vm.call_value(method, val, &[hint])?;
+            if is_object_value(res) {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return to_number_primitive(vm, res);
+        }
+    }
+    for method_name in ["valueOf", "toString"] {
+        let method = vm.get_property(val, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if !is_object_value(res) {
+                return to_number_primitive(vm, res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
+fn to_length_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<usize> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    let raw = to_number_checked(vm, val)?;
+    if raw.is_nan() || raw <= 0.0 {
+        Ok(0)
+    } else if raw >= MAX_SAFE_INTEGER {
+        Ok(MAX_SAFE_INTEGER as usize)
+    } else {
+        Ok(raw.trunc() as usize)
+    }
+}
+
+fn same_value_js(vm: &Vm, a: JsValue, b: JsValue) -> bool {
+    if a.is_number() && b.is_number() {
+        return match (a.as_number(), b.as_number()) {
+            (Some(na), Some(nb)) => {
+                if na.is_nan() && nb.is_nan() {
+                    true
+                } else {
+                    na.to_bits() == nb.to_bits()
+                }
+            }
+            _ => false,
+        };
+    }
+    if a.to_bits() == b.to_bits() {
+        return true;
+    }
+    match (a.as_handle(), b.as_handle()) {
+        (Some(ha), Some(hb))
+            if ha.kind() == crate::value::HeapKind::String
+                && hb.kind() == crate::value::HeapKind::String =>
+        {
+            vm.heap.as_str(a) == vm.heap.as_str(b)
+        }
+        _ => false,
+    }
+}
+
+fn species_constructor(
+    vm: &mut Vm,
+    obj: JsValue,
+    default_ctor: JsValue,
+    caller: &str,
+) -> EcmaResult<JsValue> {
+    let ctor_prop = vm.get_property(obj, "constructor")?;
+    if ctor_prop.is_undefined() {
+        Ok(default_ctor)
+    } else if !is_object_value(ctor_prop) {
+        Err(EcmaError::TypeError(format!(
+            "{caller} constructor is not an object"
+        )))
+    } else if let Some(species_key) = well_known_symbol_key(vm, "species") {
+        let sp = vm.get_property(ctor_prop, &species_key)?;
+        if sp.is_undefined() || sp.is_null() {
+            Ok(default_ctor)
+        } else if Vm::is_callable_value(sp) {
+            Ok(sp)
+        } else {
+            Err(EcmaError::TypeError(format!(
+                "{caller} species is not a constructor"
+            )))
+        }
+    } else {
+        Ok(default_ctor)
+    }
+}
+
+fn regexp_exec_abstract(vm: &mut Vm, rx: JsValue, s_val: JsValue) -> EcmaResult<JsValue> {
+    let exec = vm.get_property(rx, "exec")?;
+    if Vm::is_callable_value(exec) {
+        let res = vm.call_value(exec, rx, &[s_val])?;
+        if !res.is_null() && !is_object_value(res) {
+            return Err(EcmaError::TypeError(
+                "RegExp exec method returned non-object".into(),
+            ));
+        }
+        return Ok(res);
+    }
+    regexp_exec(vm, rx, &[s_val])
+}
+
+fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype[Symbol.match] called on non-object".into(),
+        ));
+    }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = vm.to_js_string(s_raw)?;
+    let s_val = vm.heap.alloc_string(&s)?;
+
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = vm.to_js_string(flags_val)?;
+    if !flags.contains('g') {
+        return regexp_exec_abstract(vm, this, s_val);
+    }
+
+    let full_unicode = flags.contains('u') || flags.contains('v');
+    vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
+    let mut matches = Vec::new();
+    loop {
+        let result = regexp_exec_abstract(vm, this, s_val)?;
+        if result.is_null() {
+            if matches.is_empty() {
+                return Ok(JsValue::null());
+            }
+            let arr = vm.heap.alloc_array(matches)?;
+            return Ok(JsValue::from_handle(arr));
+        }
+        let match_val = vm.get_property(result, "0")?;
+        let match_str = vm.to_js_string(match_val)?;
+        let match_str_val = vm.heap.alloc_string(&match_str)?;
+        matches.push(match_str_val);
+        if match_str.is_empty() {
+            let li_val = vm.get_property(this, "lastIndex")?;
+            let this_index = to_length_checked(vm, li_val)?;
+            let next_index = advance_string_index(&s, this_index, full_unicode);
+            vm.set_property(this, "lastIndex", JsValue::from_f64(next_index as f64))?;
+        }
+    }
+}
+
+fn regexp_symbol_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype[Symbol.search] called on non-object".into(),
+        ));
+    }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = vm.to_js_string(s_raw)?;
+    let s_val = vm.heap.alloc_string(&s)?;
+
+    let prev_last_index = vm.get_property(this, "lastIndex")?;
+    let zero = JsValue::from_int(0);
+    if !same_value_js(vm, prev_last_index, zero) {
+        vm.set_property(this, "lastIndex", zero)?;
+    }
+
+    let result = regexp_exec_abstract(vm, this, s_val)?;
+    let current_last_index = vm.get_property(this, "lastIndex")?;
+    if !same_value_js(vm, current_last_index, prev_last_index) {
+        vm.set_property(this, "lastIndex", prev_last_index)?;
+    }
+    if result.is_null() {
+        return Ok(JsValue::from_int(-1));
+    }
+    vm.get_property(result, "index")
+}
+
+fn get_substitution(
+    vm: &mut Vm,
+    matched: &str,
+    s: &str,
+    position: usize,
+    captures: &[Option<String>],
+    named_captures: JsValue,
+    replacement: &str,
+) -> EcmaResult<String> {
+    let s_u16_len = s.encode_utf16().count();
+    let match_u16_len = matched.encode_utf16().count();
+    let tail_pos = position.saturating_add(match_u16_len).min(s_u16_len);
+    let bytes = replacement.as_bytes();
+    let mut out = String::with_capacity(replacement.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' || i + 1 >= bytes.len() {
+            let Some(ch) = replacement[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let next = bytes[i + 1];
+        match next {
+            b'$' => {
+                out.push('$');
+                i += 2;
+            }
+            b'&' => {
+                out.push_str(matched);
+                i += 2;
+            }
+            b'`' => {
+                out.push_str(utf16_slice(s, 0, position));
+                i += 2;
+            }
+            b'\'' => {
+                out.push_str(utf16_slice(s, tail_pos, s_u16_len));
+                i += 2;
+            }
+            b'<' if !named_captures.is_undefined() => {
+                if let Some(rel_end) = replacement[i + 2..].find('>') {
+                    let group_name = &replacement[i + 2..i + 2 + rel_end];
+                    let cap_val = vm.get_property(named_captures, group_name)?;
+                    if !cap_val.is_undefined() {
+                        let cap_str = vm.to_js_string(cap_val)?;
+                        out.push_str(&cap_str);
+                    }
+                    i += rel_end + 3;
+                } else {
+                    out.push_str("$<");
+                    i += 2;
+                }
+            }
+            b'0'..=b'9' => {
+                let d1 = (next - b'0') as usize;
+                let mut consumed = false;
+                if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                    let d2 = (bytes[i + 2] - b'0') as usize;
+                    let idx2 = d1 * 10 + d2;
+                    if idx2 >= 1 && idx2 <= captures.len() {
+                        if let Some(cap) = captures[idx2 - 1].as_deref() {
+                            out.push_str(cap);
+                        }
+                        i += 3;
+                        consumed = true;
+                    }
+                }
+                if !consumed {
+                    if d1 >= 1 && d1 <= captures.len() {
+                        if let Some(cap) = captures[d1 - 1].as_deref() {
+                            out.push_str(cap);
+                        }
+                        i += 2;
+                    } else {
+                        out.push('$');
+                        out.push(next as char);
+                        i += 2;
+                    }
+                }
+            }
+            _ => {
+                out.push('$');
+                let Some(ch) = replacement[i + 1..].chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype[Symbol.replace] called on non-object".into(),
+        ));
+    }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = vm.to_js_string(s_raw)?;
+    let s_val = vm.heap.alloc_string(&s)?;
+    let length_s = s.encode_utf16().count();
+
+    let replace_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let functional_replace = Vm::is_callable_value(replace_arg);
+    let replace_template = if functional_replace {
+        None
+    } else {
+        Some(vm.to_js_string(replace_arg)?)
+    };
+
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = vm.to_js_string(flags_val)?;
+    let global = flags.contains('g');
+    let full_unicode = flags.contains('u') || flags.contains('v');
+    if global {
+        vm.set_property(this, "lastIndex", JsValue::from_int(0))?;
+    }
+
+    let mut results = Vec::new();
+    loop {
+        let result = regexp_exec_abstract(vm, this, s_val)?;
+        if result.is_null() {
+            break;
+        }
+        results.push(result);
+        if !global {
+            break;
+        }
+        let match_val = vm.get_property(result, "0")?;
+        let match_str = vm.to_js_string(match_val)?;
+        if match_str.is_empty() {
+            let li_val = vm.get_property(this, "lastIndex")?;
+            let this_index = to_length_checked(vm, li_val)?;
+            let next_index = advance_string_index(&s, this_index, full_unicode);
+            vm.set_property(this, "lastIndex", JsValue::from_f64(next_index as f64))?;
+        }
+    }
+
+    let mut accumulated = String::new();
+    let mut next_source_pos = 0_usize;
+    for result in results {
+        let result_len_val = vm.get_property(result, "length")?;
+        let result_len = to_length_checked(vm, result_len_val)?;
+        let n_captures = result_len.saturating_sub(1);
+
+        let matched_val = vm.get_property(result, "0")?;
+        let matched = vm.to_js_string(matched_val)?;
+        let matched_js = vm.heap.alloc_string(&matched)?;
+        let match_u16_len = matched.encode_utf16().count();
+
+        let pos_val = vm.get_property(result, "index")?;
+        let pos_num = to_number_checked(vm, pos_val)?;
+        let position = if pos_num.is_nan() || pos_num <= 0.0 {
+            0
+        } else if pos_num.is_infinite() {
+            length_s
+        } else {
+            (pos_num.trunc() as usize).min(length_s)
+        };
+
+        let mut captures = Vec::with_capacity(n_captures);
+        let mut capture_vals = Vec::with_capacity(n_captures);
+        for n in 1..=n_captures {
+            let cap_n = vm.get_property(result, &n.to_string())?;
+            if cap_n.is_undefined() {
+                captures.push(None);
+                capture_vals.push(JsValue::undefined());
+            } else {
+                let cap_str = vm.to_js_string(cap_n)?;
+                let cap_js = vm.heap.alloc_string(&cap_str)?;
+                captures.push(Some(cap_str));
+                capture_vals.push(cap_js);
+            }
+        }
+
+        let named_captures = vm.get_property(result, "groups")?;
+        let replacement = if functional_replace {
+            let mut replacer_args = Vec::with_capacity(n_captures + 4);
+            replacer_args.push(matched_js);
+            replacer_args.extend(capture_vals);
+            replacer_args.push(JsValue::from_f64(position as f64));
+            replacer_args.push(s_val);
+            if !named_captures.is_undefined() {
+                replacer_args.push(named_captures);
+            }
+            let rep_val = vm.call_value(replace_arg, JsValue::undefined(), &replacer_args)?;
+            vm.to_js_string(rep_val)?
+        } else {
+            if !named_captures.is_undefined() && !is_object_value(named_captures) {
+                return Err(EcmaError::TypeError(
+                    "RegExp match groups must be an object".into(),
+                ));
+            }
+            let tpl = replace_template.as_deref().unwrap_or("");
+            get_substitution(vm, &matched, &s, position, &captures, named_captures, tpl)?
+        };
+
+        if position >= next_source_pos {
+            accumulated.push_str(utf16_slice(&s, next_source_pos, position));
+            accumulated.push_str(&replacement);
+            next_source_pos = position.saturating_add(match_u16_len);
+        }
+    }
+    if next_source_pos < length_s {
+        accumulated.push_str(utf16_slice(&s, next_source_pos, length_s));
+    }
+    vm.heap.alloc_string(accumulated)
+}
+
+const REGEXP_ITER_MATCHER: &str = "__regexp_iter_matcher__";
+const REGEXP_ITER_STRING: &str = "__regexp_iter_string__";
+const REGEXP_ITER_GLOBAL: &str = "__regexp_iter_global__";
+const REGEXP_ITER_UNICODE: &str = "__regexp_iter_unicode__";
+const REGEXP_ITER_DONE: &str = "__regexp_iter_done__";
+
+fn regexp_string_iterator_next(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver".into(),
+        ));
+    }
+    let done_val = vm.get_property(this, REGEXP_ITER_DONE)?;
+    let Some(done) = done_val.as_bool() else {
+        return Err(EcmaError::TypeError(
+            "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver".into(),
+        ));
+    };
+    if done {
+        return crate::builtins::make_iter_result(vm, JsValue::undefined(), true);
+    }
+
+    let matcher = vm.get_property(this, REGEXP_ITER_MATCHER)?;
+    let s_val = vm.get_property(this, REGEXP_ITER_STRING)?;
+    let global = vm
+        .get_property(this, REGEXP_ITER_GLOBAL)?
+        .as_bool()
+        .unwrap_or(false);
+    let full_unicode = vm
+        .get_property(this, REGEXP_ITER_UNICODE)?
+        .as_bool()
+        .unwrap_or(false);
+
+    let match_val = regexp_exec_abstract(vm, matcher, s_val)?;
+    if match_val.is_null() {
+        vm.set_property(this, REGEXP_ITER_DONE, JsValue::from_bool(true))?;
+        return crate::builtins::make_iter_result(vm, JsValue::undefined(), true);
+    }
+    if !global {
+        vm.set_property(this, REGEXP_ITER_DONE, JsValue::from_bool(true))?;
+        return crate::builtins::make_iter_result(vm, match_val, false);
+    }
+    let match_str_val = vm.get_property(match_val, "0")?;
+    let match_str = vm.to_js_string(match_str_val)?;
+    if match_str.is_empty() {
+        let li_val = vm.get_property(matcher, "lastIndex")?;
+        let this_index = to_length_checked(vm, li_val)?;
+        let s_str = vm.to_js_string(s_val)?;
+        let next_index = advance_string_index(&s_str, this_index, full_unicode);
+        vm.set_property(matcher, "lastIndex", JsValue::from_f64(next_index as f64))?;
+    }
+    crate::builtins::make_iter_result(vm, match_val, false)
+}
+
+fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype[Symbol.matchAll] called on non-object".into(),
+        ));
+    }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = vm.to_js_string(s_raw)?;
+    let s_val = vm.heap.alloc_string(&s)?;
+
+    let default_ctor = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.matchAll]")?;
+
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = vm.to_js_string(flags_val)?;
+    let flags_arg = vm.heap.alloc_string(&flags)?;
+    let matcher = vm.exec_new_with_target(ctor, &[this, flags_arg], None)?;
+
+    let li_val = vm.get_property(this, "lastIndex")?;
+    let last_index = to_length_checked(vm, li_val)?;
+    vm.set_property(matcher, "lastIndex", JsValue::from_f64(last_index as f64))?;
+
+    let global = flags.contains('g');
+    let full_unicode = flags.contains('u') || flags.contains('v');
+
+    let iter = vm.heap.alloc_object(vm.iterator_proto)?;
+    let hidden_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, false),
+    );
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let next_fn = vm.alloc_builtin(regexp_string_iterator_next)?;
+    set_fn_meta(vm, next_fn, "next", 0)?;
+    let _ = vm
+        .heap
+        .define_property(iter, "next", next_fn, method_desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        iter,
+        REGEXP_ITER_MATCHER,
+        matcher,
+        hidden_desc,
+        &mut vm.shapes,
+    )?;
+    let _ =
+        vm.heap
+            .define_property(iter, REGEXP_ITER_STRING, s_val, hidden_desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        iter,
+        REGEXP_ITER_GLOBAL,
+        JsValue::from_bool(global),
+        hidden_desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        iter,
+        REGEXP_ITER_UNICODE,
+        JsValue::from_bool(full_unicode),
+        hidden_desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        iter,
+        REGEXP_ITER_DONE,
+        JsValue::from_bool(false),
+        hidden_desc,
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(iter))
+}
+
+fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !is_object_value(this) {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype[Symbol.split] called on non-object".into(),
+        ));
+    }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s = vm.to_js_string(s_raw)?;
+    let s_val = vm.heap.alloc_string(&s)?;
+
+    let default_ctor = vm
+        .globals
+        .get("RegExp")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.split]")?;
+
+    let flags_val = vm.get_property(this, "flags")?;
+    let flags = vm.to_js_string(flags_val)?;
+    let unicode_matching = flags.contains('u') || flags.contains('v');
+    let new_flags = if flags.contains('y') {
+        flags
+    } else {
+        format!("{flags}y")
+    };
+    let new_flags_val = vm.heap.alloc_string(&new_flags)?;
+    let splitter = vm.exec_new_with_target(ctor, &[this, new_flags_val], None)?;
+
+    let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let lim: u32 = if limit_arg.is_undefined() {
+        u32::MAX
+    } else {
+        let n = vm.to_number(limit_arg);
+        if !n.is_finite() || n == 0.0 {
+            0
+        } else {
+            (n.trunc() as i64) as u32
+        }
+    };
+    if lim == 0 {
+        let arr = vm.heap.alloc_array(Vec::new())?;
+        return Ok(JsValue::from_handle(arr));
+    }
+
+    let size = s.encode_utf16().count();
+    if size == 0 {
+        let z = regexp_exec_abstract(vm, splitter, s_val)?;
+        let items = if z.is_null() { vec![s_val] } else { Vec::new() };
+        let arr = vm.heap.alloc_array(items)?;
+        return Ok(JsValue::from_handle(arr));
+    }
+
+    let mut out = Vec::new();
+    let mut p = 0_usize;
+    let mut q = 0_usize;
+    while q < size {
+        vm.set_property(splitter, "lastIndex", JsValue::from_f64(q as f64))?;
+        let z = regexp_exec_abstract(vm, splitter, s_val)?;
+        if z.is_null() {
+            q = advance_string_index(&s, q, unicode_matching);
+            continue;
+        }
+        let e_val = vm.get_property(splitter, "lastIndex")?;
+        let e_num = vm.to_number(e_val);
+        let e = if e_num.is_nan() || e_num <= 0.0 {
+            0
+        } else if e_num.is_infinite() {
+            size
+        } else {
+            (e_num.trunc() as usize).min(size)
+        };
+        if e == p {
+            q = advance_string_index(&s, q, unicode_matching);
+            continue;
+        }
+        let part = utf16_slice(&s, p, q);
+        out.push(vm.heap.alloc_string(part)?);
+        if out.len() == lim as usize {
+            let arr = vm.heap.alloc_array(out)?;
+            return Ok(JsValue::from_handle(arr));
+        }
+        p = e;
+        let z_len_val = vm.get_property(z, "length")?;
+        let z_len_num = vm.to_number(z_len_val);
+        let z_len = if z_len_num.is_finite() && z_len_num > 0.0 {
+            z_len_num.trunc() as usize
+        } else {
+            0
+        };
+        let number_of_captures = z_len.saturating_sub(1);
+        for i in 1..=number_of_captures {
+            let next_capture = vm.get_property(z, &i.to_string())?;
+            out.push(next_capture);
+            if out.len() == lim as usize {
+                let arr = vm.heap.alloc_array(out)?;
+                return Ok(JsValue::from_handle(arr));
+            }
+        }
+        q = p;
+    }
+    let tail = utf16_slice(&s, p, size);
+    out.push(vm.heap.alloc_string(tail)?);
+    let arr = vm.heap.alloc_array(out)?;
+    Ok(JsValue::from_handle(arr))
+}
+
+struct ParsedFlags {
+    has_indices: bool,
+    global: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    unicode: bool,
+    unicode_sets: bool,
+    sticky: bool,
+}
+
+fn parse_flags(raw: &str) -> EcmaResult<ParsedFlags> {
     let mut ignore_case = false;
     let mut multiline = false;
     let mut dot_all = false;
     let mut global = false;
     let mut unicode = false;
     let mut sticky = false;
-    let mut indices = false;
+    let mut has_indices = false;
     let mut unicode_sets = false;
     for ch in raw.chars() {
         match ch {
@@ -342,7 +1389,7 @@ fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool, bool)> {
             'g' if !global => global = true,
             'u' if !unicode => unicode = true,
             'y' if !sticky => sticky = true,
-            'd' if !indices => indices = true,
+            'd' if !has_indices => has_indices = true,
             'v' if !unicode_sets => unicode_sets = true,
             other => {
                 return Err(EcmaError::SyntaxError(format!(
@@ -351,30 +1398,47 @@ fn parse_flags(raw: &str) -> EcmaResult<(bool, bool, bool, bool, bool)> {
             }
         }
     }
-    Ok((ignore_case, multiline, dot_all, global, sticky))
+    if unicode && unicode_sets {
+        return Err(EcmaError::SyntaxError(
+            "Invalid RegExp flags: 'u' and 'v' cannot both be set".into(),
+        ));
+    }
+    Ok(ParsedFlags {
+        has_indices,
+        global,
+        ignore_case,
+        multiline,
+        dot_all,
+        unicode,
+        unicode_sets,
+        sticky,
+    })
 }
 
-fn format_flags(
-    global: bool,
-    ignore_case: bool,
-    multiline: bool,
-    dot_all: bool,
-    sticky: bool,
-) -> String {
-    let mut out = String::with_capacity(5);
-    if global {
+fn format_flags(flags: &ParsedFlags) -> String {
+    let mut out = String::with_capacity(8);
+    if flags.has_indices {
+        out.push('d');
+    }
+    if flags.global {
         out.push('g');
     }
-    if ignore_case {
+    if flags.ignore_case {
         out.push('i');
     }
-    if multiline {
+    if flags.multiline {
         out.push('m');
     }
-    if dot_all {
+    if flags.dot_all {
         out.push('s');
     }
-    if sticky {
+    if flags.unicode {
+        out.push('u');
+    }
+    if flags.unicode_sets {
+        out.push('v');
+    }
+    if flags.sticky {
         out.push('y');
     }
     out
@@ -476,8 +1540,6 @@ fn try_unicode_prop_alias(
         ("Separator", true, _) => "\\P{Z}",
         ("Other", false, _) => "\\p{C}",
         ("Other", true, _) => "\\P{C}",
-        ("White_Space", false, _) => "\\s",
-        ("White_Space", true, _) => "\\S",
         ("Emoji_Modifier", false, true) => "\\u{1F3FB}-\\u{1F3FF}",
         ("Emoji_Modifier", false, false) => "[\\u{1F3FB}-\\u{1F3FF}]",
         ("Emoji_Modifier", true, false) => "[^\\u{1F3FB}-\\u{1F3FF}]",
@@ -486,8 +1548,6 @@ fn try_unicode_prop_alias(
         ("Extended_Pictographic", true, false) => "[^\\u{2600}-\\u{27BF}\\u{1F000}-\\u{1FAFF}]",
         ("ASCII", false, true) => "\\x00-\\x7F",
         ("ASCII", false, false) => "[\\x00-\\x7F]",
-        ("Hex_Digit", false, true) => "0-9A-Fa-f",
-        ("Hex_Digit", false, false) => "[0-9A-Fa-f]",
         _ => return None,
     };
     Some((mapped, len))
@@ -645,6 +1705,494 @@ fn translate_js_pattern(source: &str) -> String {
         }
     }
     out
+}
+
+fn is_valid_unicode_prop_chars(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn push_prop_escape(out: &mut String, negated: bool, name: &str) {
+    out.push_str(if negated { "\\P{" } else { "\\p{" });
+    out.push_str(name);
+    out.push('}');
+}
+
+fn canonical_general_category(name: &str) -> Option<&'static str> {
+    match name {
+        "Cased_Letter" | "LC" => Some("LC"),
+        "Close_Punctuation" | "Pe" => Some("Pe"),
+        "Connector_Punctuation" | "Pc" => Some("Pc"),
+        "Control" | "Cc" | "cntrl" => Some("Cc"),
+        "Currency_Symbol" | "Sc" => Some("Sc"),
+        "Dash_Punctuation" | "Pd" => Some("Pd"),
+        "Decimal_Number" | "Nd" | "digit" => Some("Nd"),
+        "Enclosing_Mark" | "Me" => Some("Me"),
+        "Final_Punctuation" | "Pf" => Some("Pf"),
+        "Format" | "Cf" => Some("Cf"),
+        "Initial_Punctuation" | "Pi" => Some("Pi"),
+        "Letter" | "L" => Some("L"),
+        "Letter_Number" | "Nl" => Some("Nl"),
+        "Line_Separator" | "Zl" => Some("Zl"),
+        "Lowercase_Letter" | "Ll" => Some("Ll"),
+        "Mark" | "M" | "Combining_Mark" => Some("M"),
+        "Math_Symbol" | "Sm" => Some("Sm"),
+        "Modifier_Letter" | "Lm" => Some("Lm"),
+        "Modifier_Symbol" | "Sk" => Some("Sk"),
+        "Nonspacing_Mark" | "Mn" => Some("Mn"),
+        "Number" | "N" => Some("N"),
+        "Open_Punctuation" | "Ps" => Some("Ps"),
+        "Other" | "C" => Some("C"),
+        "Other_Letter" | "Lo" => Some("Lo"),
+        "Other_Number" | "No" => Some("No"),
+        "Other_Punctuation" | "Po" => Some("Po"),
+        "Other_Symbol" | "So" => Some("So"),
+        "Paragraph_Separator" | "Zp" => Some("Zp"),
+        "Private_Use" | "Co" => Some("Co"),
+        "Punctuation" | "P" | "punct" => Some("P"),
+        "Separator" | "Z" => Some("Z"),
+        "Space_Separator" | "Zs" => Some("Zs"),
+        "Spacing_Mark" | "Mc" => Some("Mc"),
+        "Surrogate" | "Cs" => Some("Cs"),
+        "Symbol" | "S" => Some("S"),
+        "Titlecase_Letter" | "Lt" => Some("Lt"),
+        "Unassigned" | "Cn" => Some("Cn"),
+        "Uppercase_Letter" | "Lu" => Some("Lu"),
+        _ => None,
+    }
+}
+
+fn canonical_script(name: &str) -> Option<&'static str> {
+    match name {
+        "Adlam" | "Adlm" => Some("Adlam"),
+        "Ahom" => Some("Ahom"),
+        "Anatolian_Hieroglyphs" | "Hluw" => Some("Anatolian_Hieroglyphs"),
+        "Arabic" | "Arab" => Some("Arabic"),
+        "Armenian" | "Armn" => Some("Armenian"),
+        "Avestan" | "Avst" => Some("Avestan"),
+        "Balinese" | "Bali" => Some("Balinese"),
+        "Bamum" | "Bamu" => Some("Bamum"),
+        "Bassa_Vah" | "Bass" => Some("Bassa_Vah"),
+        "Batak" | "Batk" => Some("Batak"),
+        "Bengali" | "Beng" => Some("Bengali"),
+        "Beria_Erfe" | "Berf" => Some("Beria_Erfe"),
+        "Bhaiksuki" | "Bhks" => Some("Bhaiksuki"),
+        "Bopomofo" | "Bopo" => Some("Bopomofo"),
+        "Brahmi" | "Brah" => Some("Brahmi"),
+        "Braille" | "Brai" => Some("Braille"),
+        "Buginese" | "Bugi" => Some("Buginese"),
+        "Buhid" | "Buhd" => Some("Buhid"),
+        "Canadian_Aboriginal" | "Cans" => Some("Canadian_Aboriginal"),
+        "Carian" | "Cari" => Some("Carian"),
+        "Caucasian_Albanian" | "Aghb" => Some("Caucasian_Albanian"),
+        "Chakma" | "Cakm" => Some("Chakma"),
+        "Cham" => Some("Cham"),
+        "Cherokee" | "Cher" => Some("Cherokee"),
+        "Chorasmian" | "Chrs" => Some("Chorasmian"),
+        "Common" | "Zyyy" => Some("Common"),
+        "Coptic" | "Copt" | "Qaac" => Some("Coptic"),
+        "Cuneiform" | "Xsux" => Some("Cuneiform"),
+        "Cypriot" | "Cprt" => Some("Cypriot"),
+        "Cypro_Minoan" | "Cpmn" => Some("Cypro_Minoan"),
+        "Cyrillic" | "Cyrl" => Some("Cyrillic"),
+        "Deseret" | "Dsrt" => Some("Deseret"),
+        "Devanagari" | "Deva" => Some("Devanagari"),
+        "Dives_Akuru" | "Diak" => Some("Dives_Akuru"),
+        "Dogra" | "Dogr" => Some("Dogra"),
+        "Duployan" | "Dupl" => Some("Duployan"),
+        "Egyptian_Hieroglyphs" | "Egyp" => Some("Egyptian_Hieroglyphs"),
+        "Elbasan" | "Elba" => Some("Elbasan"),
+        "Elymaic" | "Elym" => Some("Elymaic"),
+        "Ethiopic" | "Ethi" => Some("Ethiopic"),
+        "Garay" | "Gara" => Some("Garay"),
+        "Georgian" | "Geor" => Some("Georgian"),
+        "Glagolitic" | "Glag" => Some("Glagolitic"),
+        "Gothic" | "Goth" => Some("Gothic"),
+        "Grantha" | "Gran" => Some("Grantha"),
+        "Greek" | "Grek" => Some("Greek"),
+        "Gujarati" | "Gujr" => Some("Gujarati"),
+        "Gunjala_Gondi" | "Gong" => Some("Gunjala_Gondi"),
+        "Gurmukhi" | "Guru" => Some("Gurmukhi"),
+        "Gurung_Khema" | "Gukh" => Some("Gurung_Khema"),
+        "Han" | "Hani" => Some("Han"),
+        "Hangul" | "Hang" => Some("Hangul"),
+        "Hanifi_Rohingya" | "Rohg" => Some("Hanifi_Rohingya"),
+        "Hanunoo" | "Hano" => Some("Hanunoo"),
+        "Hatran" | "Hatr" => Some("Hatran"),
+        "Hebrew" | "Hebr" => Some("Hebrew"),
+        "Hiragana" | "Hira" => Some("Hiragana"),
+        "Imperial_Aramaic" | "Armi" => Some("Imperial_Aramaic"),
+        "Inherited" | "Zinh" | "Qaai" => Some("Inherited"),
+        "Inscriptional_Pahlavi" | "Phli" => Some("Inscriptional_Pahlavi"),
+        "Inscriptional_Parthian" | "Prti" => Some("Inscriptional_Parthian"),
+        "Javanese" | "Java" => Some("Javanese"),
+        "Kaithi" | "Kthi" => Some("Kaithi"),
+        "Kannada" | "Knda" => Some("Kannada"),
+        "Katakana" | "Kana" => Some("Katakana"),
+        "Kawi" => Some("Kawi"),
+        "Kayah_Li" | "Kali" => Some("Kayah_Li"),
+        "Kharoshthi" | "Khar" => Some("Kharoshthi"),
+        "Khitan_Small_Script" | "Kits" => Some("Khitan_Small_Script"),
+        "Khmer" | "Khmr" => Some("Khmer"),
+        "Khojki" | "Khoj" => Some("Khojki"),
+        "Khudawadi" | "Sind" => Some("Khudawadi"),
+        "Kirat_Rai" | "Krai" => Some("Kirat_Rai"),
+        "Lao" | "Laoo" => Some("Lao"),
+        "Latin" | "Latn" => Some("Latin"),
+        "Lepcha" | "Lepc" => Some("Lepcha"),
+        "Limbu" | "Limb" => Some("Limbu"),
+        "Linear_A" | "Lina" => Some("Linear_A"),
+        "Linear_B" | "Linb" => Some("Linear_B"),
+        "Lisu" => Some("Lisu"),
+        "Lycian" | "Lyci" => Some("Lycian"),
+        "Lydian" | "Lydi" => Some("Lydian"),
+        "Mahajani" | "Mahj" => Some("Mahajani"),
+        "Makasar" | "Maka" => Some("Makasar"),
+        "Malayalam" | "Mlym" => Some("Malayalam"),
+        "Mandaic" | "Mand" => Some("Mandaic"),
+        "Manichaean" | "Mani" => Some("Manichaean"),
+        "Marchen" | "Marc" => Some("Marchen"),
+        "Masaram_Gondi" | "Gonm" => Some("Masaram_Gondi"),
+        "Medefaidrin" | "Medf" => Some("Medefaidrin"),
+        "Meetei_Mayek" | "Mtei" => Some("Meetei_Mayek"),
+        "Mende_Kikakui" | "Mend" => Some("Mende_Kikakui"),
+        "Meroitic_Cursive" | "Merc" => Some("Meroitic_Cursive"),
+        "Meroitic_Hieroglyphs" | "Mero" => Some("Meroitic_Hieroglyphs"),
+        "Miao" | "Plrd" => Some("Miao"),
+        "Modi" => Some("Modi"),
+        "Mongolian" | "Mong" => Some("Mongolian"),
+        "Mro" | "Mroo" => Some("Mro"),
+        "Multani" | "Mult" => Some("Multani"),
+        "Myanmar" | "Mymr" => Some("Myanmar"),
+        "Nabataean" | "Nbat" => Some("Nabataean"),
+        "Nag_Mundari" | "Nagm" => Some("Nag_Mundari"),
+        "Nandinagari" | "Nand" => Some("Nandinagari"),
+        "New_Tai_Lue" | "Talu" => Some("New_Tai_Lue"),
+        "Newa" => Some("Newa"),
+        "Nko" | "Nkoo" => Some("Nko"),
+        "Nushu" | "Nshu" => Some("Nushu"),
+        "Nyiakeng_Puachue_Hmong" | "Hmnp" => Some("Nyiakeng_Puachue_Hmong"),
+        "Ogham" | "Ogam" => Some("Ogham"),
+        "Ol_Chiki" | "Olck" => Some("Ol_Chiki"),
+        "Ol_Onal" | "Onao" => Some("Ol_Onal"),
+        "Old_Hungarian" | "Hung" => Some("Old_Hungarian"),
+        "Old_Italic" | "Ital" => Some("Old_Italic"),
+        "Old_North_Arabian" | "Narb" => Some("Old_North_Arabian"),
+        "Old_Permic" | "Perm" => Some("Old_Permic"),
+        "Old_Persian" | "Xpeo" => Some("Old_Persian"),
+        "Old_Sogdian" | "Sogo" => Some("Old_Sogdian"),
+        "Old_South_Arabian" | "Sarb" => Some("Old_South_Arabian"),
+        "Old_Turkic" | "Orkh" => Some("Old_Turkic"),
+        "Old_Uyghur" | "Ougr" => Some("Old_Uyghur"),
+        "Oriya" | "Orya" => Some("Oriya"),
+        "Osage" | "Osge" => Some("Osage"),
+        "Osmanya" | "Osma" => Some("Osmanya"),
+        "Pahawh_Hmong" | "Hmng" => Some("Pahawh_Hmong"),
+        "Palmyrene" | "Palm" => Some("Palmyrene"),
+        "Pau_Cin_Hau" | "Pauc" => Some("Pau_Cin_Hau"),
+        "Phags_Pa" | "Phag" => Some("Phags_Pa"),
+        "Phoenician" | "Phnx" => Some("Phoenician"),
+        "Psalter_Pahlavi" | "Phlp" => Some("Psalter_Pahlavi"),
+        "Rejang" | "Rjng" => Some("Rejang"),
+        "Runic" | "Runr" => Some("Runic"),
+        "Samaritan" | "Samr" => Some("Samaritan"),
+        "Saurashtra" | "Saur" => Some("Saurashtra"),
+        "Sharada" | "Shrd" => Some("Sharada"),
+        "Shavian" | "Shaw" => Some("Shavian"),
+        "Siddham" | "Sidd" => Some("Siddham"),
+        "Sidetic" | "Sidt" => Some("Sidetic"),
+        "SignWriting" | "Sgnw" => Some("SignWriting"),
+        "Sinhala" | "Sinh" => Some("Sinhala"),
+        "Sogdian" | "Sogd" => Some("Sogdian"),
+        "Sora_Sompeng" | "Sora" => Some("Sora_Sompeng"),
+        "Soyombo" | "Soyo" => Some("Soyombo"),
+        "Sundanese" | "Sund" => Some("Sundanese"),
+        "Sunuwar" | "Sunu" => Some("Sunuwar"),
+        "Syloti_Nagri" | "Sylo" => Some("Syloti_Nagri"),
+        "Syriac" | "Syrc" => Some("Syriac"),
+        "Tagalog" | "Tglg" => Some("Tagalog"),
+        "Tagbanwa" | "Tagb" => Some("Tagbanwa"),
+        "Tai_Le" | "Tale" => Some("Tai_Le"),
+        "Tai_Tham" | "Lana" => Some("Tai_Tham"),
+        "Tai_Viet" | "Tavt" => Some("Tai_Viet"),
+        "Tai_Yo" | "Tayo" => Some("Tai_Yo"),
+        "Takri" | "Takr" => Some("Takri"),
+        "Tamil" | "Taml" => Some("Tamil"),
+        "Tangsa" | "Tnsa" => Some("Tangsa"),
+        "Tangut" | "Tang" => Some("Tangut"),
+        "Telugu" | "Telu" => Some("Telugu"),
+        "Thaana" | "Thaa" => Some("Thaana"),
+        "Thai" => Some("Thai"),
+        "Tibetan" | "Tibt" => Some("Tibetan"),
+        "Tifinagh" | "Tfng" => Some("Tifinagh"),
+        "Tirhuta" | "Tirh" => Some("Tirhuta"),
+        "Todhri" | "Todr" => Some("Todhri"),
+        "Tolong_Siki" | "Tols" => Some("Tolong_Siki"),
+        "Toto" => Some("Toto"),
+        "Tulu_Tigalari" | "Tutg" => Some("Tulu_Tigalari"),
+        "Ugaritic" | "Ugar" => Some("Ugaritic"),
+        "Vai" | "Vaii" => Some("Vai"),
+        "Vithkuqi" | "Vith" => Some("Vithkuqi"),
+        "Wancho" | "Wcho" => Some("Wancho"),
+        "Warang_Citi" | "Wara" => Some("Warang_Citi"),
+        "Yezidi" | "Yezi" => Some("Yezidi"),
+        "Yi" | "Yiii" => Some("Yi"),
+        "Zanabazar_Square" | "Zanb" => Some("Zanabazar_Square"),
+        _ => None,
+    }
+}
+
+fn format_unicode_property_escape(
+    expr: &str,
+    negated: bool,
+    in_class: bool,
+    out: &mut String,
+) -> EcmaResult<()> {
+    if expr.is_empty() {
+        return Err(EcmaError::SyntaxError(
+            "Invalid RegExp: empty Unicode property escape".into(),
+        ));
+    }
+    if let Some((prop, val)) = expr.split_once('=') {
+        if val.contains('=')
+            || !is_valid_unicode_prop_chars(prop)
+            || !is_valid_unicode_prop_chars(val)
+        {
+            return Err(EcmaError::SyntaxError(format!(
+                "Invalid RegExp: invalid Unicode property escape '{expr}'"
+            )));
+        }
+        match prop {
+            "General_Category" | "gc" => {
+                let Some(gc) = canonical_general_category(val) else {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid General_Category value '{val}'"
+                    )));
+                };
+                push_prop_escape(out, negated, gc);
+                return Ok(());
+            }
+            "Script" | "sc" | "Script_Extensions" | "scx" => {
+                if matches!(val, "Unknown" | "Zzzz") {
+                    match (negated, in_class) {
+                        (false, false) => out.push_str(r"[\p{Cn}\p{Co}\p{Cs}]"),
+                        (false, true) => out.push_str(r"\p{Cn}\p{Co}\p{Cs}"),
+                        (true, false) => out.push_str(r"[^\p{Cn}\p{Co}\p{Cs}]"),
+                        (true, true) => {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Invalid RegExp: unsupported negated Unicode property '{expr}' in character class"
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
+                let Some(sc) = canonical_script(val) else {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid Script value '{val}'"
+                    )));
+                };
+                push_prop_escape(out, negated, sc);
+                return Ok(());
+            }
+            _ => {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Invalid RegExp: invalid or unsupported Unicode property '{prop}={val}'"
+                )));
+            }
+        }
+    }
+
+    if !is_valid_unicode_prop_chars(expr) {
+        return Err(EcmaError::SyntaxError(format!(
+            "Invalid RegExp: invalid Unicode property escape '{expr}'"
+        )));
+    }
+    if let Some(gc) = canonical_general_category(expr) {
+        push_prop_escape(out, negated, gc);
+        return Ok(());
+    }
+    let direct = match expr {
+        "ASCII_Hex_Digit" | "AHex" => Some("ASCII_Hex_Digit"),
+        "Alphabetic" | "Alpha" => Some("Alphabetic"),
+        "Emoji" => Some("Emoji"),
+        "Emoji_Presentation" | "EPres" => Some("Emoji_Presentation"),
+        "Extended_Pictographic" | "ExtPict" => Some("Extended_Pictographic"),
+        "Hex_Digit" | "Hex" => Some("Hex_Digit"),
+        "ID_Continue" | "IDC" => Some("ID_Continue"),
+        "ID_Start" | "IDS" => Some("ID_Start"),
+        "Lowercase" | "Lower" => Some("Lowercase"),
+        "Pattern_Syntax" | "Pat_Syn" => Some("Pattern_Syntax"),
+        "Pattern_White_Space" | "Pat_WS" => Some("Pattern_White_Space"),
+        "Uppercase" | "Upper" => Some("Uppercase"),
+        "White_Space" | "space" => Some("White_Space"),
+        "XID_Continue" | "XIDC" => Some("XID_Continue"),
+        "XID_Start" | "XIDS" => Some("XID_Start"),
+        _ => None,
+    };
+    if let Some(name) = direct {
+        push_prop_escape(out, negated, name);
+        return Ok(());
+    }
+    match expr {
+        "Assigned" => {
+            push_prop_escape(out, !negated, "Cn");
+            Ok(())
+        }
+        "ASCII" => {
+            let rep = match (negated, in_class) {
+                (false, false) => r"[\x00-\x7F]",
+                (false, true) => r"\x00-\x7F",
+                (true, false) => r"[^\x00-\x7F]",
+                (true, true) => r"\u{80}-\u{10FFFF}",
+            };
+            out.push_str(rep);
+            Ok(())
+        }
+        "Any" => {
+            let rep = match (negated, in_class) {
+                (false, false) => r"[\u{0000}-\u{10FFFF}]",
+                (false, true) => r"\u{0000}-\u{10FFFF}",
+                (true, false) => r"(?:[^\u{0000}-\u{10FFFF}])",
+                (true, true) => "",
+            };
+            out.push_str(rep);
+            Ok(())
+        }
+        "Emoji_Modifier" | "EMod" => {
+            let rep = match (negated, in_class) {
+                (false, false) => r"[\u{1F3FB}-\u{1F3FF}]",
+                (false, true) => r"\u{1F3FB}-\u{1F3FF}",
+                (true, false) => r"[^\u{1F3FB}-\u{1F3FF}]",
+                (true, true) => r"\u{0000}-\u{1F3FA}\u{1F400}-\u{10FFFF}",
+            };
+            out.push_str(rep);
+            Ok(())
+        }
+        _ => {
+            let inline_class = match expr {
+                "Bidi_Control" | "Bidi_C" => {
+                    Some(r"\u{61C}\u{200E}-\u{200F}\u{202A}-\u{202E}\u{2066}-\u{2069}")
+                }
+                "Dash" => Some(
+                    r"\u{2D}\u{58A}\u{5BE}\u{1400}\u{1806}\u{2010}-\u{2015}\u{2053}\u{207B}\u{208B}\u{2212}\u{2E17}\u{2E1A}\u{2E3A}-\u{2E3B}\u{2E40}\u{2E5D}\u{301C}\u{3030}\u{30A0}\u{FE31}-\u{FE32}\u{FE58}\u{FE63}\u{FF0D}\u{10D6E}\u{10EAD}",
+                ),
+                "Default_Ignorable_Code_Point" | "DI" => Some(
+                    r"\u{AD}\u{34F}\u{61C}\u{115F}-\u{1160}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{3164}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFA0}\u{FFF0}-\u{FFF8}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}",
+                ),
+                "Deprecated" | "Dep" => Some(
+                    r"\u{149}\u{673}\u{F77}\u{F79}\u{17A3}-\u{17A4}\u{206A}-\u{206F}\u{2329}-\u{232A}\u{E0001}",
+                ),
+                "Emoji_Component" | "EComp" => Some(
+                    r"\u{23}\u{2A}\u{30}-\u{39}\u{200D}\u{20E3}\u{FE0F}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{1F9B0}-\u{1F9B3}\u{E0020}-\u{E007F}",
+                ),
+                "IDS_Binary_Operator" | "IDSB" => {
+                    Some(r"\u{2FF0}-\u{2FF1}\u{2FF4}-\u{2FFD}\u{31EF}")
+                }
+                "IDS_Trinary_Operator" | "IDST" => Some(r"\u{2FF2}-\u{2FF3}"),
+                "Ideographic" | "Ideo" => Some(
+                    r"\u{3006}-\u{3007}\u{3021}-\u{3029}\u{3038}-\u{303A}\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{F900}-\u{FA6D}\u{FA70}-\u{FAD9}\u{16FE4}\u{16FF2}-\u{16FF6}\u{17000}-\u{18CD5}\u{18CFF}-\u{18D1E}\u{18D80}-\u{18DF2}\u{1B170}-\u{1B2FB}\u{20000}-\u{2A6DF}\u{2A700}-\u{2B81D}\u{2B820}-\u{2CEAD}\u{2CEB0}-\u{2EBE0}\u{2EBF0}-\u{2EE5D}\u{2F800}-\u{2FA1D}\u{30000}-\u{3134A}\u{31350}-\u{33479}",
+                ),
+                "Join_Control" | "Join_C" => Some(r"\u{200C}-\u{200D}"),
+                "Logical_Order_Exception" | "LOE" => Some(
+                    r"\u{E40}-\u{E44}\u{EC0}-\u{EC4}\u{19B5}-\u{19B7}\u{19BA}\u{AAB5}-\u{AAB6}\u{AAB9}\u{AABB}-\u{AABC}",
+                ),
+                "Noncharacter_Code_Point" | "NChar" => Some(
+                    r"\u{FDD0}-\u{FDEF}\u{FFFE}-\u{FFFF}\u{1FFFE}-\u{1FFFF}\u{2FFFE}-\u{2FFFF}\u{3FFFE}-\u{3FFFF}\u{4FFFE}-\u{4FFFF}\u{5FFFE}-\u{5FFFF}\u{6FFFE}-\u{6FFFF}\u{7FFFE}-\u{7FFFF}\u{8FFFE}-\u{8FFFF}\u{9FFFE}-\u{9FFFF}\u{AFFFE}-\u{AFFFF}\u{BFFFE}-\u{BFFFF}\u{CFFFE}-\u{CFFFF}\u{DFFFE}-\u{DFFFF}\u{EFFFE}-\u{EFFFF}\u{FFFFE}-\u{FFFFF}\u{10FFFE}-\u{10FFFF}",
+                ),
+                "Quotation_Mark" | "QMark" => Some(
+                    r"\u{22}\u{27}\u{AB}\u{BB}\u{2018}-\u{201F}\u{2039}-\u{203A}\u{2E42}\u{300C}-\u{300F}\u{301D}-\u{301F}\u{FE41}-\u{FE44}\u{FF02}\u{FF07}\u{FF62}-\u{FF63}",
+                ),
+                "Radical" => Some(r"\u{2E80}-\u{2E99}\u{2E9B}-\u{2EF3}\u{2F00}-\u{2FD5}"),
+                "Regional_Indicator" | "RI" => Some(r"\u{1F1E6}-\u{1F1FF}"),
+                "Unified_Ideograph" | "UIdeo" => Some(
+                    r"\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{FA0E}-\u{FA0F}\u{FA11}\u{FA13}-\u{FA14}\u{FA1F}\u{FA21}\u{FA23}-\u{FA24}\u{FA27}-\u{FA29}\u{20000}-\u{2A6DF}\u{2A700}-\u{2B81D}\u{2B820}-\u{2CEAD}\u{2CEB0}-\u{2EBE0}\u{2EBF0}-\u{2EE5D}\u{30000}-\u{3134A}\u{31350}-\u{33479}",
+                ),
+                "Variation_Selector" | "VS" => {
+                    Some(r"\u{180B}-\u{180D}\u{180F}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}")
+                }
+                _ => None,
+            };
+            if let Some(ranges) = inline_class {
+                match (negated, in_class) {
+                    (false, false) => {
+                        out.push('[');
+                        out.push_str(ranges);
+                        out.push(']');
+                    }
+                    (false, true) => out.push_str(ranges),
+                    (true, false) => {
+                        out.push_str("[^");
+                        out.push_str(ranges);
+                        out.push(']');
+                    }
+                    (true, true) => {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: unsupported negated Unicode property '{expr}' in character class"
+                        )));
+                    }
+                }
+                Ok(())
+            } else {
+                Err(EcmaError::SyntaxError(format!(
+                    "Invalid RegExp: unknown Unicode property '{expr}'"
+                )))
+            }
+        }
+    }
+}
+
+fn preprocess_unicode_property_escapes(
+    pattern: &str,
+    has_u_or_v: bool,
+) -> EcmaResult<Cow<'_, str>> {
+    if !has_u_or_v || (!pattern.contains("\\p{") && !pattern.contains("\\P{")) {
+        return Ok(Cow::Borrowed(pattern));
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 >= chars.len() {
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            let next = chars[i + 1];
+            if matches!(next, 'p' | 'P') && i + 2 < chars.len() && chars[i + 2] == '{' {
+                let negated = next == 'P';
+                let mut j = i + 3;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: unterminated Unicode property escape".into(),
+                    ));
+                }
+                let expr: String = chars[i + 3..j].iter().collect();
+                format_unicode_property_escape(&expr, negated, in_class, &mut out)?;
+                i = j + 1;
+            } else {
+                out.push('\\');
+                out.push(next);
+                i += 2;
+            }
+        } else if in_class && ch == ']' {
+            in_class = false;
+            out.push(']');
+            i += 1;
+        } else if !in_class && ch == '[' {
+            in_class = true;
+            out.push('[');
+            i += 1;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    Ok(Cow::Owned(out))
 }
 
 fn build_effective_pattern(

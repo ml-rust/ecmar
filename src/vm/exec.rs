@@ -401,18 +401,26 @@ impl Vm {
         args: &[JsValue],
         new_target: JsValue,
     ) -> EcmaResult<JsValue> {
-        let (proto_id, upvalues, is_async, is_generator, bound_this, bound_new_target) =
-            match self.heap.get(handle) {
-                Some(HeapObject::Function(f)) => (
-                    f.proto_id,
-                    f.upvalues.clone(),
-                    f.is_async,
-                    f.is_generator,
-                    f.bound_this,
-                    f.bound_new_target,
-                ),
-                _ => return Err(EcmaError::TypeError("Invalid function".into())),
-            };
+        let (
+            proto_id,
+            upvalues,
+            is_async,
+            is_generator,
+            bound_this,
+            bound_new_target,
+            is_derived_ctor,
+        ) = match self.heap.get(handle) {
+            Some(HeapObject::Function(f)) => (
+                f.proto_id,
+                f.upvalues.clone(),
+                f.is_async,
+                f.is_generator,
+                f.bound_this,
+                f.bound_new_target,
+                f.super_ctor.is_some(),
+            ),
+            _ => return Err(EcmaError::TypeError("Invalid function".into())),
+        };
         self.materialize_lazy_proto(proto_id)?;
         let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict) =
             match self.protos.get(proto_id as usize) {
@@ -427,7 +435,9 @@ impl Vm {
                 None => return Err(EcmaError::TypeError("Missing function prototype".into())),
             };
         let mut effective_this = bound_this.unwrap_or(this_val);
-        if !is_arrow
+        if is_derived_ctor {
+            effective_this = JsValue::empty();
+        } else if !is_arrow
             && !is_strict
             && effective_this.is_nullish()
             && !self.global_this.is_undefined()
@@ -459,7 +469,27 @@ impl Vm {
             None
         };
         let args_val = if arguments_reg.is_some() {
-            Some(JsValue::from_handle(self.heap.alloc_array(args.to_vec())?))
+            let ah = self.heap.alloc_array(args.to_vec())?;
+            if is_strict {
+                fn strict_args_callee_throw(
+                    _vm: &mut Vm,
+                    _this: JsValue,
+                    _args: &[JsValue],
+                ) -> EcmaResult<JsValue> {
+                    Err(EcmaError::TypeError(
+                        "'callee' may not be accessed on strict mode arguments".into(),
+                    ))
+                }
+                let throw_fn = self.alloc_builtin(strict_args_callee_throw)?;
+                self.define_accessor(
+                    ah,
+                    "callee",
+                    Some(throw_fn),
+                    Some(throw_fn),
+                    crate::property::PropertyAttributes::new(false, false, false),
+                )?;
+            }
+            Some(JsValue::from_handle(ah))
         } else {
             None
         };
@@ -757,15 +787,22 @@ impl Vm {
                 OpCode::LoadThis { dst } => {
                     let frame = &self.frames[frame_idx];
                     let t = frame.this_val;
-                    if !frame.has_boxed {
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = t;
-                        }
+                    if t.is_empty() {
+                        Err(EcmaError::ReferenceError(
+                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                        ))
                     } else {
-                        self.write_reg(frame_idx, dst, t);
+                        if !frame.has_boxed {
+                            if let Some(slot) =
+                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                            {
+                                *slot = t;
+                            }
+                        } else {
+                            self.write_reg(frame_idx, dst, t);
+                        }
+                        Ok(None)
                     }
-                    Ok(None)
                 }
                 OpCode::Move { dst, src } => {
                     if !self.frames[frame_idx].has_boxed {
@@ -850,8 +887,8 @@ impl Vm {
                         .copied()
                         .filter(|e| e.epoch == epoch)
                         .map(|e| e.value);
-                    let val = if let Some(v) = cached {
-                        v
+                    let res = if let Some(v) = cached {
+                        Ok(v)
                     } else {
                         let name = self
                             .protos
@@ -865,17 +902,13 @@ impl Vm {
                         if name.as_bytes().first() == Some(&b'_')
                             && let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_")
                         {
-                            self.modules
+                            Ok(self
+                                .modules
                                 .get(mod_url)
                                 .copied()
                                 .map(JsValue::from_handle)
-                                .unwrap_or_else(JsValue::undefined)
-                        } else {
-                            let v = self
-                                .globals
-                                .get(name)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined);
+                                .unwrap_or_else(JsValue::undefined))
+                        } else if let Some(v) = self.globals.get(name).copied() {
                             if self.proto_global_ic.len() <= p_idx {
                                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                             }
@@ -894,18 +927,41 @@ impl Vm {
                                 );
                             }
                             row[n_idx] = crate::vm::GlobalIcEntry { epoch, value: v };
-                            v
+                            Ok(v)
+                        } else {
+                            let name_owned = name.to_owned();
+                            if !self.global_this.is_undefined()
+                                && self.has_property_str(self.global_this, &name_owned)
+                            {
+                                self.frames[frame_idx].ip = ip;
+                                self.get_property(self.global_this, &name_owned)
+                            } else if matches!(
+                                self.protos.get(p_idx).and_then(|p| p.code.get(ip)),
+                                Some(OpCode::Typeof { src, .. }) if *src == dst
+                            ) {
+                                Ok(JsValue::undefined())
+                            } else {
+                                Err(EcmaError::ReferenceError(format!(
+                                    "{name_owned} is not defined"
+                                )))
+                            }
                         }
                     };
-                    if !self.frames[frame_idx].has_boxed {
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = val;
+                    match res {
+                        Ok(val) => {
+                            if !self.frames[frame_idx].has_boxed {
+                                if let Some(slot) =
+                                    self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                                {
+                                    *slot = val;
+                                }
+                            } else {
+                                self.write_reg(frame_idx, dst, val);
+                            }
+                            Ok(None)
                         }
-                    } else {
-                        self.write_reg(frame_idx, dst, val);
+                        Err(err) => Err(err),
                     }
-                    Ok(None)
                 }
                 OpCode::SetGlobal { name_idx, src } => {
                     let val = if !self.frames[frame_idx].has_boxed {
@@ -916,17 +972,25 @@ impl Vm {
                     } else {
                         self.read_reg(frame_idx, src)
                     };
-                    let name = self
+                    let (name, is_strict) = self
                         .protos
                         .get(proto_id as usize)
-                        .and_then(|p| p.constants.get(name_idx as usize))
-                        .and_then(|c| match c {
-                            Constant::String(s) => Some(s.as_ref()),
-                            Constant::Number(_) | Constant::BigInt(_) => None,
+                        .map(|p| {
+                            let name = p
+                                .constants
+                                .get(name_idx as usize)
+                                .and_then(|c| match c {
+                                    Constant::String(s) => Some(s.as_ref()),
+                                    Constant::Number(_) | Constant::BigInt(_) => None,
+                                })
+                                .unwrap_or("");
+                            (name, p.is_strict)
                         })
-                        .unwrap_or("");
+                        .unwrap_or(("", false));
                     if let Some(slot) = self.globals.get_mut(name) {
                         *slot = val;
+                    } else if is_strict && frame_idx > 0 {
+                        return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
                     } else {
                         self.globals.insert(name.to_owned(), val);
                     }
@@ -1138,7 +1202,7 @@ impl Vm {
                             Ok(None)
                         } else {
                             self.frames[frame_idx].ip = ip;
-                            let r = self.exec_add(frame_idx, dst, a, b).map(|()| None);
+                            let r = self.exec_add_prim(frame_idx, dst, a, b).map(|()| None);
                             ip = self.frames[frame_idx].ip;
                             r
                         }
@@ -1154,7 +1218,7 @@ impl Vm {
                             Ok(None)
                         } else {
                             self.frames[frame_idx].ip = ip;
-                            let r = self.exec_add(frame_idx, dst, a, b).map(|()| None);
+                            let r = self.exec_add_prim(frame_idx, dst, a, b).map(|()| None);
                             ip = self.frames[frame_idx].ip;
                             r
                         }
@@ -1562,7 +1626,13 @@ impl Vm {
                     } else {
                         self.read_reg(frame_idx, src)
                     };
-                    return Ok(FrameExit::Return(val));
+                    if val.is_undefined() && self.frames[frame_idx].this_val.is_empty() {
+                        Err(EcmaError::ReferenceError(
+                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                        ))
+                    } else {
+                        return Ok(FrameExit::Return(val));
+                    }
                 }
                 OpCode::Call { .. }
                 | OpCode::CallMethod { .. }
@@ -1661,7 +1731,7 @@ impl Vm {
         res
     }
 
-    pub(super) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
+    pub(crate) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
         match err {
             EcmaError::Thrown(m) => {
                 if let Some(val) = self.pending_exception.take() {
@@ -1795,32 +1865,66 @@ impl Vm {
             }
             OpCode::SuperCall {
                 dst,
-                this_reg,
+                this_reg: _,
                 callee,
                 base,
                 argc,
             } => {
-                let this_val = self.read_reg(frame_idx, this_reg);
+                let cur_this = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|fr| fr.this_val)
+                    .unwrap_or_else(JsValue::undefined);
+                if !cur_this.is_empty() {
+                    return Err(EcmaError::ReferenceError(
+                        "Super constructor may only be called once".into(),
+                    ));
+                }
                 let f = self.read_reg(frame_idx, callee);
                 let nt = self
                     .frames
                     .get(frame_idx)
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
+                let is_native_builtin = f
+                    .as_handle()
+                    .and_then(|h| match self.heap.get(h) {
+                        Some(HeapObject::NativeFn(id)) => Some(matches!(
+                            self.natives.get(id.0 as usize),
+                            Some(NativeCallable::Builtin(..))
+                        )),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 let n = argc as usize;
                 let out = if n <= INLINE_ARGS_CAP {
                     let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
                     for (i, slot) in buf[..n].iter_mut().enumerate() {
                         *slot = self.read_reg(frame_idx, base + i as u16);
                     }
-                    self.call_value_with_new_target(f, this_val, &buf[..n], nt)?
+                    self.exec_new_with_target(f, &buf[..n], Some(nt))?
                 } else {
                     let mut args = Vec::with_capacity(n);
                     for i in 0..argc {
                         args.push(self.read_reg(frame_idx, base + i));
                     }
-                    self.call_value_with_new_target(f, this_val, &args, nt)?
+                    self.exec_new_with_target(f, &args, Some(nt))?
                 };
+                if is_native_builtin
+                    && !nt.is_undefined()
+                    && let Some(new_h) = out.as_handle()
+                    && new_h.kind() == HeapKind::Object
+                    && let Some(op) = self
+                        .get_property(nt, "prototype")
+                        .ok()
+                        .and_then(|v| v.as_handle())
+                        .filter(|h| h.kind() == HeapKind::Object)
+                    && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
+                    && no.proto != Some(op)
+                {
+                    no.proto = Some(op);
+                    self.heap.mark_as_prototype(op);
+                }
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::New {
@@ -1894,31 +1998,65 @@ impl Vm {
             }
             OpCode::SuperCallSpread {
                 dst,
-                this_reg,
+                this_reg: _,
                 callee,
                 args_arr,
             } => {
-                let this_val = self.read_reg(frame_idx, this_reg);
+                let cur_this = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|fr| fr.this_val)
+                    .unwrap_or_else(JsValue::undefined);
+                if !cur_this.is_empty() {
+                    return Err(EcmaError::ReferenceError(
+                        "Super constructor may only be called once".into(),
+                    ));
+                }
                 let f = self.read_reg(frame_idx, callee);
                 let nt = self
                     .frames
                     .get(frame_idx)
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
+                let is_native_builtin = f
+                    .as_handle()
+                    .and_then(|h| match self.heap.get(h) {
+                        Some(HeapObject::NativeFn(id)) => Some(matches!(
+                            self.natives.get(id.0 as usize),
+                            Some(NativeCallable::Builtin(..))
+                        )),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
                 let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
                     Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
                         let len = vec.len();
                         buf[..len].copy_from_slice(vec);
-                        self.call_value_with_new_target(f, this_val, &buf[..len], nt)?
+                        self.exec_new_with_target(f, &buf[..len], Some(nt))?
                     }
                     Some(HeapObject::Array(vec)) => {
                         let args = vec.clone();
-                        self.call_value_with_new_target(f, this_val, &args, nt)?
+                        self.exec_new_with_target(f, &args, Some(nt))?
                     }
-                    _ => self.call_value_with_new_target(f, this_val, &[], nt)?,
+                    _ => self.exec_new_with_target(f, &[], Some(nt))?,
                 };
+                if is_native_builtin
+                    && !nt.is_undefined()
+                    && let Some(new_h) = out.as_handle()
+                    && new_h.kind() == HeapKind::Object
+                    && let Some(op) = self
+                        .get_property(nt, "prototype")
+                        .ok()
+                        .and_then(|v| v.as_handle())
+                        .filter(|h| h.kind() == HeapKind::Object)
+                    && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
+                    && no.proto != Some(op)
+                {
+                    no.proto = Some(op);
+                    self.heap.mark_as_prototype(op);
+                }
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::NewSpread {
@@ -1986,6 +2124,11 @@ impl Vm {
                     .get(frame_idx)
                     .map(|f| f.this_val)
                     .unwrap_or_else(JsValue::undefined);
+                if t.is_empty() {
+                    return Err(EcmaError::ReferenceError(
+                        "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                    ));
+                }
                 self.write_reg(frame_idx, dst, t);
             }
             OpCode::LoadNewTarget { dst } => {
@@ -1998,31 +2141,15 @@ impl Vm {
             }
             OpCode::BindSuperThis { src } => {
                 let val = self.read_reg(frame_idx, src);
-                if let Some(new_h) = val.as_handle()
-                    && !matches!(
-                        new_h.kind(),
-                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-                    )
+                if let Some(frame) = self.frames.get(frame_idx)
+                    && !frame.this_val.is_empty()
                 {
-                    let old_proto = self
-                        .frames
-                        .get(frame_idx)
-                        .and_then(|f| f.this_val.as_handle())
-                        .and_then(|oh| match self.heap.get(oh) {
-                            Some(HeapObject::Object(o)) => o.proto,
-                            _ => None,
-                        });
-                    if let Some(op) = old_proto
-                        && new_h.kind() == HeapKind::Object
-                        && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
-                        && no.proto != Some(op)
-                    {
-                        no.proto = Some(op);
-                        self.heap.mark_as_prototype(op);
-                    }
-                    if let Some(frame) = self.frames.get_mut(frame_idx) {
-                        frame.this_val = val;
-                    }
+                    return Err(EcmaError::ReferenceError(
+                        "Super constructor may only be called once".into(),
+                    ));
+                }
+                if let Some(frame) = self.frames.get_mut(frame_idx) {
+                    frame.this_val = val;
                 }
             }
             OpCode::Move { dst, src } => {
@@ -2038,19 +2165,46 @@ impl Vm {
                         .copied()
                         .map(JsValue::from_handle)
                         .unwrap_or_else(JsValue::undefined)
+                } else if let Some(v) = self.globals.get(name).copied() {
+                    v
+                } else if !self.global_this.is_undefined()
+                    && self.has_property_str(self.global_this, name)
+                {
+                    self.get_property(self.global_this, name)?
                 } else {
-                    self.globals
-                        .get(name)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined)
+                    let next_is_typeof = self
+                        .frames
+                        .get(frame_idx)
+                        .map(|f| f.ip)
+                        .and_then(|next_ip| {
+                            self.protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.code.get(next_ip))
+                        })
+                        .is_some_and(|op| matches!(op, OpCode::Typeof { src, .. } if *src == dst));
+                    if next_is_typeof {
+                        JsValue::undefined()
+                    } else {
+                        return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+                    }
                 };
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetGlobal { name_idx, src } => {
                 let name_arc = self.read_const_str_arc(proto_id, name_idx);
                 let name = name_arc.as_deref().unwrap_or("").to_owned();
+                let is_strict = self
+                    .protos
+                    .get(proto_id as usize)
+                    .is_some_and(|p| p.is_strict);
                 let val = self.read_reg(frame_idx, src);
-                self.globals.insert(name, val);
+                if let Some(slot) = self.globals.get_mut(&name) {
+                    *slot = val;
+                } else if is_strict && frame_idx > 0 {
+                    return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+                } else {
+                    self.globals.insert(name, val);
+                }
                 self.bump_global_epoch();
             }
             OpCode::BoxLocal { reg } => self.exec_box_local(frame_idx, reg)?,
@@ -2354,7 +2508,7 @@ impl Vm {
                 super_ctor,
             } => self.exec_inherit_class(frame_idx, sub_ctor, super_ctor),
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
-                self.exec_add(frame_idx, dst, a, b)?;
+                self.exec_add_prim(frame_idx, dst, a, b)?;
             }
             OpCode::IncLocal { dst } => {
                 let v = self.read_reg(frame_idx, dst);
@@ -2369,9 +2523,8 @@ impl Vm {
                 self.write_reg(frame_idx, dst, res);
             }
             OpCode::Sub { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(ba.wrapping_sub(bb))?;
                         self.write_reg(frame_idx, dst, r);
@@ -2382,14 +2535,14 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x - y);
+                        let res = self.to_number(lnum) - self.to_number(rnum);
+                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
                     }
                 }
             }
             OpCode::Mul { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(ba.wrapping_mul(bb))?;
                         self.write_reg(frame_idx, dst, r);
@@ -2400,14 +2553,14 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x * y);
+                        let res = self.to_number(lnum) * self.to_number(rnum);
+                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
                     }
                 }
             }
             OpCode::Div { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         if bb == 0 {
                             return Err(EcmaError::RangeError("Division by zero".into()));
@@ -2421,14 +2574,14 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x / y);
+                        let res = self.to_number(lnum) / self.to_number(rnum);
+                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
                     }
                 }
             }
             OpCode::Mod { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         if bb == 0 {
                             return Err(EcmaError::RangeError("Division by zero".into()));
@@ -2442,14 +2595,14 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        self.exec_num_bin(frame_idx, dst, a, b, |x, y| x % y);
+                        let res = self.to_number(lnum) % self.to_number(rnum);
+                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
                     }
                 }
             }
             OpCode::Pow { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         if bb < 0 {
                             return Err(EcmaError::RangeError("Exponent must be positive".into()));
@@ -2463,14 +2616,14 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        self.exec_num_bin(frame_idx, dst, a, b, f64::powf);
+                        let res = self.to_number(lnum).powf(self.to_number(rnum));
+                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
                     }
                 }
             }
             OpCode::BitAnd { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(ba & bb)?;
                         self.write_reg(frame_idx, dst, r);
@@ -2481,16 +2634,15 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = f64_to_i32(self.to_number(va));
-                        let y = f64_to_i32(self.to_number(vb));
+                        let x = f64_to_i32(self.to_number(lnum));
+                        let y = f64_to_i32(self.to_number(rnum));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x & y));
                     }
                 }
             }
             OpCode::BitOr { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(ba | bb)?;
                         self.write_reg(frame_idx, dst, r);
@@ -2501,16 +2653,15 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = f64_to_i32(self.to_number(va));
-                        let y = f64_to_i32(self.to_number(vb));
+                        let x = f64_to_i32(self.to_number(lnum));
+                        let y = f64_to_i32(self.to_number(rnum));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x | y));
                     }
                 }
             }
             OpCode::BitXor { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(ba ^ bb)?;
                         self.write_reg(frame_idx, dst, r);
@@ -2521,16 +2672,15 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = f64_to_i32(self.to_number(va));
-                        let y = f64_to_i32(self.to_number(vb));
+                        let x = f64_to_i32(self.to_number(lnum));
+                        let y = f64_to_i32(self.to_number(rnum));
                         self.write_reg(frame_idx, dst, JsValue::from_int(x ^ y));
                     }
                 }
             }
             OpCode::Shl { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(bigint_shl(ba, bb))?;
                         self.write_reg(frame_idx, dst, r);
@@ -2541,16 +2691,15 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = f64_to_i32(self.to_number(va));
-                        let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
+                        let x = f64_to_i32(self.to_number(lnum));
+                        let y = f64_to_i32(self.to_number(rnum)) as u32 & 31;
                         self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shl(y)));
                     }
                 }
             }
             OpCode::Shr { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                match (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
                         let r = self.heap.alloc_bigint(bigint_shr(ba, bb))?;
                         self.write_reg(frame_idx, dst, r);
@@ -2561,22 +2710,21 @@ impl Vm {
                         ));
                     }
                     (None, None) => {
-                        let x = f64_to_i32(self.to_number(va));
-                        let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
+                        let x = f64_to_i32(self.to_number(lnum));
+                        let y = f64_to_i32(self.to_number(rnum)) as u32 & 31;
                         self.write_reg(frame_idx, dst, JsValue::from_int(x.wrapping_shr(y)));
                     }
                 }
             }
             OpCode::UShr { dst, a, b } => {
-                let va = self.read_reg(frame_idx, a);
-                let vb = self.read_reg(frame_idx, b);
-                if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
+                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
+                if self.heap.as_bigint(lnum).is_some() || self.heap.as_bigint(rnum).is_some() {
                     return Err(EcmaError::TypeError(
                         "BigInts have no unsigned right shift".into(),
                     ));
                 }
-                let x = f64_to_i32(self.to_number(va)) as u32;
-                let y = f64_to_i32(self.to_number(vb)) as u32 & 31;
+                let x = f64_to_i32(self.to_number(lnum)) as u32;
+                let y = f64_to_i32(self.to_number(rnum)) as u32 & 31;
                 self.write_reg(
                     frame_idx,
                     dst,
@@ -2584,11 +2732,15 @@ impl Vm {
                 );
             }
             OpCode::EqEq { dst, a, b } => {
-                let eq = self.abstract_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let eq = self.abstract_eq_checked(va, vb)?;
                 self.write_reg(frame_idx, dst, JsValue::from_bool(eq));
             }
             OpCode::BangEq { dst, a, b } => {
-                let eq = self.abstract_eq(self.read_reg(frame_idx, a), self.read_reg(frame_idx, b));
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let eq = self.abstract_eq_checked(va, vb)?;
                 self.write_reg(frame_idx, dst, JsValue::from_bool(!eq));
             }
             OpCode::StrictEq { dst, a, b } => {
@@ -2602,59 +2754,33 @@ impl Vm {
             OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
                 let va = self.read_reg(frame_idx, a);
                 let vb = self.read_reg(frame_idx, b);
-                let lt = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                    ia < ib
-                } else if let (Some(ba), Some(bb)) =
-                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
-                {
-                    ba < bb
-                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
-                    sa.encode_utf16().cmp(sb.encode_utf16()).is_lt()
-                } else {
-                    self.to_number(va) < self.to_number(vb)
-                };
+                let lt = self
+                    .cmp_relational(va, vb, true)?
+                    .is_some_and(std::cmp::Ordering::is_lt);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(lt));
             }
             OpCode::LtEq { dst, a, b } => {
                 let va = self.read_reg(frame_idx, a);
                 let vb = self.read_reg(frame_idx, b);
-                let res = if let (Some(ba), Some(bb)) =
-                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
-                {
-                    ba <= bb
-                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
-                    sa.encode_utf16().cmp(sb.encode_utf16()).is_le()
-                } else {
-                    self.to_number(va) <= self.to_number(vb)
-                };
+                let res = self
+                    .cmp_relational(vb, va, false)?
+                    .is_some_and(|ord| !ord.is_lt());
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::Gt { dst, a, b } => {
                 let va = self.read_reg(frame_idx, a);
                 let vb = self.read_reg(frame_idx, b);
-                let res = if let (Some(ba), Some(bb)) =
-                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
-                {
-                    ba > bb
-                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
-                    sa.encode_utf16().cmp(sb.encode_utf16()).is_gt()
-                } else {
-                    self.to_number(va) > self.to_number(vb)
-                };
+                let res = self
+                    .cmp_relational(vb, va, false)?
+                    .is_some_and(std::cmp::Ordering::is_lt);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::GtEq { dst, a, b } => {
                 let va = self.read_reg(frame_idx, a);
                 let vb = self.read_reg(frame_idx, b);
-                let res = if let (Some(ba), Some(bb)) =
-                    (self.heap.as_bigint(va), self.heap.as_bigint(vb))
-                {
-                    ba >= bb
-                } else if let (Some(sa), Some(sb)) = (self.heap.as_str(va), self.heap.as_str(vb)) {
-                    sa.encode_utf16().cmp(sb.encode_utf16()).is_ge()
-                } else {
-                    self.to_number(va) >= self.to_number(vb)
-                };
+                let res = self
+                    .cmp_relational(va, vb, true)?
+                    .is_some_and(|ord| !ord.is_lt());
                 self.write_reg(frame_idx, dst, JsValue::from_bool(res));
             }
             OpCode::In { dst, a, b } => {
@@ -2677,22 +2803,18 @@ impl Vm {
             }
             OpCode::Neg { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
-                if let Some(bi) = self.heap.as_bigint(val) {
+                let num = self.to_numeric_checked(val)?;
+                if let Some(bi) = self.heap.as_bigint(num) {
                     let r = self.heap.alloc_bigint(bi.wrapping_neg())?;
                     self.write_reg(frame_idx, dst, r);
                 } else {
-                    let v = -self.to_number(val);
+                    let v = -self.to_number(num);
                     self.write_reg(frame_idx, dst, Self::number_to_value(v));
                 }
             }
             OpCode::Pos { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
-                if self.heap.as_bigint(val).is_some() {
-                    return Err(EcmaError::TypeError(
-                        "Cannot convert a BigInt value to a number".into(),
-                    ));
-                }
-                let v = self.to_number(val);
+                let v = self.to_number_checked(val)?;
                 self.write_reg(frame_idx, dst, Self::number_to_value(v));
             }
             OpCode::Not { dst, src } => {
@@ -2701,11 +2823,12 @@ impl Vm {
             }
             OpCode::BitNot { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
-                if let Some(bi) = self.heap.as_bigint(val) {
+                let num = self.to_numeric_checked(val)?;
+                if let Some(bi) = self.heap.as_bigint(num) {
                     let r = self.heap.alloc_bigint(!bi)?;
                     self.write_reg(frame_idx, dst, r);
                 } else {
-                    let v = !f64_to_i32(self.to_number(val));
+                    let v = !f64_to_i32(self.to_number(num));
                     self.write_reg(frame_idx, dst, JsValue::from_int(v));
                 }
             }
@@ -2892,6 +3015,277 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+
+    /// Converts `val` to a primitive value using ES2024 `ToPrimitive(val, hint)`.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_primitive_hint(&mut self, val: JsValue, hint: &str) -> EcmaResult<JsValue> {
+        if is_primitive_value(val) {
+            return Ok(val);
+        }
+        self.with_temp_roots(&[val], |vm| {
+            if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+                && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
+                && !to_prim_sym.is_undefined()
+            {
+                let key = vm.to_property_key(to_prim_sym).into_owned();
+                let exotic = vm.get_property(val, &key)?;
+                if !exotic.is_nullish() {
+                    if !Vm::is_callable_value(exotic) {
+                        return Err(EcmaError::TypeError(
+                            "Symbol.toPrimitive is not a function".into(),
+                        ));
+                    }
+                    let res = vm.with_temp_roots(&[exotic], |vm| {
+                        let hint_val = vm.heap.alloc_string(hint)?;
+                        vm.call_value(exotic, val, &[hint_val])
+                    })?;
+                    if is_primitive_value(res) {
+                        return Ok(res);
+                    }
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert object to primitive value".into(),
+                    ));
+                }
+            }
+            let method_names: [&str; 2] = if hint == "string" {
+                ["toString", "valueOf"]
+            } else {
+                ["valueOf", "toString"]
+            };
+            for method_name in method_names {
+                let method = vm.get_property(val, method_name)?;
+                if Vm::is_callable_value(method) {
+                    let res =
+                        vm.with_temp_roots(&[method], |vm| vm.call_value(method, val, &[]))?;
+                    if is_primitive_value(res) {
+                        return Ok(res);
+                    }
+                }
+            }
+            Err(EcmaError::TypeError(
+                "Cannot convert object to primitive value".into(),
+            ))
+        })
+    }
+
+    /// Converts `val` to a numeric primitive (Number or BigInt) via ES2024 `ToNumeric`.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_numeric_checked(&mut self, val: JsValue) -> EcmaResult<JsValue> {
+        let prim = self.to_primitive_hint(val, "number")?;
+        if self.heap.as_bigint(prim).is_some() {
+            return Ok(prim);
+        }
+        if prim
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a number".into(),
+            ));
+        }
+        Ok(Self::number_to_value(self.to_number(prim)))
+    }
+
+    /// Converts `val` to an `f64` via ES2024 `ToNumber`, rejecting `Symbol` and `BigInt`.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_number_checked(&mut self, val: JsValue) -> EcmaResult<f64> {
+        let prim = self.to_primitive_hint(val, "number")?;
+        if let Some(h) = prim.as_handle() {
+            if h.kind() == HeapKind::Symbol {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a number".into(),
+                ));
+            }
+            if h.kind() == HeapKind::BigInt {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a BigInt value to a number".into(),
+                ));
+            }
+        }
+        Ok(self.to_number(prim))
+    }
+
+    /// Reads register pair `(a, b)` and converts both to numeric primitives (`Number`/`BigInt`).
+    fn read_numeric_pair(
+        &mut self,
+        frame_idx: usize,
+        a: u16,
+        b: u16,
+    ) -> EcmaResult<(JsValue, JsValue)> {
+        let va = self.read_reg(frame_idx, a);
+        let vb = self.read_reg(frame_idx, b);
+        let lnum = if va.is_number() {
+            va
+        } else {
+            self.with_temp_roots(&[vb], |vm| vm.to_numeric_checked(va))?
+        };
+        let rnum = if vb.is_number() {
+            vb
+        } else {
+            self.with_temp_roots(&[lnum], |vm| vm.to_numeric_checked(vb))?
+        };
+        Ok((lnum, rnum))
+    }
+
+    /// Executes `OpCode::Add` / `OpCode::AddInt` with ES2024 `ToPrimitive(x, "default")`.
+    fn exec_add_prim(&mut self, frame_idx: usize, dst: u16, a: u16, b: u16) -> EcmaResult<()> {
+        let va = self.read_reg(frame_idx, a);
+        let vb = self.read_reg(frame_idx, b);
+        let lprim = if is_primitive_value(va) {
+            va
+        } else {
+            self.with_temp_roots(&[vb], |vm| vm.to_primitive_hint(va, "default"))?
+        };
+        let rprim = if is_primitive_value(vb) {
+            vb
+        } else {
+            self.with_temp_roots(&[lprim], |vm| vm.to_primitive_hint(vb, "default"))?
+        };
+        let res = if let (Some(ia), Some(ib)) = (lprim.as_int(), rprim.as_int()) {
+            match ia.checked_add(ib) {
+                Some(sum) => JsValue::from_int(sum),
+                None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
+            }
+        } else if lprim.is_string() || rprim.is_string() {
+            if lprim
+                .as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+                || rprim
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
+            {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
+            }
+            if let (Some(ha), Some(hb)) = (lprim.as_handle(), rprim.as_handle())
+                && ha.kind() == HeapKind::String
+                && hb.kind() == HeapKind::String
+            {
+                let h = self.heap.alloc_cons_string(ha, hb)?;
+                JsValue::from_handle(h)
+            } else if let (Some(ha), Some(bi)) = (lprim.as_handle(), rprim.as_int())
+                && ha.kind() == HeapKind::String
+            {
+                use std::fmt::Write;
+                let sa = self.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
+                let mut out = String::with_capacity(sa.len() + 12);
+                out.push_str(sa);
+                let _ = write!(&mut out, "{bi}");
+                self.heap.alloc_string(out)?
+            } else if let (Some(ai), Some(hb)) = (lprim.as_int(), rprim.as_handle())
+                && hb.kind() == HeapKind::String
+            {
+                use std::fmt::Write;
+                let sb = self.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                let mut out = String::with_capacity(sb.len() + 12);
+                let _ = write!(&mut out, "{ai}");
+                out.push_str(sb);
+                self.heap.alloc_string(out)?
+            } else {
+                let sa = self.to_js_string(lprim)?;
+                let sb = self.to_js_string(rprim)?;
+                let mut out = String::with_capacity(sa.len() + sb.len());
+                out.push_str(&sa);
+                out.push_str(&sb);
+                self.heap.alloc_string(out)?
+            }
+        } else {
+            let lnum = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;
+            let rnum = self.with_temp_roots(&[lnum], |vm| vm.to_numeric_checked(rprim))?;
+            match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                (Some(ba), Some(bb)) => self.heap.alloc_bigint(ba.wrapping_add(bb))?,
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(EcmaError::TypeError(
+                        "Cannot mix BigInt and other types".into(),
+                    ));
+                }
+                (None, None) => Self::number_to_value(self.to_number(lnum) + self.to_number(rnum)),
+            }
+        };
+        self.write_reg(frame_idx, dst, res);
+        Ok(())
+    }
+
+    /// Implements ES2024 `IsLessThan` ordering, returning `None` when the comparison is undefined (`NaN`).
+    fn cmp_relational(
+        &mut self,
+        a: JsValue,
+        b: JsValue,
+        left_first: bool,
+    ) -> EcmaResult<Option<std::cmp::Ordering>> {
+        let (lprim, rprim) = if left_first {
+            let lp = if is_primitive_value(a) {
+                a
+            } else {
+                self.with_temp_roots(&[b], |vm| vm.to_primitive_hint(a, "number"))?
+            };
+            let rp = if is_primitive_value(b) {
+                b
+            } else {
+                self.with_temp_roots(&[lp], |vm| vm.to_primitive_hint(b, "number"))?
+            };
+            (lp, rp)
+        } else {
+            let rp = if is_primitive_value(b) {
+                b
+            } else {
+                self.with_temp_roots(&[a], |vm| vm.to_primitive_hint(b, "number"))?
+            };
+            let lp = if is_primitive_value(a) {
+                a
+            } else {
+                self.with_temp_roots(&[rp], |vm| vm.to_primitive_hint(a, "number"))?
+            };
+            (lp, rp)
+        };
+        if let (Some(ia), Some(ib)) = (lprim.as_int(), rprim.as_int()) {
+            return Ok(Some(ia.cmp(&ib)));
+        }
+        if let (Some(sa), Some(sb)) = (self.heap.as_str(lprim), self.heap.as_str(rprim)) {
+            return Ok(Some(sa.encode_utf16().cmp(sb.encode_utf16())));
+        }
+        if let (Some(ba), Some(bb)) = (self.heap.as_bigint(lprim), self.heap.as_bigint(rprim)) {
+            return Ok(Some(ba.cmp(&bb)));
+        }
+        let na = self.to_number_checked(lprim)?;
+        let nb = self.to_number_checked(rprim)?;
+        Ok(na.partial_cmp(&nb))
+    }
+
+    /// Implements ES2024 `IsLooselyEqual` with `ToPrimitive(obj, "default")` coercion.
+    fn abstract_eq_checked(&mut self, mut a: JsValue, mut b: JsValue) -> EcmaResult<bool> {
+        loop {
+            let a_prim = is_primitive_value(a);
+            let b_prim = is_primitive_value(b);
+            if a_prim && b_prim {
+                return Ok(self.abstract_eq(a, b));
+            }
+            if !a_prim && !b_prim {
+                return Ok(a.strict_eq_non_string(b));
+            }
+            if a.is_nullish() || b.is_nullish() {
+                return Ok(false);
+            }
+            if !a_prim {
+                a = self.with_temp_roots(&[b], |vm| vm.to_primitive_hint(a, "default"))?;
+            } else {
+                b = self.with_temp_roots(&[a], |vm| vm.to_primitive_hint(b, "default"))?;
+            }
+        }
+    }
+}
+
+/// Returns `true` if `val` is an ECMAScript primitive (not an Object).
+#[inline]
+fn is_primitive_value(val: JsValue) -> bool {
+    match val.as_handle() {
+        None => true,
+        Some(h) => matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        ),
     }
 }
 

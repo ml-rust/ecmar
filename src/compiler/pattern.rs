@@ -73,6 +73,15 @@ impl Compiler {
         target_reg: u16,
         default: &Expr,
     ) -> EcmaResult<()> {
+        self.emit_default_if_undef_named(target_reg, default, None)
+    }
+
+    pub(super) fn emit_default_if_undef_named(
+        &mut self,
+        target_reg: u16,
+        default: &Expr,
+        inferred_name: Option<&str>,
+    ) -> EcmaResult<()> {
         let j_undef = self.cur_mut()?.emit(OpCode::JumpIfUndef {
             val: target_reg,
             target: 0,
@@ -80,7 +89,27 @@ impl Compiler {
         let j_done = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
         let def_start = self.cur()?.code.len() as u32;
         self.cur_mut()?.patch_jump(j_undef, def_start);
-        self.compile_expr(default, target_reg)?;
+        match (default, inferred_name) {
+            (Expr::Function(func), Some(name))
+                if func.name.as_deref().is_none_or(str::is_empty) =>
+            {
+                let mut named = func.clone();
+                named.name = Some(name.to_owned());
+                self.compile_func_value(&named, target_reg)?;
+            }
+            (Expr::Class(class), Some(name)) if class.name.as_deref().is_none_or(str::is_empty) => {
+                let has_static_name = class.methods.iter().any(|m| {
+                    m.is_static && !m.is_private && m.computed_key.is_none() && m.name == "name"
+                }) || class.fields.iter().any(|f| {
+                    f.is_static && !f.is_private && f.computed_key.is_none() && f.name == "name"
+                });
+                let class_name = (!has_static_name).then_some(name);
+                self.compile_class_value_named(class, target_reg, class_name)?;
+            }
+            _ => {
+                self.compile_expr(default, target_reg)?;
+            }
+        }
         let end = self.cur()?.code.len() as u32;
         self.cur_mut()?.patch_jump(j_done, end);
         Ok(())
@@ -92,57 +121,166 @@ impl Compiler {
         arr_reg: u16,
         kind: Option<VarKind>,
     ) -> EcmaResult<()> {
-        let mut idx_scratch: Option<u16> = None;
-        let mut elem_scratch: Option<u16> = None;
-        for (i, elem) in elems.iter().enumerate() {
+        let iter_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetIterator {
+            dst: iter_reg,
+            src: arr_reg,
+            is_async: false,
+        });
+        let done_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadBool {
+            dst: done_reg,
+            val: false,
+        });
+        let undef_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+        let step_reg = self.alloc_temp()?;
+        let elem_reg = self.alloc_temp()?;
+        let done_name = self.cur_mut()?.add_string_const("done")?;
+        let done_ic = self.cur_mut()?.add_ic()?;
+        let val_name = self.cur_mut()?.add_string_const("value")?;
+        let val_ic = self.cur_mut()?.add_ic()?;
+
+        let mut has_rest = false;
+        for elem in elems {
             if elem.is_rest {
+                has_rest = true;
                 let Some(pat) = &elem.pattern else {
                     break;
                 };
-                let rest_reg = match elem_scratch {
-                    Some(r) => r,
-                    None => self.alloc_temp()?,
-                };
-                self.cur_mut()?.emit(OpCode::ArraySlice {
+                let rest_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::NewArray {
                     dst: rest_reg,
-                    arr: arr_reg,
-                    start: i as u16,
+                    start: 0,
+                    count: 0,
                 });
+                let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: done_reg,
+                    target: 0,
+                });
+                let loop_start = self.cur()?.code.len() as u32;
+                self.cur_mut()?.emit(OpCode::IteratorNext {
+                    dst: step_reg,
+                    iter: iter_reg,
+                    val: undef_reg,
+                });
+                self.cur_mut()?.emit(OpCode::GetPropIc {
+                    dst: done_reg,
+                    obj: step_reg,
+                    name_idx: done_name,
+                    ic_idx: done_ic,
+                });
+                let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: done_reg,
+                    target: 0,
+                });
+                self.cur_mut()?.emit(OpCode::GetPropIc {
+                    dst: elem_reg,
+                    obj: step_reg,
+                    name_idx: val_name,
+                    ic_idx: val_ic,
+                });
+                self.cur_mut()?.emit(OpCode::ArrayPush {
+                    arr: rest_reg,
+                    val: elem_reg,
+                });
+                self.cur_mut()?
+                    .emit(OpCode::LoopBack { target: loop_start });
+                let rest_done = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_skip, rest_done);
+                self.cur_mut()?.patch_jump(j_done, rest_done);
                 self.emit_bind_pattern(pat, rest_reg, kind)?;
                 break;
             }
             let Some(pat) = &elem.pattern else {
+                let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: done_reg,
+                    target: 0,
+                });
+                self.cur_mut()?.emit(OpCode::IteratorNext {
+                    dst: step_reg,
+                    iter: iter_reg,
+                    val: undef_reg,
+                });
+                self.cur_mut()?.emit(OpCode::GetPropIc {
+                    dst: done_reg,
+                    obj: step_reg,
+                    name_idx: done_name,
+                    ic_idx: done_ic,
+                });
+                let end = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_skip, end);
                 continue;
             };
-            let idx_reg = match idx_scratch {
-                Some(r) => r,
-                None => {
-                    let r = self.alloc_temp()?;
-                    idx_scratch = Some(r);
-                    r
-                }
-            };
-            self.cur_mut()?.emit(OpCode::LoadSmi {
-                dst: idx_reg,
-                val: i as i32,
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: elem_reg });
+            let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
             });
-            let elem_reg = match elem_scratch {
-                Some(r) => r,
-                None => {
-                    let r = self.alloc_temp()?;
-                    elem_scratch = Some(r);
-                    r
-                }
-            };
-            self.cur_mut()?.emit(OpCode::GetIndex {
+            self.cur_mut()?.emit(OpCode::IteratorNext {
+                dst: step_reg,
+                iter: iter_reg,
+                val: undef_reg,
+            });
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: done_reg,
+                obj: step_reg,
+                name_idx: done_name,
+                ic_idx: done_ic,
+            });
+            let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
+            });
+            self.cur_mut()?.emit(OpCode::GetPropIc {
                 dst: elem_reg,
-                obj: arr_reg,
-                key: idx_reg,
+                obj: step_reg,
+                name_idx: val_name,
+                ic_idx: val_ic,
             });
+            let step_end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_skip, step_end);
+            self.cur_mut()?.patch_jump(j_done, step_end);
             if let Some(default) = &elem.default {
-                self.emit_default_if_undef(elem_reg, default)?;
+                let inferred = match pat {
+                    Pattern::Ident(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.emit_default_if_undef_named(elem_reg, default, inferred)?;
             }
             self.emit_bind_pattern(pat, elem_reg, kind)?;
+        }
+
+        if !has_rest {
+            let j_already_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
+            });
+            let ret_reg = self.alloc_temp()?;
+            let ret_name = self.cur_mut()?.add_string_const("return")?;
+            let ret_ic = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: ret_reg,
+                obj: iter_reg,
+                name_idx: ret_name,
+                ic_idx: ret_ic,
+            });
+            let j_no_return = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                val: ret_reg,
+                target: 0,
+            });
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallMethod {
+                dst: step_reg,
+                this_reg: iter_reg,
+                callee: ret_reg,
+                base: 0,
+                argc: 0,
+                call_ic_idx,
+            });
+            let close_end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_already_done, close_end);
+            self.cur_mut()?.patch_jump(j_no_return, close_end);
         }
         Ok(())
     }
@@ -153,6 +291,20 @@ impl Compiler {
         obj_reg: u16,
         kind: Option<VarKind>,
     ) -> EcmaResult<()> {
+        let j_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: obj_reg,
+            target: 0,
+        });
+        let j_ok = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let err_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_nullish, err_pc);
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Cannot destructure null or undefined")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let ok_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_ok, ok_pc);
+
         let has_rest = props.iter().any(|p| matches!(p, ObjectPatProp::Rest(_)));
         let exclude_arr = if has_rest {
             let arr = self.alloc_temp()?;
@@ -229,7 +381,11 @@ impl Compiler {
                         }
                     }
                     if let Some(def) = default {
-                        self.emit_default_if_undef(val_reg, def)?;
+                        let inferred = match pattern {
+                            Pattern::Ident(name) => Some(name.as_str()),
+                            _ => None,
+                        };
+                        self.emit_default_if_undef_named(val_reg, def, inferred)?;
                     }
                     self.emit_bind_pattern(pattern, val_reg, kind)?;
                 }

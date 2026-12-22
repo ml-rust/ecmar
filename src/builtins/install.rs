@@ -16,6 +16,11 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.heap.mark_as_prototype(obj_proto);
     vm.object_proto = Some(obj_proto);
 
+    let symbol_proto = vm.heap.alloc_object(Some(obj_proto))?;
+    vm.heap.mark_as_prototype(symbol_proto);
+    vm.symbol_proto = Some(symbol_proto);
+    date_symbol_regex::install_symbol(vm, symbol_proto)?;
+
     let iter_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(iter_proto);
     vm.iterator_proto = Some(iter_proto);
@@ -50,11 +55,6 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.heap.mark_as_prototype(set_proto);
     vm.set_proto = Some(set_proto);
     collections::install_set(vm, set_proto)?;
-
-    let symbol_proto = vm.heap.alloc_object(Some(obj_proto))?;
-    vm.heap.mark_as_prototype(symbol_proto);
-    vm.symbol_proto = Some(symbol_proto);
-    date_symbol_regex::install_symbol(vm, symbol_proto)?;
 
     let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(bigint_proto);
@@ -97,6 +97,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;
     intl::install_intl(vm, obj_proto)?;
+    super::temporal::install(vm)?;
     uri::install(vm)?;
     eval_fn::install(vm)?;
 
@@ -105,6 +106,73 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         .insert("Infinity".into(), JsValue::from_f64(f64::INFINITY));
     vm.globals.insert("undefined".into(), JsValue::undefined());
 
+    for (ctor_name, len) in [
+        ("ArrayBuffer", 1),
+        ("SharedArrayBuffer", 1),
+        ("DataView", 1),
+        ("Object", 1),
+        ("Function", 1),
+        ("Number", 1),
+        ("String", 1),
+        ("Boolean", 1),
+        ("Symbol", 0),
+        ("BigInt", 1),
+        ("Date", 7),
+        ("RegExp", 2),
+        ("Error", 1),
+        ("TypeError", 1),
+        ("RangeError", 1),
+        ("ReferenceError", 1),
+        ("SyntaxError", 1),
+        ("URIError", 1),
+        ("EvalError", 1),
+        ("AggregateError", 2),
+        ("Array", 1),
+        ("Map", 0),
+        ("Set", 0),
+        ("WeakMap", 0),
+        ("WeakSet", 0),
+        ("Promise", 1),
+        ("Proxy", 2),
+    ] {
+        ensure_builtin_fn_meta(vm, ctor_name, len)?;
+    }
+
+    Ok(())
+}
+
+fn ensure_builtin_fn_meta(vm: &mut Vm, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(val) = vm.globals.get(name).copied() else {
+        return Ok(());
+    };
+    let Some(h) = val.as_handle() else {
+        return Ok(());
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return Ok(());
+    };
+    let nid = id.0;
+    let bag = match vm.native_props.get(&nid).copied() {
+        Some(b) => b,
+        None => {
+            let b = vm.heap.alloc_object(vm.object_proto)?;
+            vm.native_props.insert(nid, b);
+            vm.bump_proto_epoch();
+            b
+        }
+    };
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
     Ok(())
 }
 
@@ -129,7 +197,8 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
         (vm.map_proto, Some("entries")),
         (vm.set_proto, Some("values")),
         (vm.string_proto, None),
-        (vm.typed_array_proto, None),
+        (vm.typed_array_proto, Some("values")),
+        (vm.iterator_proto, None),
     ] {
         let Some(p) = proto else {
             continue;

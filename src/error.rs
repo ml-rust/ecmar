@@ -5,6 +5,17 @@ use std::fmt;
 /// Convenience result alias returning [`EcmaError`].
 pub type EcmaResult<T> = Result<T, EcmaError>;
 
+/// Execution phase in which an [`EcmaError`] occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalPhase {
+    /// Lexing, parsing, or static compilation error.
+    Parse,
+    /// ES module resolution, loading, or linking error.
+    Resolution,
+    /// Script or module evaluation runtime error.
+    Runtime,
+}
+
 /// Error returned by lexing, parsing, compiling, or executing ECMAScript code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EcmaError {

@@ -428,7 +428,8 @@ impl Compiler {
 
     fn compile_array(&mut self, elems: &[ArrayElem], dst: u16) -> EcmaResult<()> {
         let has_spread = elems.iter().any(|e| matches!(e, ArrayElem::Spread(_)));
-        if !has_spread {
+        let has_hole = elems.iter().any(|e| matches!(e, ArrayElem::Hole));
+        if !has_spread && !has_hole {
             let start = self.cur()?.next_reg;
             for elem in elems {
                 let r = self.alloc_temp()?;
@@ -450,20 +451,88 @@ impl Compiler {
             start: 0,
             count: 0,
         });
+        let saved = self.cur()?.next_reg;
+        if !has_spread {
+            for (i, elem) in elems.iter().enumerate() {
+                if let ArrayElem::Value(expr) = elem {
+                    let idx_reg = self.alloc_temp()?;
+                    self.cur_mut()?.emit(OpCode::LoadSmi {
+                        dst: idx_reg,
+                        val: i as i32,
+                    });
+                    let val_reg = self.alloc_temp()?;
+                    self.compile_expr(expr, val_reg)?;
+                    self.cur_mut()?.emit(OpCode::SetIndex {
+                        obj: dst,
+                        key: idx_reg,
+                        val: val_reg,
+                    });
+                    self.cur_mut()?.restore_regs(saved);
+                }
+            }
+            if matches!(elems.last(), Some(ArrayElem::Hole)) {
+                let len_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::LoadSmi {
+                    dst: len_reg,
+                    val: elems.len() as i32,
+                });
+                let name_idx = self.cur_mut()?.add_string_const("length")?;
+                let ic_idx = self.cur_mut()?.add_ic()?;
+                self.cur_mut()?.emit(OpCode::SetPropIc {
+                    obj: dst,
+                    name_idx,
+                    val: len_reg,
+                    ic_idx,
+                });
+                self.cur_mut()?.restore_regs(saved);
+            }
+            return Ok(());
+        }
+
         for elem in elems {
-            let tmp = self.alloc_temp()?;
             match elem {
                 ArrayElem::Value(expr) => {
+                    let tmp = self.alloc_temp()?;
                     self.compile_expr(expr, tmp)?;
                     self.cur_mut()?
                         .emit(OpCode::ArrayPush { arr: dst, val: tmp });
                 }
                 ArrayElem::Spread(expr) => {
+                    let tmp = self.alloc_temp()?;
                     self.compile_expr(expr, tmp)?;
                     self.cur_mut()?
                         .emit(OpCode::ArraySpread { arr: dst, src: tmp });
                 }
+                ArrayElem::Hole => {
+                    let len_reg = self.alloc_temp()?;
+                    let one_reg = self.alloc_temp()?;
+                    let name_idx = self.cur_mut()?.add_string_const("length")?;
+                    let get_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: len_reg,
+                        obj: dst,
+                        name_idx,
+                        ic_idx: get_ic,
+                    });
+                    self.cur_mut()?.emit(OpCode::LoadSmi {
+                        dst: one_reg,
+                        val: 1,
+                    });
+                    self.cur_mut()?.emit(OpCode::Add {
+                        dst: len_reg,
+                        a: len_reg,
+                        b: one_reg,
+                    });
+                    let set_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: dst,
+                        name_idx,
+                        val: len_reg,
+                        ic_idx: set_ic,
+                    });
+                }
             }
+            self.cur_mut()?.restore_regs(saved);
         }
         Ok(())
     }
@@ -849,51 +918,427 @@ impl Compiler {
 
     fn emit_assign_array_target(&mut self, elems: &[ArrayElem], arr_reg: u16) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        for (i, elem) in elems.iter().enumerate() {
+        let iter_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetIterator {
+            dst: iter_reg,
+            src: arr_reg,
+            is_async: false,
+        });
+        let done_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadBool {
+            dst: done_reg,
+            val: false,
+        });
+        let undef_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+        let step_reg = self.alloc_temp()?;
+        let step_done_reg = self.alloc_temp()?;
+        let elem_reg = self.alloc_temp()?;
+        let catch_reg = self.alloc_temp()?;
+        let done_name = self.cur_mut()?.add_string_const("done")?;
+        let done_ic = self.cur_mut()?.add_ic()?;
+        let val_name = self.cur_mut()?.add_string_const("value")?;
+        let val_ic = self.cur_mut()?.add_ic()?;
+
+        let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg,
+            finally_target: u32::MAX,
+        });
+        let elem_base = self.cur()?.next_reg;
+
+        let mut has_rest = false;
+        for elem in elems {
             match elem {
                 ArrayElem::Spread(target) => {
+                    has_rest = true;
+                    let pre_member = match target {
+                        Expr::Member {
+                            object, property, ..
+                        } => {
+                            let obj_reg = self.alloc_temp()?;
+                            self.compile_expr(object, obj_reg)?;
+                            Some((obj_reg, property.as_str()))
+                        }
+                        _ => None,
+                    };
+                    let pre_index = match target {
+                        Expr::Index { object, index, .. } => {
+                            let obj_reg = self.alloc_temp()?;
+                            let key_reg = self.alloc_temp()?;
+                            self.compile_expr(object, obj_reg)?;
+                            self.compile_expr(index, key_reg)?;
+                            Some((obj_reg, key_reg))
+                        }
+                        _ => None,
+                    };
                     let rest_reg = self.alloc_temp()?;
-                    self.cur_mut()?.emit(OpCode::ArraySlice {
+                    self.cur_mut()?.emit(OpCode::NewArray {
                         dst: rest_reg,
-                        arr: arr_reg,
-                        start: i as u16,
+                        start: 0,
+                        count: 0,
                     });
-                    self.emit_write_target(target, rest_reg)?;
+                    let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    let loop_start = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: true,
+                    });
+                    self.cur_mut()?.emit(OpCode::IteratorNext {
+                        dst: step_reg,
+                        iter: iter_reg,
+                        val: undef_reg,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: step_done_reg,
+                        obj: step_reg,
+                        name_idx: done_name,
+                        ic_idx: done_ic,
+                    });
+                    let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: step_done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: elem_reg,
+                        obj: step_reg,
+                        name_idx: val_name,
+                        ic_idx: val_ic,
+                    });
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: false,
+                    });
+                    self.cur_mut()?.emit(OpCode::ArrayPush {
+                        arr: rest_reg,
+                        val: elem_reg,
+                    });
+                    self.cur_mut()?
+                        .emit(OpCode::LoopBack { target: loop_start });
+                    let rest_done = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_skip, rest_done);
+                    self.cur_mut()?.patch_jump(j_done, rest_done);
+                    if let Some((obj_reg, property)) = pre_member {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
+                        if property.starts_with('#') {
+                            self.cur_mut()?.emit(OpCode::SetPrivate {
+                                obj: obj_reg,
+                                name_idx,
+                                val: rest_reg,
+                            });
+                        } else {
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::SetPropIc {
+                                obj: obj_reg,
+                                name_idx,
+                                val: rest_reg,
+                                ic_idx,
+                            });
+                        }
+                    } else if let Some((obj_reg, key_reg)) = pre_index {
+                        self.cur_mut()?.emit(OpCode::SetIndex {
+                            obj: obj_reg,
+                            key: key_reg,
+                            val: rest_reg,
+                        });
+                    } else {
+                        self.emit_write_target(target, rest_reg)?;
+                    }
+                    self.cur_mut()?.restore_regs(elem_base);
                     break;
                 }
-                ArrayElem::Value(Expr::Ident(name)) if name == "undefined" => {}
+                ArrayElem::Hole => {
+                    let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: true,
+                    });
+                    self.cur_mut()?.emit(OpCode::IteratorNext {
+                        dst: step_reg,
+                        iter: iter_reg,
+                        val: undef_reg,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: step_done_reg,
+                        obj: step_reg,
+                        name_idx: done_name,
+                        ic_idx: done_ic,
+                    });
+                    let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: step_done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: false,
+                    });
+                    let end = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_skip, end);
+                    self.cur_mut()?.patch_jump(j_done, end);
+                }
                 ArrayElem::Value(expr) => {
-                    let idx_reg = self.alloc_temp()?;
-                    self.cur_mut()?.emit(OpCode::LoadSmi {
-                        dst: idx_reg,
-                        val: i as i32,
+                    let (target_expr, default_opt) = match expr {
+                        Expr::Assign {
+                            op: AssignOp::Assign,
+                            target,
+                            value: default,
+                        } => (target.as_ref(), Some(default.as_ref())),
+                        other => (other, None),
+                    };
+                    let pre_member = match target_expr {
+                        Expr::Member {
+                            object, property, ..
+                        } => {
+                            let obj_reg = self.alloc_temp()?;
+                            self.compile_expr(object, obj_reg)?;
+                            Some((obj_reg, property.as_str()))
+                        }
+                        _ => None,
+                    };
+                    let pre_index = match target_expr {
+                        Expr::Index { object, index, .. } => {
+                            let obj_reg = self.alloc_temp()?;
+                            let key_reg = self.alloc_temp()?;
+                            self.compile_expr(object, obj_reg)?;
+                            self.compile_expr(index, key_reg)?;
+                            Some((obj_reg, key_reg))
+                        }
+                        _ => None,
+                    };
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: elem_reg });
+                    let j_skip = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
                     });
-                    let elem_reg = self.alloc_temp()?;
-                    self.cur_mut()?.emit(OpCode::GetIndex {
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: true,
+                    });
+                    self.cur_mut()?.emit(OpCode::IteratorNext {
+                        dst: step_reg,
+                        iter: iter_reg,
+                        val: undef_reg,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: step_done_reg,
+                        obj: step_reg,
+                        name_idx: done_name,
+                        ic_idx: done_ic,
+                    });
+                    let j_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                        cond: step_done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
                         dst: elem_reg,
-                        obj: arr_reg,
-                        key: idx_reg,
+                        obj: step_reg,
+                        name_idx: val_name,
+                        ic_idx: val_ic,
                     });
-                    if let Expr::Assign {
-                        op: AssignOp::Assign,
-                        target,
-                        value: default,
-                    } = expr
-                    {
+                    self.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: done_reg,
+                        val: false,
+                    });
+                    let step_end = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_skip, step_end);
+                    self.cur_mut()?.patch_jump(j_done, step_end);
+                    if let Some(default) = default_opt {
                         self.emit_default_if_undef(elem_reg, default)?;
-                        self.emit_write_target(target, elem_reg)?;
-                    } else {
-                        self.emit_write_target(expr, elem_reg)?;
                     }
-                    self.cur_mut()?.restore_regs(saved_regs);
+                    if let Some((obj_reg, property)) = pre_member {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
+                        if property.starts_with('#') {
+                            self.cur_mut()?.emit(OpCode::SetPrivate {
+                                obj: obj_reg,
+                                name_idx,
+                                val: elem_reg,
+                            });
+                        } else {
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::SetPropIc {
+                                obj: obj_reg,
+                                name_idx,
+                                val: elem_reg,
+                                ic_idx,
+                            });
+                        }
+                    } else if let Some((obj_reg, key_reg)) = pre_index {
+                        self.cur_mut()?.emit(OpCode::SetIndex {
+                            obj: obj_reg,
+                            key: key_reg,
+                            val: elem_reg,
+                        });
+                    } else {
+                        self.emit_write_target(target_expr, elem_reg)?;
+                    }
+                    self.cur_mut()?.restore_regs(elem_base);
                 }
             }
         }
+
+        // Normal exit from the elements loop.
+        self.cur_mut()?.emit(OpCode::PopTry);
+        let j_after_catch = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+
+        // Abrupt exit: close iterator if not done, preserving the original error.
+        let catch_target = self.cur()?.code.len() as u32;
+        if let Some(OpCode::PushTry {
+            catch_target: ct, ..
+        }) = self.cur_mut()?.code.get_mut(push_idx)
+        {
+            *ct = catch_target;
+        }
+        let j_rethrow_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+        let ret_reg = self.alloc_temp()?;
+        let ret_name = self.cur_mut()?.add_string_const("return")?;
+        let ret_ic = self.cur_mut()?.add_ic()?;
+        let ignore_reg = self.alloc_temp()?;
+        let inner_push = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg: ignore_reg,
+            finally_target: u32::MAX,
+        });
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: ret_reg,
+            obj: iter_reg,
+            name_idx: ret_name,
+            ic_idx: ret_ic,
+        });
+        let j_no_return_abrupt = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: ret_reg,
+            target: 0,
+        });
+        let abrupt_call_ic = self.cur_mut()?.alloc_call_ic();
+        self.cur_mut()?.emit(OpCode::CallMethod {
+            dst: ignore_reg,
+            this_reg: iter_reg,
+            callee: ret_reg,
+            base: 0,
+            argc: 0,
+            call_ic_idx: abrupt_call_ic,
+        });
+        let inner_done = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_no_return_abrupt, inner_done);
+        self.cur_mut()?.emit(OpCode::PopTry);
+        let rethrow_pc = self.cur()?.code.len() as u32;
+        if let Some(OpCode::PushTry {
+            catch_target: ct, ..
+        }) = self.cur_mut()?.code.get_mut(inner_push)
+        {
+            *ct = rethrow_pc;
+        }
+        self.cur_mut()?.patch_jump(j_rethrow_done, rethrow_pc);
+        self.cur_mut()?.emit(OpCode::Throw { src: catch_reg });
+
+        let after_catch = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_after_catch, after_catch);
+
+        if !has_rest {
+            let j_already_done = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
+            });
+            let norm_ret_reg = self.alloc_temp()?;
+            let norm_ret_ic = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: norm_ret_reg,
+                obj: iter_reg,
+                name_idx: ret_name,
+                ic_idx: norm_ret_ic,
+            });
+            let j_no_return = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                val: norm_ret_reg,
+                target: 0,
+            });
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallMethod {
+                dst: step_reg,
+                this_reg: iter_reg,
+                callee: norm_ret_reg,
+                base: 0,
+                argc: 0,
+                call_ic_idx,
+            });
+            let j_ret_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                val: step_reg,
+                target: 0,
+            });
+            let typeof_reg = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::Typeof {
+                dst: typeof_reg,
+                src: step_reg,
+            });
+            let type_str_reg = self.alloc_temp()?;
+            let obj_str_idx = self.cur_mut()?.add_string_const("object")?;
+            self.cur_mut()?.emit(OpCode::LoadConst {
+                dst: type_str_reg,
+                idx: obj_str_idx,
+            });
+            let is_type_reg = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::StrictEq {
+                dst: is_type_reg,
+                a: typeof_reg,
+                b: type_str_reg,
+            });
+            let j_is_obj = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: is_type_reg,
+                target: 0,
+            });
+            let fn_str_idx = self.cur_mut()?.add_string_const("function")?;
+            self.cur_mut()?.emit(OpCode::LoadConst {
+                dst: type_str_reg,
+                idx: fn_str_idx,
+            });
+            self.cur_mut()?.emit(OpCode::StrictEq {
+                dst: is_type_reg,
+                a: typeof_reg,
+                b: type_str_reg,
+            });
+            let j_is_fn = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: is_type_reg,
+                target: 0,
+            });
+            let not_obj_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_ret_nullish, not_obj_pc);
+            let msg_idx = self
+                .cur_mut()?
+                .add_string_const("Iterator result is not an object")?;
+            self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            let close_end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_is_obj, close_end);
+            self.cur_mut()?.patch_jump(j_is_fn, close_end);
+            self.cur_mut()?.patch_jump(j_already_done, close_end);
+            self.cur_mut()?.patch_jump(j_no_return, close_end);
+        }
+
         self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
     fn emit_assign_object_target(&mut self, props: &[ObjectProp], obj_reg: u16) -> EcmaResult<()> {
+        let j_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: obj_reg,
+            target: 0,
+        });
+        let j_ok = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let err_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_nullish, err_pc);
+        let msg_idx = self
+            .cur_mut()?
+            .add_string_const("Cannot destructure null or undefined")?;
+        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+        let ok_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_ok, ok_pc);
+
         let saved_regs = self.cur()?.next_reg;
         let has_rest = props.iter().any(|p| matches!(p, ObjectProp::Spread(_)));
         let exclude_arr = if has_rest {
@@ -1437,7 +1882,7 @@ impl Compiler {
                     let fn_reg = self.alloc_temp()?;
                     self.emit_read_ident(&super_ctx.0, fn_reg)?;
                     let this_reg = self.alloc_temp()?;
-                    self.cur_mut()?.emit(OpCode::LoadThis { dst: this_reg });
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
                     if has_spread {
                         let args_arr = self.alloc_temp()?;
                         self.compile_call_args_array(args, args_arr)?;

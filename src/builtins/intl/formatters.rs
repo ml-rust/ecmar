@@ -5,13 +5,18 @@
 use std::cmp::Ordering;
 
 use crate::builtins::date::{DateData, decompose_utc, now_ms, parse_date_str};
+use crate::builtins::temporal::{
+    TemporalInstantData, TemporalPlainDateData, TemporalPlainDateTimeData,
+    TemporalPlainMonthDayData, TemporalPlainTimeData, TemporalPlainYearMonthData,
+    TemporalZonedDateTimeData,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::property::HostData;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
 use super::{
-    attach_methods, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
+    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
     make_part, resolve_locale,
 };
 
@@ -36,6 +41,7 @@ struct NumberFormatData {
     style: String,
     currency: Option<String>,
     currency_display: String,
+    currency_sign: String,
     unit: Option<String>,
     min_int: usize,
     min_frac: usize,
@@ -105,6 +111,9 @@ fn group_int_digits(digits: &str, sep: &str) -> String {
 fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, String)> {
     let mut parts = Vec::new();
     if raw.is_nan() {
+        if cfg.sign_display == "always" {
+            parts.push(("plusSign", "+".to_owned()));
+        }
         parts.push(("nan", "NaN".to_owned()));
         return parts;
     }
@@ -116,9 +125,18 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         "exceptZero" => !negative && abs != 0.0,
         _ => false,
     };
-    let show_minus = negative && cfg.sign_display != "never";
+    let show_minus = match cfg.sign_display.as_str() {
+        "never" => false,
+        "negative" => negative && abs != 0.0,
+        "exceptZero" => negative && abs != 0.0,
+        _ => negative,
+    };
+    let accounting_wrap =
+        show_minus && cfg.style == "currency" && cfg.currency_sign == "accounting";
 
-    if show_minus {
+    if accounting_wrap {
+        parts.push(("literal", "(".to_owned()));
+    } else if show_minus {
         parts.push(("minusSign", "-".to_owned()));
     } else if show_plus {
         parts.push(("plusSign", "+".to_owned()));
@@ -245,6 +263,9 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
         parts.push(("literal", "\u{00a0}".to_owned()));
         parts.push(("currency", sfx));
     }
+    if accounting_wrap {
+        parts.push(("literal", ")".to_owned()));
+    }
     parts
 }
 
@@ -274,14 +295,38 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
     create_intl_ctor(vm, intl, "NumberFormat", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
         let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
+        if !matches!(style.as_str(), "decimal" | "currency" | "percent" | "unit") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid style value '{style}'"
+            )));
+        }
         let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
+        if let Some(c) = &currency
+            && (c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currency code '{c}'"
+            )));
+        }
         if style == "currency" && currency.is_none() {
             return Err(EcmaError::TypeError(
                 "Currency code is required with currency style".into(),
             ));
         }
         let unit = get_opt_str(vm, opts, "unit")?;
+        if let Some(u) = &unit
+            && u.is_empty()
+        {
+            return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
+        }
         if style == "unit" && unit.is_none() {
             return Err(EcmaError::TypeError(
                 "Unit is required with unit style".into(),
@@ -289,9 +334,72 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         }
         let currency_display =
             get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
+        if !matches!(
+            currency_display.as_str(),
+            "code" | "symbol" | "narrowSymbol" | "name"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currencyDisplay value '{currency_display}'"
+            )));
+        }
+        let currency_sign =
+            get_opt_str(vm, opts, "currencySign")?.unwrap_or_else(|| "standard".to_owned());
+        if !matches!(currency_sign.as_str(), "standard" | "accounting") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currencySign value '{currency_sign}'"
+            )));
+        }
         let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
+        if !matches!(
+            notation.as_str(),
+            "standard" | "scientific" | "engineering" | "compact"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid notation value '{notation}'"
+            )));
+        }
         let sign_display =
             get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
+        if !matches!(
+            sign_display.as_str(),
+            "auto" | "never" | "always" | "exceptZero" | "negative"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid signDisplay value '{sign_display}'"
+            )));
+        }
+        if let Some(rm) = get_opt_str(vm, opts, "roundingMode")?
+            && !matches!(
+                rm.as_str(),
+                "ceil"
+                    | "floor"
+                    | "expand"
+                    | "trunc"
+                    | "halfCeil"
+                    | "halfFloor"
+                    | "halfExpand"
+                    | "halfTrunc"
+                    | "halfEven"
+            )
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingMode value '{rm}'"
+            )));
+        }
+        if let Some(rp) = get_opt_str(vm, opts, "roundingPriority")?
+            && !matches!(rp.as_str(), "auto" | "morePrecision" | "lessPrecision")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingPriority value '{rp}'"
+            )));
+        }
+        if let Some(tzd) = get_opt_str(vm, opts, "trailingZeroDisplay")?
+            && !matches!(tzd.as_str(), "auto" | "stripIfInteger")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid trailingZeroDisplay value '{tzd}'"
+            )));
+        }
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
         if !(1..=21).contains(&min_int) {
             return Err(EcmaError::RangeError(
@@ -344,6 +452,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 style,
                 currency,
                 currency_display,
+                currency_sign,
                 unit,
                 min_int,
                 min_frac,
@@ -356,16 +465,96 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", nf_format),
-            ("formatToParts", nf_format_to_parts),
-            ("resolvedOptions", nf_resolved_options),
+            ("format", nf_format, 1),
+            ("formatToParts", nf_format_to_parts, 1),
+            ("formatRange", nf_format_range, 2),
+            ("formatRangeToParts", nf_format_range_to_parts, 2),
+            ("resolvedOptions", nf_resolved_options, 0),
         ],
     )?;
     Ok(())
+}
+
+fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if start_arg.is_undefined() || end_arg.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "formatRange requires start and end arguments".into(),
+        ));
+    }
+    let start = vm.to_number(start_arg);
+    let end = vm.to_number(end_arg);
+    if start.is_nan() || end.is_nan() {
+        return Err(EcmaError::RangeError(
+            "Invalid number in formatRange".into(),
+        ));
+    }
+    let cfg = nf_data(vm, this)?;
+    let p1 = format_number_parts(cfg, start);
+    let p2 = format_number_parts(cfg, end);
+    let mut s1 = String::new();
+    for (_, v) in &p1 {
+        s1.push_str(v);
+    }
+    let mut s2 = String::new();
+    for (_, v) in &p2 {
+        s2.push_str(v);
+    }
+    if s1 == s2 {
+        vm.heap.alloc_string(format!("~{s1}"))
+    } else {
+        vm.heap.alloc_string(format!("{s1} \u{2013} {s2}"))
+    }
+}
+
+fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if start_arg.is_undefined() || end_arg.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "formatRangeToParts requires start and end arguments".into(),
+        ));
+    }
+    let start = vm.to_number(start_arg);
+    let end = vm.to_number(end_arg);
+    if start.is_nan() || end.is_nan() {
+        return Err(EcmaError::RangeError(
+            "Invalid number in formatRangeToParts".into(),
+        ));
+    }
+    let cfg = nf_data(vm, this)?;
+    let p1 = format_number_parts(cfg, start);
+    let p2 = format_number_parts(cfg, end);
+    let mut arr = Vec::new();
+    for (k, v) in p1 {
+        let part = make_part(vm, k, &v)?;
+        if let Some(ph) = part.as_handle() {
+            let src = vm.heap.alloc_string("startRange")?;
+            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(part);
+    }
+    let sep = make_part(vm, "literal", " \u{2013} ")?;
+    if let Some(sh) = sep.as_handle() {
+        let src = vm.heap.alloc_string("shared")?;
+        let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
+    }
+    arr.push(sep);
+    for (k, v) in p2 {
+        let part = make_part(vm, k, &v)?;
+        if let Some(ph) = part.as_handle() {
+            let src = vm.heap.alloc_string("endRange")?;
+            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(part);
+    }
+    let h = vm.heap.alloc_array(arr)?;
+    Ok(JsValue::from_handle(h))
 }
 
 fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
@@ -407,6 +596,7 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         style,
         currency,
         currency_display,
+        currency_sign,
         unit,
         min_int,
         min_frac,
@@ -419,6 +609,7 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         d.style.clone(),
         d.currency.clone(),
         d.currency_display.clone(),
+        d.currency_sign.clone(),
         d.unit.clone(),
         d.min_int,
         d.min_frac,
@@ -433,7 +624,6 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         ("style", style),
         ("notation", notation),
         ("signDisplay", sign_display),
-        ("currencyDisplay", currency_display),
     ] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
@@ -441,6 +631,14 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     if let Some(c) = currency {
         let s = vm.heap.alloc_string(c)?;
         let _ = vm.heap.set_property(obj, "currency", s, &mut vm.shapes)?;
+        let cd = vm.heap.alloc_string(currency_display)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "currencyDisplay", cd, &mut vm.shapes)?;
+        let cs = vm.heap.alloc_string(currency_sign)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "currencySign", cs, &mut vm.shapes)?;
     }
     if let Some(u) = unit {
         let s = vm.heap.alloc_string(u)?;
@@ -479,10 +677,13 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 struct DateTimeFormatData {
     locale: String,
+    calendar: String,
+    numbering_system: String,
     time_zone: String,
     tz_offset_min: i64,
     date_style: Option<String>,
     time_style: Option<String>,
+    era: Option<String>,
     year: Option<String>,
     month: Option<String>,
     day: Option<String>,
@@ -552,26 +753,105 @@ const WEEKDAYS_LONG: [&str; 7] = [
 ];
 const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+#[derive(Clone, Copy)]
+enum DateTimeInputKind {
+    Instant,
+    PlainDateTime,
+    PlainDate,
+    PlainTime,
+    PlainYearMonth,
+    PlainMonthDay,
+}
+
+struct DateTimeInput {
+    kind: DateTimeInputKind,
+    ms: f64,
+}
+
+/// Converts a proleptic Gregorian calendar date `(y, m, d)` (1-based month/day)
+/// to days since `1970-01-01`.
+fn civil_days_from_ymd(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn plain_to_ms(y: i32, m: u8, d: u8, h: u8, min: u8, s: u8, ms: u16) -> f64 {
+    let days = civil_days_from_ymd(i64::from(y), u32::from(m), u32::from(d));
+    let total = days
+        .saturating_mul(86_400_000)
+        .saturating_add(i64::from(h) * 3_600_000)
+        .saturating_add(i64::from(min) * 60_000)
+        .saturating_add(i64::from(s) * 1_000)
+        .saturating_add(i64::from(ms));
+    total as f64
+}
+
+fn calendar_year_and_era(calendar: &str, y: i64, era_style: &str) -> (i64, &'static str) {
+    match calendar {
+        "buddhist" => {
+            let label = if era_style == "long" {
+                "Buddhist Era"
+            } else {
+                "BE"
+            };
+            (y + 543, label)
+        }
+        "roc" => {
+            if y >= 1912 {
+                (y - 1911, "R.O.C.")
+            } else {
+                (1912 - y, "Before R.O.C.")
+            }
+        }
+        _ => {
+            let (cal_y, is_ce) = if y >= 1 { (y, true) } else { (1 - y, false) };
+            let label = match (is_ce, era_style) {
+                (true, "narrow") => "A",
+                (true, "long") => "Anno Domini",
+                (true, _) => "AD",
+                (false, "narrow") => "B",
+                (false, "long") => "Before Christ",
+                (false, _) => "BC",
+            };
+            (cal_y, label)
+        }
+    }
+}
+
 fn format_datetime_parts(
     cfg: &DateTimeFormatData,
-    ms: f64,
+    input: &DateTimeInput,
 ) -> EcmaResult<Vec<(&'static str, String)>> {
-    let adjusted = ms + (cfg.tz_offset_min * 60_000) as f64;
+    let adjusted = match input.kind {
+        DateTimeInputKind::Instant => input.ms + (cfg.tz_offset_min * 60_000) as f64,
+        DateTimeInputKind::PlainDateTime
+        | DateTimeInputKind::PlainDate
+        | DateTimeInputKind::PlainTime
+        | DateTimeInputKind::PlainYearMonth
+        | DateTimeInputKind::PlainMonthDay => input.ms,
+    };
     let Some((y, m0, d, wd, h, min, s, _)) = decompose_utc(adjusted) else {
         return Err(EcmaError::RangeError("Invalid time value".into()));
     };
     let mut parts = Vec::new();
-    let has_date = cfg.date_style.is_some()
+    let has_date_opt = cfg.date_style.is_some()
         || cfg.year.is_some()
         || cfg.month.is_some()
         || cfg.day.is_some()
         || cfg.weekday.is_some();
-    let has_time = cfg.time_style.is_some()
+    let has_time_opt = cfg.time_style.is_some()
         || cfg.hour.is_some()
         || cfg.minute.is_some()
         || cfg.second.is_some();
+    let has_explicit_any = has_date_opt || has_time_opt;
 
-    let (eff_wd, eff_month, eff_day, eff_year) = match cfg.date_style.as_deref() {
+    let (raw_wd, raw_month, raw_day, raw_year) = match cfg.date_style.as_deref() {
         Some("full") => (Some("long"), Some("long"), Some("numeric"), Some("numeric")),
         Some("long") => (None, Some("long"), Some("numeric"), Some("numeric")),
         Some("medium") => (None, Some("short"), Some("numeric"), Some("numeric")),
@@ -584,7 +864,7 @@ fn format_datetime_parts(
         ),
     };
 
-    let (eff_hour, eff_min, eff_sec) = match cfg.time_style.as_deref() {
+    let (raw_hour, raw_min, raw_sec) = match cfg.time_style.as_deref() {
         Some("full") | Some("long") | Some("medium") => {
             (Some("numeric"), Some("2-digit"), Some("2-digit"))
         }
@@ -596,24 +876,97 @@ fn format_datetime_parts(
         ),
     };
 
-    if has_date || !has_time {
-        let wd_style = eff_wd;
-        let m_style = eff_month.or(if !has_date && !has_time {
-            Some("numeric")
-        } else {
-            None
-        });
-        let d_style = eff_day.or(if !has_date && !has_time {
-            Some("numeric")
-        } else {
-            None
-        });
-        let y_style = eff_year.or(if !has_date && !has_time {
-            Some("numeric")
-        } else {
-            None
-        });
+    let (allow_y, allow_m, allow_d, allow_wd, allow_time) = match input.kind {
+        DateTimeInputKind::Instant | DateTimeInputKind::PlainDateTime => {
+            (true, true, true, true, true)
+        }
+        DateTimeInputKind::PlainDate => (true, true, true, true, false),
+        DateTimeInputKind::PlainTime => (false, false, false, false, true),
+        DateTimeInputKind::PlainYearMonth => (true, true, false, false, false),
+        DateTimeInputKind::PlainMonthDay => (false, true, true, false, false),
+    };
 
+    let (wd_style, m_style, d_style, y_style, eff_hour, eff_min, eff_sec) = if has_explicit_any {
+        (
+            if allow_wd { raw_wd } else { None },
+            if allow_m { raw_month } else { None },
+            if allow_d { raw_day } else { None },
+            if allow_y { raw_year } else { None },
+            if allow_time { raw_hour } else { None },
+            if allow_time { raw_min } else { None },
+            if allow_time { raw_sec } else { None },
+        )
+    } else {
+        match input.kind {
+            DateTimeInputKind::Instant
+            | DateTimeInputKind::PlainDateTime
+            | DateTimeInputKind::PlainDate => (
+                None,
+                Some("numeric"),
+                Some("numeric"),
+                Some("numeric"),
+                None,
+                None,
+                None,
+            ),
+            DateTimeInputKind::PlainYearMonth => (
+                None,
+                Some("numeric"),
+                None,
+                Some("numeric"),
+                None,
+                None,
+                None,
+            ),
+            DateTimeInputKind::PlainMonthDay => (
+                None,
+                Some("numeric"),
+                Some("numeric"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            DateTimeInputKind::PlainTime => (
+                None,
+                None,
+                None,
+                None,
+                Some("numeric"),
+                Some("2-digit"),
+                Some("2-digit"),
+            ),
+        }
+    };
+
+    let has_date =
+        wd_style.is_some() || m_style.is_some() || d_style.is_some() || y_style.is_some();
+    let has_time = eff_hour.is_some() || eff_min.is_some() || eff_sec.is_some();
+
+    if has_explicit_any && !has_date && !has_time {
+        return Err(EcmaError::TypeError(
+            "DateTimeFormat options do not overlap with Temporal object".into(),
+        ));
+    }
+
+    if has_date {
+        let (cal_y, era_label) =
+            calendar_year_and_era(&cfg.calendar, y, cfg.era.as_deref().unwrap_or("short"));
+        let display_y = if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc")
+        {
+            cal_y
+        } else {
+            y
+        };
+        let format_year = |ys: &str| {
+            if ys == "2-digit" {
+                format!("{:02}", display_y.rem_euclid(100))
+            } else if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
+                display_y.to_string()
+            } else {
+                format!("{display_y:04}")
+            }
+        };
         if let Some(ws) = wd_style {
             let label = match ws {
                 "long" => WEEKDAYS_LONG[wd as usize % 7],
@@ -621,7 +974,9 @@ fn format_datetime_parts(
                 _ => WEEKDAYS_SHORT[wd as usize % 7],
             };
             parts.push(("weekday", label.to_owned()));
-            parts.push(("literal", ", ".to_owned()));
+            if m_style.is_some() || d_style.is_some() || y_style.is_some() {
+                parts.push(("literal", ", ".to_owned()));
+            }
         }
         let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
         if long_month {
@@ -643,13 +998,13 @@ fn format_datetime_parts(
                 parts.push(("day", dv));
             }
             if let Some(ys) = y_style {
-                parts.push(("literal", ", ".to_owned()));
-                let yv = if ys == "2-digit" {
-                    format!("{:02}", y.rem_euclid(100))
-                } else {
-                    format!("{y:04}")
-                };
-                parts.push(("year", yv));
+                let sep = if d_style.is_some() { ", " } else { " " };
+                parts.push(("literal", sep.to_owned()));
+                parts.push(("year", format_year(ys)));
+                if cfg.era.is_some() {
+                    parts.push(("literal", " ".to_owned()));
+                    parts.push(("era", era_label.to_owned()));
+                }
             }
         } else {
             let mut need_sep = false;
@@ -678,12 +1033,11 @@ fn format_datetime_parts(
                 if need_sep {
                     parts.push(("literal", "/".to_owned()));
                 }
-                let yv = if ys == "2-digit" {
-                    format!("{:02}", y.rem_euclid(100))
-                } else {
-                    format!("{y:04}")
-                };
-                parts.push(("year", yv));
+                parts.push(("year", format_year(ys)));
+                if cfg.era.is_some() {
+                    parts.push(("literal", " ".to_owned()));
+                    parts.push(("era", era_label.to_owned()));
+                }
             }
         }
     }
@@ -734,19 +1088,80 @@ fn format_datetime_parts(
     Ok(parts)
 }
 
-fn extract_date_ms(vm: &Vm, val: JsValue) -> f64 {
+fn extract_datetime_input(vm: &Vm, val: JsValue) -> EcmaResult<DateTimeInput> {
     if val.is_undefined() {
-        return now_ms();
+        return Ok(DateTimeInput {
+            kind: DateTimeInputKind::Instant,
+            ms: now_ms(),
+        });
     }
-    if let Some(h) = val.as_handle()
-        && let Some(d) = vm.heap.host_data::<DateData>(h)
-    {
-        return d.0;
+    if let Some(h) = val.as_handle() {
+        if let Some(d) = vm.heap.host_data::<DateData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::Instant,
+                ms: d.0,
+            });
+        }
+        if vm.heap.host_data::<TemporalZonedDateTimeData>(h).is_some() {
+            return Err(EcmaError::TypeError(
+                "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat".into(),
+            ));
+        }
+        if let Some(inst) = vm.heap.host_data::<TemporalInstantData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::Instant,
+                ms: inst.epoch_ns.div_euclid(1_000_000) as f64,
+            });
+        }
+        if let Some(pdt) = vm.heap.host_data::<TemporalPlainDateTimeData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::PlainDateTime,
+                ms: plain_to_ms(
+                    pdt.date.year,
+                    pdt.date.month,
+                    pdt.date.day,
+                    pdt.time.hour,
+                    pdt.time.minute,
+                    pdt.time.second,
+                    pdt.time.millisecond,
+                ),
+            });
+        }
+        if let Some(pd) = vm.heap.host_data::<TemporalPlainDateData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::PlainDate,
+                ms: plain_to_ms(pd.year, pd.month, pd.day, 0, 0, 0, 0),
+            });
+        }
+        if let Some(pt) = vm.heap.host_data::<TemporalPlainTimeData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::PlainTime,
+                ms: plain_to_ms(1970, 1, 1, pt.hour, pt.minute, pt.second, pt.millisecond),
+            });
+        }
+        if let Some(pym) = vm.heap.host_data::<TemporalPlainYearMonthData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::PlainYearMonth,
+                ms: plain_to_ms(pym.year, pym.month, pym.ref_day, 0, 0, 0, 0),
+            });
+        }
+        if let Some(pmd) = vm.heap.host_data::<TemporalPlainMonthDayData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::PlainMonthDay,
+                ms: plain_to_ms(pmd.ref_year, pmd.month, pmd.day, 0, 0, 0, 0),
+            });
+        }
     }
     if let Some(s) = vm.heap.as_str(val) {
-        return parse_date_str(&s);
+        return Ok(DateTimeInput {
+            kind: DateTimeInputKind::Instant,
+            ms: parse_date_str(&s),
+        });
     }
-    vm.to_number(val)
+    Ok(DateTimeInput {
+        kind: DateTimeInputKind::Instant,
+        ms: vm.to_number(val),
+    })
 }
 
 fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
@@ -754,15 +1169,74 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
     create_intl_ctor(vm, intl, "DateTimeFormat", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
+        if let Some(fm) = get_opt_str(vm, opts, "formatMatcher")?
+            && !matches!(fm.as_str(), "basic" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid formatMatcher value '{fm}'"
+            )));
+        }
+        if let Some(hc) = get_opt_str(vm, opts, "hourCycle")?
+            && !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid hourCycle value '{hc}'"
+            )));
+        }
+        let date_style = get_opt_str(vm, opts, "dateStyle")?;
+        if let Some(ds) = &date_style
+            && !matches!(ds.as_str(), "full" | "long" | "medium" | "short")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid dateStyle value '{ds}'"
+            )));
+        }
+        let time_style = get_opt_str(vm, opts, "timeStyle")?;
+        if let Some(ts) = &time_style
+            && !matches!(ts.as_str(), "full" | "long" | "medium" | "short")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid timeStyle value '{ts}'"
+            )));
+        }
+        if let Some(fsd) = get_opt_usize(vm, opts, "fractionalSecondDigits")?
+            && !(1..=3).contains(&fsd)
+        {
+            return Err(EcmaError::RangeError(
+                "fractionalSecondDigits must be between 1 and 3".into(),
+            ));
+        }
         let time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
         let tz_offset_min = parse_tz_offset_minutes(&time_zone);
         let hour12 = get_opt_bool(vm, opts, "hour12")?.unwrap_or(true);
+        let era = get_opt_str(vm, opts, "era")?;
+        if let Some(e) = &era
+            && !matches!(e.as_str(), "narrow" | "short" | "long")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid era value '{e}'")));
+        }
+        let calendar = get_opt_str(vm, opts, "calendar")?
+            .or_else(|| loc.calendar.clone())
+            .unwrap_or_else(|| "gregory".to_owned());
+        let numbering_system = get_opt_str(vm, opts, "numberingSystem")?
+            .or_else(|| loc.numbering_system.clone())
+            .unwrap_or_else(|| "latn".to_owned());
         let data = DateTimeFormatData {
             locale: loc.to_tag(),
+            calendar,
+            numbering_system,
             time_zone,
             tz_offset_min,
-            date_style: get_opt_str(vm, opts, "dateStyle")?,
-            time_style: get_opt_str(vm, opts, "timeStyle")?,
+            date_style,
+            time_style,
+            era,
             year: get_opt_str(vm, opts, "year")?,
             month: get_opt_str(vm, opts, "month")?,
             day: get_opt_str(vm, opts, "day")?,
@@ -777,16 +1251,86 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", dtf_format),
-            ("formatToParts", dtf_format_to_parts),
-            ("resolvedOptions", dtf_resolved_options),
+            ("format", dtf_format, 1),
+            ("formatToParts", dtf_format_to_parts, 1),
+            ("formatRange", dtf_format_range, 2),
+            ("formatRangeToParts", dtf_format_range_to_parts, 2),
+            ("resolvedOptions", dtf_resolved_options, 0),
         ],
     )?;
     Ok(())
+}
+
+fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if start_arg.is_undefined() || end_arg.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "formatRange requires start and end arguments".into(),
+        ));
+    }
+    let in1 = extract_datetime_input(vm, start_arg)?;
+    let in2 = extract_datetime_input(vm, end_arg)?;
+    let cfg = dtf_data(vm, this)?;
+    let p1 = format_datetime_parts(cfg, &in1)?;
+    let p2 = format_datetime_parts(cfg, &in2)?;
+    let mut s1 = String::new();
+    for (_, v) in &p1 {
+        s1.push_str(v);
+    }
+    let mut s2 = String::new();
+    for (_, v) in &p2 {
+        s2.push_str(v);
+    }
+    if s1 == s2 {
+        vm.heap.alloc_string(s1)
+    } else {
+        vm.heap.alloc_string(format!("{s1} \u{2013} {s2}"))
+    }
+}
+
+fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if start_arg.is_undefined() || end_arg.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "formatRangeToParts requires start and end arguments".into(),
+        ));
+    }
+    let in1 = extract_datetime_input(vm, start_arg)?;
+    let in2 = extract_datetime_input(vm, end_arg)?;
+    let cfg = dtf_data(vm, this)?;
+    let p1 = format_datetime_parts(cfg, &in1)?;
+    let p2 = format_datetime_parts(cfg, &in2)?;
+    let mut arr = Vec::new();
+    for (k, v) in p1 {
+        let part = make_part(vm, k, &v)?;
+        if let Some(ph) = part.as_handle() {
+            let src = vm.heap.alloc_string("startRange")?;
+            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(part);
+    }
+    let sep = make_part(vm, "literal", " \u{2013} ")?;
+    if let Some(sh) = sep.as_handle() {
+        let src = vm.heap.alloc_string("shared")?;
+        let _ = vm.heap.set_property(sh, "source", src, &mut vm.shapes)?;
+    }
+    arr.push(sep);
+    for (k, v) in p2 {
+        let part = make_part(vm, k, &v)?;
+        if let Some(ph) = part.as_handle() {
+            let src = vm.heap.alloc_string("endRange")?;
+            let _ = vm.heap.set_property(ph, "source", src, &mut vm.shapes)?;
+        }
+        arr.push(part);
+    }
+    let h = vm.heap.alloc_array(arr)?;
+    Ok(JsValue::from_handle(h))
 }
 
 fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
@@ -801,8 +1345,9 @@ fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
 }
 
 fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ms = extract_date_ms(vm, args.first().copied().unwrap_or_else(JsValue::undefined));
-    let parts = format_datetime_parts(dtf_data(vm, this)?, ms)?;
+    let input =
+        extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
     let mut out = String::new();
     for (_, v) in parts {
         out.push_str(&v);
@@ -811,8 +1356,9 @@ fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ms = extract_date_ms(vm, args.first().copied().unwrap_or_else(JsValue::undefined));
-    let parts = format_datetime_parts(dtf_data(vm, this)?, ms)?;
+    let input =
+        extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
     let mut arr = Vec::with_capacity(parts.len());
     for (k, v) in parts {
         arr.push(make_part(vm, k, &v)?);
@@ -823,17 +1369,28 @@ fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let d = dtf_data(vm, this)?;
-    let (locale, time_zone, date_style, time_style, hour12) = (
+    let (locale, calendar, numbering_system, time_zone, date_style, time_style, era, hour12) = (
         d.locale.clone(),
+        d.calendar.clone(),
+        d.numbering_system.clone(),
         d.time_zone.clone(),
         d.date_style.clone(),
         d.time_style.clone(),
+        d.era.clone(),
         d.hour12,
     );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let loc_s = vm.heap.alloc_string(locale)?;
+    let cal_s = vm.heap.alloc_string(calendar)?;
+    let nu_s = vm.heap.alloc_string(numbering_system)?;
     let tz_s = vm.heap.alloc_string(time_zone)?;
     let _ = vm.heap.set_property(obj, "locale", loc_s, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "calendar", cal_s, &mut vm.shapes)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "numberingSystem", nu_s, &mut vm.shapes)?;
     let _ = vm
         .heap
         .set_property(obj, "timeZone", tz_s, &mut vm.shapes)?;
@@ -847,6 +1404,10 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     if let Some(ts) = time_style {
         let s = vm.heap.alloc_string(ts)?;
         let _ = vm.heap.set_property(obj, "timeStyle", s, &mut vm.shapes)?;
+    }
+    if let Some(e) = era {
+        let s = vm.heap.alloc_string(e)?;
+        let _ = vm.heap.set_property(obj, "era", s, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(obj))
 }
@@ -1007,8 +1568,27 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
     create_intl_ctor(vm, intl, "Collator", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
+        if let Some(usage) = get_opt_str(vm, opts, "usage")?
+            && !matches!(usage.as_str(), "sort" | "search")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid usage value '{usage}'"
+            )));
+        }
         let sensitivity =
             get_opt_str(vm, opts, "sensitivity")?.unwrap_or_else(|| "variant".to_owned());
+        if !matches!(sensitivity.as_str(), "base" | "accent" | "case" | "variant") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid sensitivity value '{sensitivity}'"
+            )));
+        }
         let numeric = get_opt_bool(vm, opts, "numeric")?
             .or(loc.numeric)
             .unwrap_or(false);
@@ -1016,6 +1596,11 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         let case_first = get_opt_str(vm, opts, "caseFirst")?
             .or_else(|| loc.case_first.clone())
             .unwrap_or_else(|| "false".to_owned());
+        if !matches!(case_first.as_str(), "upper" | "lower" | "false") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid caseFirst value '{case_first}'"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -1030,12 +1615,12 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("compare", collator_compare),
-            ("resolvedOptions", collator_resolved_options),
+            ("compare", collator_compare, 2),
+            ("resolvedOptions", collator_resolved_options, 0),
         ],
     )?;
     Ok(())
@@ -1185,7 +1770,19 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
     create_intl_ctor(vm, intl, "PluralRules", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
         let kind = get_opt_str(vm, opts, "type")?.unwrap_or_else(|| "cardinal".to_owned());
+        if !matches!(kind.as_str(), "cardinal" | "ordinal") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid type value '{kind}' for PluralRules"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -1198,15 +1795,45 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("select", pr_select),
-            ("resolvedOptions", pr_resolved_options),
+            ("select", pr_select, 1),
+            ("selectRange", pr_select_range, 2),
+            ("resolvedOptions", pr_resolved_options, 0),
         ],
     )?;
     Ok(())
+}
+
+fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if start_arg.is_undefined() || end_arg.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "selectRange requires start and end arguments".into(),
+        ));
+    }
+    let start = vm.to_number(start_arg);
+    let end = vm.to_number(end_arg);
+    if start.is_nan() || end.is_nan() {
+        return Err(EcmaError::RangeError(
+            "Invalid number in selectRange".into(),
+        ));
+    }
+    let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    };
+    let c2 = select_plural(&d.lang, &d.kind, end);
+    vm.heap.alloc_string(c2)
 }
 
 fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1386,8 +2013,25 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
         move |vm, this, args| {
             let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
             let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+            if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+                && !matches!(lm.as_str(), "lookup" | "best fit")
+            {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid localeMatcher value '{lm}'"
+                )));
+            }
             let numeric = get_opt_str(vm, opts, "numeric")?.unwrap_or_else(|| "always".to_owned());
+            if !matches!(numeric.as_str(), "always" | "auto") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid numeric value '{numeric}' for RelativeTimeFormat"
+                )));
+            }
             let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
+            if !matches!(style.as_str(), "long" | "short" | "narrow") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid style value '{style}' for RelativeTimeFormat"
+                )));
+            }
             let obj = ctor_instance(vm, this, proto)?;
             vm.heap.set_host_data(
                 obj,
@@ -1401,13 +2045,13 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
         },
     )?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", rtf_format),
-            ("formatToParts", rtf_format_to_parts),
-            ("resolvedOptions", rtf_resolved_options),
+            ("format", rtf_format, 2),
+            ("formatToParts", rtf_format_to_parts, 2),
+            ("resolvedOptions", rtf_resolved_options, 0),
         ],
     )?;
     Ok(())

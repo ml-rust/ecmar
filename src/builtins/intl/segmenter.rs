@@ -8,7 +8,7 @@ use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
 use super::{
-    attach_methods, create_intl_ctor, ctor_instance, get_opt_str, make_part, resolve_locale,
+    attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_str, make_part, resolve_locale,
 };
 
 /// Installs `Segmenter`, `ListFormat`, `DisplayNames`, and `DurationFormat`.
@@ -164,8 +164,20 @@ fn install_segmenter(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRes
     create_intl_ctor(vm, intl, "Segmenter", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
         let granularity =
             get_opt_str(vm, opts, "granularity")?.unwrap_or_else(|| "grapheme".to_owned());
+        if !matches!(granularity.as_str(), "grapheme" | "word" | "sentence") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid granularity value '{granularity}'"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -177,12 +189,12 @@ fn install_segmenter(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRes
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("segment", seg_segment),
-            ("resolvedOptions", seg_resolved_options),
+            ("segment", seg_segment, 1),
+            ("resolvedOptions", seg_resolved_options, 0),
         ],
     )?;
     Ok(())
@@ -391,8 +403,25 @@ fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaR
     create_intl_ctor(vm, intl, "ListFormat", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
         let kind = get_opt_str(vm, opts, "type")?.unwrap_or_else(|| "conjunction".to_owned());
+        if !matches!(kind.as_str(), "conjunction" | "disjunction" | "unit") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid type value '{kind}' for ListFormat"
+            )));
+        }
         let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
+        if !matches!(style.as_str(), "long" | "short" | "narrow") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid style value '{style}' for ListFormat"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -405,13 +434,13 @@ fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaR
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", lf_format),
-            ("formatToParts", lf_format_to_parts),
-            ("resolvedOptions", lf_resolved_options),
+            ("format", lf_format, 1),
+            ("formatToParts", lf_format_to_parts, 1),
+            ("resolvedOptions", lf_resolved_options, 0),
         ],
     )?;
     Ok(())
@@ -585,9 +614,38 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
     create_intl_ctor(vm, intl, "DisplayNames", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
+        if let Some(style) = get_opt_str(vm, opts, "style")?
+            && !matches!(style.as_str(), "long" | "short" | "narrow")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid style value '{style}' for DisplayNames"
+            )));
+        }
+        if let Some(fb) = get_opt_str(vm, opts, "fallback")?
+            && !matches!(fb.as_str(), "code" | "none")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid fallback value '{fb}' for DisplayNames"
+            )));
+        }
         let kind = get_opt_str(vm, opts, "type")?.ok_or_else(|| {
             EcmaError::TypeError("Option 'type' is required for Intl.DisplayNames".into())
         })?;
+        if !matches!(
+            kind.as_str(),
+            "language" | "region" | "script" | "currency" | "calendar" | "dateTimeField"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid type value '{kind}' for DisplayNames"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -599,10 +657,13 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
-        &[("of", dn_of), ("resolvedOptions", dn_resolved_options)],
+        &[
+            ("of", dn_of, 1),
+            ("resolvedOptions", dn_resolved_options, 0),
+        ],
     )?;
     Ok(())
 }
@@ -751,7 +812,19 @@ fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> E
     create_intl_ctor(vm, intl, "DurationFormat", proto, move |vm, this, args| {
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+            && !matches!(lm.as_str(), "lookup" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid localeMatcher value '{lm}'"
+            )));
+        }
         let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "short".to_owned());
+        if !matches!(style.as_str(), "long" | "short" | "narrow" | "digital") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid style value '{style}' for DurationFormat"
+            )));
+        }
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,
@@ -763,13 +836,13 @@ fn install_duration_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> E
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", df_format),
-            ("formatToParts", df_format_to_parts),
-            ("resolvedOptions", df_resolved_options),
+            ("format", df_format, 1),
+            ("formatToParts", df_format_to_parts, 1),
+            ("resolvedOptions", df_resolved_options, 0),
         ],
     )?;
     Ok(())

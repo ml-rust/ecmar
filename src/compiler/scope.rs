@@ -626,6 +626,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_await(x),
+            crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectProp::KeyValue { key, value, .. } => {
@@ -783,6 +784,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
                 expr_mentions_ident(x, name)
             }
+            crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectProp::KeyValue { key, value, .. } => {
@@ -928,6 +930,7 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
                 expr_has_closure(x)
             }
+            crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectProp::Accessor { .. } => true,
@@ -1396,6 +1399,7 @@ fn collect_expr_free_idents<'a>(
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
                 collect_expr_free_idents(x, bound, seen, out)
             }
+            crate::ast::ArrayElem::Hole => true,
         }),
         Expr::Object(props) => props.iter().all(|p| match p {
             crate::ast::ObjectProp::KeyValue {

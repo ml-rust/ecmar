@@ -1,7 +1,7 @@
 //! Run JavaScript, expose Rust functions and manage queued callbacks with [`Realm`].
 
 use crate::builtins::install_builtins;
-use crate::error::EcmaResult;
+use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::modules::ModuleLoader;
 use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
@@ -49,6 +49,12 @@ impl Realm {
         self.vm.eval_source(source)
     }
 
+    /// Runs a script and returns its completion value, or the [`EvalPhase`] and
+    /// [`EcmaError`] if parsing, compilation, or evaluation fails.
+    pub fn eval_with_phase(&mut self, source: &str) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_source_with_phase(source)
+    }
+
     /// Installs or clears the host [`ModuleLoader`] for ES module imports.
     pub fn set_module_loader(&mut self, loader: Option<Box<dyn ModuleLoader>>) {
         self.vm.set_module_loader(loader);
@@ -75,6 +81,28 @@ impl Realm {
     /// Returns the module's live namespace object.
     pub fn eval_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
         self.vm.eval_module(url, source)
+    }
+
+    /// Parses, links, and evaluates an ES module source string at `url`,
+    /// reporting the [`EvalPhase`] if an error occurs.
+    ///
+    /// Returns the module's live namespace object.
+    pub fn eval_module_with_phase(
+        &mut self,
+        url: &str,
+        source: &str,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_module_with_phase(url, source)
+    }
+
+    /// Detaches an `ArrayBuffer`, clearing its backing store and marking it dirty.
+    pub fn detach_array_buffer(&mut self, value: JsValue) -> EcmaResult<()> {
+        self.vm.detach_array_buffer(value)
+    }
+
+    /// Takes and clears the pending thrown exception value, if any.
+    pub fn take_pending_exception(&mut self) -> Option<JsValue> {
+        self.vm.take_pending_exception()
     }
 
     /// Runs queued jobs, including Promise callbacks, in the order they were added.

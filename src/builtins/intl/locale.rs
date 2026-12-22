@@ -6,7 +6,7 @@ use crate::property::HostData;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
-use super::{attach_methods, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str};
+use super::{attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str};
 
 /// Parsed representation of a BCP 47 locale tag with Unicode extension fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,18 +184,17 @@ fn is_valid_region_subtag(part: &str) -> bool {
         || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Parses and validates a BCP 47 locale tag string.
+/// Parses and validates a BCP 47 locale tag string (RFC 5646 / ECMA-402 §6.2).
 pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
-    let trimmed = raw.trim().replace('_', "-");
-    if trimmed.is_empty() {
-        return Err(EcmaError::RangeError("Empty locale tag".into()));
+    if raw.is_empty() || raw.contains('_') {
+        return Err(EcmaError::RangeError(format!("Invalid locale tag '{raw}'")));
     }
-    let parts: Vec<&str> = trimmed.split('-').collect();
+    let parts: Vec<&str> = raw.split('-').collect();
     if parts.iter().any(|p| !is_valid_subtag(p)) {
         return Err(EcmaError::RangeError(format!("Invalid locale tag '{raw}'")));
     }
     let lang = parts[0].to_ascii_lowercase();
-    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if !is_valid_language_subtag(&lang) {
         return Err(EcmaError::RangeError(format!(
             "Invalid language subtag in '{raw}'"
         )));
@@ -206,18 +205,39 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     let mut idx = 1usize;
 
     if let Some(&p) = parts.get(idx)
-        && p.len() == 4
-        && p.bytes().all(|b| b.is_ascii_alphabetic())
+        && is_valid_script_subtag(p)
     {
         script = Some(title_case(p));
         idx += 1;
     }
 
     if let Some(&p) = parts.get(idx)
-        && ((p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
-            || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit())))
+        && is_valid_region_subtag(p)
     {
         region = Some(p.to_ascii_uppercase());
+        idx += 1;
+    }
+
+    // Parse and validate optional variant subtags (must be unique).
+    let mut seen_variants: Vec<String> = Vec::new();
+    while let Some(&p) = parts.get(idx) {
+        if p.len() == 1 {
+            break;
+        }
+        let is_variant = (p.len() >= 5 && p.len() <= 8)
+            || (p.len() == 4 && p.as_bytes().first().is_some_and(u8::is_ascii_digit));
+        if !is_variant {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid variant subtag '{p}' in '{raw}'"
+            )));
+        }
+        let lower = p.to_ascii_lowercase();
+        if seen_variants.contains(&lower) {
+            return Err(EcmaError::RangeError(format!(
+                "Duplicate variant subtag '{p}' in '{raw}'"
+            )));
+        }
+        seen_variants.push(lower);
         idx += 1;
     }
 
@@ -233,12 +253,53 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         case_first: None,
     };
 
+    let mut seen_singletons: Vec<u8> = Vec::new();
     while idx < parts.len() {
-        if parts[idx].eq_ignore_ascii_case("u") {
-            idx += 1;
+        let singleton = parts[idx];
+        if singleton.len() != 1 || !singleton.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid extension subtag '{singleton}' in '{raw}'"
+            )));
+        }
+        let sb = singleton.as_bytes()[0].to_ascii_lowercase();
+        if seen_singletons.contains(&sb) {
+            return Err(EcmaError::RangeError(format!(
+                "Duplicate extension singleton '{singleton}' in '{raw}'"
+            )));
+        }
+        seen_singletons.push(sb);
+        idx += 1;
+
+        if sb == b'x' {
+            let mut count = 0usize;
+            while let Some(&p) = parts.get(idx) {
+                if !is_valid_subtag(p) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid private use subtag '{p}' in '{raw}'"
+                    )));
+                }
+                count += 1;
+                idx += 1;
+            }
+            if count == 0 {
+                return Err(EcmaError::RangeError(format!(
+                    "Empty private use extension in '{raw}'"
+                )));
+            }
+            break;
+        }
+
+        if sb == b'u' {
+            let start = idx;
             while idx < parts.len() && parts[idx].len() != 1 {
-                let key = parts[idx].to_ascii_lowercase();
-                if key.len() == 2 {
+                let sub = parts[idx];
+                if sub.len() < 2 {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid Unicode extension subtag '{sub}' in '{raw}'"
+                    )));
+                }
+                if sub.len() == 2 {
+                    let key = sub.to_ascii_lowercase();
                     let mut val_parts = Vec::new();
                     idx += 1;
                     while let Some(&next) = parts.get(idx)
@@ -257,8 +318,27 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                     idx += 1;
                 }
             }
+            if idx == start {
+                return Err(EcmaError::RangeError(format!(
+                    "Empty Unicode extension in '{raw}'"
+                )));
+            }
         } else {
-            idx += 1;
+            let start = idx;
+            while idx < parts.len() && parts[idx].len() != 1 {
+                if parts[idx].len() < 2 {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid extension subtag '{}' in '{raw}'",
+                        parts[idx]
+                    )));
+                }
+                idx += 1;
+            }
+            if idx == start {
+                return Err(EcmaError::RangeError(format!(
+                    "Empty extension '{singleton}' in '{raw}'"
+                )));
+            }
         }
     }
 
@@ -388,13 +468,25 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.collation = Some(col.to_ascii_lowercase());
         }
         if let Some(hc) = get_opt_str(vm, opts, "hourCycle")? {
-            parsed.hour_cycle = Some(hc.to_ascii_lowercase());
+            let lower = hc.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "h11" | "h12" | "h23" | "h24") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid hourCycle option '{hc}'"
+                )));
+            }
+            parsed.hour_cycle = Some(lower);
         }
         if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")? {
             parsed.numbering_system = Some(nu.to_ascii_lowercase());
         }
         if let Some(kf) = get_opt_str(vm, opts, "caseFirst")? {
-            parsed.case_first = Some(kf.to_ascii_lowercase());
+            let lower = kf.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "upper" | "lower" | "false") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid caseFirst option '{kf}'"
+                )));
+            }
+            parsed.case_first = Some(lower);
         }
         if let Some(kn) = get_opt_bool(vm, opts, "numeric")? {
             parsed.numeric = Some(kn);
@@ -405,13 +497,13 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
         Ok(JsValue::from_handle(obj))
     })?;
 
-    attach_methods(
+    attach_methods_meta(
         vm,
         proto,
         &[
-            ("toString", locale_to_string),
-            ("maximize", locale_maximize),
-            ("minimize", locale_minimize),
+            ("toString", locale_to_string, 0),
+            ("maximize", locale_maximize, 0),
+            ("minimize", locale_minimize, 0),
         ],
     )?;
 

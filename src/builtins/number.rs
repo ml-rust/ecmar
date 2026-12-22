@@ -2,8 +2,28 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
-use crate::value::{Handle, JsValue};
+use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
+
+fn set_builtin_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    if let Some(h) = fn_val.as_handle() {
+        let bag = vm.resolve_prop_target(h)?;
+        let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let name_val = vm.heap.alloc_string(name)?;
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(length),
+            desc,
+            &mut vm.shapes,
+        )?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    }
+    Ok(())
+}
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const MIN_SAFE_INTEGER: f64 = -9_007_199_254_740_991.0;
@@ -11,34 +31,48 @@ const RADIX_DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// Installs the global `Number` constructor, statics, constants, and `Number.prototype`.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 5] = [
-        ("toString", num_to_string),
-        ("toFixed", num_to_fixed),
-        ("toPrecision", num_to_precision),
-        ("toExponential", num_to_exponential),
-        ("valueOf", num_value_of),
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let non_enum_fixed = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 6] = [
+        ("toString", num_to_string, 1),
+        ("toLocaleString", num_to_string, 0),
+        ("toFixed", num_to_fixed, 1),
+        ("toPrecision", num_to_precision, 1),
+        ("toExponential", num_to_exponential, 1),
+        ("valueOf", num_value_of, 0),
     ];
-    for (name, f) in methods {
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        set_builtin_meta(vm, val, name, len)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
 
-    let ctor = vm.alloc_builtin(number_ctor)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
-        let statics: [(&str, crate::vm::BuiltinFn); 6] = [
-            ("isFinite", num_is_finite),
-            ("isNaN", num_is_nan),
-            ("isInteger", num_is_integer),
-            ("isSafeInteger", num_is_safe_integer),
-            ("parseInt", num_parse_int),
-            ("parseFloat", num_parse_float),
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::HostCtor {
+        ctor: Box::new(number_ctor),
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
+    set_builtin_meta(vm, ctor, "Number", 1)?;
+    if let Some(ctor_h) = ctor.as_handle() {
+        let bag = vm.resolve_prop_target(ctor_h)?;
+        let statics: [(&str, crate::vm::BuiltinFn, i32); 6] = [
+            ("isFinite", num_is_finite, 1),
+            ("isNaN", num_is_nan, 1),
+            ("isInteger", num_is_integer, 1),
+            ("isSafeInteger", num_is_safe_integer, 1),
+            ("parseInt", num_parse_int, 2),
+            ("parseFloat", num_parse_float, 1),
         ];
-        for (name, f) in statics {
+        for (name, f, len) in statics {
             let val = vm.alloc_builtin(f)?;
-            vm.set_native_prop(nid, name, val)?;
+            set_builtin_meta(vm, val, name, len)?;
+            let _ = vm
+                .heap
+                .define_property(bag, name, val, non_enum, &mut vm.shapes)?;
         }
         let constants: [(&str, f64); 8] = [
             ("MAX_SAFE_INTEGER", MAX_SAFE_INTEGER),
@@ -51,19 +85,35 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             ("NaN", f64::NAN),
         ];
         for (name, c) in constants {
-            vm.set_native_prop(nid, name, JsValue::from_f64(c))?;
+            let _ = vm.heap.define_property(
+                bag,
+                name,
+                JsValue::from_f64(c),
+                non_enum_fixed,
+                &mut vm.shapes,
+            )?;
         }
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            non_enum_fixed,
+            &mut vm.shapes,
+        )?;
     }
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Number".into(), ctor);
-    let global_fns: [(&str, crate::vm::BuiltinFn); 4] = [
-        ("parseInt", num_parse_int),
-        ("parseFloat", num_parse_float),
-        ("isNaN", global_is_nan),
-        ("isFinite", global_is_finite),
+    let global_fns: [(&str, crate::vm::BuiltinFn, i32); 4] = [
+        ("parseInt", num_parse_int, 2),
+        ("parseFloat", num_parse_float, 1),
+        ("isNaN", global_is_nan, 1),
+        ("isFinite", global_is_finite, 1),
     ];
-    for (name, f) in global_fns {
+    for (name, f, len) in global_fns {
         let val = vm.alloc_builtin(f)?;
+        set_builtin_meta(vm, val, name, len)?;
         vm.globals.insert(name.into(), val);
     }
     vm.globals
@@ -88,20 +138,79 @@ fn global_is_finite(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::from_bool(vm.to_number(val).is_finite()))
 }
 
-fn receiver_num(this: JsValue) -> EcmaResult<f64> {
-    this.as_number()
-        .ok_or_else(|| EcmaError::TypeError("Expected Number receiver".into()))
+fn is_symbol_val(v: JsValue) -> bool {
+    v.as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
 }
 
-fn number_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(&val) = args.first() else {
-        return Ok(JsValue::from_int(0));
+/// Internal `[[NumberData]]` slot attached to boxed `Number` wrapper objects.
+struct NumberData(f64);
+
+impl HostData for NumberData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) -> Option<Handle> {
+    let target = target_proto?;
+    let h = this.as_handle()?;
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let HeapObject::Object(obj) = vm.heap.get(h)? else {
+        return None;
     };
-    Ok(Vm::number_to_value(vm.to_number(val)))
+    if obj.host_data.is_some() {
+        return None;
+    }
+    let mut cur = obj.proto;
+    for _ in 0..32 {
+        let p = cur?;
+        if p == target {
+            return Some(h);
+        }
+        cur = match vm.heap.get(p) {
+            Some(HeapObject::Object(po)) => po.proto,
+            _ => None,
+        };
+    }
+    None
 }
 
-fn num_value_of(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = receiver_num(this)?;
+fn receiver_num(vm: &Vm, this: JsValue) -> EcmaResult<f64> {
+    if let Some(n) = this.as_number() {
+        return Ok(n);
+    }
+    if let Some(h) = this.as_handle() {
+        if let Some(nd) = vm.heap.host_data::<NumberData>(h) {
+            return Ok(nd.0);
+        }
+        if vm.number_proto == Some(h) {
+            return Ok(0.0);
+        }
+    }
+    Err(EcmaError::TypeError("Expected Number receiver".into()))
+}
+
+fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = match args.first() {
+        Some(&val) => vm.to_number(val),
+        None => 0.0,
+    };
+    if let Some(h) = is_fresh_instance_of(vm, this, vm.number_proto) {
+        vm.heap.set_host_data(h, Box::new(NumberData(n)))?;
+        return Ok(this);
+    }
+    Ok(Vm::number_to_value(n))
+}
+
+fn num_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let n = receiver_num(vm, this)?;
     Ok(Vm::number_to_value(n))
 }
 
@@ -133,10 +242,15 @@ fn num_is_safe_integer(_vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 }
 
 fn num_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = receiver_num(this)?;
+    let n = receiver_num(vm, this)?;
     let radix = match args.first().copied() {
         None => 10u32,
         Some(v) if v.is_undefined() => 10u32,
+        Some(v) if is_symbol_val(v) => {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a number".into(),
+            ));
+        }
         Some(v) => {
             let r_f = vm.to_number(v);
             if r_f.is_nan() || !r_f.is_finite() {
@@ -224,10 +338,15 @@ fn format_f64_radix(n: f64, radix: u32) -> String {
 }
 
 fn num_to_fixed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = receiver_num(this)?;
+    let n = receiver_num(vm, this)?;
     let digits = match args.first().copied() {
         None => 0usize,
         Some(v) if v.is_undefined() => 0usize,
+        Some(v) if is_symbol_val(v) => {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a number".into(),
+            ));
+        }
         Some(v) => {
             let d = vm.to_number(v);
             if d.is_nan() {
@@ -276,11 +395,16 @@ fn format_exponential(norm: f64, frac_digits: Option<usize>) -> String {
 }
 
 fn num_to_exponential(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = receiver_num(this)?;
+    let n = receiver_num(vm, this)?;
     let norm = if n == 0.0 { 0.0 } else { n };
     let frac = match args.first().copied() {
         None => None,
         Some(v) if v.is_undefined() => None,
+        Some(v) if is_symbol_val(v) => {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a number".into(),
+            ));
+        }
         Some(v) => {
             let f = vm.to_number(v);
             if f.is_nan() {
@@ -308,10 +432,15 @@ fn num_to_exponential(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn num_to_precision(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = receiver_num(this)?;
+    let n = receiver_num(vm, this)?;
     let Some(arg) = args.first().copied().filter(|v| !v.is_undefined()) else {
         return num_to_string(vm, this, &[]);
     };
+    if is_symbol_val(arg) {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a number".into(),
+        ));
+    }
     if n.is_nan() {
         return vm.heap.alloc_string("NaN");
     }

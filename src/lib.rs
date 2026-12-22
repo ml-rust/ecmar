@@ -52,7 +52,7 @@ pub mod tier1;
 pub mod value;
 pub mod vm;
 
-pub use error::{EcmaError, EcmaResult};
+pub use error::{EcmaError, EcmaResult, EvalPhase};
 pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, UpvalueId};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
 pub use modules::ModuleLoader;

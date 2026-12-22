@@ -2,6 +2,9 @@
 
 use crate::builtins::error_builtins::alloc_error_object;
 use crate::error::{EcmaError, EcmaResult};
+use crate::heap::HeapObject;
+use crate::property::{PropertyAttributes, PropertyDescriptor};
+use crate::value::HeapKind;
 use crate::value::JsValue;
 use crate::vm::Vm;
 
@@ -20,8 +23,40 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     ];
     for (name, f) in fns {
         let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, 1)?;
         vm.globals.insert(name.into(), val);
     }
+    Ok(())
+}
+
+fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(nid) = fn_val.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let bag = match vm.native_props.get(&nid).copied() {
+        Some(h) => h,
+        None => {
+            let h = vm.heap.alloc_object(vm.object_proto)?;
+            vm.native_props.insert(nid, h);
+            vm.bump_proto_epoch();
+            h
+        }
+    };
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
     Ok(())
 }
 
@@ -30,6 +65,13 @@ fn uri_error(vm: &mut Vm, msg: &str) -> EcmaError {
         vm.pending_exception = Some(obj);
     }
     EcmaError::Thrown(format!("URIError: {msg}"))
+}
+
+fn type_error(vm: &mut Vm, msg: &str) -> EcmaError {
+    if let Ok(obj) = alloc_error_object(vm, "TypeError", msg, None) {
+        vm.pending_exception = Some(obj);
+    }
+    EcmaError::Thrown(format!("TypeError: {msg}"))
 }
 
 #[inline]
@@ -218,18 +260,85 @@ fn hex_val_u16(cu: u16) -> Option<u8> {
     if cu <= 0x7F { hex_val(cu as u8) } else { None }
 }
 
-fn arg_to_string(vm: &Vm, args: &[JsValue]) -> String {
+#[inline]
+fn is_js_object(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn
+        )
+    })
+}
+
+#[inline]
+fn is_callable(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
+}
+
+fn prim_to_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(type_error(vm, "Cannot convert a Symbol value to a string"));
+    }
+    Ok(vm.format_value(val))
+}
+
+fn to_string_coerc(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if !is_js_object(val) {
+        return prim_to_string(vm, val);
+    }
+    let to_prim = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tp_sym) = vm.get_property(sym_ctor, "toPrimitive")
+        && tp_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(tp_sym).into_owned();
+        Some(vm.get_property(val, &key)?)
+    } else {
+        None
+    };
+    if let Some(exotic) = to_prim
+        && !exotic.is_undefined()
+        && !exotic.is_null()
+    {
+        if !is_callable(exotic) {
+            return Err(type_error(vm, "Symbol.toPrimitive is not a function"));
+        }
+        let hint = vm.heap.alloc_string("string")?;
+        let res = vm.call_value(exotic, val, &[hint])?;
+        if is_js_object(res) {
+            return Err(type_error(vm, "Cannot convert object to primitive value"));
+        }
+        return prim_to_string(vm, res);
+    }
+    for method_name in ["toString", "valueOf"] {
+        let method = vm.get_property(val, method_name)?;
+        if is_callable(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if !is_js_object(res) {
+                return prim_to_string(vm, res);
+            }
+        }
+    }
+    Err(type_error(vm, "Cannot convert object to primitive value"))
+}
+
+fn arg_to_string(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    vm.format_value(val)
+    to_string_coerc(vm, val)
 }
 
 fn global_encode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     vm.heap.alloc_string(encode_uri_impl(&input, true))
 }
 
 fn global_decode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     let decoded = decode_uri_impl(vm, &input, true)?;
     vm.heap.alloc_string(decoded)
 }
@@ -239,7 +348,7 @@ fn global_encode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     vm.heap.alloc_string(encode_uri_impl(&input, false))
 }
 
@@ -248,18 +357,18 @@ fn global_decode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     let decoded = decode_uri_impl(vm, &input, false)?;
     vm.heap.alloc_string(decoded)
 }
 
 fn global_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     vm.heap.alloc_string(escape_impl(&input))
 }
 
 fn global_unescape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args);
+    let input = arg_to_string(vm, args)?;
     vm.heap.alloc_string(unescape_impl(&input))
 }
 

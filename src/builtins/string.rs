@@ -2,44 +2,68 @@
 
 use std::borrow::Cow;
 
-use crate::builtins::{ceil_char_boundary, extract_regexp, set_regexp_last_index};
+use crate::builtins::{alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index};
 use crate::error::{EcmaError, EcmaResult};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
+fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = fn_val.as_handle() else {
+        return Ok(());
+    };
+    let bag = vm.resolve_prop_target(h)?;
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        false, false, true,
+    ));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 29] = [
-        ("slice", str_slice),
-        ("split", str_split),
-        ("trim", str_trim),
-        ("trimStart", str_trim_start),
-        ("trimLeft", str_trim_start),
-        ("trimEnd", str_trim_end),
-        ("trimRight", str_trim_end),
-        ("toLowerCase", str_to_lower),
-        ("toUpperCase", str_to_upper),
-        ("includes", str_includes),
-        ("replace", str_replace),
-        ("replaceAll", str_replace_all),
-        ("match", str_match),
-        ("matchAll", str_match_all),
-        ("search", str_search),
-        ("indexOf", str_index_of),
-        ("lastIndexOf", str_last_index_of),
-        ("startsWith", str_starts_with),
-        ("endsWith", str_ends_with),
-        ("charAt", str_char_at),
-        ("charCodeAt", str_char_code_at),
-        ("codePointAt", str_code_point_at),
-        ("at", str_at),
-        ("concat", str_concat),
-        ("padStart", str_pad_start),
-        ("padEnd", str_pad_end),
-        ("repeat", str_repeat),
-        ("substring", str_substring),
-        ("substr", str_substr),
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 31] = [
+        ("slice", str_slice, 2),
+        ("split", str_split, 2),
+        ("trim", str_trim, 0),
+        ("trimStart", str_trim_start, 0),
+        ("trimEnd", str_trim_end, 0),
+        ("toLowerCase", str_to_lower, 0),
+        ("toUpperCase", str_to_upper, 0),
+        ("toLocaleLowerCase", str_to_lower, 0),
+        ("toLocaleUpperCase", str_to_upper, 0),
+        ("includes", str_includes, 1),
+        ("replace", str_replace, 2),
+        ("replaceAll", str_replace_all, 2),
+        ("match", str_match, 1),
+        ("matchAll", str_match_all, 1),
+        ("search", str_search, 1),
+        ("indexOf", str_index_of, 1),
+        ("lastIndexOf", str_last_index_of, 1),
+        ("startsWith", str_starts_with, 1),
+        ("endsWith", str_ends_with, 1),
+        ("charAt", str_char_at, 1),
+        ("charCodeAt", str_char_code_at, 1),
+        ("codePointAt", str_code_point_at, 1),
+        ("at", str_at, 1),
+        ("concat", str_concat, 1),
+        ("padStart", str_pad_start, 1),
+        ("padEnd", str_pad_end, 1),
+        ("repeat", str_repeat, 1),
+        ("substring", str_substring, 2),
+        ("substr", str_substr, 2),
+        ("toString", str_value_of, 0),
+        ("valueOf", str_value_of, 0),
     ];
-    for (name, f) in methods {
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
         match name {
             "slice" => vm.tag_builtin(val, crate::ic::BuiltinId::StringSlice),
@@ -48,40 +72,190 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "replace" => vm.tag_builtin(val, crate::ic::BuiltinId::StringReplace),
             _ => {}
         }
+        set_fn_meta(vm, val, name, len)?;
+        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        if name == "trimStart" {
+            let _ = vm
+                .heap
+                .set_property(proto, "trimLeft", val, &mut vm.shapes)?;
+        } else if name == "trimEnd" {
+            let _ = vm
+                .heap
+                .set_property(proto, "trimRight", val, &mut vm.shapes)?;
+        }
+    }
+    let html_methods: [(&str, crate::vm::BuiltinFn, i32); 13] = [
+        ("anchor", str_anchor, 1),
+        ("big", str_big, 0),
+        ("blink", str_blink, 0),
+        ("bold", str_bold, 0),
+        ("fixed", str_fixed, 0),
+        ("fontcolor", str_fontcolor, 1),
+        ("fontsize", str_fontsize, 1),
+        ("italics", str_italics, 0),
+        ("link", str_link, 1),
+        ("small", str_small, 0),
+        ("strike", str_strike, 0),
+        ("sub", str_sub, 0),
+        ("sup", str_sup, 0),
+    ];
+    for (name, f, len) in html_methods {
+        let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, len)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
-    let ctor = vm.alloc_builtin(string_ctor)?;
+    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::HostCtor {
+        ctor: Box::new(string_ctor),
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(id))?);
+    set_fn_meta(vm, ctor, "String", 1)?;
+    let ctor_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, ctor_desc, &mut vm.shapes)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(crate::heap::HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
         let from_cc = vm.alloc_builtin(str_from_char_code)?;
         let from_cp = vm.alloc_builtin(str_from_code_point)?;
+        let raw_fn = vm.alloc_builtin(str_raw)?;
+        set_fn_meta(vm, from_cc, "fromCharCode", 1)?;
+        set_fn_meta(vm, from_cp, "fromCodePoint", 1)?;
+        set_fn_meta(vm, raw_fn, "raw", 1)?;
         vm.set_native_prop(nid, "fromCharCode", from_cc)?;
         vm.set_native_prop(nid, "fromCodePoint", from_cp)?;
+        vm.set_native_prop(nid, "raw", raw_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
     vm.globals.insert("String".into(), ctor);
     Ok(())
 }
 
-fn string_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(&val) = args.first() else {
-        return vm.heap.alloc_string(String::new());
-    };
-    if let Some(h) = val.as_handle()
-        && h.kind() == HeapKind::Object
-        && let Ok(to_str) = vm.get_property(val, "toString")
-        && to_str
-            .as_handle()
-            .is_some_and(|fh| matches!(fh.kind(), HeapKind::Function | HeapKind::NativeFn))
-    {
-        let res = vm.call_value(to_str, val, &[])?;
-        let s = vm.format_value(res);
-        return vm.heap.alloc_string(s);
+/// Internal `[[StringData]]` slot attached to boxed `String` wrapper objects.
+struct StringData(JsValue);
+
+impl crate::property::HostData for StringData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
-    let s = vm.format_value(val);
-    vm.heap.alloc_string(s)
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.0);
+    }
+}
+
+fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) -> Option<Handle> {
+    let target = target_proto?;
+    let h = this.as_handle()?;
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let crate::heap::HeapObject::Object(obj) = vm.heap.get(h)? else {
+        return None;
+    };
+    if obj.host_data.is_some() {
+        return None;
+    }
+    let mut cur = obj.proto;
+    for _ in 0..32 {
+        let p = cur?;
+        if p == target {
+            return Some(h);
+        }
+        cur = match vm.heap.get(p) {
+            Some(crate::heap::HeapObject::Object(po)) => po.proto,
+            _ => None,
+        };
+    }
+    None
+}
+
+fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s_val = if let Some(&val) = args.first() {
+        if let Some(h) = val.as_handle()
+            && h.kind() == HeapKind::Object
+            && let Ok(to_str) = vm.get_property(val, "toString")
+            && to_str
+                .as_handle()
+                .is_some_and(|fh| matches!(fh.kind(), HeapKind::Function | HeapKind::NativeFn))
+        {
+            let res = vm.call_value(to_str, val, &[])?;
+            let s = vm.format_value(res);
+            vm.heap.alloc_string(s)?
+        } else {
+            let s = vm.format_value(val);
+            vm.heap.alloc_string(s)?
+        }
+    } else {
+        vm.heap.alloc_string(String::new())?
+    };
+    if let Some(h) = is_fresh_instance_of(vm, this, vm.string_proto) {
+        vm.heap.set_host_data(h, Box::new(StringData(s_val)))?;
+        let s = vm
+            .heap
+            .as_str(s_val)
+            .map(Cow::into_owned)
+            .unwrap_or_default();
+        let len_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        let idx_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, true, false),
+        );
+        let utf16_len = s.encode_utf16().count();
+        let _ = vm.heap.define_property(
+            h,
+            "length",
+            Vm::number_to_value(utf16_len as f64),
+            len_desc,
+            &mut vm.shapes,
+        )?;
+        let mut idx = 0usize;
+        if s.is_ascii() {
+            for b in s.bytes() {
+                let ch_str = vm.heap.alloc_string((b as char).to_string())?;
+                let key = idx.to_string();
+                let _ = vm
+                    .heap
+                    .define_property(h, &key, ch_str, idx_desc, &mut vm.shapes)?;
+                idx += 1;
+            }
+        } else {
+            for unit in s.encode_utf16() {
+                let ch_str = vm.heap.alloc_string(String::from_utf16_lossy(&[unit]))?;
+                let key = idx.to_string();
+                let _ = vm
+                    .heap
+                    .define_property(h, &key, ch_str, idx_desc, &mut vm.shapes)?;
+                idx += 1;
+            }
+        }
+        return Ok(this);
+    }
+    Ok(s_val)
+}
+
+fn str_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(h) = this.as_handle() {
+        if h.kind() == HeapKind::String {
+            return Ok(this);
+        }
+        if let Some(sd) = vm.heap.host_data::<StringData>(h) {
+            return Ok(sd.0);
+        }
+    }
+    Err(EcmaError::TypeError(
+        "String.prototype.valueOf requires that 'this' be a String".into(),
+    ))
 }
 
 fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -101,18 +275,188 @@ fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let mut out = String::with_capacity(args.len());
+    let mut units: Vec<u16> = Vec::with_capacity(args.len());
     for &v in args {
         let n = vm.to_number(v);
         if !n.is_finite() || n.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&n) {
             return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
         }
-        let Some(ch) = char::from_u32(n as u32) else {
-            return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
-        };
-        out.push(ch);
+        let cp = n as u32;
+        if cp <= 0xFFFF {
+            units.push(cp as u16);
+        } else {
+            let v = cp - 0x10000;
+            units.push(((v >> 10) + 0xD800) as u16);
+            units.push(((v & 0x3FF) + 0xDC00) as u16);
+        }
+    }
+    let s = String::from_utf16_lossy(&units);
+    vm.heap.alloc_string(s)
+}
+
+const MAX_SAFE_LENGTH: f64 = 9_007_199_254_740_991.0;
+
+#[inline]
+fn is_primitive_value(val: JsValue) -> bool {
+    let Some(h) = val.as_handle() else {
+        return true;
+    };
+    matches!(
+        h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    )
+}
+
+fn to_number_primitive(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    if let Some(h) = val.as_handle() {
+        match h.kind() {
+            HeapKind::Symbol => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a number".into(),
+                ));
+            }
+            HeapKind::BigInt => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a BigInt value to a number".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(vm.to_number(val))
+}
+
+fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    if is_primitive_value(val) {
+        return to_number_primitive(vm, val);
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
+        && to_prim_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(to_prim_sym).into_owned();
+        let method = vm.get_property(val, &key)?;
+        if !method.is_undefined() && !method.is_null() {
+            if !Vm::is_callable_value(method) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.toPrimitive is not a function".into(),
+                ));
+            }
+            let hint = vm.heap.alloc_string("number")?;
+            let res = vm.call_value(method, val, &[hint])?;
+            if !is_primitive_value(res) {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return to_number_primitive(vm, res);
+        }
+    }
+    for method_name in ["valueOf", "toString"] {
+        let method = vm.get_property(val, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if is_primitive_value(res) {
+                return to_number_primitive(vm, res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
+fn to_integer_or_infinity(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    let n = to_number_checked(vm, val)?;
+    if n.is_nan() || n == 0.0 {
+        return Ok(0.0);
+    }
+    if n.is_infinite() {
+        return Ok(n);
+    }
+    Ok(n.trunc())
+}
+
+fn to_length_checked(vm: &mut Vm, obj: JsValue) -> EcmaResult<usize> {
+    let len_val = vm.get_property(obj, "length")?;
+    let raw = to_number_checked(vm, len_val)?;
+    if raw.is_nan() || raw <= 0.0 {
+        Ok(0)
+    } else if raw >= MAX_SAFE_LENGTH {
+        Ok(MAX_SAFE_LENGTH as usize)
+    } else {
+        Ok(raw.trunc() as usize)
+    }
+}
+
+/// ES2024 §22.1.2.4 `String.raw ( template, ...substitutions )`.
+fn str_raw(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let template = args.first().copied().unwrap_or(JsValue::undefined());
+    if template.is_null() || template.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let raw = vm.get_property(template, "raw")?;
+    if raw.is_null() || raw.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let literal_segments = to_length_checked(vm, raw)?;
+    if literal_segments == 0 {
+        return vm.heap.alloc_string(String::new());
+    }
+    let substitution_count = args.len().saturating_sub(1);
+    let mut out = String::new();
+    for next_index in 0..literal_segments {
+        let next_key = next_index.to_string();
+        let next_seg_val = vm.get_property(raw, &next_key)?;
+        let next_seg = vm.to_js_string(next_seg_val)?;
+        out.push_str(&next_seg);
+        if next_index + 1 == literal_segments {
+            return vm.heap.alloc_string(out);
+        }
+        if next_index < substitution_count
+            && let Some(&sub_val) = args.get(next_index + 1)
+        {
+            let next_sub = vm.to_js_string(sub_val)?;
+            out.push_str(&next_sub);
+        }
     }
     vm.heap.alloc_string(out)
+}
+
+/// ES2024 `RequireObjectCoercible(this)` followed by `ToString(this)`.
+///
+/// Returns `this` unchanged when it is already a `HeapKind::String`.
+#[inline]
+fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsValue> {
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    if let Some(h) = this.as_handle() {
+        match h.kind() {
+            HeapKind::String => return Ok(this),
+            HeapKind::Object => {
+                if let Some(sd) = vm.heap.host_data::<StringData>(h) {
+                    return Ok(sd.0);
+                }
+            }
+            HeapKind::Symbol => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let s = vm.to_js_string(this)?;
+    vm.heap.alloc_string(s)
 }
 
 #[inline]
@@ -128,15 +472,6 @@ fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)>
     vm.heap
         .as_str_info(this)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
-}
-
-#[inline]
-fn ensure_string_receiver(vm: &Vm, this: JsValue) -> EcmaResult<()> {
-    if vm.heap.as_str_info(this).is_some() {
-        Ok(())
-    } else {
-        Err(EcmaError::TypeError("Expected string receiver".into()))
-    }
 }
 
 #[inline]
@@ -212,7 +547,7 @@ fn non_ascii_char_at_utf16(s: &str, idx: usize) -> Option<char> {
 }
 
 fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let a0 = args
         .first()
         .filter(|v| !v.is_undefined())
@@ -274,75 +609,191 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     vm.heap.alloc_string(out)
 }
 
+fn to_string_no_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    vm.to_js_string(val)
+}
+
+fn create_html(
+    vm: &mut Vm,
+    this: JsValue,
+    tag: &str,
+    attr_name: Option<&str>,
+    attr_val: JsValue,
+) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
+    let s = receiver_str(vm, this)?;
+    let out = if let Some(attr) = attr_name {
+        let v = to_string_no_symbol(vm, attr_val)?;
+        let escaped = v.replace('"', "&quot;");
+        format!("<{tag} {attr}=\"{escaped}\">{s}</{tag}>")
+    } else {
+        format!("<{tag}>{s}</{tag}>")
+    };
+    vm.heap.alloc_string(out)
+}
+
+fn str_anchor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    create_html(vm, this, "a", Some("name"), val)
+}
+
+fn str_big(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "big", None, JsValue::undefined())
+}
+
+fn str_blink(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "blink", None, JsValue::undefined())
+}
+
+fn str_bold(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "b", None, JsValue::undefined())
+}
+
+fn str_fixed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "tt", None, JsValue::undefined())
+}
+
+fn str_fontcolor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    create_html(vm, this, "font", Some("color"), val)
+}
+
+fn str_fontsize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    create_html(vm, this, "font", Some("size"), val)
+}
+
+fn str_italics(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "i", None, JsValue::undefined())
+}
+
+fn str_link(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    create_html(vm, this, "a", Some("href"), val)
+}
+
+fn str_small(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "small", None, JsValue::undefined())
+}
+
+fn str_strike(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "strike", None, JsValue::undefined())
+}
+
+fn str_sub(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "sub", None, JsValue::undefined())
+}
+
+fn str_sup(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_html(vm, this, "sup", None, JsValue::undefined())
+}
+
+fn lookup_symbol_split(vm: &mut Vm, sep: JsValue) -> EcmaResult<Option<JsValue>> {
+    let Some(sh) = sep.as_handle() else {
+        return Ok(None);
+    };
+    if !matches!(
+        sh.kind(),
+        HeapKind::Object
+            | HeapKind::RegExp
+            | HeapKind::Function
+            | HeapKind::NativeFn
+            | HeapKind::Proxy
+    ) {
+        return Ok(None);
+    }
+    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+        return Ok(None);
+    };
+    let Ok(sym) = vm.get_property(sym_ctor, "split") else {
+        return Ok(None);
+    };
+    if !sym
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Ok(None);
+    }
+    let key = vm.to_property_key(sym).into_owned();
+    let val = vm.get_property(sep, &key)?;
+    if val.is_undefined() || val.is_null() {
+        Ok(None)
+    } else if is_callable(val) {
+        Ok(Some(val))
+    } else {
+        Err(EcmaError::TypeError(
+            "Symbol.split property is not callable".into(),
+        ))
+    }
+}
+
 fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let sep_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if !sep_arg.is_undefined()
+        && !sep_arg.is_null()
+        && let Some(splitter) = lookup_symbol_split(vm, sep_arg)?
+    {
+        return vm.call_value(splitter, sep_arg, &[this, limit_arg]);
+    }
+    let this = require_string_this(vm, this)?;
+    let lim: u32 = if limit_arg.is_undefined() {
+        u32::MAX
+    } else {
+        let n = vm.to_number(limit_arg);
+        if !n.is_finite() || n == 0.0 {
+            0
+        } else {
+            (n.trunc() as i64) as u32
+        }
+    };
     let is_str_this = this
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::String);
-    let spans: Vec<Option<(usize, usize)>> = {
+    if sep_arg.is_undefined() {
+        let items = if lim == 0 { Vec::new() } else { vec![this] };
+        let h = vm.heap.alloc_array(items)?;
+        return Ok(JsValue::from_handle(h));
+    }
+    let sep = to_string_no_symbol(vm, sep_arg)?;
+    if lim == 0 {
+        let h = vm.heap.alloc_array(Vec::new())?;
+        return Ok(JsValue::from_handle(h));
+    }
+    let lim_usize = lim as usize;
+    let spans: Vec<(usize, usize)> = {
         let (s, _is_ascii) = receiver_str_info(vm, this)?;
-        match args.first() {
-            None => {
-                return {
-                    let h = vm.heap.alloc_array(vec![this])?;
-                    Ok(JsValue::from_handle(h))
-                };
-            }
-            Some(sep_val) if sep_val.is_undefined() => {
-                return {
-                    let h = vm.heap.alloc_array(vec![this])?;
-                    Ok(JsValue::from_handle(h))
-                };
-            }
-            Some(sep_val) => {
-                if let Some((regex, _, _, _)) = extract_regexp(vm, *sep_val) {
-                    let mut out = Vec::new();
-                    let mut last_end = 0usize;
-                    for caps in regex.captures_iter(&s) {
-                        let Some(m0) = caps.get(0) else {
-                            break;
-                        };
-                        let abs_start = m0.start();
-                        let abs_end = m0.end();
-                        if abs_start == abs_end && (abs_end == last_end || abs_end == s.len()) {
-                            continue;
-                        }
-                        out.push(Some((last_end, abs_start)));
-                        for i in 1..caps.len() {
-                            if let Some(m) = caps.get(i) {
-                                out.push(Some((m.start(), m.end())));
-                            } else {
-                                out.push(None);
-                            }
-                        }
-                        last_end = abs_end;
-                    }
-                    out.push(Some((last_end, s.len())));
-                    out
-                } else {
-                    let sep = value_as_cow(vm, *sep_val);
-                    if sep.is_empty() {
-                        s.char_indices()
-                            .map(|(i, c)| Some((i, i + c.len_utf8())))
-                            .collect()
-                    } else {
-                        let base = s.as_ptr() as usize;
-                        s.split(sep.as_ref())
-                            .map(|part| {
-                                let start = part.as_ptr() as usize - base;
-                                Some((start, start + part.len()))
-                            })
-                            .collect()
-                    }
-                }
-            }
+        if sep.is_empty() {
+            s.char_indices()
+                .take(lim_usize)
+                .map(|(i, c)| (i, i + c.len_utf8()))
+                .collect()
+        } else {
+            let base = s.as_ptr() as usize;
+            s.split(sep.as_str())
+                .take(lim_usize)
+                .map(|part| {
+                    let start = part.as_ptr() as usize - base;
+                    (start, start + part.len())
+                })
+                .collect()
         }
     };
     let mut vals = Vec::with_capacity(spans.len());
-    for span in spans {
-        let Some((start, end)) = span else {
-            vals.push(JsValue::undefined());
-            continue;
-        };
+    for (start, end) in spans {
         if start == end {
             vals.push(vm.heap.alloc_string(String::new())?);
         } else if is_str_this {
@@ -388,6 +839,7 @@ fn trim_range(s: &str, is_ascii: bool, start: bool, end: bool) -> (usize, usize)
 }
 
 fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
         let (lo, hi) = trim_range(&s, is_ascii, true, true);
@@ -401,16 +853,19 @@ fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn str_to_lower(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let out = receiver_str_info(vm, this)?.0.to_lowercase();
     vm.heap.alloc_string(out)
 }
 
 fn str_to_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let out = receiver_str_info(vm, this)?.0.to_uppercase();
     vm.heap.alloc_string(out)
 }
 
 fn str_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (s, _) = receiver_str_info(vm, this)?;
     let needle = args
         .first()
@@ -803,6 +1258,7 @@ fn replace_with_regex_fn(
     vm.heap.alloc_string(out)
 }
 
+#[allow(dead_code)]
 pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
     let sh = search.as_handle()?;
     let kind = sh.kind();
@@ -834,11 +1290,84 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     if is_callable(val) { Some(val) } else { None }
 }
 
+fn lookup_symbol_method(
+    vm: &mut Vm,
+    target: JsValue,
+    symbol_name: &str,
+) -> EcmaResult<Option<JsValue>> {
+    let Some(sh) = target.as_handle() else {
+        return Ok(None);
+    };
+    if matches!(
+        sh.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    ) {
+        return Ok(None);
+    }
+    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+        return Ok(None);
+    };
+    let Ok(sym) = vm.get_property(sym_ctor, symbol_name) else {
+        return Ok(None);
+    };
+    if !sym
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Ok(None);
+    }
+    let key = vm.to_property_key(sym).into_owned();
+    let val = vm.get_property(target, &key)?;
+    if val.is_undefined() || val.is_null() {
+        Ok(None)
+    } else if is_callable(val) {
+        Ok(Some(val))
+    } else {
+        Err(EcmaError::TypeError(format!(
+            "Symbol.{symbol_name} property is not callable"
+        )))
+    }
+}
+
+fn attach_match_meta(
+    vm: &mut Vm,
+    arr_handle: Handle,
+    index: i32,
+    input: JsValue,
+) -> EcmaResult<()> {
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        true, true, true,
+    ));
+    let _ = vm.heap.define_property(
+        arr_handle,
+        "index",
+        JsValue::from_int(index),
+        desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm
+        .heap
+        .define_property(arr_handle, "input", input, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
 pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    if let Some(replacer_fn) = lookup_symbol_replace(vm, search) {
-        return vm.call_value(replacer_fn, search, &[this, rep_arg]);
+    if !search.is_undefined() && !search.is_null() {
+        let skip_regexp = search
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::RegExp)
+            && vm.regexp_proto_replace_epoch == vm.proto_epoch
+            && !vm.regexp_proto_has_custom_replace;
+        if !skip_regexp && let Some(replacer_fn) = lookup_symbol_method(vm, search, "replace")? {
+            return vm.call_value(replacer_fn, search, &[this, rep_arg]);
+        }
     }
     str_replace_plain(vm, this, search, rep_arg)
 }
@@ -849,6 +1378,7 @@ pub(crate) fn str_replace_plain(
     search: JsValue,
     rep_arg: JsValue,
 ) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let receiver_handle = this
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
@@ -975,9 +1505,26 @@ pub(crate) fn str_replace_plain(
 }
 
 fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if !search.is_undefined() && !search.is_null() {
+        if let Some((_, global, _, _)) = extract_regexp(vm, search)
+            && !global
+        {
+            return Err(EcmaError::TypeError(
+                "String.prototype.replaceAll called with a non-global RegExp".into(),
+            ));
+        }
+        if let Some(replacer_fn) = lookup_symbol_method(vm, search, "replace")? {
+            return vm.call_value(replacer_fn, search, &[this, rep_arg]);
+        }
+    }
+    let this = require_string_this(vm, this)?;
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
         if !global {
             return Err(EcmaError::TypeError(
@@ -1065,9 +1612,30 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if let Some((regex, global, _, handle)) = extract_regexp(vm, arg) {
+    if !arg.is_undefined()
+        && !arg.is_null()
+        && let Some(matcher) = lookup_symbol_method(vm, arg, "match")?
+    {
+        return vm.call_value(matcher, arg, &[this]);
+    }
+    let this = require_string_this(vm, this)?;
+    let rx_val = if extract_regexp(vm, arg).is_some() {
+        arg
+    } else {
+        let pat = if arg.is_undefined() {
+            String::new()
+        } else {
+            vm.to_js_string(arg)?
+        };
+        alloc_regexp(vm, &pat, "")?
+    };
+    if let Some((regex, global, _, handle)) = extract_regexp(vm, rx_val) {
         if global {
             set_regexp_last_index(vm, handle, 0);
             let matched = {
@@ -1111,14 +1679,20 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             return Ok(JsValue::from_handle(h));
         }
         let matched = {
-            let (s, _) = receiver_str_info(vm, this)?;
+            let (s, is_ascii) = receiver_str_info(vm, this)?;
             match regex.try_captures(&s) {
                 Ok(Some(caps)) => {
+                    let byte_idx = caps.get(0).map_or(0, |m| m.start());
+                    let char_idx = if is_ascii {
+                        byte_idx
+                    } else {
+                        s[..byte_idx].chars().count()
+                    } as i32;
                     let mut items = Vec::with_capacity(caps.len());
                     for i in 0..caps.len() {
                         items.push(caps.get(i).map(|m| m.as_str().to_owned()));
                     }
-                    Some(items)
+                    Some((char_idx, items))
                 }
                 Ok(None) => None,
                 Err(_) => {
@@ -1128,7 +1702,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 }
             }
         };
-        let Some(matched_items) = matched else {
+        let Some((char_idx, matched_items)) = matched else {
             return Ok(JsValue::null());
         };
         let mut items = Vec::with_capacity(matched_items.len());
@@ -1140,6 +1714,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             items.push(v);
         }
         let h = vm.heap.alloc_array(items)?;
+        attach_match_meta(vm, h, char_idx, this)?;
         return Ok(JsValue::from_handle(h));
     }
     let matched = {
@@ -1161,8 +1736,25 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if !arg.is_undefined() && !arg.is_null() {
+        if let Some((_, global, _, _)) = extract_regexp(vm, arg)
+            && !global
+        {
+            return Err(EcmaError::TypeError(
+                "String.prototype.matchAll called with a non-global RegExp".into(),
+            ));
+        }
+        if let Some(matcher) = lookup_symbol_method(vm, arg, "matchAll")? {
+            return vm.call_value(matcher, arg, &[this]);
+        }
+    }
+    let this = require_string_this(vm, this)?;
     let Some((regex, global, _, _)) = extract_regexp(vm, arg) else {
         return Err(EcmaError::TypeError(
             "String.prototype.matchAll requires a RegExp argument".into(),
@@ -1227,8 +1819,20 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
+    if this.is_null() || this.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if !arg.is_undefined()
+        && !arg.is_null()
+        && let Some(searcher) = lookup_symbol_method(vm, arg, "search")?
+    {
+        return vm.call_value(searcher, arg, &[this]);
+    }
+    let this = require_string_this(vm, this)?;
+    let (s, is_ascii) = receiver_str_info(vm, this)?;
     if let Some((regex, _, _, _)) = extract_regexp(vm, arg) {
         return match regex.try_find(&s) {
             Ok(Some(m)) => {
@@ -1260,6 +1864,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     let needle = args
         .first()
@@ -1296,6 +1901,7 @@ fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (s, _) = receiver_str_info(vm, this)?;
     let needle = args
         .first()
@@ -1305,6 +1911,7 @@ fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (s, _) = receiver_str_info(vm, this)?;
     let needle = args
         .first()
@@ -1314,7 +1921,7 @@ fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
     let idx = if n.is_nan() {
         0usize
@@ -1339,6 +1946,7 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
         let (lo, hi) = trim_range(&s, is_ascii, true, false);
@@ -1352,6 +1960,7 @@ fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
 }
 
 fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (lo, hi, unchanged) = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
         let (lo, hi) = trim_range(&s, is_ascii, false, true);
@@ -1366,6 +1975,7 @@ fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
 
 fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> EcmaResult<JsValue> {
     const MAX_PAD_CHARS: usize = 16 * 1024 * 1024;
+    let this = require_string_this(vm, this)?;
     let s = receiver_str(vm, this)?;
     let target_f = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
     let target_len = if target_f.is_nan() || target_f <= 0.0 {
@@ -1415,6 +2025,7 @@ fn str_pad_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     const MAX_REPEAT_BYTES: usize = 64 * 1024 * 1024;
+    let this = require_string_this(vm, this)?;
     let s = receiver_str(vm, this)?;
     let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
     let n = if n.is_nan() { 0.0 } else { n };
@@ -1435,7 +2046,7 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let a0 = args
         .first()
         .filter(|v| !v.is_undefined())
@@ -1497,7 +2108,7 @@ fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let a0 = args
         .first()
         .filter(|v| !v.is_undefined())
@@ -1562,7 +2173,7 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
     let idx = if n.is_nan() {
         0usize
@@ -1585,7 +2196,7 @@ fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
+    let this = require_string_this(vm, this)?;
     let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
     let idx = if n.is_nan() {
         0usize
@@ -1616,6 +2227,7 @@ fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     let needle = args
         .first()
@@ -1673,14 +2285,15 @@ fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_string_receiver(vm, this)?;
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    let rel = if n.is_nan() || n == 0.0 {
+    let this = require_string_this(vm, this)?;
+    let index_val = args.first().copied().unwrap_or(JsValue::undefined());
+    let n = to_integer_or_infinity(vm, index_val)?;
+    let rel = if n == 0.0 {
         0isize
     } else if n.is_infinite() {
         return Ok(JsValue::undefined());
     } else {
-        n.trunc() as isize
+        n as isize
     };
     let out = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
@@ -1705,6 +2318,7 @@ fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
 }
 
 fn str_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
     let mut out = receiver_str(vm, this)?;
     for &v in args {
         out.push_str(&vm.format_value(v));

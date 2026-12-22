@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
-use crate::error::{EcmaError, EcmaResult};
+use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::fxhash::FxHashMap;
 use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
 use crate::modules::ModuleLoader;
@@ -1112,10 +1112,40 @@ impl Vm {
 
     /// Parses, compiles, and evaluates an ECMAScript script source string.
     pub fn eval_source(&mut self, source: &str) -> EcmaResult<JsValue> {
-        let program = Parser::parse_source(source)?;
-        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
+        self.eval_source_with_phase(source).map_err(|(_, e)| e)
+    }
+
+    /// Parses, compiles, and evaluates an ECMAScript script source string,
+    /// reporting the [`EvalPhase`] if an error occurs.
+    pub fn eval_source_with_phase(
+        &mut self,
+        source: &str,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.pending_exception = None;
+        let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
+        let (mut new_protos, entry_id) =
+            Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         self.run_script(base_id + entry_id)
+            .map_err(|e| (EvalPhase::Runtime, e))
+    }
+
+    /// Takes and clears the pending thrown exception value, if any.
+    pub fn take_pending_exception(&mut self) -> Option<JsValue> {
+        self.pending_exception.take()
+    }
+
+    /// Detaches an `ArrayBuffer`, clearing its backing store and marking it dirty.
+    pub fn detach_array_buffer(&mut self, value: JsValue) -> EcmaResult<()> {
+        if let Some(handle) = value.as_handle()
+            && let Some(HeapObject::ArrayBuffer(buf)) = self.heap.get_mut(handle)
+        {
+            buf.detached = true;
+            buf.data.clear();
+            buf.dirty = true;
+            return Ok(());
+        }
+        Err(EcmaError::TypeError("Expected ArrayBuffer".into()))
     }
 
     /// Records the most recent successful `RegExp` match for lazy static getters.
@@ -1297,7 +1327,13 @@ impl Vm {
                 h
             }
         };
-        let _ = self.heap.set_property(bag, key, value, &mut self.shapes)?;
+        self.heap.define_property(
+            bag,
+            key,
+            value,
+            PropertyDescriptor::data(PropertyAttributes::new(true, false, true)),
+            &mut self.shapes,
+        )?;
         Ok(())
     }
 

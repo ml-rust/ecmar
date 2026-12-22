@@ -1,8 +1,11 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::{
-    ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, ForInit, FuncDecl, ImportDecl,
-    ImportSpec, MethodKind, Param, Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
+    ArrayElem, AssignOp, BinOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl,
+    ExportSpec, Expr, ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp,
+    ObjectProp, Param, Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -10,12 +13,35 @@ use crate::lexer::{Lexer, Token, TokenKind};
 /// Maximum nesting depth permitted by [`Parser`].
 const MAX_PARSE_DEPTH: usize = 128;
 
+pub(super) struct ParserCtx {
+    is_strict: bool,
+    in_async: bool,
+    in_async_params: bool,
+    in_generator: bool,
+    in_method: bool,
+    in_derived_ctor: bool,
+    in_function: bool,
+    loop_depth: u32,
+    switch_depth: u32,
+    active_labels: Vec<(String, bool)>,
+}
+
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
 pub struct Parser {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
     pub(super) depth: usize,
     pub(super) is_module: bool,
+    pub(super) is_strict: bool,
+    pub(super) in_async: bool,
+    pub(super) in_async_params: bool,
+    pub(super) in_generator: bool,
+    pub(super) in_method: bool,
+    pub(super) in_derived_ctor: bool,
+    pub(super) in_function: bool,
+    pub(super) loop_depth: u32,
+    pub(super) switch_depth: u32,
+    pub(super) active_labels: Vec<(String, bool)>,
 }
 
 impl Parser {
@@ -26,7 +52,176 @@ impl Parser {
             pos: 0,
             depth: 0,
             is_module: false,
+            is_strict: false,
+            in_async: false,
+            in_async_params: false,
+            in_generator: false,
+            in_method: false,
+            in_derived_ctor: false,
+            in_function: false,
+            loop_depth: 0,
+            switch_depth: 0,
+            active_labels: Vec::new(),
         }
+    }
+
+    pub(super) fn save_ctx(&self) -> ParserCtx {
+        ParserCtx {
+            is_strict: self.is_strict,
+            in_async: self.in_async,
+            in_async_params: self.in_async_params,
+            in_generator: self.in_generator,
+            in_method: self.in_method,
+            in_derived_ctor: self.in_derived_ctor,
+            in_function: self.in_function,
+            loop_depth: self.loop_depth,
+            switch_depth: self.switch_depth,
+            active_labels: self.active_labels.clone(),
+        }
+    }
+
+    pub(super) fn restore_ctx(&mut self, ctx: ParserCtx) {
+        self.is_strict = ctx.is_strict;
+        self.in_async = ctx.in_async;
+        self.in_async_params = ctx.in_async_params;
+        self.in_generator = ctx.in_generator;
+        self.in_method = ctx.in_method;
+        self.in_derived_ctor = ctx.in_derived_ctor;
+        self.in_function = ctx.in_function;
+        self.loop_depth = ctx.loop_depth;
+        self.switch_depth = ctx.switch_depth;
+        self.active_labels = ctx.active_labels;
+    }
+
+    pub(super) fn validate_ident_ref(&self, name: &str) -> EcmaResult<()> {
+        if is_reserved_word(name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Unexpected reserved word '{name}'"
+            )));
+        }
+        if (self.in_async || self.is_module) && name == "await" {
+            return Err(EcmaError::SyntaxError(
+                "Identifier 'await' may not be used as an identifier reference in this context"
+                    .into(),
+            ));
+        }
+        if (self.in_generator || self.is_strict) && name == "yield" {
+            return Err(EcmaError::SyntaxError(
+                "Identifier 'yield' may not be used as an identifier reference in this context"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_iteration_stmt_ahead(&self) -> bool {
+        let mut offset = 0;
+        loop {
+            match self.peek_at(offset) {
+                TokenKind::While | TokenKind::Do | TokenKind::For => return true,
+                TokenKind::Ident(_) if matches!(self.peek_at(offset + 1), TokenKind::Colon) => {
+                    offset += 2;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_loop_body(&mut self) -> EcmaResult<Box<Stmt>> {
+        self.loop_depth += 1;
+        let res = self.parse_substatement(false);
+        self.loop_depth -= 1;
+        res.map(Box::new)
+    }
+
+    pub(super) fn body_has_use_strict(stmts: &[Stmt]) -> bool {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Expr(Expr::String(s)) => {
+                    if s == "use strict" {
+                        return true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    pub(super) fn check_use_strict_params(params: &[Param], body: &[Stmt]) -> EcmaResult<()> {
+        if Self::body_has_use_strict(body) && !is_simple_params(params) {
+            return Err(EcmaError::SyntaxError(
+                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_binding_name(&self, name: &str) -> EcmaResult<()> {
+        validate_binding_name(
+            name,
+            self.in_async,
+            self.in_generator,
+            self.is_module,
+            self.is_strict,
+        )
+    }
+
+    fn validate_pattern_bindings(&self, pat: &Pattern) -> EcmaResult<()> {
+        let mut names = Vec::new();
+        collect_pattern_bound_names(pat, &mut names);
+        for name in &names {
+            self.validate_binding_name(name)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn validate_params(
+        &self,
+        params: &[Param],
+        in_async: bool,
+        in_generator: bool,
+        is_arrow: bool,
+        is_method: bool,
+        strict: bool,
+    ) -> EcmaResult<()> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        let require_unique = is_arrow
+            || is_method
+            || in_async
+            || in_generator
+            || strict
+            || !is_simple_params(params);
+        for p in params {
+            if pat_contains(&p.pattern, InitCheck::AwaitExpr)
+                || p.default.as_ref().is_some_and(expr_contains_await)
+            {
+                return Err(EcmaError::SyntaxError(
+                    "'await' expression is not allowed in formal parameters".into(),
+                ));
+            }
+            if in_generator
+                && (pat_contains(&p.pattern, InitCheck::YieldExpr)
+                    || p.default.as_ref().is_some_and(expr_contains_yield))
+            {
+                return Err(EcmaError::SyntaxError(
+                    "'yield' expression is not allowed in formal parameters".into(),
+                ));
+            }
+            names.clear();
+            collect_pattern_bound_names(&p.pattern, &mut names);
+            for name in &names {
+                validate_binding_name(name, in_async, in_generator, self.is_module, strict)?;
+                if require_unique && !seen.insert(name.clone()) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Duplicate parameter name '{name}' not allowed in this context"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn with_depth<T>(
@@ -61,9 +256,25 @@ impl Parser {
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
         self.is_module = is_module;
+        self.is_strict = is_module;
         let mut body = Vec::new();
+        let mut in_directive_prologue = true;
         while !self.is_eof() {
-            body.push(self.parse_stmt()?);
+            let stmt = self.parse_stmt()?;
+            if in_directive_prologue {
+                match &stmt {
+                    Stmt::Expr(Expr::String(s)) => {
+                        if s == "use strict" {
+                            self.is_strict = true;
+                        }
+                    }
+                    _ => in_directive_prologue = false,
+                }
+            }
+            body.push(stmt);
+        }
+        if is_module {
+            validate_module_exports(&body)?;
         }
         Ok(Program { body, is_module })
     }
@@ -144,15 +355,25 @@ impl Parser {
         }
     }
 
-    pub(super) fn eat_semi(&mut self) {
-        self.eat(&TokenKind::Semi);
+    pub(super) fn eat_semi(&mut self) -> EcmaResult<()> {
+        if self.eat(&TokenKind::Semi)
+            || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+            || self.current_line() != self.prev_line()
+        {
+            Ok(())
+        } else {
+            Err(EcmaError::SyntaxError(format!(
+                "Expected ';', got {:?}",
+                self.peek()
+            )))
+        }
     }
 
-    fn current_line(&self) -> u32 {
+    pub(super) fn current_line(&self) -> u32 {
         self.tokens.get(self.pos).map_or(0, |t| t.span.line)
     }
 
-    fn prev_line(&self) -> u32 {
+    pub(super) fn prev_line(&self) -> u32 {
         if self.pos == 0 {
             0
         } else {
@@ -160,8 +381,49 @@ impl Parser {
         }
     }
 
+    pub(super) fn peek_line_at(&self, offset: usize) -> u32 {
+        self.tokens
+            .get(self.pos + offset)
+            .map_or(0, |t| t.span.line)
+    }
+
     pub(super) fn parse_stmt(&mut self) -> EcmaResult<Stmt> {
         self.with_depth(|p| p.parse_stmt_inner())
+    }
+
+    fn parse_substatement(&mut self, allow_sloppy_func: bool) -> EcmaResult<Stmt> {
+        match self.peek() {
+            TokenKind::Let | TokenKind::Const => {
+                return Err(EcmaError::SyntaxError(
+                    "Lexical declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            TokenKind::Class => {
+                return Err(EcmaError::SyntaxError(
+                    "Class declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            TokenKind::Async
+                if matches!(self.peek_at(1), TokenKind::Function)
+                    && self.peek_line_at(1) == self.current_line() =>
+            {
+                return Err(EcmaError::SyntaxError(
+                    "Async function declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            TokenKind::Function if matches!(self.peek_at(1), TokenKind::Star) => {
+                return Err(EcmaError::SyntaxError(
+                    "Generator declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            TokenKind::Function if !allow_sloppy_func || self.is_strict => {
+                return Err(EcmaError::SyntaxError(
+                    "Function declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            _ => {}
+        }
+        self.parse_stmt()
     }
 
     fn parse_stmt_inner(&mut self) -> EcmaResult<Stmt> {
@@ -170,7 +432,11 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Empty)
             }
-            TokenKind::LBrace => Ok(Stmt::Block(self.parse_block()?)),
+            TokenKind::LBrace => {
+                let stmts = self.parse_block()?;
+                validate_block_redeclarations(&stmts, self.is_module)?;
+                Ok(Stmt::Block(stmts))
+            }
             TokenKind::Let => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
@@ -179,7 +445,10 @@ impl Parser {
             }
             TokenKind::Export => self.parse_export_decl(),
             TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
-            TokenKind::Async if matches!(self.peek_at(1), TokenKind::Function) => {
+            TokenKind::Async
+                if matches!(self.peek_at(1), TokenKind::Function)
+                    && self.peek_line_at(1) == self.current_line() =>
+            {
                 self.advance();
                 Ok(Stmt::Function(self.parse_func_decl(true, true)?))
             }
@@ -191,11 +460,27 @@ impl Parser {
                 let label = if matches!(self.peek(), TokenKind::Ident(_))
                     && self.current_line() == self.prev_line()
                 {
-                    Some(self.expect_ident()?)
+                    let name = self.expect_ident()?;
+                    self.validate_ident_ref(&name)?;
+                    Some(name)
                 } else {
                     None
                 };
-                self.eat_semi();
+                match &label {
+                    None => {
+                        if self.loop_depth == 0 && self.switch_depth == 0 {
+                            return Err(EcmaError::SyntaxError("Illegal break statement".into()));
+                        }
+                    }
+                    Some(name) => {
+                        if !self.active_labels.iter().any(|(l, _)| l == name) {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Undefined label '{name}'"
+                            )));
+                        }
+                    }
+                }
+                self.eat_semi()?;
                 Ok(Stmt::Break(label))
             }
             TokenKind::Continue => {
@@ -203,11 +488,34 @@ impl Parser {
                 let label = if matches!(self.peek(), TokenKind::Ident(_))
                     && self.current_line() == self.prev_line()
                 {
-                    Some(self.expect_ident()?)
+                    let name = self.expect_ident()?;
+                    self.validate_ident_ref(&name)?;
+                    Some(name)
                 } else {
                     None
                 };
-                self.eat_semi();
+                match &label {
+                    None => {
+                        if self.loop_depth == 0 {
+                            return Err(EcmaError::SyntaxError(
+                                "Illegal continue statement: no surrounding iteration statement"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Some(name) => {
+                        if !self
+                            .active_labels
+                            .iter()
+                            .any(|(l, is_iter)| l == name && *is_iter)
+                        {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Undefined or non-iteration label '{name}'"
+                            )));
+                        }
+                    }
+                }
+                self.eat_semi()?;
                 Ok(Stmt::Continue(label))
             }
             TokenKind::Switch => self.parse_switch(),
@@ -219,13 +527,23 @@ impl Parser {
             TokenKind::With => self.parse_with(),
             TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Colon) => {
                 let label = self.expect_ident()?;
+                self.validate_ident_ref(&label)?;
+                if self.active_labels.iter().any(|(l, _)| l == &label) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Label '{label}' has already been declared"
+                    )));
+                }
                 self.expect(&TokenKind::Colon)?;
-                let body = Box::new(self.parse_stmt()?);
+                let is_iter = self.is_iteration_stmt_ahead();
+                self.active_labels.push((label.clone(), is_iter));
+                let body_res = self.parse_substatement(true);
+                self.active_labels.pop();
+                let body = Box::new(body_res?);
                 Ok(Stmt::Labeled { label, body })
             }
             _ => {
                 let expr = self.parse_expr()?;
-                self.eat_semi();
+                self.eat_semi()?;
                 Ok(Stmt::Expr(expr))
             }
         }
@@ -243,11 +561,36 @@ impl Parser {
         })
     }
 
+    pub(super) fn parse_function_body(&mut self) -> EcmaResult<Vec<Stmt>> {
+        self.with_depth(|p| {
+            p.expect(&TokenKind::LBrace)?;
+            let mut stmts = Vec::new();
+            let mut in_directive_prologue = true;
+            while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                let stmt = p.parse_stmt()?;
+                if in_directive_prologue {
+                    match &stmt {
+                        Stmt::Expr(Expr::String(s)) => {
+                            if s == "use strict" {
+                                p.is_strict = true;
+                            }
+                        }
+                        _ => in_directive_prologue = false,
+                    }
+                }
+                stmts.push(stmt);
+            }
+            p.expect(&TokenKind::RBrace)?;
+            Ok(stmts)
+        })
+    }
+
     fn parse_var_stmt(&mut self, kind: VarKind) -> EcmaResult<Stmt> {
         self.advance();
         let mut decls = Vec::new();
         loop {
             let pattern = self.parse_pattern()?;
+            self.validate_pattern_bindings(&pattern)?;
             let init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
             } else {
@@ -262,7 +605,7 @@ impl Parser {
                 break;
             }
         }
-        self.eat_semi();
+        self.eat_semi()?;
         if decls.len() == 1 {
             Ok(decls.pop().unwrap_or(Stmt::Empty))
         } else {
@@ -286,6 +629,14 @@ impl Parser {
                 default,
                 is_rest,
             });
+            if is_rest {
+                if matches!(self.peek(), TokenKind::Comma) {
+                    return Err(EcmaError::SyntaxError(
+                        "Rest parameter must be last formal parameter".into(),
+                    ));
+                }
+                break;
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -301,157 +652,330 @@ impl Parser {
     ) -> EcmaResult<FuncDecl> {
         self.expect(&TokenKind::Function)?;
         let is_generator = self.eat(&TokenKind::Star);
-        let name = if let TokenKind::Ident(_) = self.peek() {
+        let name = if Self::is_contextual_ident(self.peek()) {
             Some(self.expect_ident()?)
         } else if require_name {
             return Err(EcmaError::SyntaxError("Expected function name".into()));
         } else {
             None
         };
-        let params = self.parse_params()?;
-        let body = self.parse_block()?;
-        Ok(FuncDecl {
-            name,
-            params,
-            body,
-            is_async,
-            is_generator,
-            is_arrow: false,
-        })
+        if let Some(n) = &name {
+            if require_name {
+                self.validate_binding_name(n)?;
+            } else {
+                validate_binding_name(
+                    n,
+                    is_async || self.is_module,
+                    is_generator,
+                    self.is_module,
+                    self.is_strict,
+                )?;
+            }
+        }
+        let saved = self.save_ctx();
+        self.in_async = is_async;
+        self.in_async_params = is_async;
+        self.in_generator = is_generator;
+        self.in_method = false;
+        self.in_derived_ctor = false;
+        self.in_function = true;
+        self.loop_depth = 0;
+        self.switch_depth = 0;
+        self.active_labels.clear();
+        let res = (|| {
+            let params = self.parse_params()?;
+            self.in_async_params = false;
+            let body = self.parse_function_body()?;
+            Self::check_use_strict_params(&params, &body)?;
+            let strict = self.is_strict || Self::body_has_use_strict(&body);
+            self.validate_params(&params, is_async, is_generator, false, false, strict)?;
+            Ok(FuncDecl {
+                name,
+                params,
+                body,
+                is_async,
+                is_generator,
+                is_arrow: false,
+            })
+        })();
+        self.restore_ctx(saved);
+        res
     }
 
     pub(super) fn parse_class_decl(&mut self, require_name: bool) -> EcmaResult<ClassDecl> {
         self.expect(&TokenKind::Class)?;
-        let name = if let TokenKind::Ident(_) = self.peek() {
+        let name = if Self::is_contextual_ident(self.peek()) {
             Some(self.expect_ident()?)
         } else if require_name {
             return Err(EcmaError::SyntaxError("Expected class name".into()));
         } else {
             None
         };
+        if let Some(n) = &name {
+            self.validate_binding_name(n)?;
+        }
         let super_class = if self.eat(&TokenKind::Extends) {
             Some(Box::new(self.parse_left_hand_expr()?))
         } else {
             None
         };
         self.expect(&TokenKind::LBrace)?;
+        let class_saved = self.save_ctx();
+        self.is_strict = true;
         let mut methods = Vec::new();
         let mut fields = Vec::new();
         let mut static_blocks = Vec::new();
-        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-            if self.eat(&TokenKind::Semi) {
-                continue;
-            }
-            let is_static = self.eat(&TokenKind::Static);
-            if is_static && matches!(self.peek(), TokenKind::LBrace) {
-                static_blocks.push(self.parse_block()?);
-                continue;
-            }
-            let is_async = matches!(self.peek(), TokenKind::Async)
-                && !matches!(
-                    self.peek_at(1),
-                    TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
-                );
-            if is_async {
-                self.advance();
-            }
-            let is_generator = self.eat(&TokenKind::Star);
-            let kind = if !is_async && !is_generator {
-                match self.peek() {
-                    TokenKind::Ident(s)
-                        if s == "get"
-                            && !matches!(
-                                self.peek_at(1),
-                                TokenKind::LParen
-                                    | TokenKind::Eq
-                                    | TokenKind::Semi
-                                    | TokenKind::RBrace
-                            ) =>
-                    {
-                        self.advance();
-                        MethodKind::Getter
-                    }
-                    TokenKind::Ident(s)
-                        if s == "set"
-                            && !matches!(
-                                self.peek_at(1),
-                                TokenKind::LParen
-                                    | TokenKind::Eq
-                                    | TokenKind::Semi
-                                    | TokenKind::RBrace
-                            ) =>
-                    {
-                        self.advance();
-                        MethodKind::Setter
-                    }
-                    _ => MethodKind::Normal,
+        let mut has_constructor = false;
+        let mut private_decls: HashMap<String, (u8, bool)> = HashMap::new();
+        let res = (|| {
+            while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                if self.eat(&TokenKind::Semi) {
+                    continue;
                 }
-            } else {
-                MethodKind::Normal
-            };
-            let (member_name, computed_key, is_private) = if self.eat(&TokenKind::LBracket) {
-                let expr = self.parse_assign_expr()?;
-                self.expect(&TokenKind::RBracket)?;
-                (String::new(), Some(expr), false)
-            } else {
-                match self.peek().clone() {
-                    TokenKind::PrivateIdent(s) => {
-                        self.advance();
-                        (s, None, true)
-                    }
-                    _ => (self.expect_property_name()?, None, false),
+                let is_static = self.eat(&TokenKind::Static);
+                if is_static && matches!(self.peek(), TokenKind::LBrace) {
+                    let saved = self.save_ctx();
+                    self.in_async = false;
+                    self.in_async_params = false;
+                    self.in_generator = false;
+                    self.in_method = true;
+                    self.in_derived_ctor = false;
+                    self.in_function = false;
+                    self.loop_depth = 0;
+                    self.switch_depth = 0;
+                    self.active_labels.clear();
+                    let block_res = self.parse_block();
+                    self.restore_ctx(saved);
+                    static_blocks.push(block_res?);
+                    continue;
                 }
-            };
-            if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
-                let params = self.parse_params()?;
-                let body = self.parse_block()?;
-                let fn_name = if computed_key.is_some() {
-                    None
+                let is_async = matches!(self.peek(), TokenKind::Async)
+                    && !matches!(
+                        self.peek_at(1),
+                        TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                    );
+                if is_async {
+                    self.advance();
+                }
+                let is_generator = self.eat(&TokenKind::Star);
+                let kind = if !is_async && !is_generator {
+                    match self.peek() {
+                        TokenKind::Ident(s)
+                            if s == "get"
+                                && !matches!(
+                                    self.peek_at(1),
+                                    TokenKind::LParen
+                                        | TokenKind::Eq
+                                        | TokenKind::Semi
+                                        | TokenKind::RBrace
+                                ) =>
+                        {
+                            self.advance();
+                            MethodKind::Getter
+                        }
+                        TokenKind::Ident(s)
+                            if s == "set"
+                                && !matches!(
+                                    self.peek_at(1),
+                                    TokenKind::LParen
+                                        | TokenKind::Eq
+                                        | TokenKind::Semi
+                                        | TokenKind::RBrace
+                                ) =>
+                        {
+                            self.advance();
+                            MethodKind::Setter
+                        }
+                        _ => MethodKind::Normal,
+                    }
                 } else {
-                    Some(member_name.clone())
+                    MethodKind::Normal
                 };
-                methods.push(ClassMethod {
-                    name: member_name,
-                    computed_key,
-                    func: FuncDecl {
-                        name: fn_name,
-                        params,
-                        body,
-                        is_async,
-                        is_generator,
-                        is_arrow: false,
-                    },
-                    is_static,
-                    is_private,
-                    kind,
-                });
-            } else if computed_key.is_some() {
-                return Err(EcmaError::SyntaxError(
-                    "Expected '(' for computed class method".into(),
-                ));
-            } else {
-                let init = if self.eat(&TokenKind::Eq) {
-                    Some(self.parse_assign_expr()?)
+                let (member_name, computed_key, is_private) = if self.eat(&TokenKind::LBracket) {
+                    let expr = self.parse_assign_expr()?;
+                    self.expect(&TokenKind::RBracket)?;
+                    (String::new(), Some(expr), false)
                 } else {
-                    None
+                    match self.peek().clone() {
+                        TokenKind::PrivateIdent(s) => {
+                            self.advance();
+                            (s, None, true)
+                        }
+                        _ => (self.expect_property_name()?, None, false),
+                    }
                 };
-                self.eat_semi();
-                fields.push(ClassField {
-                    name: member_name,
-                    init,
-                    is_static,
-                    is_private,
-                });
+                if is_private {
+                    if member_name == "#constructor" {
+                        return Err(EcmaError::SyntaxError(
+                            "Private identifier '#constructor' is not allowed".into(),
+                        ));
+                    }
+                    let is_method =
+                        is_async || is_generator || matches!(self.peek(), TokenKind::LParen);
+                    let kind_bit = if is_method {
+                        match kind {
+                            MethodKind::Getter => 1u8,
+                            MethodKind::Setter => 2u8,
+                            MethodKind::Normal => 4u8,
+                        }
+                    } else {
+                        4u8
+                    };
+                    if let Some((existing_bits, existing_static)) =
+                        private_decls.get_mut(&member_name)
+                    {
+                        if (*existing_bits & kind_bit) != 0
+                            || (*existing_bits | kind_bit) != 3
+                            || *existing_static != is_static
+                        {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Private name '{member_name}' has already been declared"
+                            )));
+                        }
+                        *existing_bits |= kind_bit;
+                    } else {
+                        private_decls.insert(member_name.clone(), (kind_bit, is_static));
+                    }
+                }
+                if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
+                    if !is_private && computed_key.is_none() {
+                        if is_static && member_name == "prototype" {
+                            return Err(EcmaError::SyntaxError(
+                                "Classes may not have a static property named 'prototype'".into(),
+                            ));
+                        }
+                        if !is_static && member_name == "constructor" {
+                            if is_async || is_generator || !matches!(kind, MethodKind::Normal) {
+                                return Err(EcmaError::SyntaxError(
+                                    "Class constructor may not be async, generator, getter, or setter"
+                                        .into(),
+                                ));
+                            }
+                            if has_constructor {
+                                return Err(EcmaError::SyntaxError(
+                                    "A class may only have one constructor".into(),
+                                ));
+                            }
+                            has_constructor = true;
+                        }
+                    }
+                    let is_derived_ctor = !is_static
+                        && !is_async
+                        && !is_generator
+                        && matches!(kind, MethodKind::Normal)
+                        && computed_key.is_none()
+                        && member_name == "constructor"
+                        && super_class.is_some();
+                    let saved = self.save_ctx();
+                    self.in_async = is_async;
+                    self.in_async_params = is_async;
+                    self.in_generator = is_generator;
+                    self.in_method = true;
+                    self.in_derived_ctor = is_derived_ctor;
+                    self.in_function = true;
+                    self.loop_depth = 0;
+                    self.switch_depth = 0;
+                    self.active_labels.clear();
+                    let m_res = (|| {
+                        let params = self.parse_params()?;
+                        self.in_async_params = false;
+                        let body = self.parse_block()?;
+                        Self::check_use_strict_params(&params, &body)?;
+                        self.validate_params(&params, is_async, is_generator, false, true, true)?;
+                        Ok((params, body))
+                    })();
+                    self.restore_ctx(saved);
+                    let (params, body) = m_res?;
+                    let fn_name = if computed_key.is_some() {
+                        None
+                    } else {
+                        Some(member_name.clone())
+                    };
+                    methods.push(ClassMethod {
+                        name: member_name,
+                        computed_key,
+                        func: FuncDecl {
+                            name: fn_name,
+                            params,
+                            body,
+                            is_async,
+                            is_generator,
+                            is_arrow: false,
+                        },
+                        is_static,
+                        is_private,
+                        kind,
+                    });
+                } else {
+                    if !is_private && computed_key.is_none() {
+                        if is_static && member_name == "prototype" {
+                            return Err(EcmaError::SyntaxError(
+                                "Classes may not have a static property named 'prototype'".into(),
+                            ));
+                        }
+                        if member_name == "constructor" {
+                            return Err(EcmaError::SyntaxError(
+                                "Classes may not have a field named 'constructor'".into(),
+                            ));
+                        }
+                    }
+                    let init = if self.eat(&TokenKind::Eq) {
+                        let saved = self.save_ctx();
+                        self.in_async = false;
+                        self.in_async_params = false;
+                        self.in_generator = false;
+                        self.in_method = true;
+                        self.in_derived_ctor = false;
+                        self.in_function = false;
+                        self.loop_depth = 0;
+                        self.switch_depth = 0;
+                        self.active_labels.clear();
+                        let f_res = self.parse_assign_expr();
+                        self.restore_ctx(saved);
+                        let expr = f_res?;
+                        if expr_contains_arguments(&expr) {
+                            return Err(EcmaError::SyntaxError(
+                                "'arguments' is not allowed in class field initializer".into(),
+                            ));
+                        }
+                        if expr_contains_super_call(&expr) {
+                            return Err(EcmaError::SyntaxError(
+                                "'super()' is not allowed in class field initializer".into(),
+                            ));
+                        }
+                        Some(expr)
+                    } else {
+                        None
+                    };
+                    if !self.eat(&TokenKind::Semi)
+                        && !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+                        && self.current_line() == self.prev_line()
+                    {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Expected ';' or newline after class field, got {:?}",
+                            self.peek()
+                        )));
+                    }
+                    fields.push(ClassField {
+                        name: member_name,
+                        computed_key,
+                        init,
+                        is_static,
+                        is_private,
+                    });
+                }
             }
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(ClassDecl {
-            name,
-            super_class,
-            methods,
-            fields,
-            static_blocks,
-        })
+            self.expect(&TokenKind::RBrace)?;
+            Ok(ClassDecl {
+                name,
+                super_class,
+                methods,
+                fields,
+                static_blocks,
+            })
+        })();
+        self.restore_ctx(class_saved);
+        res
     }
 
     fn parse_switch(&mut self) -> EcmaResult<Stmt> {
@@ -461,51 +985,65 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
         self.expect(&TokenKind::LBrace)?;
         let mut cases = Vec::new();
-        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-            let test = if self.eat(&TokenKind::Case) {
-                let expr = self.parse_expr()?;
-                self.expect(&TokenKind::Colon)?;
-                Some(expr)
-            } else if self.eat(&TokenKind::Default) {
-                self.expect(&TokenKind::Colon)?;
-                None
-            } else {
-                return Err(EcmaError::SyntaxError(format!(
-                    "Expected 'case' or 'default' in switch, got {:?}",
-                    self.peek()
-                )));
-            };
-            let mut body = Vec::new();
-            while !matches!(
-                self.peek(),
-                TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
-            ) {
-                body.push(self.parse_stmt()?);
+        self.switch_depth += 1;
+        let switch_res = (|| {
+            while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                let test = if self.eat(&TokenKind::Case) {
+                    let expr = self.parse_expr()?;
+                    self.expect(&TokenKind::Colon)?;
+                    Some(expr)
+                } else if self.eat(&TokenKind::Default) {
+                    self.expect(&TokenKind::Colon)?;
+                    None
+                } else {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Expected 'case' or 'default' in switch, got {:?}",
+                        self.peek()
+                    )));
+                };
+                let mut body = Vec::new();
+                while !matches!(
+                    self.peek(),
+                    TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+                ) {
+                    body.push(self.parse_stmt()?);
+                }
+                cases.push(SwitchCase { test, body });
             }
-            cases.push(SwitchCase { test, body });
-        }
-        self.expect(&TokenKind::RBrace)?;
+            self.expect(&TokenKind::RBrace)?;
+            Ok(())
+        })();
+        self.switch_depth -= 1;
+        switch_res?;
+        validate_switch_redeclarations(&cases, self.is_module)?;
         Ok(Stmt::Switch { discr, cases })
     }
 
     fn parse_return(&mut self) -> EcmaResult<Stmt> {
+        if !self.in_function {
+            return Err(EcmaError::SyntaxError("Illegal return statement".into()));
+        }
         self.advance();
         if matches!(
             self.peek(),
             TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-        ) {
-            self.eat_semi();
+        ) || self.current_line() != self.prev_line()
+        {
+            self.eat_semi()?;
             return Ok(Stmt::Return(None));
         }
         let expr = self.parse_expr()?;
-        self.eat_semi();
+        self.eat_semi()?;
         Ok(Stmt::Return(Some(expr)))
     }
 
     fn parse_throw(&mut self) -> EcmaResult<Stmt> {
         self.advance();
+        if self.current_line() != self.prev_line() {
+            return Err(EcmaError::SyntaxError("Illegal newline after throw".into()));
+        }
         let expr = self.parse_expr()?;
-        self.eat_semi();
+        self.eat_semi()?;
         Ok(Stmt::Throw(expr))
     }
 
@@ -514,9 +1052,9 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::RParen)?;
-        let then_branch = Box::new(self.parse_stmt()?);
+        let then_branch = Box::new(self.parse_substatement(true)?);
         let else_branch = if self.eat(&TokenKind::Else) {
-            Some(Box::new(self.parse_stmt()?))
+            Some(Box::new(self.parse_substatement(true)?))
         } else {
             None
         };
@@ -532,18 +1070,18 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::RParen)?;
-        let body = Box::new(self.parse_stmt()?);
+        let body = self.parse_loop_body()?;
         Ok(Stmt::While { cond, body })
     }
 
     fn parse_do_while(&mut self) -> EcmaResult<Stmt> {
         self.advance();
-        let body = Box::new(self.parse_stmt()?);
+        let body = self.parse_loop_body()?;
         self.expect(&TokenKind::While)?;
         self.expect(&TokenKind::LParen)?;
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::RParen)?;
-        self.eat_semi();
+        self.eat(&TokenKind::Semi);
         Ok(Stmt::DoWhile { body, cond })
     }
 
@@ -563,10 +1101,11 @@ impl Parser {
         if let Some(var_kind) = kind {
             self.advance();
             let pattern = self.parse_pattern()?;
+            self.validate_pattern_bindings(&pattern)?;
             if self.eat(&TokenKind::Of) {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
-                let body = Box::new(self.parse_stmt()?);
+                let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForOf {
                     kind: Some(var_kind),
                     pattern,
@@ -578,7 +1117,7 @@ impl Parser {
             if self.eat(&TokenKind::In) {
                 let object = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
-                let body = Box::new(self.parse_stmt()?);
+                let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForIn {
                     kind: Some(var_kind),
                     pattern,
@@ -595,6 +1134,7 @@ impl Parser {
             decls.push((pattern, first_init));
             while self.eat(&TokenKind::Comma) {
                 let next_pat = self.parse_pattern()?;
+                self.validate_pattern_bindings(&next_pat)?;
                 let next_init = if self.eat(&TokenKind::Eq) {
                     Some(self.parse_assign_expr()?)
                 } else {
@@ -612,7 +1152,7 @@ impl Parser {
             if self.eat(&TokenKind::Of) {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
-                let body = Box::new(self.parse_stmt()?);
+                let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForOf {
                     kind: None,
                     pattern: Pattern::Ident(name),
@@ -624,7 +1164,7 @@ impl Parser {
             self.expect(&TokenKind::In)?;
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
-            let body = Box::new(self.parse_stmt()?);
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::ForIn {
                 kind: None,
                 pattern: Pattern::Ident(name),
@@ -633,8 +1173,82 @@ impl Parser {
             });
         }
         let init_expr = self.parse_expr()?;
+        if self.eat(&TokenKind::Of) {
+            self.validate_assign_target(&init_expr)?;
+            let iterable = self.parse_expr()?;
+            self.expect(&TokenKind::RParen)?;
+            let body = *self.parse_loop_body()?;
+            return Ok(Self::finish_for_of_lhs(init_expr, iterable, body, is_await));
+        }
+        if self.eat(&TokenKind::In) {
+            self.validate_assign_target(&init_expr)?;
+            let object = self.parse_expr()?;
+            self.expect(&TokenKind::RParen)?;
+            let body = *self.parse_loop_body()?;
+            return Ok(Self::finish_for_in_lhs(init_expr, object, body));
+        }
+        if matches!(self.peek(), TokenKind::RParen)
+            && let Expr::Binary {
+                op: BinOp::In,
+                left,
+                right,
+            } = init_expr
+        {
+            self.validate_assign_target(&left)?;
+            self.advance();
+            let body = *self.parse_loop_body()?;
+            return Ok(Self::finish_for_in_lhs(*left, *right, body));
+        }
         self.expect(&TokenKind::Semi)?;
         self.parse_for_tail(Some(ForInit::Expr(init_expr)))
+    }
+
+    fn finish_for_of_lhs(lhs: Expr, iterable: Expr, body: Stmt, is_await: bool) -> Stmt {
+        if let Expr::Ident(name) = lhs {
+            return Stmt::ForOf {
+                kind: None,
+                pattern: Pattern::Ident(name),
+                iterable,
+                body: Box::new(body),
+                is_await,
+            };
+        }
+        let tmp = "\0for_lhs".to_string();
+        let assign = Stmt::Expr(Expr::Assign {
+            op: AssignOp::Assign,
+            target: Box::new(lhs),
+            value: Box::new(Expr::Ident(tmp.clone())),
+        });
+        Stmt::ForOf {
+            kind: Some(VarKind::Const),
+            pattern: Pattern::Ident(tmp),
+            iterable,
+            body: Box::new(Stmt::Block(vec![assign, body])),
+            is_await,
+        }
+    }
+
+    fn finish_for_in_lhs(lhs: Expr, object: Expr, body: Stmt) -> Stmt {
+        if let Expr::Ident(name) = lhs {
+            return Stmt::ForIn {
+                kind: None,
+                pattern: Pattern::Ident(name),
+                object,
+                body: Box::new(body),
+            };
+        }
+        let tmp = "\0for_lhs".to_string();
+        let assign = Stmt::Expr(Expr::Assign {
+            op: AssignOp::Assign,
+            target: Box::new(lhs),
+            value: Box::new(Expr::Ident(tmp.clone())),
+        });
+        Stmt::ForIn {
+            kind: Some(VarKind::Const),
+            pattern: Pattern::Ident(tmp),
+            object,
+            body: Box::new(Stmt::Block(vec![assign, body])),
+        }
     }
 
     fn parse_for_tail(&mut self, init: Option<ForInit>) -> EcmaResult<Stmt> {
@@ -652,7 +1266,7 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
             Some(e)
         };
-        let body = Box::new(self.parse_stmt()?);
+        let body = self.parse_loop_body()?;
         Ok(Stmt::For {
             init,
             cond,
@@ -664,23 +1278,69 @@ impl Parser {
     fn parse_try(&mut self) -> EcmaResult<Stmt> {
         self.advance();
         let block = self.parse_block()?;
+        validate_block_redeclarations(&block, self.is_module)?;
         let (catch_param, catch_body) = if self.eat(&TokenKind::Catch) {
-            let param = if self.eat(&TokenKind::LParen) {
-                let p = self.expect_ident()?;
+            let param_pat = if self.eat(&TokenKind::LParen) {
+                let p = self.parse_pattern()?;
+                self.validate_pattern_bindings(&p)?;
                 self.expect(&TokenKind::RParen)?;
                 Some(p)
             } else {
                 None
             };
-            (param, Some(self.parse_block()?))
+            let mut body = self.parse_block()?;
+            let param = match param_pat {
+                Some(Pattern::Ident(name)) => {
+                    validate_block_redeclarations(&body, self.is_module)?;
+                    Some(name)
+                }
+                Some(pat) => {
+                    static NEXT_CATCH_ID: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let mut pat_names = Vec::new();
+                    collect_pattern_bound_names(&pat, &mut pat_names);
+                    let mut seen = HashSet::new();
+                    for name in &pat_names {
+                        if !seen.insert(name.as_str()) {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Duplicate binding '{name}' in catch parameter"
+                            )));
+                        }
+                    }
+                    let id = NEXT_CATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let temp_name = format!("__ecmar_catch_{id}");
+                    body.insert(
+                        0,
+                        Stmt::VarDecl {
+                            kind: VarKind::Let,
+                            pattern: pat,
+                            init: Some(Expr::Ident(temp_name.clone())),
+                        },
+                    );
+                    validate_block_redeclarations(&body, self.is_module)?;
+                    Some(temp_name)
+                }
+                None => {
+                    validate_block_redeclarations(&body, self.is_module)?;
+                    None
+                }
+            };
+            (param, Some(body))
         } else {
             (None, None)
         };
         let finally_body = if self.eat(&TokenKind::Finally) {
-            Some(self.parse_block()?)
+            let body = self.parse_block()?;
+            validate_block_redeclarations(&body, self.is_module)?;
+            Some(body)
         } else {
             None
         };
+        if catch_body.is_none() && finally_body.is_none() {
+            return Err(EcmaError::SyntaxError(
+                "Missing catch or finally after try".into(),
+            ));
+        }
         Ok(Stmt::Try(TryStmt {
             block,
             catch_param,
@@ -690,7 +1350,7 @@ impl Parser {
     }
 
     fn parse_with(&mut self) -> EcmaResult<Stmt> {
-        if self.is_module {
+        if self.is_strict {
             return Err(EcmaError::SyntaxError(
                 "Strict mode code may not include a with statement".into(),
             ));
@@ -699,7 +1359,7 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
         let object = self.parse_expr()?;
         self.expect(&TokenKind::RParen)?;
-        let body = Box::new(self.parse_stmt()?);
+        let body = Box::new(self.parse_substatement(false)?);
         Ok(Stmt::With { object, body })
     }
 
@@ -758,7 +1418,7 @@ impl Parser {
         if let TokenKind::String(source) = self.peek().clone() {
             self.advance();
             let import_type = self.parse_import_attributes()?;
-            self.eat_semi();
+            self.eat_semi()?;
             return Ok(Stmt::Import(ImportDecl {
                 default_binding: None,
                 namespace_binding: None,
@@ -781,7 +1441,7 @@ impl Parser {
         self.expect_contextual("from")?;
         let source = self.expect_string_lit()?;
         let import_type = self.parse_import_attributes()?;
-        self.eat_semi();
+        self.eat_semi()?;
         Ok(Stmt::Import(ImportDecl {
             default_binding,
             namespace_binding,
@@ -832,7 +1492,7 @@ impl Parser {
                 TokenKind::Class => crate::ast::Expr::Class(self.parse_class_decl(false)?),
                 _ => {
                     let e = self.parse_assign_expr()?;
-                    self.eat_semi();
+                    self.eat_semi()?;
                     e
                 }
             };
@@ -847,7 +1507,7 @@ impl Parser {
             self.expect_contextual("from")?;
             let source = self.expect_string_lit()?;
             let import_type = self.parse_import_attributes()?;
-            self.eat_semi();
+            self.eat_semi()?;
             return Ok(Stmt::Export(ExportDecl::All {
                 namespace,
                 source,
@@ -876,7 +1536,7 @@ impl Parser {
             } else {
                 (None, None)
             };
-            self.eat_semi();
+            self.eat_semi()?;
             return Ok(Stmt::Export(ExportDecl::Named {
                 specs,
                 source,
@@ -885,5 +1545,594 @@ impl Parser {
         }
         let decl = self.parse_stmt()?;
         Ok(Stmt::Export(ExportDecl::Decl(Box::new(decl))))
+    }
+}
+
+fn is_simple_params(params: &[Param]) -> bool {
+    params
+        .iter()
+        .all(|p| !p.is_rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)))
+}
+
+fn is_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
+}
+
+fn is_strict_mode_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "implements"
+            | "interface"
+            | "let"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            | "yield"
+    )
+}
+
+fn validate_binding_name(
+    name: &str,
+    in_async: bool,
+    in_generator: bool,
+    is_module: bool,
+    strict: bool,
+) -> EcmaResult<()> {
+    if is_reserved_word(name) {
+        return Err(EcmaError::SyntaxError(format!(
+            "Unexpected reserved word '{name}'"
+        )));
+    }
+    if (in_async || is_module) && name == "await" {
+        return Err(EcmaError::SyntaxError(
+            "Identifier 'await' may not be used as a binding identifier in this context".into(),
+        ));
+    }
+    if (in_generator || strict) && name == "yield" {
+        return Err(EcmaError::SyntaxError(
+            "Identifier 'yield' may not be used as a binding identifier in this context".into(),
+        ));
+    }
+    if strict && (name == "eval" || name == "arguments") {
+        return Err(EcmaError::SyntaxError(format!(
+            "Unexpected '{name}' in strict mode"
+        )));
+    }
+    if strict && is_strict_mode_reserved_word(name) {
+        return Err(EcmaError::SyntaxError(format!(
+            "Unexpected strict mode reserved word '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_pattern_bound_names(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Array(elems) => {
+            for elem in elems {
+                if let Some(p) = &elem.pattern {
+                    collect_pattern_bound_names(p, out);
+                }
+            }
+        }
+        Pattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjectPatProp::Key { pattern, .. } => {
+                        collect_pattern_bound_names(pattern, out);
+                    }
+                    ObjectPatProp::Rest(name) => out.push(name.clone()),
+                }
+            }
+        }
+    }
+}
+
+fn collect_stmt_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Function(f) => {
+            if let Some(name) = &f.name {
+                out.push(name.clone());
+            }
+        }
+        Stmt::Class(c) => {
+            if let Some(name) = &c.name {
+                out.push(name.clone());
+            }
+        }
+        Stmt::VarDecl { pattern, .. } => collect_pattern_bound_names(pattern, out),
+        Stmt::VarDeclList(stmts) => {
+            for s in stmts {
+                collect_stmt_bound_names(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn add_strict_lexical(
+    name: String,
+    strict_lexical: &mut HashSet<String>,
+    plain_funcs: &HashSet<String>,
+) -> EcmaResult<()> {
+    if !strict_lexical.insert(name.clone()) || plain_funcs.contains(&name) {
+        return Err(EcmaError::SyntaxError(format!(
+            "Identifier '{name}' has already been declared"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_lexical_names(
+    stmt: &Stmt,
+    strict: bool,
+    strict_lexical: &mut HashSet<String>,
+    plain_funcs: &mut HashSet<String>,
+    buf: &mut Vec<String>,
+) -> EcmaResult<()> {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Let | VarKind::Const,
+            pattern,
+            ..
+        } => {
+            buf.clear();
+            collect_pattern_bound_names(pattern, buf);
+            for name in buf.drain(..) {
+                add_strict_lexical(name, strict_lexical, plain_funcs)?;
+            }
+        }
+        Stmt::VarDeclList(decls) => {
+            for decl in decls {
+                collect_lexical_names(decl, strict, strict_lexical, plain_funcs, buf)?;
+            }
+        }
+        Stmt::Class(c) => {
+            if let Some(name) = &c.name {
+                add_strict_lexical(name.clone(), strict_lexical, plain_funcs)?;
+            }
+        }
+        Stmt::Function(f) => {
+            if let Some(name) = &f.name {
+                if strict || f.is_async || f.is_generator {
+                    add_strict_lexical(name.clone(), strict_lexical, plain_funcs)?;
+                } else {
+                    if strict_lexical.contains(name) {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Identifier '{name}' has already been declared"
+                        )));
+                    }
+                    plain_funcs.insert(name.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Var,
+            pattern,
+            ..
+        } => collect_pattern_bound_names(pattern, out),
+        Stmt::VarDeclList(decls) => {
+            for d in decls {
+                collect_var_declared_names(d, out);
+            }
+        }
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_var_declared_names(s, out);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_var_declared_names(then_branch, out);
+            if let Some(b) = else_branch {
+                collect_var_declared_names(b, out);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::With { body, .. }
+        | Stmt::Labeled { body, .. } => collect_var_declared_names(body, out),
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+                for (pat, _) in decls {
+                    collect_pattern_bound_names(pat, out);
+                }
+            }
+            collect_var_declared_names(body, out);
+        }
+        Stmt::ForIn {
+            kind,
+            pattern,
+            body,
+            ..
+        }
+        | Stmt::ForOf {
+            kind,
+            pattern,
+            body,
+            ..
+        } => {
+            if matches!(kind, Some(VarKind::Var)) {
+                collect_pattern_bound_names(pattern, out);
+            }
+            collect_var_declared_names(body, out);
+        }
+        Stmt::Switch { cases, .. } => {
+            for case in cases {
+                for s in &case.body {
+                    collect_var_declared_names(s, out);
+                }
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.block {
+                collect_var_declared_names(s, out);
+            }
+            if let Some(b) = &t.catch_body {
+                for s in b {
+                    collect_var_declared_names(s, out);
+                }
+            }
+            if let Some(b) = &t.finally_body {
+                for s in b {
+                    collect_var_declared_names(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_block_redeclarations(stmts: &[Stmt], strict: bool) -> EcmaResult<()> {
+    validate_redeclarations(stmts.iter(), strict)
+}
+
+fn validate_switch_redeclarations(cases: &[SwitchCase], strict: bool) -> EcmaResult<()> {
+    validate_redeclarations(cases.iter().flat_map(|c| c.body.iter()), strict)
+}
+
+fn validate_redeclarations<'a, I>(stmts: I, strict: bool) -> EcmaResult<()>
+where
+    I: Iterator<Item = &'a Stmt> + Clone,
+{
+    let mut strict_lexical = HashSet::new();
+    let mut plain_funcs = HashSet::new();
+    let mut buf = Vec::new();
+    for stmt in stmts.clone() {
+        collect_lexical_names(
+            stmt,
+            strict,
+            &mut strict_lexical,
+            &mut plain_funcs,
+            &mut buf,
+        )?;
+    }
+    if strict_lexical.is_empty() && plain_funcs.is_empty() {
+        return Ok(());
+    }
+    let mut var_names = Vec::new();
+    for stmt in stmts {
+        collect_var_declared_names(stmt, &mut var_names);
+    }
+    for name in var_names {
+        if strict_lexical.contains(&name) || plain_funcs.contains(&name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
+    let mut exported = HashSet::new();
+    let mut add = |name: String| -> EcmaResult<()> {
+        if !exported.insert(name.clone()) {
+            return Err(EcmaError::SyntaxError(format!("Duplicate export '{name}'")));
+        }
+        Ok(())
+    };
+    for stmt in body {
+        let Stmt::Export(decl) = stmt else {
+            continue;
+        };
+        match decl {
+            ExportDecl::Default(_) => add("default".into())?,
+            ExportDecl::All {
+                namespace: Some(ns),
+                ..
+            } => add(ns.clone())?,
+            ExportDecl::All {
+                namespace: None, ..
+            } => {}
+            ExportDecl::Named { specs, .. } => {
+                for spec in specs {
+                    add(spec.exported.clone())?;
+                }
+            }
+            ExportDecl::Decl(inner) => {
+                let mut names = Vec::new();
+                collect_stmt_bound_names(inner, &mut names);
+                for name in names {
+                    add(name)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum InitCheck {
+    Arguments,
+    SuperCall,
+    AwaitExpr,
+    YieldExpr,
+}
+
+fn expr_contains_arguments(expr: &Expr) -> bool {
+    expr_contains(expr, InitCheck::Arguments)
+}
+
+fn expr_contains_super_call(expr: &Expr) -> bool {
+    expr_contains(expr, InitCheck::SuperCall)
+}
+
+fn expr_contains_await(expr: &Expr) -> bool {
+    expr_contains(expr, InitCheck::AwaitExpr)
+}
+
+fn expr_contains_yield(expr: &Expr) -> bool {
+    expr_contains(expr, InitCheck::YieldExpr)
+}
+
+fn pat_contains(pat: &Pattern, check: InitCheck) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern.as_ref().is_some_and(|p| pat_contains(p, check))
+                || e.default.as_ref().is_some_and(|d| expr_contains(d, check))
+        }),
+        Pattern::Object(props) => props.iter().any(|prop| match prop {
+            ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_contains(key, check))
+                    || pat_contains(pattern, check)
+                    || default.as_ref().is_some_and(|d| expr_contains(d, check))
+            }
+            ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
+fn call_args_contain(args: &[CallArg], check: InitCheck) -> bool {
+    args.iter().any(|arg| match arg {
+        CallArg::Value(e) | CallArg::Spread(e) => expr_contains(e, check),
+    })
+}
+
+fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
+    match expr {
+        Expr::Ident(name) => matches!(check, InitCheck::Arguments) && name == "arguments",
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            ArrayElem::Value(v) | ArrayElem::Spread(v) => expr_contains(v, check),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjectProp::KeyValue {
+                key,
+                value,
+                computed,
+            } => (*computed && expr_contains(key, check)) || expr_contains(value, check),
+            ObjectProp::Accessor { key, computed, .. } => *computed && expr_contains(key, check),
+            ObjectProp::Spread(e) => expr_contains(e, check),
+        }),
+        Expr::Template { exprs, .. } => exprs.iter().any(|e| expr_contains(e, check)),
+        Expr::Function(f) if f.is_arrow => {
+            let in_params = f.params.iter().any(|p| {
+                pat_contains(&p.pattern, check)
+                    || p.default.as_ref().is_some_and(|d| expr_contains(d, check))
+            });
+            if matches!(check, InitCheck::AwaitExpr | InitCheck::YieldExpr) {
+                in_params
+            } else {
+                in_params || f.body.iter().any(|s| stmt_contains(s, check))
+            }
+        }
+        Expr::Class(c) => class_contains(c, check),
+        Expr::Await(arg) => matches!(check, InitCheck::AwaitExpr) || expr_contains(arg, check),
+        Expr::Unary { arg, .. } | Expr::Update { target: arg, .. } | Expr::DynamicImport(arg) => {
+            expr_contains(arg, check)
+        }
+        Expr::Yield { arg, .. } => {
+            matches!(check, InitCheck::YieldExpr)
+                || arg.as_ref().is_some_and(|a| expr_contains(a, check))
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Assign {
+            target: left,
+            value: right,
+            ..
+        }
+        | Expr::Index {
+            object: left,
+            index: right,
+            ..
+        } => expr_contains(left, check) || expr_contains(right, check),
+        Expr::HasPrivate { object, .. } | Expr::Member { object, .. } => {
+            expr_contains(object, check)
+        }
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains(cond, check)
+                || expr_contains(then_expr, check)
+                || expr_contains(else_expr, check)
+        }
+        Expr::Call { callee, args, .. } => {
+            (matches!(check, InitCheck::SuperCall) && matches!(callee.as_ref(), Expr::Super))
+                || expr_contains(callee, check)
+                || call_args_contain(args, check)
+        }
+        Expr::New { callee, args } => {
+            expr_contains(callee, check) || call_args_contain(args, check)
+        }
+        Expr::Sequence(exprs) => exprs.iter().any(|e| expr_contains(e, check)),
+        _ => false,
+    }
+}
+
+fn class_contains(c: &ClassDecl, check: InitCheck) -> bool {
+    c.super_class
+        .as_ref()
+        .is_some_and(|sc| expr_contains(sc, check))
+        || c.methods.iter().any(|m| {
+            m.computed_key
+                .as_ref()
+                .is_some_and(|k| expr_contains(k, check))
+        })
+        || c.fields.iter().any(|f| {
+            f.computed_key
+                .as_ref()
+                .is_some_and(|k| expr_contains(k, check))
+        })
+}
+
+fn stmt_contains(stmt: &Stmt, check: InitCheck) -> bool {
+    match stmt {
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_contains(e, check),
+        Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_contains(e, check)),
+        Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
+            stmts.iter().any(|s| stmt_contains(s, check))
+        }
+        Stmt::VarDecl { pattern, init, .. } => {
+            pat_contains(pattern, check) || init.as_ref().is_some_and(|i| expr_contains(i, check))
+        }
+        Stmt::Class(c) => class_contains(c, check),
+        Stmt::Labeled { body, .. } => stmt_contains(body, check),
+        Stmt::Switch { discr, cases } => {
+            expr_contains(discr, check)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(|t| expr_contains(t, check))
+                        || c.body.iter().any(|s| stmt_contains(s, check))
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains(cond, check)
+                || stmt_contains(then_branch, check)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|b| stmt_contains(b, check))
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_contains(cond, check) || stmt_contains(body, check)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| match i {
+                ForInit::Expr(e) => expr_contains(e, check),
+                ForInit::Vars(_, vars) => vars.iter().any(|(p, init)| {
+                    pat_contains(p, check) || init.as_ref().is_some_and(|e| expr_contains(e, check))
+                }),
+            }) || cond.as_ref().is_some_and(|e| expr_contains(e, check))
+                || update.as_ref().is_some_and(|e| expr_contains(e, check))
+                || stmt_contains(body, check)
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            pat_contains(pattern, check)
+                || expr_contains(iterable, check)
+                || stmt_contains(body, check)
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            pat_contains(pattern, check)
+                || expr_contains(object, check)
+                || stmt_contains(body, check)
+        }
+        Stmt::Try(t) => {
+            t.block.iter().any(|s| stmt_contains(s, check))
+                || t.catch_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_contains(s, check)))
+                || t.finally_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_contains(s, check)))
+        }
+        Stmt::With { object, body } => expr_contains(object, check) || stmt_contains(body, check),
+        _ => false,
     }
 }

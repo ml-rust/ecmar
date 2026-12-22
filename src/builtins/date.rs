@@ -16,6 +16,46 @@ const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_MINUTE: i64 = 60_000;
 /// Milliseconds per second.
 const MS_PER_SECOND: i64 = 1_000;
+/// Maximum valid ECMAScript time value magnitude (ES2024 §21.4.1.15).
+const MAX_TIME_MS: f64 = 8.64e15;
+/// Short English weekday names indexed by weekday `0=Sun..=6`.
+const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/// Short English month names indexed by month `0=Jan..=11`.
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Clips a timestamp to the valid ECMAScript range `[-8.64e15, 8.64e15]` (ES2024 §21.4.1.15).
+/// Converts `-0.0` to `+0.0`.
+fn time_clip(time: f64) -> f64 {
+    if !time.is_finite() || time.abs() > MAX_TIME_MS {
+        return f64::NAN;
+    }
+    let t = time.trunc();
+    if t == 0.0 { 0.0 } else { t }
+}
+
+/// Formats a year as at least 4 zero-padded digits with a leading `-` for negative years.
+fn format_year(y: i64) -> String {
+    if y < 0 {
+        format!("-{:04}", y.unsigned_abs())
+    } else {
+        format!("{y:04}")
+    }
+}
+
+/// Returns `true` if `val` is a JS primitive value (not an Object).
+fn is_primitive_val(val: JsValue) -> bool {
+    match val.as_handle() {
+        None => true,
+        Some(h) => matches!(
+            h.kind(),
+            crate::value::HeapKind::String
+                | crate::value::HeapKind::Symbol
+                | crate::value::HeapKind::BigInt
+        ),
+    }
+}
 
 /// Internal timestamp slot attached to `Date` instances via [`HostData`].
 pub(crate) struct DateData(pub(crate) f64);
@@ -80,8 +120,7 @@ pub(crate) fn decompose_utc(ms: f64) -> Option<UtcParts> {
 
 #[allow(clippy::too_many_arguments)]
 fn make_utc_ms(y: i64, m0: i64, d: i64, h: i64, min: i64, s: i64, ms: i64) -> f64 {
-    let year = if (0..=99).contains(&y) { y + 1900 } else { y };
-    let adj_year = year + m0.div_euclid(12);
+    let adj_year = y + m0.div_euclid(12);
     let adj_month = m0.rem_euclid(12) + 1;
     let days = days_from_civil(adj_year, adj_month, 1) + (d - 1);
     let total = days
@@ -90,10 +129,13 @@ fn make_utc_ms(y: i64, m0: i64, d: i64, h: i64, min: i64, s: i64, ms: i64) -> f6
         .saturating_add(min.saturating_mul(MS_PER_MINUTE))
         .saturating_add(s.saturating_mul(MS_PER_SECOND))
         .saturating_add(ms);
-    total as f64
+    time_clip(total as f64)
 }
 
 fn format_iso(ms: f64) -> Option<String> {
+    if !ms.is_finite() || ms.abs() > MAX_TIME_MS {
+        return None;
+    }
     let (y, m0, d, _, h, min, s, millis) = decompose_utc(ms)?;
     if (0..=9999).contains(&y) {
         Some(format!(
@@ -216,58 +258,88 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     vm.date_proto = Some(proto);
 
-    let methods: [(&str, crate::vm::BuiltinFn); 34] = [
-        ("getTime", date_get_time),
-        ("valueOf", date_get_time),
-        ("setTime", date_set_time),
-        ("getTimezoneOffset", date_get_tz_offset),
-        ("toISOString", date_to_iso_string),
-        ("toJSON", date_to_iso_string),
-        ("toString", date_to_iso_string),
-        ("getUTCFullYear", |vm, t, _| get_part(vm, t, 0)),
-        ("getUTCMonth", |vm, t, _| get_part(vm, t, 1)),
-        ("getUTCDate", |vm, t, _| get_part(vm, t, 2)),
-        ("getUTCDay", |vm, t, _| get_part(vm, t, 3)),
-        ("getUTCHours", |vm, t, _| get_part(vm, t, 4)),
-        ("getUTCMinutes", |vm, t, _| get_part(vm, t, 5)),
-        ("getUTCSeconds", |vm, t, _| get_part(vm, t, 6)),
-        ("getUTCMilliseconds", |vm, t, _| get_part(vm, t, 7)),
-        ("getFullYear", |vm, t, _| get_part(vm, t, 0)),
-        ("getMonth", |vm, t, _| get_part(vm, t, 1)),
-        ("getDate", |vm, t, _| get_part(vm, t, 2)),
-        ("getDay", |vm, t, _| get_part(vm, t, 3)),
-        ("getHours", |vm, t, _| get_part(vm, t, 4)),
-        ("getMinutes", |vm, t, _| get_part(vm, t, 5)),
-        ("getSeconds", |vm, t, _| get_part(vm, t, 6)),
-        ("getMilliseconds", |vm, t, _| get_part(vm, t, 7)),
-        ("setUTCFullYear", |vm, t, a| set_part(vm, t, a, 0)),
-        ("setUTCMonth", |vm, t, a| set_part(vm, t, a, 1)),
-        ("setUTCDate", |vm, t, a| set_part(vm, t, a, 2)),
-        ("setUTCHours", |vm, t, a| set_part(vm, t, a, 4)),
-        ("setUTCMinutes", |vm, t, a| set_part(vm, t, a, 5)),
-        ("setUTCSeconds", |vm, t, a| set_part(vm, t, a, 6)),
-        ("setUTCMilliseconds", |vm, t, a| set_part(vm, t, a, 7)),
-        ("setFullYear", |vm, t, a| set_part(vm, t, a, 0)),
-        ("setMonth", |vm, t, a| set_part(vm, t, a, 1)),
-        ("setDate", |vm, t, a| set_part(vm, t, a, 2)),
-        ("setHours", |vm, t, a| set_part(vm, t, a, 4)),
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let meta_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, true),
+    );
+    let methods: [(&str, i32, crate::vm::BuiltinFn); 45] = [
+        ("getTime", 0, date_get_time),
+        ("valueOf", 0, date_get_time),
+        ("setTime", 1, date_set_time),
+        ("getTimezoneOffset", 0, date_get_tz_offset),
+        ("toISOString", 0, date_to_iso_string),
+        ("toJSON", 1, date_to_json),
+        ("toString", 0, date_to_string),
+        ("toUTCString", 0, date_to_utc_string),
+        ("toDateString", 0, date_to_date_string),
+        ("toTimeString", 0, date_to_time_string),
+        ("toLocaleString", 0, date_to_locale_string),
+        ("toLocaleDateString", 0, date_to_locale_date_string),
+        ("toLocaleTimeString", 0, date_to_locale_time_string),
+        ("getUTCFullYear", 0, |vm, t, _| get_part(vm, t, 0)),
+        ("getUTCMonth", 0, |vm, t, _| get_part(vm, t, 1)),
+        ("getUTCDate", 0, |vm, t, _| get_part(vm, t, 2)),
+        ("getUTCDay", 0, |vm, t, _| get_part(vm, t, 3)),
+        ("getUTCHours", 0, |vm, t, _| get_part(vm, t, 4)),
+        ("getUTCMinutes", 0, |vm, t, _| get_part(vm, t, 5)),
+        ("getUTCSeconds", 0, |vm, t, _| get_part(vm, t, 6)),
+        ("getUTCMilliseconds", 0, |vm, t, _| get_part(vm, t, 7)),
+        ("getFullYear", 0, |vm, t, _| get_part(vm, t, 0)),
+        ("getMonth", 0, |vm, t, _| get_part(vm, t, 1)),
+        ("getDate", 0, |vm, t, _| get_part(vm, t, 2)),
+        ("getDay", 0, |vm, t, _| get_part(vm, t, 3)),
+        ("getHours", 0, |vm, t, _| get_part(vm, t, 4)),
+        ("getMinutes", 0, |vm, t, _| get_part(vm, t, 5)),
+        ("getSeconds", 0, |vm, t, _| get_part(vm, t, 6)),
+        ("getMilliseconds", 0, |vm, t, _| get_part(vm, t, 7)),
+        ("setUTCFullYear", 3, |vm, t, a| set_part(vm, t, a, 0)),
+        ("setUTCMonth", 2, |vm, t, a| set_part(vm, t, a, 1)),
+        ("setUTCDate", 1, |vm, t, a| set_part(vm, t, a, 2)),
+        ("setUTCHours", 4, |vm, t, a| set_part(vm, t, a, 4)),
+        ("setUTCMinutes", 3, |vm, t, a| set_part(vm, t, a, 5)),
+        ("setUTCSeconds", 2, |vm, t, a| set_part(vm, t, a, 6)),
+        ("setUTCMilliseconds", 1, |vm, t, a| set_part(vm, t, a, 7)),
+        ("setFullYear", 3, |vm, t, a| set_part(vm, t, a, 0)),
+        ("setMonth", 2, |vm, t, a| set_part(vm, t, a, 1)),
+        ("setDate", 1, |vm, t, a| set_part(vm, t, a, 2)),
+        ("setHours", 4, |vm, t, a| set_part(vm, t, a, 4)),
+        ("setMinutes", 3, |vm, t, a| set_part(vm, t, a, 5)),
+        ("setSeconds", 2, |vm, t, a| set_part(vm, t, a, 6)),
+        ("setMilliseconds", 1, |vm, t, a| set_part(vm, t, a, 7)),
+        ("getYear", 0, date_get_year),
+        ("setYear", 1, date_set_year),
     ];
-    for (name, f) in methods {
-        let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+    for (name, len, f) in methods {
+        let fn_val = vm.alloc_builtin(f)?;
+        if let Some(fh) = fn_val.as_handle() {
+            let bag = vm.resolve_prop_target(fh)?;
+            let name_val = vm.heap.alloc_string(name)?;
+            let _ = vm
+                .heap
+                .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_int(len),
+                meta_desc,
+                &mut vm.shapes,
+            )?;
+        }
+        let _ = vm
+            .heap
+            .define_property(proto, name, fn_val, method_desc, &mut vm.shapes)?;
+        if name == "toUTCString" {
+            let _ = vm.heap.define_property(
+                proto,
+                "toGMTString",
+                fn_val,
+                method_desc,
+                &mut vm.shapes,
+            )?;
+        }
     }
-    let set_min = vm.alloc_builtin(|vm, t, a| set_part(vm, t, a, 5))?;
-    let set_sec = vm.alloc_builtin(|vm, t, a| set_part(vm, t, a, 6))?;
-    let set_ms = vm.alloc_builtin(|vm, t, a| set_part(vm, t, a, 7))?;
-    let _ = vm
-        .heap
-        .set_property(proto, "setMinutes", set_min, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(proto, "setSeconds", set_sec, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(proto, "setMilliseconds", set_ms, &mut vm.shapes)?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::HostCtor {
@@ -275,12 +347,29 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
-    let now_fn = vm.alloc_builtin(|_vm, _, _| Ok(JsValue::from_f64(now_ms())))?;
-    let parse_fn = vm.alloc_builtin(date_parse)?;
-    let utc_fn = vm.alloc_builtin(date_utc)?;
-    vm.set_native_prop(id.0, "now", now_fn)?;
-    vm.set_native_prop(id.0, "parse", parse_fn)?;
-    vm.set_native_prop(id.0, "UTC", utc_fn)?;
+    let statics: [(&str, i32, crate::vm::BuiltinFn); 3] = [
+        ("now", 0, |_vm, _, _| Ok(JsValue::from_f64(now_ms()))),
+        ("parse", 1, date_parse),
+        ("UTC", 7, date_utc),
+    ];
+    for (name, len, f) in statics {
+        let fn_val = vm.alloc_builtin(f)?;
+        if let Some(fh) = fn_val.as_handle() {
+            let bag = vm.resolve_prop_target(fh)?;
+            let name_val = vm.heap.alloc_string(name)?;
+            let _ = vm
+                .heap
+                .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_int(len),
+                meta_desc,
+                &mut vm.shapes,
+            )?;
+        }
+        vm.set_native_prop(id.0, name, fn_val)?;
+    }
     vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
     let non_enum = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
@@ -292,9 +381,121 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         non_enum,
         &mut vm.shapes,
     )?;
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
+    {
+        let to_prim_key = vm.to_property_key(to_prim_sym).into_owned();
+        let to_prim_fn = vm.alloc_builtin(date_to_primitive)?;
+        if let Some(fh) = to_prim_fn.as_handle() {
+            let bag = vm.resolve_prop_target(fh)?;
+            let name_val = vm.heap.alloc_string("[Symbol.toPrimitive]")?;
+            let _ = vm
+                .heap
+                .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_int(1),
+                meta_desc,
+                &mut vm.shapes,
+            )?;
+        }
+        let _ =
+            vm.heap
+                .define_property(proto, &to_prim_key, to_prim_fn, meta_desc, &mut vm.shapes)?;
+    }
     vm.globals
         .insert("Date".into(), JsValue::from_handle(ctor_handle));
     Ok(())
+}
+
+/// Implements `Date.prototype[Symbol.toPrimitive](hint)` (ES2024 §21.4.4.45).
+fn date_to_primitive(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let is_obj = this.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            crate::value::HeapKind::String
+                | crate::value::HeapKind::Symbol
+                | crate::value::HeapKind::BigInt
+        )
+    });
+    if !is_obj {
+        return Err(EcmaError::TypeError(
+            "Date.prototype[Symbol.toPrimitive] requires that 'this' be an Object".into(),
+        ));
+    }
+    let hint_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let hint = vm
+        .heap
+        .as_str(hint_val)
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| EcmaError::TypeError("Invalid hint for Date[Symbol.toPrimitive]".into()))?;
+    let method_names: [&str; 2] = match hint.as_str() {
+        "string" | "default" => ["toString", "valueOf"],
+        "number" => ["valueOf", "toString"],
+        _ => {
+            return Err(EcmaError::TypeError(
+                "Invalid hint for Date[Symbol.toPrimitive]".into(),
+            ));
+        }
+    };
+    for method_name in method_names {
+        let method = vm.get_property(this, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, this, &[])?;
+            if is_primitive_val(res) {
+                return Ok(res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
+/// Converts `val` to a primitive value using the given hint (`"default"`, `"string"`, `"number"`).
+fn to_primitive_checked(vm: &mut Vm, val: JsValue, hint: &str) -> EcmaResult<JsValue> {
+    if is_primitive_val(val) {
+        return Ok(val);
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
+    {
+        let key = vm.to_property_key(to_prim_sym).into_owned();
+        let exotic = vm.get_property(val, &key)?;
+        if !exotic.is_nullish() {
+            if !Vm::is_callable_value(exotic) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.toPrimitive is not a function".into(),
+                ));
+            }
+            let hint_val = vm.heap.alloc_string(hint)?;
+            let res = vm.call_value(exotic, val, &[hint_val])?;
+            if is_primitive_val(res) {
+                return Ok(res);
+            }
+            return Err(EcmaError::TypeError(
+                "Cannot convert object to primitive value".into(),
+            ));
+        }
+    }
+    let method_names: [&str; 2] = if hint == "string" {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for method_name in method_names {
+        let method = vm.get_property(val, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if is_primitive_val(res) {
+                return Ok(res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
 }
 
 fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -302,13 +503,20 @@ fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         0 => now_ms(),
         1 => {
             let v = args[0];
-            if let Some(s) = vm.heap.as_str(v) {
-                parse_date_str(&s)
+            if let Some(vh) = v.as_handle()
+                && let Some(d) = vm.heap.host_data::<DateData>(vh)
+            {
+                time_clip(d.0)
             } else {
-                vm.to_number(v).trunc()
+                let tv = to_primitive_checked(vm, v, "default")?;
+                if let Some(s) = vm.heap.as_str(tv) {
+                    parse_date_str(&s)
+                } else {
+                    time_clip(to_number_checked(vm, tv)?)
+                }
             }
         }
-        _ => compute_utc_from_args(vm, args),
+        _ => compute_utc_from_args(vm, args)?,
     };
     let h = if let Some(th) = this.as_handle() {
         th
@@ -319,27 +527,71 @@ fn date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     Ok(JsValue::from_handle(h))
 }
 
-fn compute_utc_from_args(vm: &Vm, args: &[JsValue]) -> f64 {
-    let y = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let m0 = vm.to_number(args.get(1).copied().unwrap_or_else(JsValue::undefined));
-    if !y.is_finite() || !m0.is_finite() {
-        return f64::NAN;
+fn compute_utc_from_args(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<f64> {
+    let y = to_number_checked(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let m0 = if let Some(v) = args.get(1) {
+        to_number_checked(vm, *v)?
+    } else {
+        0.0
+    };
+    let d = if let Some(v) = args.get(2) {
+        to_number_checked(vm, *v)?
+    } else {
+        1.0
+    };
+    let h = if let Some(v) = args.get(3) {
+        to_number_checked(vm, *v)?
+    } else {
+        0.0
+    };
+    let min = if let Some(v) = args.get(4) {
+        to_number_checked(vm, *v)?
+    } else {
+        0.0
+    };
+    let s = if let Some(v) = args.get(5) {
+        to_number_checked(vm, *v)?
+    } else {
+        0.0
+    };
+    let ms = if let Some(v) = args.get(6) {
+        to_number_checked(vm, *v)?
+    } else {
+        0.0
+    };
+    if !y.is_finite()
+        || !m0.is_finite()
+        || !d.is_finite()
+        || !h.is_finite()
+        || !min.is_finite()
+        || !s.is_finite()
+        || !ms.is_finite()
+    {
+        return Ok(f64::NAN);
     }
-    let d = args.get(2).map(|v| vm.to_number(*v)).unwrap_or(1.0);
-    let h = args.get(3).map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    let min = args.get(4).map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    let s = args.get(5).map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    let ms = args.get(6).map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    if !d.is_finite() || !h.is_finite() || !min.is_finite() || !s.is_finite() || !ms.is_finite() {
-        return f64::NAN;
-    }
-    make_utc_ms(
-        y as i64, m0 as i64, d as i64, h as i64, min as i64, s as i64, ms as i64,
-    )
+    let yi = y.trunc();
+    let yr = if (0.0..=99.0).contains(&yi) {
+        yi + 1900.0
+    } else {
+        yi
+    };
+    Ok(make_utc_ms(
+        yr as i64, m0 as i64, d as i64, h as i64, min as i64, s as i64, ms as i64,
+    ))
 }
 
 fn date_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let s = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let prim = to_primitive_checked(vm, raw, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let s = vm.format_value(prim);
     Ok(JsValue::from_f64(parse_date_str(&s)))
 }
 
@@ -347,7 +599,8 @@ fn date_utc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     if args.is_empty() {
         return Ok(JsValue::from_f64(f64::NAN));
     }
-    Ok(JsValue::from_f64(compute_utc_from_args(vm, args)))
+    let ms = compute_utc_from_args(vm, args)?;
+    Ok(JsValue::from_f64(ms))
 }
 
 fn get_ms(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, f64)> {
@@ -367,9 +620,10 @@ fn date_get_time(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 
 fn date_set_time(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, _) = get_ms(vm, this)?;
-    let ms = vm
-        .to_number(args.first().copied().unwrap_or_else(JsValue::undefined))
-        .trunc();
+    let ms = time_clip(to_number_checked(
+        vm,
+        args.first().copied().unwrap_or_else(JsValue::undefined),
+    )?);
     if let Some(d) = vm.heap.host_data_mut::<DateData>(h) {
         d.0 = ms;
     }
@@ -383,6 +637,112 @@ fn date_get_tz_offset(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
 fn date_to_iso_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, ms) = get_ms(vm, this)?;
     let text = format_iso(ms).ok_or_else(|| EcmaError::RangeError("Invalid time value".into()))?;
+    vm.heap.alloc_string(text)
+}
+
+/// Implements `Date.prototype.toJSON(key)` (ES2024 §21.4.4.37).
+fn date_to_json(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Date.prototype.toJSON called on null or undefined".into(),
+        ));
+    }
+    let tv = to_primitive_checked(vm, this, "number")?;
+    if tv.as_number().is_some_and(|n| !n.is_finite()) {
+        return Ok(JsValue::null());
+    }
+    let method = vm.get_property(this, "toISOString")?;
+    if !Vm::is_callable_value(method) {
+        return Err(EcmaError::TypeError("toISOString is not a function".into()));
+    }
+    vm.call_value(method, this, &[])
+}
+
+fn format_date_part(ms: f64) -> Option<String> {
+    let (y, m0, d, wd, _, _, _, _) = decompose_utc(ms)?;
+    let dow = DAY_NAMES.get(wd as usize).copied().unwrap_or("");
+    let mon = MONTH_NAMES.get(m0 as usize).copied().unwrap_or("");
+    Some(format!("{dow} {mon} {d:02} {}", format_year(y)))
+}
+
+fn format_time_part(ms: f64) -> Option<String> {
+    let (_, _, _, _, h, min, s, _) = decompose_utc(ms)?;
+    Some(format!(
+        "{h:02}:{min:02}:{s:02} GMT+0000 (Coordinated Universal Time)"
+    ))
+}
+
+fn date_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let text = match (format_date_part(ms), format_time_part(ms)) {
+        (Some(dp), Some(tp)) => format!("{dp} {tp}"),
+        _ => "Invalid Date".to_string(),
+    };
+    vm.heap.alloc_string(text)
+}
+
+fn date_to_date_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let text = format_date_part(ms).unwrap_or_else(|| "Invalid Date".to_string());
+    vm.heap.alloc_string(text)
+}
+
+fn date_to_time_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let text = format_time_part(ms).unwrap_or_else(|| "Invalid Date".to_string());
+    vm.heap.alloc_string(text)
+}
+
+fn date_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    date_to_locale_string_impl(vm, this, args, "all")
+}
+
+fn date_to_locale_date_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    date_to_locale_string_impl(vm, this, args, "date")
+}
+
+fn date_to_locale_time_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    date_to_locale_string_impl(vm, this, args, "time")
+}
+
+fn date_to_locale_string_impl(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    default_kind: &str,
+) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    if ms.is_nan() {
+        return vm.heap.alloc_string("Invalid Date".to_string());
+    }
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return match default_kind {
+            "date" => date_to_date_string(vm, this, args),
+            "time" => date_to_time_string(vm, this, args),
+            _ => date_to_string(vm, this, args),
+        };
+    };
+    let locales = args.first().copied().unwrap_or(JsValue::undefined());
+    let options = args.get(1).copied().unwrap_or(JsValue::undefined());
+    let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
+    let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
+    let format_fn = vm.get_property(dtf, "format")?;
+    vm.call_value(format_fn, dtf, &[this])
+}
+
+fn date_to_utc_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let text = match decompose_utc(ms) {
+        Some((y, m0, d, wd, h, min, s, _)) => {
+            let dow = DAY_NAMES.get(wd as usize).copied().unwrap_or("");
+            let mon = MONTH_NAMES.get(m0 as usize).copied().unwrap_or("");
+            format!(
+                "{dow}, {d:02} {mon} {} {h:02}:{min:02}:{s:02} GMT",
+                format_year(y)
+            )
+        }
+        None => "Invalid Date".to_string(),
+    };
     vm.heap.alloc_string(text)
 }
 
@@ -406,8 +766,22 @@ fn get_part(vm: &mut Vm, this: JsValue, field: u8) -> EcmaResult<JsValue> {
 
 fn set_part(vm: &mut Vm, this: JsValue, args: &[JsValue], field: u8) -> EcmaResult<JsValue> {
     let (handle, ms) = get_ms(vm, this)?;
-    let v = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if !v.is_finite() {
+    let v = to_number_checked(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let max_args: usize = match field {
+        0 | 5 => 3,
+        1 | 6 => 2,
+        4 => 4,
+        _ => 1,
+    };
+    let mut extra = [f64::NAN; 3];
+    let extra_count = args.len().min(max_args).saturating_sub(1);
+    for (i, slot) in extra.iter_mut().take(extra_count).enumerate() {
+        *slot = to_number_checked(vm, args[i + 1])?;
+    }
+    if ms.is_nan() && field != 0 {
+        return Ok(JsValue::from_f64(f64::NAN));
+    }
+    if !v.is_finite() || extra.iter().take(extra_count).any(|x| !x.is_finite()) {
         if let Some(d) = vm.heap.host_data_mut::<DateData>(handle) {
             d.0 = f64::NAN;
         }
@@ -417,15 +791,105 @@ fn set_part(vm: &mut Vm, this: JsValue, args: &[JsValue], field: u8) -> EcmaResu
         decompose_utc(ms).unwrap_or((1970, 0, 1, 4, 0, 0, 0, 0));
     let iv = v as i64;
     match field {
-        0 => y = iv,
-        1 => m0 = iv,
+        0 => {
+            y = iv;
+            if extra_count >= 1 {
+                m0 = extra[0] as i64;
+            }
+            if extra_count >= 2 {
+                d = extra[1] as i64;
+            }
+        }
+        1 => {
+            m0 = iv;
+            if extra_count >= 1 {
+                d = extra[0] as i64;
+            }
+        }
         2 => d = iv,
-        4 => h = iv,
-        5 => min = iv,
-        6 => s = iv,
+        4 => {
+            h = iv;
+            if extra_count >= 1 {
+                min = extra[0] as i64;
+            }
+            if extra_count >= 2 {
+                s = extra[1] as i64;
+            }
+            if extra_count >= 3 {
+                millis = extra[2] as i64;
+            }
+        }
+        5 => {
+            min = iv;
+            if extra_count >= 1 {
+                s = extra[0] as i64;
+            }
+            if extra_count >= 2 {
+                millis = extra[1] as i64;
+            }
+        }
+        6 => {
+            s = iv;
+            if extra_count >= 1 {
+                millis = extra[0] as i64;
+            }
+        }
         _ => millis = iv,
     }
     let next = make_utc_ms(y, m0, d, h, min, s, millis);
+    if let Some(dd) = vm.heap.host_data_mut::<DateData>(handle) {
+        dd.0 = next;
+    }
+    Ok(JsValue::from_f64(next))
+}
+
+fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    let prim = to_primitive_checked(vm, val, "number")?;
+    let Some(h) = prim.as_handle() else {
+        return Ok(vm.to_number(prim));
+    };
+    match h.kind() {
+        crate::value::HeapKind::Symbol => Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a number".into(),
+        )),
+        crate::value::HeapKind::BigInt => Err(EcmaError::TypeError(
+            "Cannot convert a BigInt value to a number".into(),
+        )),
+        _ => Ok(vm.to_number(prim)),
+    }
+}
+
+fn date_get_year(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let Some((y, ..)) = decompose_utc(ms) else {
+        return Ok(JsValue::from_f64(f64::NAN));
+    };
+    Ok(Vm::number_to_value((y - 1900) as f64))
+}
+
+fn date_set_year(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (handle, ms) = get_ms(vm, this)?;
+    let y = to_number_checked(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    if y.is_nan() {
+        if let Some(d) = vm.heap.host_data_mut::<DateData>(handle) {
+            d.0 = f64::NAN;
+        }
+        return Ok(JsValue::from_f64(f64::NAN));
+    }
+    let yi = y.trunc();
+    let yyyy = if (0.0..=99.0).contains(&yi) {
+        yi + 1900.0
+    } else {
+        yi
+    };
+    if !yyyy.is_finite() {
+        if let Some(d) = vm.heap.host_data_mut::<DateData>(handle) {
+            d.0 = f64::NAN;
+        }
+        return Ok(JsValue::from_f64(f64::NAN));
+    }
+    let (_, m0, d, _, h, min, s, millis) = decompose_utc(ms).unwrap_or((1970, 0, 1, 4, 0, 0, 0, 0));
+    let next = make_utc_ms(yyyy as i64, m0, d, h, min, s, millis);
     if let Some(dd) = vm.heap.host_data_mut::<DateData>(handle) {
         dd.0 = next;
     }

@@ -19,6 +19,7 @@ mod segmenter;
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
+use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -27,9 +28,12 @@ pub(crate) use locale::{ParsedLocale, canonicalize_tag, parse_bcp47};
 /// Installs the global `Intl` namespace object and all ECMA-402 constructors.
 pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let intl = vm.heap.alloc_object(Some(object_proto))?;
+    set_to_string_tag(vm, intl, "Intl")?;
 
     let gcl = vm.alloc_builtin(intl_get_canonical_locales)?;
+    set_fn_meta(vm, gcl, "getCanonicalLocales", 1)?;
     let sv = vm.alloc_builtin(intl_supported_values_of)?;
+    set_fn_meta(vm, sv, "supportedValuesOf", 1)?;
     let _ = vm
         .heap
         .set_property(intl, "getCanonicalLocales", gcl, &mut vm.shapes)?;
@@ -45,6 +49,58 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
     Ok(())
 }
 
+/// Defines `[Symbol.toStringTag]` on `target` with `{ writable: false, enumerable: false, configurable: true }`.
+pub(crate) fn set_to_string_tag(vm: &mut Vm, target: Handle, tag: &str) -> EcmaResult<()> {
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+        && tag_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(tag_sym).into_owned();
+        let val = vm.heap.alloc_string(tag)?;
+        let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let _ = vm
+            .heap
+            .define_property(target, &key, val, desc, &mut vm.shapes)?;
+    }
+    Ok(())
+}
+
+/// Sets `name` and `length` metadata (`{ writable: false, enumerable: false, configurable: true }`)
+/// on a native function value.
+pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = fn_val.as_handle() else {
+        return Ok(());
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return Ok(());
+    };
+    let nid = id.0;
+    let bag = match vm.native_props.get(&nid).copied() {
+        Some(b) => b,
+        None => {
+            let b = vm.heap.alloc_object(vm.object_proto)?;
+            vm.native_props.insert(nid, b);
+            vm.bump_proto_epoch();
+            b
+        }
+    };
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
 /// Returns a fresh instance inheriting from `proto`, reusing `this` only when
 /// invoked with `new` on the matching constructor.
 pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaResult<Handle> {
@@ -57,7 +113,22 @@ pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaRe
     vm.heap.alloc_object(Some(proto))
 }
 
+/// Attaches a slice of builtin methods onto `proto` with `name`/`length` metadata.
+pub(crate) fn attach_methods_meta(
+    vm: &mut Vm,
+    proto: Handle,
+    methods: &[(&str, crate::vm::BuiltinFn, i32)],
+) -> EcmaResult<()> {
+    for &(name, f, len) in methods {
+        let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, len)?;
+        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+    }
+    Ok(())
+}
+
 /// Attaches a slice of builtin methods onto `proto`.
+#[allow(dead_code)]
 pub(crate) fn attach_methods(
     vm: &mut Vm,
     proto: Handle,
@@ -65,9 +136,31 @@ pub(crate) fn attach_methods(
 ) -> EcmaResult<()> {
     for &(name, f) in methods {
         let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, 0)?;
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
     Ok(())
+}
+
+/// `Intl.*.supportedLocalesOf(locales, options?)` (ECMA-402 §9.2.9).
+fn intl_supported_locales_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let locales_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let requested = parse_requested_locales(vm, locales_arg)?;
+    let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if !opts.is_undefined()
+        && let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+        && !matches!(lm.as_str(), "lookup" | "best fit")
+    {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid localeMatcher value '{lm}'"
+        )));
+    }
+    let mut vals = Vec::with_capacity(requested.len());
+    for tag in requested {
+        vals.push(vm.heap.alloc_string(tag)?);
+    }
+    let arr = vm.heap.alloc_array(vals)?;
+    Ok(JsValue::from_handle(arr))
 }
 
 /// Registers a constructor handle on the `Intl` namespace object with a
@@ -89,16 +182,23 @@ where
         prototype: proto,
     });
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    let ctor_val = JsValue::from_handle(ctor_h);
+    let ctor_len = match name {
+        "Locale" | "DisplayNames" => 1,
+        _ => 0,
+    };
+    set_fn_meta(vm, ctor_val, name, ctor_len)?;
     vm.set_native_prop(id.0, "prototype", JsValue::from_handle(proto))?;
-    let _ = vm.heap.set_property(
-        proto,
-        "constructor",
-        JsValue::from_handle(ctor_h),
-        &mut vm.shapes,
-    )?;
+    if name != "Locale" {
+        let slo = vm.alloc_builtin(intl_supported_locales_of)?;
+        set_fn_meta(vm, slo, "supportedLocalesOf", 1)?;
+        vm.set_native_prop(id.0, "supportedLocalesOf", slo)?;
+    }
+    set_to_string_tag(vm, proto, &format!("Intl.{name}"))?;
     let _ = vm
         .heap
-        .set_property(intl, name, JsValue::from_handle(ctor_h), &mut vm.shapes)?;
+        .set_property(proto, "constructor", ctor_val, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(intl, name, ctor_val, &mut vm.shapes)?;
     Ok(())
 }
 
@@ -154,10 +254,15 @@ pub(crate) fn get_opt_usize(vm: &mut Vm, options: JsValue, key: &str) -> EcmaRes
     Ok(Some(n.trunc() as usize))
 }
 
-/// Extracts canonicalized locale tags from a string, `Intl.Locale`, or array argument.
-pub(crate) fn parse_requested_locales(vm: &Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
+/// Extracts canonicalized locale tags per ECMA-402 `CanonicalizeLocaleList` (§9.2.1).
+pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
     if arg.is_undefined() {
         return Ok(Vec::new());
+    }
+    if arg.is_null() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
     if let Some(s) = vm.heap.as_str(arg) {
         return Ok(vec![canonicalize_tag(&s)?]);
@@ -166,20 +271,40 @@ pub(crate) fn parse_requested_locales(vm: &Vm, arg: JsValue) -> EcmaResult<Vec<S
         if let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h) {
             return Ok(vec![loc.0.to_tag()]);
         }
-        if h.kind() == HeapKind::Array
-            && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
-        {
+        if h.kind() == HeapKind::Array {
+            let elems = match vm.heap.get(h) {
+                Some(HeapObject::Array(e)) => e.clone(),
+                _ => Vec::new(),
+            };
             let mut out = Vec::with_capacity(elems.len());
-            for &elem in elems {
-                let tag = if let Some(eh) = elem.as_handle()
-                    && let Some(loc) = vm.heap.host_data::<locale::LocaleData>(eh)
-                {
-                    loc.0.to_tag()
-                } else if let Some(s) = vm.heap.as_str(elem) {
-                    canonicalize_tag(&s)?
+            for elem in elems {
+                let tag = coerce_locale_tag(vm, elem)?;
+                if !out.contains(&tag) {
+                    out.push(tag);
+                }
+            }
+            return Ok(out);
+        }
+        if h.kind() == HeapKind::Object {
+            let len_val = vm.get_prop_ic(arg, "length", u32::MAX, 0)?;
+            let len = if len_val.is_undefined() {
+                0usize
+            } else {
+                let n = vm.to_number(len_val);
+                if !n.is_finite() || n <= 0.0 {
+                    0usize
                 } else {
-                    canonicalize_tag(&vm.format_value(elem))?
-                };
+                    n.trunc().min(1024.0) as usize
+                }
+            };
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let key = i.to_string();
+                let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;
+                if elem.is_undefined() {
+                    continue;
+                }
+                let tag = coerce_locale_tag(vm, elem)?;
                 if !out.contains(&tag) {
                     out.push(tag);
                 }
@@ -192,8 +317,29 @@ pub(crate) fn parse_requested_locales(vm: &Vm, arg: JsValue) -> EcmaResult<Vec<S
     ))
 }
 
+fn coerce_locale_tag(vm: &mut Vm, elem: JsValue) -> EcmaResult<String> {
+    if let Some(s) = vm.heap.as_str(elem) {
+        return canonicalize_tag(&s);
+    }
+    let Some(h) = elem.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Language tag must be a string or an object".into(),
+        ));
+    };
+    if h.kind() == HeapKind::Symbol || h.kind() == HeapKind::BigInt {
+        return Err(EcmaError::TypeError(
+            "Language tag must be a string or an object".into(),
+        ));
+    }
+    if let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h) {
+        return Ok(loc.0.to_tag());
+    }
+    let s = vm.format_value(elem);
+    canonicalize_tag(&s)
+}
+
 /// Resolves the best-matching canonical locale tag, defaulting to `"en-US"`.
-pub(crate) fn resolve_locale(vm: &Vm, arg: JsValue) -> EcmaResult<ParsedLocale> {
+pub(crate) fn resolve_locale(vm: &mut Vm, arg: JsValue) -> EcmaResult<ParsedLocale> {
     let tags = parse_requested_locales(vm, arg)?;
     if let Some(first) = tags.first() {
         parse_bcp47(first)

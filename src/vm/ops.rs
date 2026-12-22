@@ -6,6 +6,31 @@ use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm};
 
+/// Hidden key in `array_props` storing logical length for sparse arrays.
+/// Uses `SYMBOL_KEY_PREFIX` so `own_keys` skips it automatically.
+const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
+
+/// Maximum dense backing vector length grown automatically by index assignment
+/// or `arr.length = n`; larger lengths/indices spill into `array_props`.
+const MAX_DENSE_ARRAY_LEN: usize = 65_536;
+
+/// Parses a canonical ECMAScript array index (`0 <= idx < u32::MAX`, no leading zeros).
+#[inline]
+fn parse_array_index(name: &str) -> Option<u32> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let idx = name.parse::<u32>().ok()?;
+    (idx != u32::MAX).then_some(idx)
+}
+
 impl Vm {
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
     pub(crate) fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
@@ -584,22 +609,15 @@ impl Vm {
             }
             HeapKind::Array => {
                 if name == "length" {
-                    let len = match self.heap.get(handle) {
-                        Some(HeapObject::Array(a)) => a.len(),
-                        _ => 0,
-                    };
-                    return Ok(JsValue::from_int(len as i32));
+                    let len = self.array_logical_len(handle);
+                    return Ok(Self::number_to_value(len as f64));
                 }
-                if let Ok(idx) = name.parse::<usize>()
-                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
-                {
-                    return Ok(a
-                        .get(idx)
-                        .copied()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(JsValue::undefined));
-                }
-                if let Some(entry) = self.array_props.get(&handle).copied() {
+                let entry = if self.array_props_len > 0 {
+                    self.array_props.get(&handle).copied()
+                } else {
+                    None
+                };
+                if let Some(entry) = entry {
                     let hit = match entry {
                         ArrayPropBag::Obj(bag) => self.read_bag_property(bag, name, obj)?,
                         ArrayPropBag::RegExpMatch {
@@ -612,7 +630,13 @@ impl Vm {
                         return Ok(val);
                     }
                 }
-                if !self.array_props.contains_key(&handle) {
+                if let Some(idx) = parse_array_index(name)
+                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                    && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                {
+                    return Ok(v);
+                }
+                if entry.is_none() {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -683,13 +707,21 @@ impl Vm {
             HeapKind::ArrayBuffer => {
                 if let Some(HeapObject::ArrayBuffer(b)) = self.heap.get(handle) {
                     if name == "byteLength" {
-                        return Ok(Self::number_to_value(b.data.len() as f64));
+                        let len = if b.detached { 0 } else { b.data.len() };
+                        return Ok(Self::number_to_value(len as f64));
+                    }
+                    if name == "detached" {
+                        return Ok(JsValue::from_bool(b.detached));
                     }
                     if name == "resizable" {
                         return Ok(JsValue::from_bool(b.max_byte_length.is_some()));
                     }
                     if name == "maxByteLength" {
-                        let max = b.max_byte_length.unwrap_or(b.data.len());
+                        let max = if b.detached {
+                            0
+                        } else {
+                            b.max_byte_length.unwrap_or(b.data.len())
+                        };
                         return Ok(Self::number_to_value(max as f64));
                     }
                 }
@@ -716,11 +748,16 @@ impl Vm {
                         "buffer" => return Ok(JsValue::from_handle(dv.buffer)),
                         "byteOffset" => return Ok(Self::number_to_value(dv.byte_offset as f64)),
                         "byteLength" => {
+                            let detached = matches!(
+                                self.heap.get(dv.buffer),
+                                Some(HeapObject::ArrayBuffer(b)) if b.detached
+                            );
                             let buf_len = self.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
-                            let len = if dv
-                                .byte_offset
-                                .checked_add(dv.byte_length)
-                                .is_none_or(|e| e > buf_len)
+                            let len = if detached
+                                || dv
+                                    .byte_offset
+                                    .checked_add(dv.byte_length)
+                                    .is_none_or(|e| e > buf_len)
                             {
                                 0
                             } else {
@@ -737,12 +774,17 @@ impl Vm {
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
                     let ta = *ta;
                     if name == "length" || name == "byteLength" {
+                        let detached = matches!(
+                            self.heap.get(ta.buffer),
+                            Some(HeapObject::ArrayBuffer(b)) if b.detached
+                        );
                         let buf_len = self.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
                         let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-                        let oob = ta
-                            .byte_offset
-                            .checked_add(byte_len)
-                            .is_none_or(|e| e > buf_len);
+                        let oob = detached
+                            || ta
+                                .byte_offset
+                                .checked_add(byte_len)
+                                .is_none_or(|e| e > buf_len);
                         let out = if oob {
                             0
                         } else if name == "length" {
@@ -765,7 +807,16 @@ impl Vm {
                             .unwrap_or_else(JsValue::undefined),
                     );
                 }
-                self.get_proto_property(self.typed_array_proto, obj, name)
+                let ta_proto = match self.heap.get(handle) {
+                    Some(HeapObject::TypedArray(ta)) => self
+                        .typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto),
+                    _ => self.typed_array_proto,
+                };
+                self.get_proto_property(ta_proto, obj, name)
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
@@ -844,7 +895,13 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                if name == "name" {
+                if name == "name"
+                    && !props.is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    })
+                {
                     let fn_name = self
                         .protos
                         .get(proto_id as usize)
@@ -852,7 +909,13 @@ impl Vm {
                         .unwrap_or_default();
                     return self.heap.alloc_string(fn_name);
                 }
-                if name == "length" {
+                if name == "length"
+                    && !props.is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    })
+                {
                     let param_count = self
                         .protos
                         .get(proto_id as usize)
@@ -887,7 +950,13 @@ impl Vm {
                     {
                         return Ok(val);
                     }
-                    if name == "length" {
+                    if name == "length"
+                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                                .is_some()
+                        })
+                    {
                         return Ok(JsValue::from_int(0));
                     }
                     if let Some(cp) = self.native_protos.get(&nid).copied() {
@@ -1097,6 +1166,13 @@ impl Vm {
         None
     }
 
+    fn is_current_frame_strict(&self) -> bool {
+        self.frames
+            .last()
+            .and_then(|f| self.protos.get(f.proto_id as usize))
+            .is_some_and(|p| p.is_strict)
+    }
+
     /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
     pub(crate) fn set_prop_ic(
         &mut self,
@@ -1107,10 +1183,13 @@ impl Vm {
         ic_idx: u16,
     ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot set property '{name}' on primitive{}",
-                self.format_stack_suffix()
-            )));
+            if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot set property '{name}' on primitive{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            return Ok(());
         };
         match handle.kind() {
             HeapKind::Object => {
@@ -1234,8 +1313,8 @@ impl Vm {
                 if name == "length" {
                     return self.set_array_length(handle, val);
                 }
-                if let Ok(idx) = name.parse::<usize>() {
-                    return self.set_array_index(handle, idx, val);
+                if let Some(idx) = parse_array_index(name) {
+                    return self.set_array_index(handle, idx as usize, val);
                 }
                 let bag = self.resolve_prop_target(handle)?;
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
@@ -1321,7 +1400,16 @@ impl Vm {
                         self.heap.mark_as_prototype(ph);
                         return Ok(());
                     }
-                    self.set_native_prop(nid, name, val)?;
+                    let bag = match self.native_props.get(&nid).copied() {
+                        Some(h) => h,
+                        None => {
+                            let h = self.heap.alloc_object(self.object_proto)?;
+                            self.native_props.insert(nid, h);
+                            self.bump_proto_epoch();
+                            h
+                        }
+                    };
+                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
@@ -1339,48 +1427,40 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Array => {
-                if let Some(i) = key.as_int()
-                    && i >= 0
-                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
-                {
-                    return Ok(a
-                        .get(i as usize)
-                        .copied()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(JsValue::undefined));
-                }
-                if let Some(num) = key.as_number()
-                    && num.is_finite()
-                    && num >= 0.0
-                    && num.fract() == 0.0
-                    && num <= usize::MAX as f64
-                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
-                {
-                    return Ok(a
-                        .get(num as usize)
-                        .copied()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(JsValue::undefined));
+                let entry = if self.array_props_len > 0 {
+                    self.array_props.get(&handle).copied()
+                } else {
+                    None
+                };
+                if entry.is_none() {
+                    if let Some(i) = key.as_int()
+                        && i >= 0
+                        && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                    {
+                        if let Some(v) = a.get(i as usize).copied().filter(|v| !v.is_empty()) {
+                            return Ok(v);
+                        }
+                        return Ok(JsValue::undefined());
+                    }
+                    if let Some(num) = key.as_number()
+                        && num.is_finite()
+                        && num >= 0.0
+                        && num.fract() == 0.0
+                        && num < u32::MAX as f64
+                        && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                    {
+                        if let Some(v) = a.get(num as usize).copied().filter(|v| !v.is_empty()) {
+                            return Ok(v);
+                        }
+                        return Ok(JsValue::undefined());
+                    }
                 }
                 let name = self.to_property_key(key).into_owned();
                 if name == "length" {
-                    let len = match self.heap.get(handle) {
-                        Some(HeapObject::Array(a)) => a.len(),
-                        _ => 0,
-                    };
+                    let len = self.array_logical_len(handle);
                     return Ok(Self::number_to_value(len as f64));
                 }
-                if let Ok(idx) = name.parse::<usize>()
-                    && idx.to_string() == name
-                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
-                {
-                    return Ok(a
-                        .get(idx)
-                        .copied()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(JsValue::undefined));
-                }
-                if let Some(entry) = self.array_props.get(&handle).copied() {
+                if let Some(entry) = entry {
                     let hit = match entry {
                         ArrayPropBag::Obj(bag) => self.read_bag_property(bag, &name, obj)?,
                         ArrayPropBag::RegExpMatch {
@@ -1392,6 +1472,12 @@ impl Vm {
                     if let Some(val) = hit {
                         return Ok(val);
                     }
+                }
+                if let Some(idx) = parse_array_index(&name)
+                    && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                    && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                {
+                    return Ok(v);
                 }
                 self.get_proto_property(self.array_proto, obj, &name)
             }
@@ -1436,12 +1522,17 @@ impl Vm {
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
                     let ta = *ta;
                     if name == "length" || name == "byteLength" {
+                        let detached = matches!(
+                            self.heap.get(ta.buffer),
+                            Some(HeapObject::ArrayBuffer(b)) if b.detached
+                        );
                         let buf_len = self.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
                         let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-                        let oob = ta
-                            .byte_offset
-                            .checked_add(byte_len)
-                            .is_none_or(|e| e > buf_len);
+                        let oob = detached
+                            || ta
+                                .byte_offset
+                                .checked_add(byte_len)
+                                .is_none_or(|e| e > buf_len);
                         let out = if oob {
                             0
                         } else if name == "length" {
@@ -1458,7 +1549,16 @@ impl Vm {
                         return Ok(JsValue::from_handle(ta.buffer));
                     }
                 }
-                self.get_proto_property(self.typed_array_proto, obj, &name)
+                let ta_proto = match self.heap.get(handle) {
+                    Some(HeapObject::TypedArray(ta)) => self
+                        .typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto),
+                    _ => self.typed_array_proto,
+                };
+                self.get_proto_property(ta_proto, obj, &name)
             }
             HeapKind::Object => {
                 let name = self.to_property_key(key);
@@ -1492,10 +1592,13 @@ impl Vm {
 
     pub(crate) fn set_index(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot set index on primitive{}",
-                self.format_stack_suffix()
-            )));
+            if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot set index on primitive{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            return Ok(());
         };
         match handle.kind() {
             HeapKind::Array => {
@@ -1503,11 +1606,8 @@ impl Vm {
                     && i >= 0
                 {
                     let idx = i as usize;
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                        && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
-                    {
-                        return Ok(());
+                    if self.array_props_len > 0 && self.array_props.contains_key(&handle) {
+                        return self.set_array_index(handle, idx, val);
                     }
                     if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle)
                         && let Some(slot) = a.get_mut(idx)
@@ -1521,7 +1621,7 @@ impl Vm {
                     && num.is_finite()
                     && num >= 0.0
                     && num.fract() == 0.0
-                    && num <= usize::MAX as f64
+                    && num < u32::MAX as f64
                 {
                     return self.set_array_index(handle, num as usize, val);
                 }
@@ -1529,10 +1629,8 @@ impl Vm {
                 if name == "length" {
                     return self.set_array_length(handle, val);
                 }
-                if let Ok(idx) = name.parse::<usize>()
-                    && idx.to_string() == name
-                {
-                    return self.set_array_index(handle, idx, val);
+                if let Some(idx) = parse_array_index(&name) {
+                    return self.set_array_index(handle, idx as usize, val);
                 }
                 let bag = self.resolve_prop_target(handle)?;
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
@@ -1633,12 +1731,85 @@ impl Vm {
                 let prop = self.to_property_key(key).into_owned();
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
-                    self.set_native_prop(nid, &prop, val)?;
+                    let bag = match self.native_props.get(&nid).copied() {
+                        Some(h) => h,
+                        None => {
+                            let h = self.heap.alloc_object(self.object_proto)?;
+                            self.native_props.insert(nid, h);
+                            self.bump_proto_epoch();
+                            h
+                        }
+                    };
+                    let _ = self.heap.set_property(bag, &prop, val, &mut self.shapes)?;
                 }
                 Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn array_logical_len(&self, handle: Handle) -> usize {
+        let dense_len = match self.heap.get(handle) {
+            Some(HeapObject::Array(a)) => a.len(),
+            _ => return 0,
+        };
+        if self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            && let Some(val) = self
+                .heap
+                .get_own_property(bag, SPARSE_LEN_KEY, &self.shapes)
+            && let Some(n) = val.as_number().or_else(|| val.as_int().map(f64::from))
+            && n.is_finite()
+            && n >= 0.0
+        {
+            return dense_len.max(n as usize);
+        }
+        dense_len
+    }
+
+    pub(crate) fn set_array_sparse_length(
+        &mut self,
+        handle: Handle,
+        new_len: usize,
+    ) -> EcmaResult<()> {
+        let bag = self.resolve_prop_target(handle)?;
+        let len_val = Self::number_to_value(new_len as f64);
+        let _ = self
+            .heap
+            .set_property(bag, SPARSE_LEN_KEY, len_val, &mut self.shapes)?;
+        Ok(())
+    }
+
+    fn prune_array_sparse_indices(&mut self, bag: Handle, new_len: usize) -> EcmaResult<()> {
+        let to_remove: Vec<String> = match self.heap.get(bag) {
+            Some(HeapObject::Object(o)) => {
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries
+                        .iter()
+                        .filter_map(|(k, _, _)| {
+                            parse_array_index(k)
+                                .filter(|&i| i as usize >= new_len)
+                                .map(|_| k.clone())
+                        })
+                        .collect()
+                } else {
+                    self.shapes
+                        .keys(o.shape)
+                        .iter()
+                        .filter_map(|k| {
+                            parse_array_index(k)
+                                .filter(|&i| i as usize >= new_len)
+                                .map(|_| k.to_string())
+                        })
+                        .collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        for k in to_remove {
+            let _ = self.heap.remove_property(bag, &k, &mut self.shapes)?;
+        }
+        Ok(())
     }
 
     fn set_array_length(&mut self, handle: Handle, val: JsValue) -> EcmaResult<()> {
@@ -1647,30 +1818,108 @@ impl Vm {
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
         let new_len = num as usize;
-        if new_len > 10_000_000 {
-            return Err(EcmaError::RangeError("Invalid array length".into()));
-        }
-        if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle) {
-            if new_len < a.len() {
-                a.truncate(new_len);
-            } else if new_len > a.len() {
-                a.resize(new_len, JsValue::empty());
+        if new_len <= MAX_DENSE_ARRAY_LEN {
+            if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle) {
+                if new_len < a.len() {
+                    a.truncate(new_len);
+                } else if new_len > a.len() {
+                    a.resize(new_len, JsValue::empty());
+                }
             }
+            if self.array_props_len > 0
+                && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            {
+                let _ = self
+                    .heap
+                    .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
+                self.prune_array_sparse_indices(bag, new_len)?;
+            }
+        } else {
+            if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle)
+                && new_len < a.len()
+            {
+                a.truncate(new_len);
+            }
+            if self.array_props_len > 0
+                && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            {
+                self.prune_array_sparse_indices(bag, new_len)?;
+            }
+            self.set_array_sparse_length(handle, new_len)?;
         }
+        self.heap.refresh_fast_meta(handle);
         Ok(())
     }
 
     fn set_array_index(&mut self, handle: Handle, idx: usize, val: JsValue) -> EcmaResult<()> {
+        let mut bag_updated = false;
         if self.array_props_len > 0
             && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-            && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
         {
-            return Ok(());
+            if matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen) {
+                if self.is_current_frame_strict() {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{idx}' of object{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                return Ok(());
+            }
+            let idx_str = idx.to_string();
+            if let Some((_, desc)) = self
+                .heap
+                .get_property_descriptor(bag, &idx_str, &self.shapes)
+            {
+                match desc.kind {
+                    PropertyKind::Accessor { setter, .. } => {
+                        if let Some(setter) = setter {
+                            let _ =
+                                self.call_value(setter, JsValue::from_handle(handle), &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property {idx_str} which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    PropertyKind::Data if !desc.attrs.writable => {
+                        if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{idx_str}' of object{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    PropertyKind::Data => {
+                        let _ = self
+                            .heap
+                            .set_property(bag, &idx_str, val, &mut self.shapes)?;
+                        bag_updated = true;
+                    }
+                }
+            }
         }
         let cur_len = match self.heap.get(handle) {
             Some(HeapObject::Array(a)) => a.len(),
             _ => return Ok(()),
         };
+        if idx >= MAX_DENSE_ARRAY_LEN
+            || (idx >= cur_len.saturating_add(4096) && idx > cur_len.saturating_mul(2))
+        {
+            let bag = self.resolve_prop_target(handle)?;
+            if !bag_updated {
+                let name = idx.to_string();
+                let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
+            }
+            let new_len = (idx + 1).max(self.array_logical_len(handle));
+            let len_val = Self::number_to_value(new_len as f64);
+            let _ = self
+                .heap
+                .set_property(bag, SPARSE_LEN_KEY, len_val, &mut self.shapes)?;
+            return Ok(());
+        }
         if idx >= cur_len {
             let grow = (idx + 1 - cur_len).saturating_mul(8);
             self.heap.grow_accounting(grow)?;
@@ -1753,9 +2002,18 @@ impl Vm {
                 if key_str == "length" {
                     return true;
                 }
-                if let Ok(i) = key_str.parse::<usize>()
-                    && let Some(slot) = a.get(i)
+                if let Some(i) = parse_array_index(&key_str)
+                    && let Some(slot) = a.get(i as usize)
                     && !slot.is_empty()
+                {
+                    return true;
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && self
+                        .heap
+                        .get_own_property(bag, &key_str, &self.shapes)
+                        .is_some()
                 {
                     return true;
                 }
@@ -1859,13 +2117,17 @@ impl Vm {
                 if name == "length" {
                     return Ok(false);
                 }
-                if let Ok(idx) = name.parse::<usize>()
-                    && idx.to_string() == name
-                {
-                    if let Some(HeapObject::Array(a)) = self.heap.get_mut(h)
-                        && idx < a.len()
+                if let Some(idx) = parse_array_index(&name) {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && !self.heap.remove_property(bag, &name, &mut self.shapes)?
                     {
-                        a[idx] = JsValue::empty();
+                        return Ok(false);
+                    }
+                    if let Some(HeapObject::Array(a)) = self.heap.get_mut(h)
+                        && (idx as usize) < a.len()
+                    {
+                        a[idx as usize] = JsValue::empty();
                     }
                     self.heap.refresh_fast_meta(h);
                     return Ok(true);
@@ -1900,6 +2162,103 @@ impl Vm {
                     self.bump_proto_epoch();
                 }
                 Ok(deleted)
+            }
+            HeapKind::Function => {
+                let k = self.to_property_key(key).into_owned();
+                let props = match self.heap.get(h) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => return Ok(true),
+                };
+                let del_marker = match k.as_ref() {
+                    "name" => Some("__ecmar_del_name"),
+                    "length" => Some("__ecmar_del_length"),
+                    _ => None,
+                };
+                if let Some(bag) = props {
+                    let deleted = self.heap.remove_property(bag, &k, &mut self.shapes)?;
+                    if let Some(marker) = del_marker
+                        && (deleted
+                            || self
+                                .heap
+                                .get_own_property(bag, marker, &self.shapes)
+                                .is_none())
+                    {
+                        let _ = self.heap.set_property(
+                            bag,
+                            marker,
+                            JsValue::from_bool(true),
+                            &mut self.shapes,
+                        )?;
+                        return Ok(true);
+                    }
+                    if deleted
+                        && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.is_prototype)
+                    {
+                        self.bump_proto_epoch();
+                    }
+                    return Ok(deleted);
+                }
+                if let Some(marker) = del_marker {
+                    let bag = self.heap.alloc_object(self.object_proto)?;
+                    if let Some(HeapObject::Function(f)) = self.heap.get_mut(h) {
+                        f.props = Some(bag);
+                    }
+                    let _ = self.heap.set_property(
+                        bag,
+                        marker,
+                        JsValue::from_bool(true),
+                        &mut self.shapes,
+                    )?;
+                }
+                Ok(true)
+            }
+            HeapKind::NativeFn => {
+                let k = self.to_property_key(key).into_owned();
+                let nid = match self.heap.get(h) {
+                    Some(HeapObject::NativeFn(id)) => id.0,
+                    _ => return Ok(true),
+                };
+                let del_marker = match k.as_ref() {
+                    "name" => Some("__ecmar_del_name"),
+                    "length" => Some("__ecmar_del_length"),
+                    _ => None,
+                };
+                if let Some(bag) = self.native_props.get(&nid).copied() {
+                    let deleted = self.heap.remove_property(bag, &k, &mut self.shapes)?;
+                    if let Some(marker) = del_marker
+                        && (deleted
+                            || self
+                                .heap
+                                .get_own_property(bag, marker, &self.shapes)
+                                .is_none())
+                    {
+                        let _ = self.heap.set_property(
+                            bag,
+                            marker,
+                            JsValue::from_bool(true),
+                            &mut self.shapes,
+                        )?;
+                        return Ok(true);
+                    }
+                    if deleted
+                        && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.is_prototype)
+                    {
+                        self.bump_proto_epoch();
+                    }
+                    return Ok(deleted);
+                }
+                if let Some(marker) = del_marker {
+                    let bag = self.heap.alloc_object(self.object_proto)?;
+                    self.native_props.insert(nid, bag);
+                    self.bump_proto_epoch();
+                    let _ = self.heap.set_property(
+                        bag,
+                        marker,
+                        JsValue::from_bool(true),
+                        &mut self.shapes,
+                    )?;
+                }
+                Ok(true)
             }
             _ => Ok(true),
         }

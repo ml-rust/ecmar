@@ -346,6 +346,22 @@ pub(crate) const INLINE_PROP_SLOTS: usize = 4;
 /// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
 pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
 
+/// Entry stored in an object's private member table (`#name`).
+#[derive(Debug, Clone, Copy)]
+pub enum PrivateEntry {
+    /// Private data field (`#x`).
+    Field(JsValue),
+    /// Private non-accessor method (`#m() {}`).
+    Method(JsValue),
+    /// Private accessor pair (`get #a() {}` / `set #a(v) {}`).
+    Accessor {
+        /// Optional getter function value.
+        get: Option<JsValue>,
+        /// Optional setter function value.
+        set: Option<JsValue>,
+    },
+}
+
 /// Ordinary ECMAScript object backed by a hidden class and inline+overflow slot storage,
 /// or dictionary storage after crossing [`DICT_MODE_THRESHOLD`] or hitting `MAX_SHAPES`.
 pub struct JsObject {
@@ -363,7 +379,7 @@ pub struct JsObject {
     /// Lazily allocated dictionary storage when object leaves shape mode.
     pub dict: Option<Box<DictProperties>>,
     /// Lazily allocated private field/method slot table (`#name`).
-    pub private_fields: Option<Box<FxHashMap<String, JsValue>>>,
+    pub private_fields: Option<Box<FxHashMap<String, PrivateEntry>>>,
     /// Whether this object has been frozen via `Object.freeze`.
     pub frozen: bool,
     /// Whether new properties may be added to this object.
@@ -1020,6 +1036,8 @@ pub struct JsArrayBuffer {
     pub dirty: bool,
     /// Optional lazy sync hook invoked before JS reads or writes `data`.
     pub on_before_read: Option<BufferReadHook>,
+    /// Whether this buffer has been detached via host/transfer API.
+    pub detached: bool,
 }
 
 impl std::fmt::Debug for JsArrayBuffer {
@@ -1029,6 +1047,7 @@ impl std::fmt::Debug for JsArrayBuffer {
             .field("max_byte_length", &self.max_byte_length)
             .field("dirty", &self.dirty)
             .field("has_on_before_read", &self.on_before_read.is_some())
+            .field("detached", &self.detached)
             .finish()
     }
 }
@@ -3308,8 +3327,8 @@ impl Heap {
         o.host_data.take()
     }
 
-    /// Initializes a private field or method slot (`#name`) on an object.
-    pub fn init_private(&mut self, handle: Handle, key: &str, value: JsValue) -> EcmaResult<()> {
+    /// Ensures `handle` is an ordinary object and accounts for a new private slot if `key` is absent.
+    fn prepare_private_slot(&mut self, handle: Handle, key: &str) -> EcmaResult<()> {
         let needs_grow = match self.get(handle) {
             Some(HeapObject::Object(o)) => o
                 .private_fields
@@ -3324,16 +3343,92 @@ impl Heap {
         if needs_grow {
             self.grow_accounting(VALUE_BYTES)?;
         }
+        Ok(())
+    }
+
+    /// Initializes a private data field slot (`#name`) on an object.
+    pub fn init_private(&mut self, handle: Handle, key: &str, value: JsValue) -> EcmaResult<()> {
+        self.prepare_private_slot(handle, key)?;
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
             o.private_fields
                 .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                .insert(key.to_owned(), value);
+                .insert(key.to_owned(), PrivateEntry::Field(value));
         }
         Ok(())
     }
 
-    /// Reads a private field or method slot (`#name`) from an object.
-    pub fn get_private(&self, handle: Handle, key: &str) -> Option<JsValue> {
+    /// Initializes a private method slot (`#name`) on an object.
+    pub fn init_private_method(
+        &mut self,
+        handle: Handle,
+        key: &str,
+        value: JsValue,
+    ) -> EcmaResult<()> {
+        self.prepare_private_slot(handle, key)?;
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            o.private_fields
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .insert(key.to_owned(), PrivateEntry::Method(value));
+        }
+        Ok(())
+    }
+
+    /// Initializes or updates the getter half of a private accessor slot (`#name`).
+    pub fn init_private_getter(
+        &mut self,
+        handle: Handle,
+        key: &str,
+        getter: JsValue,
+    ) -> EcmaResult<()> {
+        self.prepare_private_slot(handle, key)?;
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            let map = o
+                .private_fields
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            if let Some(PrivateEntry::Accessor { get, .. }) = map.get_mut(key) {
+                *get = Some(getter);
+            } else {
+                map.insert(
+                    key.to_owned(),
+                    PrivateEntry::Accessor {
+                        get: Some(getter),
+                        set: None,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes or updates the setter half of a private accessor slot (`#name`).
+    pub fn init_private_setter(
+        &mut self,
+        handle: Handle,
+        key: &str,
+        setter: JsValue,
+    ) -> EcmaResult<()> {
+        self.prepare_private_slot(handle, key)?;
+        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
+            let map = o
+                .private_fields
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            if let Some(PrivateEntry::Accessor { set, .. }) = map.get_mut(key) {
+                *set = Some(setter);
+            } else {
+                map.insert(
+                    key.to_owned(),
+                    PrivateEntry::Accessor {
+                        get: None,
+                        set: Some(setter),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a private member entry (`#name`) from an object.
+    pub fn get_private(&self, handle: Handle, key: &str) -> Option<PrivateEntry> {
         let HeapObject::Object(o) = self.get(handle)? else {
             return None;
         };
@@ -3341,6 +3436,7 @@ impl Heap {
     }
 
     /// Writes an existing private field slot (`#name`) on an object.
+    /// Returns `false` if the slot is absent or not a [`PrivateEntry::Field`].
     pub fn set_private(&mut self, handle: Handle, key: &str, value: JsValue) -> bool {
         let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
             return false;
@@ -3348,7 +3444,7 @@ impl Heap {
         let Some(map) = o.private_fields.as_mut() else {
             return false;
         };
-        if let Some(slot) = map.get_mut(key) {
+        if let Some(PrivateEntry::Field(slot)) = map.get_mut(key) {
             *slot = value;
             true
         } else {
@@ -4152,9 +4248,25 @@ impl Heap {
                     }
                 }
                 if let Some(private_fields) = &o.private_fields {
-                    for val in private_fields.values() {
-                        if let Some(h) = val.as_handle() {
-                            worklist.push(h);
+                    for entry in private_fields.values() {
+                        match *entry {
+                            PrivateEntry::Field(val) | PrivateEntry::Method(val) => {
+                                if let Some(h) = val.as_handle() {
+                                    worklist.push(h);
+                                }
+                            }
+                            PrivateEntry::Accessor { get, set } => {
+                                if let Some(g) = get
+                                    && let Some(h) = g.as_handle()
+                                {
+                                    worklist.push(h);
+                                }
+                                if let Some(s) = set
+                                    && let Some(h) = s.as_handle()
+                                {
+                                    worklist.push(h);
+                                }
+                            }
                         }
                     }
                 }

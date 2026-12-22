@@ -6,47 +6,71 @@ use crate::heap::{HeapObject, IteratorSource, JsIterator, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
+fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = fn_val.as_handle() else {
+        return Ok(());
+    };
+    let bag = vm.resolve_prop_target(h)?;
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        false, false, true,
+    ));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 36] = [
-        ("push", arr_push),
-        ("pop", arr_pop),
-        ("unshift", arr_unshift),
-        ("shift", arr_shift),
-        ("map", arr_map),
-        ("filter", arr_filter),
-        ("reduce", arr_reduce),
-        ("reduceRight", arr_reduce_right),
-        ("forEach", arr_for_each),
-        ("slice", arr_slice),
-        ("join", arr_join),
-        ("toString", arr_to_string),
-        ("includes", arr_includes),
-        ("indexOf", arr_index_of),
-        ("lastIndexOf", arr_last_index_of),
-        ("find", arr_find),
-        ("findIndex", arr_find_index),
-        ("findLast", arr_find_last),
-        ("findLastIndex", arr_find_last_index),
-        ("some", arr_some),
-        ("every", arr_every),
-        ("splice", arr_splice),
-        ("toSpliced", arr_to_spliced),
-        ("sort", arr_sort),
-        ("toSorted", arr_to_sorted),
-        ("reverse", arr_reverse),
-        ("toReversed", arr_to_reversed),
-        ("with", arr_with),
-        ("concat", arr_concat),
-        ("flat", arr_flat),
-        ("flatMap", arr_flat_map),
-        ("at", arr_at),
-        ("fill", arr_fill),
-        ("copyWithin", arr_copy_within),
-        ("entries", arr_entries),
-        ("keys", arr_keys),
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 37] = [
+        ("push", arr_push, 1),
+        ("pop", arr_pop, 0),
+        ("unshift", arr_unshift, 1),
+        ("shift", arr_shift, 0),
+        ("map", arr_map, 1),
+        ("filter", arr_filter, 1),
+        ("reduce", arr_reduce, 1),
+        ("reduceRight", arr_reduce_right, 1),
+        ("forEach", arr_for_each, 1),
+        ("slice", arr_slice, 2),
+        ("join", arr_join, 1),
+        ("toString", arr_to_string, 0),
+        ("toLocaleString", arr_to_locale_string, 0),
+        ("includes", arr_includes, 1),
+        ("indexOf", arr_index_of, 1),
+        ("lastIndexOf", arr_last_index_of, 1),
+        ("find", arr_find, 1),
+        ("findIndex", arr_find_index, 1),
+        ("findLast", arr_find_last, 1),
+        ("findLastIndex", arr_find_last_index, 1),
+        ("some", arr_some, 1),
+        ("every", arr_every, 1),
+        ("splice", arr_splice, 2),
+        ("toSpliced", arr_to_spliced, 2),
+        ("sort", arr_sort, 1),
+        ("toSorted", arr_to_sorted, 1),
+        ("reverse", arr_reverse, 0),
+        ("toReversed", arr_to_reversed, 0),
+        ("with", arr_with, 2),
+        ("concat", arr_concat, 1),
+        ("flat", arr_flat, 0),
+        ("flatMap", arr_flat_map, 1),
+        ("at", arr_at, 1),
+        ("fill", arr_fill, 1),
+        ("copyWithin", arr_copy_within, 2),
+        ("entries", arr_entries, 0),
+        ("keys", arr_keys, 0),
     ];
-    for (name, f) in methods {
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
+        set_fn_meta(vm, val, name, len)?;
         match name {
             "push" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPush),
             "pop" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPop),
@@ -55,36 +79,134 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
     }
     let values_fn = vm.alloc_builtin(arr_values)?;
+    set_fn_meta(vm, values_fn, "values", 0)?;
     let _ = vm
         .heap
         .set_property(proto, "values", values_fn, &mut vm.shapes)?;
 
     let ctor = vm.alloc_builtin(array_ctor)?;
+    set_fn_meta(vm, ctor, "Array", 1)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
         let from_fn = vm.alloc_builtin(array_from)?;
+        set_fn_meta(vm, from_fn, "from", 1)?;
         let from_async_fn = vm.alloc_builtin(array_from_async)?;
+        set_fn_meta(vm, from_async_fn, "fromAsync", 1)?;
         let is_arr_fn = vm.alloc_builtin(array_is_array)?;
+        set_fn_meta(vm, is_arr_fn, "isArray", 1)?;
         let of_fn = vm.alloc_builtin(array_of)?;
+        set_fn_meta(vm, of_fn, "of", 0)?;
         vm.set_native_prop(nid, "from", from_fn)?;
         vm.set_native_prop(nid, "fromAsync", from_async_fn)?;
         vm.set_native_prop(nid, "isArray", is_arr_fn)?;
         vm.set_native_prop(nid, "of", of_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
+    if let Some(ctor_h) = ctor.as_handle()
+        && let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
+        && species_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let species_key = vm.to_property_key(species_sym).into_owned();
+        let species_getter = vm.alloc_builtin(array_get_species)?;
+        if let Some(gh) = species_getter.as_handle() {
+            let bag = vm.resolve_prop_target(gh)?;
+            let meta_desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(false, false, true),
+            );
+            let name_val = vm.heap.alloc_string("get [Symbol.species]")?;
+            let _ = vm
+                .heap
+                .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_int(0),
+                meta_desc,
+                &mut vm.shapes,
+            )?;
+        }
+        let attrs = crate::property::PropertyAttributes::new(false, false, true);
+        vm.define_accessor(ctor_h, &species_key, Some(species_getter), None, attrs)?;
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(unscop_sym) = vm.get_property(sym_ctor, "unscopables")
+        && unscop_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let unscop_key = vm.to_property_key(unscop_sym).into_owned();
+        let unscop_h = vm.heap.alloc_object(None)?;
+        let unscop_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        for name in [
+            "at",
+            "copyWithin",
+            "entries",
+            "fill",
+            "find",
+            "findIndex",
+            "findLast",
+            "findLastIndex",
+            "flat",
+            "flatMap",
+            "includes",
+            "keys",
+            "toReversed",
+            "toSorted",
+            "toSpliced",
+            "values",
+        ] {
+            let _ = vm.heap.define_property(
+                unscop_h,
+                name,
+                JsValue::from_bool(true),
+                unscop_desc,
+                &mut vm.shapes,
+            )?;
+        }
+        let prop_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm.heap.define_property(
+            proto,
+            &unscop_key,
+            JsValue::from_handle(unscop_h),
+            prop_desc,
+            &mut vm.shapes,
+        )?;
+    }
+    let ctor_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, ctor_desc, &mut vm.shapes)?;
     vm.globals.insert("Array".into(), ctor);
     Ok(())
+}
+
+fn array_get_species(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
 }
 
 fn array_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let elems = if args.len() == 1 && args[0].is_number() {
         let n = vm.to_number(args[0]);
-        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
         let len = n as usize;
+        if len > 65_536 {
+            let h = vm.heap.alloc_array(Vec::new())?;
+            vm.set_array_sparse_length(h, len)?;
+            return Ok(JsValue::from_handle(h));
+        }
         vm.heap.check_budget(len.saturating_mul(8))?;
         vec![JsValue::empty(); len]
     } else {
@@ -139,9 +261,41 @@ fn array_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 
 fn array_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let mut items = collect_iterable(vm, src)?;
-    if let Some(map_fn) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        let this_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    if src.is_null() || src.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    let this_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    let mut items = match src.as_handle().map(Handle::kind) {
+        Some(HeapKind::Object | HeapKind::Proxy) => {
+            if let Some(iter) = vm.lookup_symbol_iterator(src, false)? {
+                collect_iterable(vm, iter)?
+            } else {
+                let len = to_length(vm, src)?;
+                if len > u32::MAX as usize {
+                    return Err(EcmaError::RangeError("Invalid array length".into()));
+                }
+                let mut out = Vec::with_capacity(len.min(1024));
+                for i in 0..len {
+                    out.push(vm.get_property(src, &i.to_string())?);
+                }
+                out
+            }
+        }
+        Some(
+            HeapKind::Array
+            | HeapKind::TypedArray
+            | HeapKind::String
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::Generator
+            | HeapKind::Iterator,
+        ) => collect_iterable(vm, src)?,
+        _ => Vec::new(),
+    };
+    if let Some(map_fn) = map_fn {
         let mut mapped = Vec::with_capacity(items.len());
         for (i, v) in items.into_iter().enumerate() {
             mapped.push(vm.call_value(map_fn, this_arg, &[v, JsValue::from_int(i as i32)])?);
@@ -267,14 +421,187 @@ fn require_object_like(this: JsValue) -> EcmaResult<()> {
     Ok(())
 }
 
+const MAX_SAFE_LENGTH: f64 = 9_007_199_254_740_991.0;
+
+fn parse_js_radix(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    for ch in digits.chars() {
+        let Some(d) = ch.to_digit(radix) else {
+            return f64::NAN;
+        };
+        acc = acc * f64::from(radix) + f64::from(d);
+    }
+    acc
+}
+
+fn parse_js_number(s: &str) -> f64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return parse_js_radix(rest, 16);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        return parse_js_radix(rest, 2);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        return parse_js_radix(rest, 8);
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if trimmed == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    let bare = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if bare
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"inf"))
+    {
+        return f64::NAN;
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn is_primitive_value(val: JsValue) -> bool {
+    let Some(h) = val.as_handle() else {
+        return true;
+    };
+    matches!(
+        h.kind(),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+    )
+}
+
+fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
+    if let Some(s) = vm.heap.as_str(val) {
+        return Ok(parse_js_number(&s));
+    }
+    if let Some(h) = val.as_handle() {
+        match h.kind() {
+            HeapKind::Symbol => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a number".into(),
+                ));
+            }
+            HeapKind::BigInt => {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a BigInt value to a number".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(vm.to_number(val))
+}
+
+fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    if is_primitive_value(val) {
+        return to_number_primitive(vm, val);
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
+        && to_prim_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(to_prim_sym).into_owned();
+        let method = vm.get_property(val, &key)?;
+        if !method.is_undefined() && !method.is_null() {
+            if !Vm::is_callable_value(method) {
+                return Err(EcmaError::TypeError(
+                    "Symbol.toPrimitive is not a function".into(),
+                ));
+            }
+            let hint = vm.heap.alloc_string("number")?;
+            let res = vm.call_value(method, val, &[hint])?;
+            if !is_primitive_value(res) {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return to_number_primitive(vm, res);
+        }
+    }
+    for method_name in ["valueOf", "toString"] {
+        let method = vm.get_property(val, method_name)?;
+        if Vm::is_callable_value(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if is_primitive_value(res) {
+                return to_number_primitive(vm, res);
+            }
+        }
+    }
+    Err(EcmaError::TypeError(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
+fn to_integer_or_infinity(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
+    let n = to_number_checked(vm, val)?;
+    if n.is_nan() || n == 0.0 {
+        return Ok(0.0);
+    }
+    if n.is_infinite() {
+        return Ok(n);
+    }
+    Ok(n.trunc())
+}
+
 fn to_length(vm: &mut Vm, this: JsValue) -> EcmaResult<usize> {
     let len_val = vm.get_property(this, "length")?;
-    let raw = vm.to_number(len_val);
-    if !raw.is_finite() || raw <= 0.0 {
+    let raw = to_number_checked(vm, len_val)?;
+    if raw.is_nan() || raw <= 0.0 {
         Ok(0)
+    } else if raw >= MAX_SAFE_LENGTH {
+        Ok(MAX_SAFE_LENGTH as usize)
     } else {
-        Ok((raw.trunc() as usize).min(65_535))
+        Ok(raw.trunc() as usize)
     }
+}
+
+fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
+    if let Some(s) = vm.heap.as_str(this) {
+        return idx < s.encode_utf16().count();
+    }
+    if let Some(h) = this.as_handle()
+        && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
+    {
+        let detached = matches!(
+            vm.heap.get(ta.buffer),
+            Some(HeapObject::ArrayBuffer(b)) if b.detached
+        );
+        if detached || idx >= ta.length {
+            return false;
+        }
+        let width = ta.kind.byte_width();
+        let Some(bytes) = vm.heap.buffer_bytes(ta.buffer) else {
+            return false;
+        };
+        let Some(end) = ta
+            .byte_offset
+            .checked_add(idx.saturating_mul(width))
+            .and_then(|s| s.checked_add(width))
+        else {
+            return false;
+        };
+        return end <= bytes.len();
+    }
+    vm.has_property(this, Vm::number_to_value(idx as f64))
 }
 
 fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
@@ -284,11 +611,11 @@ fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Ve
         return Ok((Some(h), elems.clone()));
     }
     require_object_like(this)?;
-    let len = to_length(vm, this)?;
-    let mut elems = Vec::with_capacity(len);
+    let len = to_length(vm, this)?.min(65_535);
+    let mut elems = Vec::with_capacity(len.min(1024));
     for i in 0..len {
-        let key = JsValue::from_int(i as i32);
-        if vm.has_property(this, key) {
+        let key = Vm::number_to_value(i as f64);
+        if has_array_like_index(vm, this, i) {
             elems.push(vm.get_index(this, key)?);
         } else {
             elems.push(JsValue::empty());
@@ -305,6 +632,126 @@ fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) ->
         vm.set_index(obj, key, val)?;
     }
     Ok(())
+}
+
+fn array_species_create(
+    vm: &mut Vm,
+    original_array: JsValue,
+    length: usize,
+) -> EcmaResult<Option<JsValue>> {
+    if !is_array_value(vm, original_array)? {
+        return Ok(None);
+    }
+    let default_ctor = vm
+        .globals
+        .get("Array")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    let mut ctor = vm.get_property(original_array, "constructor")?;
+    if !is_primitive_value(ctor)
+        && let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
+        && species_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let species_key = vm.to_property_key(species_sym).into_owned();
+        ctor = vm.get_property(ctor, &species_key)?;
+        if ctor.is_null() {
+            ctor = JsValue::undefined();
+        }
+    }
+    if ctor.is_undefined() {
+        return Ok(None);
+    }
+    if !Vm::is_callable_value(ctor) {
+        return Err(EcmaError::TypeError(
+            "Array species constructor is not a constructor".into(),
+        ));
+    }
+    if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
+        return Ok(None);
+    }
+    let len_val = Vm::number_to_value(length as f64);
+    let created = vm.exec_new_with_target(ctor, &[len_val], None)?;
+    Ok(Some(created))
+}
+
+fn create_data_property_or_throw(
+    vm: &mut Vm,
+    target: JsValue,
+    idx: usize,
+    val: JsValue,
+) -> EcmaResult<()> {
+    let key = idx.to_string();
+    let Some(h) = target.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Cannot define property on non-object".into(),
+        ));
+    };
+    let attrs = crate::property::PropertyAttributes::new(true, true, true);
+    if h.kind() == HeapKind::Proxy {
+        let desc_h = vm.heap.alloc_object(vm.object_proto)?;
+        vm.define_property(desc_h, "value", val, attrs)?;
+        vm.define_property(desc_h, "writable", JsValue::from_bool(true), attrs)?;
+        vm.define_property(desc_h, "enumerable", JsValue::from_bool(true), attrs)?;
+        vm.define_property(desc_h, "configurable", JsValue::from_bool(true), attrs)?;
+        let key_val = vm.heap.alloc_string(&key)?;
+        if !crate::builtins::proxy::proxy_define_property(
+            vm,
+            h,
+            key_val,
+            JsValue::from_handle(desc_h),
+        )? {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property {key}"
+            )));
+        }
+        return Ok(());
+    }
+    if h.kind() == HeapKind::Array {
+        let mut grow_len = false;
+        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            if idx >= a.len() {
+                if idx > 1_000_000 {
+                    return Err(EcmaError::RangeError("Invalid array length".into()));
+                }
+                a.resize(idx + 1, JsValue::empty());
+                grow_len = true;
+            }
+            a[idx] = val;
+        }
+        if grow_len {
+            vm.heap.refresh_fast_meta(h);
+        }
+        return Ok(());
+    }
+    vm.define_property(h, &key, val, attrs)
+}
+
+fn finish_species_array(
+    vm: &mut Vm,
+    target: JsValue,
+    elems: Vec<JsValue>,
+    set_length: bool,
+) -> EcmaResult<JsValue> {
+    let len = elems.len();
+    vm.with_temp_roots(&[target], |vm| {
+        for &v in &elems {
+            if v.as_handle().is_some() {
+                vm.push_root(v);
+            }
+        }
+        for (i, val) in elems.into_iter().enumerate() {
+            if !val.is_empty() {
+                create_data_property_or_throw(vm, target, i, val)?;
+            }
+        }
+        if set_length {
+            vm.set_property(target, "length", Vm::number_to_value(len as f64))?;
+        }
+        Ok(target)
+    })
 }
 
 fn resolve_idx(n: f64, len: usize) -> usize {
@@ -466,13 +913,41 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cb = args
-        .first()
-        .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.map callback is not a function".into(),
+            ));
+        }
+        let species = array_species_create(vm, this, len)?;
+        if let Some(target) = species {
+            return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+                for i in 0..len {
+                    let elem = match dense_array_slot(vm, h, i) {
+                        None => break,
+                        Some(raw) if raw.is_empty() => {
+                            let Some(v) = read_array_hole(vm, this, i)? else {
+                                continue;
+                            };
+                            v
+                        }
+                        Some(raw) => raw,
+                    };
+                    let mapped =
+                        vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
+                    vm.push_root(mapped);
+                    create_data_property_or_throw(vm, target, i, mapped)?;
+                }
+                Ok(target)
+            });
+        }
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             let mut out = vec![JsValue::empty(); len];
             for (i, slot) in out.iter_mut().enumerate().take(len) {
                 let elem = match dense_array_slot(vm, h, i) {
@@ -485,56 +960,101 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
                     }
                     Some(raw) => raw,
                 };
-                let mapped = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let mapped =
+                    vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 vm.push_root(mapped);
                 *slot = mapped;
             }
             vm.heap.alloc_array(out).map(JsValue::from_handle)
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cb);
-    for elem in &elems {
-        vm.push_root(*elem);
-    }
-    let mut out = vec![JsValue::empty(); elems.len()];
-    for (i, elem) in elems.iter().enumerate() {
-        if elem.is_empty() {
-            continue;
-        }
-        let mapped = match vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*elem, JsValue::from_int(i as i32), this],
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                vm.restore_roots(root_mark);
-                return Err(err);
-            }
-        };
-        vm.push_root(mapped);
-        out[i] = mapped;
-    }
-    let res = vm.heap.alloc_array(out).map(JsValue::from_handle);
-    vm.restore_roots(root_mark);
-    res
-}
-
-fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let cb = args
         .first()
         .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.filter requires a callback".into()))?;
+        .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.map callback is not a function".into(),
+        ));
+    }
+    let species = array_species_create(vm, this, len)?;
+    if let Some(target) = species {
+        return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+            for i in 0..len {
+                if !has_array_like_index(vm, this, i) {
+                    continue;
+                }
+                let key = Vm::number_to_value(i as f64);
+                let elem = vm.get_index(this, key)?;
+                let mapped = vm.call_value(cb, this_arg, &[elem, key, this])?;
+                vm.push_root(mapped);
+                create_data_property_or_throw(vm, target, i, mapped)?;
+            }
+            Ok(target)
+        });
+    }
+    if len > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    vm.heap.check_budget(len.saturating_mul(8))?;
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        let mut out = vec![JsValue::empty(); len];
+        for (i, slot) in out.iter_mut().enumerate().take(len) {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let mapped = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            vm.push_root(mapped);
+            *slot = mapped;
+        }
+        vm.heap.alloc_array(out).map(JsValue::from_handle)
+    })
+}
+
+fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.filter requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.filter callback is not a function".into(),
+            ));
+        }
+        let species = array_species_create(vm, this, 0)?;
+        if let Some(target) = species {
+            return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+                let mut to = 0usize;
+                for i in 0..len {
+                    let elem = match dense_array_slot(vm, h, i) {
+                        None => break,
+                        Some(raw) if raw.is_empty() => {
+                            let Some(v) = read_array_hole(vm, this, i)? else {
+                                continue;
+                            };
+                            v
+                        }
+                        Some(raw) => raw,
+                    };
+                    vm.push_root(elem);
+                    let keep =
+                        vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
+                    if vm.is_truthy(keep) {
+                        create_data_property_or_throw(vm, target, to, elem)?;
+                        to += 1;
+                    }
+                }
+                Ok(target)
+            });
+        }
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             let mut out = Vec::new();
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
@@ -548,11 +1068,8 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                     Some(raw) => raw,
                 };
                 vm.push_root(elem);
-                let keep = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let keep =
+                    vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 if vm.is_truthy(keep) {
                     out.push(elem);
                 }
@@ -560,36 +1077,53 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             vm.heap.alloc_array(out).map(JsValue::from_handle)
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cb);
-    for elem in &elems {
-        vm.push_root(*elem);
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let cb = args
+        .first()
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Array.filter requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.filter callback is not a function".into(),
+        ));
     }
-    let mut out = Vec::new();
-    for (i, elem) in elems.iter().enumerate() {
-        if elem.is_empty() {
-            continue;
-        }
-        let keep = match vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*elem, JsValue::from_int(i as i32), this],
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                vm.restore_roots(root_mark);
-                return Err(err);
+    let species = array_species_create(vm, this, 0)?;
+    if let Some(target) = species {
+        return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+            let mut to = 0usize;
+            for i in 0..len {
+                if !has_array_like_index(vm, this, i) {
+                    continue;
+                }
+                let key = Vm::number_to_value(i as f64);
+                let elem = vm.get_index(this, key)?;
+                vm.push_root(elem);
+                let keep = vm.call_value(cb, this_arg, &[elem, key, this])?;
+                if vm.is_truthy(keep) {
+                    create_data_property_or_throw(vm, target, to, elem)?;
+                    to += 1;
+                }
             }
-        };
-        if vm.is_truthy(keep) {
-            out.push(*elem);
-        }
+            Ok(target)
+        });
     }
-    let res = vm.heap.alloc_array(out).map(JsValue::from_handle);
-    vm.restore_roots(root_mark);
-    res
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        let mut out = Vec::new();
+        for i in 0..len {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            vm.push_root(elem);
+            let keep = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(keep) {
+                out.push(elem);
+            }
+        }
+        vm.heap.alloc_array(out).map(JsValue::from_handle)
+    })
 }
 
 fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -649,42 +1183,42 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             Ok(acc)
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let (mut acc, start) = if let Some(init) = args.get(1).copied() {
-        (init, 0)
-    } else if let Some((idx, &first)) = elems.iter().enumerate().find(|(_, e)| !e.is_empty()) {
-        (first, idx + 1)
-    } else {
-        return Err(EcmaError::TypeError(
-            "Reduce of empty array with no initial value".into(),
-        ));
-    };
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cb);
-    vm.push_root(acc);
-    for elem in &elems {
-        vm.push_root(*elem);
-    }
-    for (i, elem) in elems.iter().enumerate().skip(start) {
-        if elem.is_empty() {
-            continue;
-        }
-        acc = match vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[acc, *elem, JsValue::from_int(i as i32), this],
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                vm.restore_roots(root_mark);
-                return Err(err);
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let init_opt = args.get(1).copied();
+    vm.with_temp_roots(&[this, cb], |vm| {
+        let (mut acc, start) = if let Some(init) = init_opt {
+            (init, 0)
+        } else {
+            let mut found = None;
+            for i in 0..len {
+                if has_array_like_index(vm, this, i) {
+                    let key = Vm::number_to_value(i as f64);
+                    let first = vm.get_index(this, key)?;
+                    found = Some((i, first));
+                    break;
+                }
+            }
+            if let Some((idx, first)) = found {
+                (first, idx + 1)
+            } else {
+                return Err(EcmaError::TypeError(
+                    "Reduce of empty array with no initial value".into(),
+                ));
             }
         };
         vm.push_root(acc);
-    }
-    vm.restore_roots(root_mark);
-    Ok(acc)
+        for i in start..len {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            acc = vm.call_value(cb, JsValue::undefined(), &[acc, elem, key, this])?;
+            vm.push_root(acc);
+        }
+        Ok(acc)
+    })
 }
 
 fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -744,53 +1278,58 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             Ok(acc)
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let (mut acc, start_exclusive) = if let Some(init) = args.get(1).copied() {
-        (init, elems.len())
-    } else if let Some((idx, &last)) = elems.iter().enumerate().rev().find(|(_, e)| !e.is_empty()) {
-        (last, idx)
-    } else {
-        return Err(EcmaError::TypeError(
-            "Reduce of empty array with no initial value".into(),
-        ));
-    };
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cb);
-    vm.push_root(acc);
-    for elem in &elems {
-        vm.push_root(*elem);
-    }
-    for i in (0..start_exclusive).rev() {
-        let elem = elems[i];
-        if elem.is_empty() {
-            continue;
-        }
-        acc = match vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[acc, elem, JsValue::from_int(i as i32), this],
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                vm.restore_roots(root_mark);
-                return Err(err);
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let init_opt = args.get(1).copied();
+    vm.with_temp_roots(&[this, cb], |vm| {
+        let (mut acc, start_exclusive) = if let Some(init) = init_opt {
+            (init, len)
+        } else {
+            let mut found = None;
+            for i in (0..len).rev() {
+                if has_array_like_index(vm, this, i) {
+                    let key = Vm::number_to_value(i as f64);
+                    let last = vm.get_index(this, key)?;
+                    found = Some((i, last));
+                    break;
+                }
+            }
+            if let Some((idx, last)) = found {
+                (last, idx)
+            } else {
+                return Err(EcmaError::TypeError(
+                    "Reduce of empty array with no initial value".into(),
+                ));
             }
         };
         vm.push_root(acc);
-    }
-    vm.restore_roots(root_mark);
-    Ok(acc)
+        for i in (0..start_exclusive).rev() {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            acc = vm.call_value(cb, JsValue::undefined(), &[acc, elem, key, this])?;
+            vm.push_root(acc);
+        }
+        Ok(acc)
+    })
 }
 
 fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cb = args
-        .first()
-        .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.forEach requires a callback".into()))?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.forEach requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.forEach callback is not a function".into(),
+            ));
+        }
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
                     None => break,
@@ -802,52 +1341,48 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     }
                     Some(raw) => raw,
                 };
-                let _ = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let _ = vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
             }
             Ok(JsValue::undefined())
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cb);
-    for elem in &elems {
-        vm.push_root(*elem);
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let cb = args
+        .first()
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Array.forEach requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.forEach callback is not a function".into(),
+        ));
     }
-    for (i, elem) in elems.iter().enumerate() {
-        if elem.is_empty() {
-            continue;
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in 0..len {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let _ = vm.call_value(cb, this_arg, &[elem, key, this])?;
         }
-        if let Err(err) = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*elem, JsValue::from_int(i as i32), this],
-        ) {
-            vm.restore_roots(root_mark);
-            return Err(err);
-        }
-    }
-    vm.restore_roots(root_mark);
-    Ok(JsValue::undefined())
+        Ok(JsValue::undefined())
+    })
 }
 
 fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
-        let start = args
-            .first()
-            .filter(|v| !v.is_undefined())
-            .map(|v| resolve_idx(vm.to_number(*v), len))
-            .unwrap_or(0);
-        let end = args
-            .get(1)
-            .filter(|v| !v.is_undefined())
-            .map(|v| resolve_idx(vm.to_number(*v), len))
-            .unwrap_or(len);
+        let start = match args.first() {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => 0,
+        };
+        let end = match args.get(1) {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => len,
+        };
+        let count = end.saturating_sub(start);
+        let species = array_species_create(vm, this, count)?;
         let sliced = if start < end {
             match vm.heap.get(h) {
                 Some(HeapObject::Array(elems)) => elems[start..end].to_vec(),
@@ -856,34 +1391,37 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         } else {
             Vec::new()
         };
+        if let Some(target) = species {
+            return finish_species_array(vm, target, sliced, true);
+        }
         let out = vm.heap.alloc_array(sliced)?;
         return Ok(JsValue::from_handle(out));
     }
 
-    if this.is_nullish() {
-        return Err(EcmaError::TypeError(
-            "Array.prototype.slice called on null or undefined".into(),
-        ));
-    }
-    let len_val = vm.get_property(this, "length")?;
-    let raw_len = vm.to_number(len_val);
-    let len = if raw_len.is_finite() && raw_len > 0.0 {
-        (raw_len.trunc() as usize).min(65_535)
-    } else {
-        0
+    require_object_like(this)?;
+    let len = to_length(vm, this)?.min(65_535);
+    let start = match args.first() {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => 0,
     };
-    let start = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(0);
-    let end = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(len);
+    let end = match args.get(1) {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => len,
+    };
     let count = end.saturating_sub(start);
-    let mut sliced = Vec::with_capacity(count);
+    let species = array_species_create(vm, this, count)?;
+    if let Some(target) = species {
+        return vm.with_temp_roots(&[this, target], |vm| {
+            for i in start..end {
+                let elem = vm.get_index(this, JsValue::from_int(i as i32))?;
+                vm.push_root(elem);
+                create_data_property_or_throw(vm, target, i - start, elem)?;
+            }
+            vm.set_property(target, "length", Vm::number_to_value(count as f64))?;
+            Ok(target)
+        });
+    }
+    let mut sliced = Vec::with_capacity(count.min(1024));
     for i in start..end {
         let elem = vm.get_index(this, JsValue::from_int(i as i32))?;
         sliced.push(elem);
@@ -913,11 +1451,51 @@ fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     arr_join(vm, this, &[])
 }
 
+fn arr_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    if len == 0 {
+        return vm.heap.alloc_string(String::new());
+    }
+    let mut parts = Vec::with_capacity(len.min(1024));
+    for i in 0..len {
+        let elem = vm.get_index(this, Vm::number_to_value(i as f64))?;
+        if elem.is_undefined() || elem.is_null() {
+            parts.push(String::new());
+        } else {
+            let method = vm.get_property(elem, "toLocaleString")?;
+            let res = vm.call_value(method, elem, &[])?;
+            parts.push(vm.format_value(res));
+        }
+    }
+    vm.heap.alloc_string(parts.join(","))
+}
+
 fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if let Some(h) = dense_array_handle(vm, this) {
-        let len = dense_array_len(vm, h).unwrap_or(0);
-        for i in 0..len {
+    let (dense, len) = if let Some(h) = dense_array_handle(vm, this) {
+        (Some(h), dense_array_len(vm, h).unwrap_or(0))
+    } else {
+        require_object_like(this)?;
+        (None, to_length(vm, this)?)
+    };
+    if len == 0 {
+        return Ok(JsValue::from_bool(false));
+    }
+    let start = if let Some(from) = args.get(1).copied() {
+        let n = to_integer_or_infinity(vm, from)?;
+        if n >= len as f64 {
+            return Ok(JsValue::from_bool(false));
+        }
+        let k = if n >= 0.0 { n } else { len as f64 + n };
+        k.max(0.0) as usize
+    } else {
+        0
+    };
+    if let Some(h) = dense
+        && dense_array_handle(vm, this) == Some(h)
+    {
+        for i in start..len {
             let Some(e) = dense_array_slot(vm, h, i) else {
                 break;
             };
@@ -927,18 +1505,34 @@ fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         }
         return Ok(JsValue::from_bool(false));
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let found = elems
-        .iter()
-        .any(|e| vm.same_value_zero(e.or_undefined(), needle));
-    Ok(JsValue::from_bool(found))
+    for i in start..len {
+        let key = Vm::number_to_value(i as f64);
+        let elem = vm.get_index(this, key)?;
+        if vm.same_value_zero(elem, needle) {
+            return Ok(JsValue::from_bool(true));
+        }
+    }
+    Ok(JsValue::from_bool(false))
 }
 
 fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let needle = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
-        for i in 0..len {
+        if len == 0 {
+            return Ok(JsValue::from_int(-1));
+        }
+        let start = if let Some(from) = args.get(1).copied() {
+            let n = to_integer_or_infinity(vm, from)?;
+            if n >= len as f64 {
+                return Ok(JsValue::from_int(-1));
+            }
+            let k = if n >= 0.0 { n } else { len as f64 + n };
+            k.max(0.0) as usize
+        } else {
+            0
+        };
+        for i in start..len {
             let Some(e) = dense_array_slot(vm, h, i) else {
                 break;
             };
@@ -948,13 +1542,31 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         }
         return Ok(JsValue::from_int(-1));
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    let pos = elems
-        .iter()
-        .position(|e| !e.is_empty() && vm.strict_eq(*e, needle))
-        .map(|i| i as i32)
-        .unwrap_or(-1);
-    Ok(JsValue::from_int(pos))
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    if len == 0 {
+        return Ok(JsValue::from_int(-1));
+    }
+    let start = if let Some(from) = args.get(1).copied() {
+        let n = to_integer_or_infinity(vm, from)?;
+        if n >= len as f64 {
+            return Ok(JsValue::from_int(-1));
+        }
+        let k = if n >= 0.0 { n } else { len as f64 + n };
+        k.max(0.0) as usize
+    } else {
+        0
+    };
+    for i in start..len {
+        if has_array_like_index(vm, this, i) {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            if vm.strict_eq(elem, needle) {
+                return Ok(Vm::number_to_value(i as f64));
+            }
+        }
+    }
+    Ok(JsValue::from_int(-1))
 }
 
 fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -991,43 +1603,50 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         }
         return Ok(JsValue::from_int(-1));
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    if elems.is_empty() {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    if len == 0 {
         return Ok(JsValue::from_int(-1));
     }
-    let len = elems.len() as isize;
-    let start = if let Some(from) = args.get(1).copied() {
-        let n = vm.to_number(from);
-        if n.is_nan() || n == 0.0 {
-            0
-        } else if n.is_infinite() {
-            if n > 0.0 { len - 1 } else { -1 }
+    let k = if let Some(from) = args.get(1).copied() {
+        let n = to_integer_or_infinity(vm, from)?;
+        if n >= 0.0 {
+            n.min((len - 1) as f64)
         } else {
-            let i = n.trunc() as isize;
-            if i >= 0 { i.min(len - 1) } else { len + i }
+            len as f64 + n
         }
     } else {
-        len - 1
+        (len - 1) as f64
     };
-    if start < 0 {
+    if k < 0.0 {
         return Ok(JsValue::from_int(-1));
     }
-    for i in (0..=start as usize).rev() {
-        if !elems[i].is_empty() && vm.strict_eq(elems[i], needle) {
-            return Ok(JsValue::from_int(i as i32));
+    for i in (0..=k as usize).rev() {
+        if has_array_like_index(vm, this, i) {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            if vm.strict_eq(elem, needle) {
+                return Ok(Vm::number_to_value(i as f64));
+            }
         }
     }
     Ok(JsValue::from_int(-1))
 }
 
 fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cb = args
-        .first()
-        .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.find requires a callback".into()))?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.find requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.find callback is not a function".into(),
+            ));
+        }
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
                     None => JsValue::undefined(),
@@ -1037,11 +1656,7 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                     Some(raw) => raw,
                 };
                 vm.push_root(elem);
-                let ok = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 if vm.is_truthy(ok) {
                     return Ok(elem);
                 }
@@ -1049,31 +1664,45 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             Ok(JsValue::undefined())
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    for (i, e) in elems.iter().enumerate() {
-        if e.is_empty() {
-            continue;
-        }
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if vm.is_truthy(ok) {
-            return Ok(*e);
-        }
-    }
-    Ok(JsValue::undefined())
-}
-
-fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let cb = args
         .first()
         .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.findIndex requires a callback".into()))?;
+        .ok_or_else(|| EcmaError::TypeError("Array.find requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.find callback is not a function".into(),
+        ));
+    }
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in 0..len {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            vm.push_root(elem);
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(ok) {
+                return Ok(elem);
+            }
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.findIndex requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.findIndex callback is not a function".into(),
+            ));
+        }
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
                     None => JsValue::undefined(),
@@ -1082,11 +1711,7 @@ fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                     }
                     Some(raw) => raw,
                 };
-                let ok = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 if vm.is_truthy(ok) {
                     return Ok(JsValue::from_int(i as i32));
                 }
@@ -1094,66 +1719,97 @@ fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             Ok(JsValue::from_int(-1))
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    for (i, e) in elems.iter().enumerate() {
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if vm.is_truthy(ok) {
-            return Ok(JsValue::from_int(i as i32));
-        }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let cb = args
+        .first()
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Array.findIndex requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.findIndex callback is not a function".into(),
+        ));
     }
-    Ok(JsValue::from_int(-1))
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in 0..len {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(ok) {
+                return Ok(key);
+            }
+        }
+        Ok(JsValue::from_int(-1))
+    })
 }
 
 fn arr_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.findLast requires a callback".into()))?;
-    for (i, e) in elems.iter().enumerate().rev() {
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if vm.is_truthy(ok) {
-            return Ok(*e);
-        }
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.findLast callback is not a function".into(),
+        ));
     }
-    Ok(JsValue::undefined())
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in (0..len).rev() {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            vm.push_root(elem);
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(ok) {
+                return Ok(elem);
+            }
+        }
+        Ok(JsValue::undefined())
+    })
 }
 
 fn arr_find_last_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let cb = args
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.findLastIndex requires a callback".into()))?;
-    for (i, e) in elems.iter().enumerate().rev() {
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if vm.is_truthy(ok) {
-            return Ok(JsValue::from_int(i as i32));
-        }
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.findLastIndex callback is not a function".into(),
+        ));
     }
-    Ok(JsValue::from_int(-1))
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in (0..len).rev() {
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(ok) {
+                return Ok(key);
+            }
+        }
+        Ok(JsValue::from_int(-1))
+    })
 }
 
 fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cb = args
-        .first()
-        .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.some requires a callback".into()))?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.some requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.some callback is not a function".into(),
+            ));
+        }
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
                     None => break,
@@ -1165,11 +1821,7 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                     }
                     Some(raw) => raw,
                 };
-                let ok = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 if vm.is_truthy(ok) {
                     return Ok(JsValue::from_bool(true));
                 }
@@ -1177,31 +1829,47 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             Ok(JsValue::from_bool(false))
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    for (i, e) in elems.iter().enumerate() {
-        if e.is_empty() {
-            continue;
-        }
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if vm.is_truthy(ok) {
-            return Ok(JsValue::from_bool(true));
-        }
-    }
-    Ok(JsValue::from_bool(false))
-}
-
-fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let cb = args
         .first()
         .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.every requires a callback".into()))?;
+        .ok_or_else(|| EcmaError::TypeError("Array.some requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.some callback is not a function".into(),
+        ));
+    }
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in 0..len {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if vm.is_truthy(ok) {
+                return Ok(JsValue::from_bool(true));
+            }
+        }
+        Ok(JsValue::from_bool(false))
+    })
+}
+
+fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
+        let cb = args
+            .first()
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Array.every requires a callback".into()))?;
+        if !Vm::is_callable_value(cb) {
+            return Err(EcmaError::TypeError(
+                "Array.every callback is not a function".into(),
+            ));
+        }
         let len = dense_array_len(vm, h).unwrap_or(0);
-        return vm.with_temp_roots(&[this, cb], |vm| {
+        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
             for i in 0..len {
                 let elem = match dense_array_slot(vm, h, i) {
                     None => break,
@@ -1213,11 +1881,7 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                     }
                     Some(raw) => raw,
                 };
-                let ok = vm.call_value(
-                    cb,
-                    JsValue::undefined(),
-                    &[elem, JsValue::from_int(i as i32), this],
-                )?;
+                let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this])?;
                 if !vm.is_truthy(ok) {
                     return Ok(JsValue::from_bool(false));
                 }
@@ -1225,35 +1889,44 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             Ok(JsValue::from_bool(true))
         });
     }
-    let (_, elems) = read_array_like(vm, this)?;
-    for (i, e) in elems.iter().enumerate() {
-        if e.is_empty() {
-            continue;
-        }
-        let ok = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if !vm.is_truthy(ok) {
-            return Ok(JsValue::from_bool(false));
-        }
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let cb = args
+        .first()
+        .copied()
+        .ok_or_else(|| EcmaError::TypeError("Array.every requires a callback".into()))?;
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.every callback is not a function".into(),
+        ));
     }
-    Ok(JsValue::from_bool(true))
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        for i in 0..len {
+            if !has_array_like_index(vm, this, i) {
+                continue;
+            }
+            let key = Vm::number_to_value(i as f64);
+            let elem = vm.get_index(this, key)?;
+            let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
+            if !vm.is_truthy(ok) {
+                return Ok(JsValue::from_bool(false));
+            }
+        }
+        Ok(JsValue::from_bool(true))
+    })
 }
 
 fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
-        let start = args
-            .first()
-            .filter(|v| !v.is_undefined())
-            .map(|v| resolve_idx(vm.to_number(*v), len))
-            .unwrap_or(0);
+        let start = match args.first() {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => 0,
+        };
         let del_count = match args.get(1) {
             None => len.saturating_sub(start),
             Some(v) => {
-                let n = vm.to_number(*v);
+                let n = to_integer_or_infinity(vm, *v)?;
                 if n <= 0.0 || n.is_nan() {
                     0
                 } else {
@@ -1261,6 +1934,7 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 }
             }
         };
+        let species = array_species_create(vm, this, del_count)?;
         let items = if args.len() > 2 { &args[2..] } else { &[] };
         let removed: Vec<JsValue> = if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             a.splice(start..start + del_count, items.iter().copied())
@@ -1269,20 +1943,22 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             Vec::new()
         };
         vm.heap.refresh_fast_meta(h);
+        if let Some(target) = species {
+            return finish_species_array(vm, target, removed, true);
+        }
         let out = vm.heap.alloc_array(removed)?;
         return Ok(JsValue::from_handle(out));
     }
     let (opt_h, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
-    let start = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(0);
+    let start = match args.first() {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => 0,
+    };
     let del_count = match args.get(1) {
         None => len.saturating_sub(start),
         Some(v) => {
-            let n = vm.to_number(*v);
+            let n = to_integer_or_infinity(vm, *v)?;
             if n <= 0.0 || n.is_nan() {
                 0
             } else {
@@ -1290,6 +1966,7 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             }
         }
     };
+    let species = array_species_create(vm, this, del_count)?;
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     let removed: Vec<JsValue> = elems
         .splice(start..start + del_count, items.iter().copied())
@@ -1308,6 +1985,9 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         }
         vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
     }
+    if let Some(target) = species {
+        return finish_species_array(vm, target, removed, true);
+    }
     let out = vm.heap.alloc_array(removed)?;
     Ok(JsValue::from_handle(out))
 }
@@ -1315,15 +1995,14 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, mut elems) = read_array_like(vm, this)?;
     let len = elems.len();
-    let start = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(0);
+    let start = match args.first() {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => 0,
+    };
     let del_count = match args.get(1) {
         None => len.saturating_sub(start),
         Some(v) => {
-            let n = vm.to_number(*v);
+            let n = to_integer_or_infinity(vm, *v)?;
             if n <= 0.0 || n.is_nan() {
                 0
             } else {
@@ -1486,8 +2165,57 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
 }
 
 fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (opt_h, mut elems) = read_array_like(vm, this)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cmp_fn) = cmp
+        && !Vm::is_callable_value(cmp_fn)
+    {
+        return Err(EcmaError::TypeError(
+            "Array.prototype.sort comparator must be a function or undefined".into(),
+        ));
+    }
+    let (opt_h, mut elems) = if let Some(h) = dense_array_handle(vm, this) {
+        let mut elems = match vm.heap.get(h) {
+            Some(HeapObject::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        if elems.iter().any(|v| v.is_empty()) {
+            let mark = vm.save_roots();
+            vm.push_root(this);
+            if let Some(cmp_fn) = cmp {
+                vm.push_root(cmp_fn);
+            }
+            for &v in &elems {
+                vm.push_root(v);
+            }
+            let res = (|| -> EcmaResult<()> {
+                for (i, slot) in elems.iter_mut().enumerate() {
+                    if slot.is_empty()
+                        && let Some(val) = read_array_hole(vm, this, i)?
+                    {
+                        vm.push_root(val);
+                        *slot = val;
+                    }
+                }
+                Ok(())
+            })();
+            vm.restore_roots(mark);
+            res?;
+        }
+        (Some(h), elems)
+    } else {
+        require_object_like(this)?;
+        let len = to_length(vm, this)?.min(65_535);
+        let mut elems = Vec::with_capacity(len.min(1024));
+        for i in 0..len {
+            let key = Vm::number_to_value(i as f64);
+            if has_array_like_index(vm, this, i) {
+                elems.push(vm.get_index(this, key)?);
+            } else {
+                elems.push(JsValue::empty());
+            }
+        }
+        (None, elems)
+    };
     sort_elements(vm, &mut elems, cmp)?;
     if let Some(h) = opt_h {
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
@@ -1502,8 +2230,15 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like(vm, this)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cmp_fn) = cmp
+        && !Vm::is_callable_value(cmp_fn)
+    {
+        return Err(EcmaError::TypeError(
+            "Array.prototype.toSorted comparator must be a function or undefined".into(),
+        ));
+    }
+    let (_, mut elems) = read_array_like(vm, this)?;
     sort_elements(vm, &mut elems, cmp)?;
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
@@ -1563,7 +2298,7 @@ fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 
 fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_, mut elems) = read_array_like(vm, this)?;
-    let raw = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let raw = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let ilen = elems.len() as isize;
     let i = raw.trunc() as isize;
     let idx = if i < 0 { ilen + i } else { i };
@@ -1575,19 +2310,88 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     Ok(JsValue::from_handle(out))
 }
 
-fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut out) = read_array_like(vm, this)?;
-    for arg in args {
-        if let Some(h) = arg.as_handle()
-            && let Some(HeapObject::Array(a)) = vm.heap.get(h)
-        {
-            out.extend_from_slice(a);
-        } else {
-            out.push(*arg);
+fn to_object_value(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
+    require_object_like(val)?;
+    let ctor_name = if val.is_number() {
+        Some("Number")
+    } else if val.as_bool().is_some() {
+        Some("Boolean")
+    } else if vm.heap.as_str(val).is_some() {
+        Some("String")
+    } else {
+        None
+    };
+    if let Some(name) = ctor_name
+        && let Some(ctor) = vm.globals.get(name).copied()
+    {
+        return vm.exec_new_with_target(ctor, &[val], None);
+    }
+    Ok(val)
+}
+
+fn is_concat_spreadable(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
+    if is_primitive_value(val) {
+        return Ok(false);
+    }
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(spread_sym) = vm.get_property(sym_ctor, "isConcatSpreadable")
+        && spread_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(spread_sym).into_owned();
+        let spreadable = vm.get_property(val, &key)?;
+        if !spreadable.is_undefined() {
+            return Ok(vm.is_truthy(spreadable));
         }
     }
-    let h = vm.heap.alloc_array(out)?;
-    Ok(JsValue::from_handle(h))
+    is_array_value(vm, val)
+}
+
+fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this_obj = to_object_value(vm, this)?;
+    let species = array_species_create(vm, this_obj, 0)?;
+    let mark = vm.save_roots();
+    vm.push_root(this_obj);
+    if let Some(target) = species {
+        vm.push_root(target);
+    }
+    for &arg in args {
+        vm.push_root(arg);
+    }
+    let res = (|| -> EcmaResult<JsValue> {
+        let mut out = Vec::new();
+        for item in std::iter::once(this_obj).chain(args.iter().copied()) {
+            if is_concat_spreadable(vm, item)? {
+                let len = to_length(vm, item)?;
+                for k in 0..len {
+                    if has_array_like_index(vm, item, k) {
+                        let key = Vm::number_to_value(k as f64);
+                        let elem = vm.get_index(item, key)?;
+                        vm.push_root(elem);
+                        out.push(elem);
+                    } else {
+                        out.push(JsValue::empty());
+                    }
+                }
+            } else {
+                out.push(item);
+            }
+        }
+        if let Some(target) = species {
+            for (i, val) in out.into_iter().enumerate() {
+                if !val.is_empty() {
+                    create_data_property_or_throw(vm, target, i, val)?;
+                }
+            }
+            Ok(target)
+        } else {
+            let h = vm.heap.alloc_array(out)?;
+            Ok(JsValue::from_handle(h))
+        }
+    })();
+    vm.restore_roots(mark);
+    res
 }
 
 fn flatten_recursive(vm: &Vm, elems: &[JsValue], depth: usize, out: &mut Vec<JsValue>) {
@@ -1613,7 +2417,7 @@ fn arr_flat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         None => 1usize,
         Some(v) if v.is_undefined() => 1usize,
         Some(v) => {
-            let n = vm.to_number(v);
+            let n = to_integer_or_infinity(vm, v)?;
             if n.is_infinite() && n > 0.0 {
                 64
             } else if n <= 0.0 || n.is_nan() {
@@ -1623,8 +2427,12 @@ fn arr_flat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             }
         }
     };
+    let species = array_species_create(vm, this, 0)?;
     let mut out = Vec::new();
     flatten_recursive(vm, &elems, depth, &mut out);
+    if let Some(target) = species {
+        return finish_species_array(vm, target, out, false);
+    }
     let h = vm.heap.alloc_array(out)?;
     Ok(JsValue::from_handle(h))
 }
@@ -1635,38 +2443,75 @@ fn arr_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .first()
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Array.flatMap requires a callback".into()))?;
-    let mut out = Vec::new();
-    for (i, e) in elems.iter().enumerate() {
-        if e.is_empty() {
-            continue;
-        }
-        let mapped = vm.call_value(
-            cb,
-            JsValue::undefined(),
-            &[*e, JsValue::from_int(i as i32), this],
-        )?;
-        if let Some(h) = mapped.as_handle()
-            && let Some(HeapObject::Array(inner)) = vm.heap.get(h)
-        {
-            out.extend_from_slice(inner);
-        } else {
-            out.push(mapped);
-        }
+    if !Vm::is_callable_value(cb) {
+        return Err(EcmaError::TypeError(
+            "Array.flatMap callback is not a function".into(),
+        ));
     }
-    let h = vm.heap.alloc_array(out)?;
-    Ok(JsValue::from_handle(h))
+    let species = array_species_create(vm, this, 0)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
+    if let Some(target) = species {
+        return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+            let mut to = 0usize;
+            for (i, e) in elems.iter().enumerate() {
+                if e.is_empty() {
+                    continue;
+                }
+                let mapped =
+                    vm.call_value(cb, this_arg, &[*e, JsValue::from_int(i as i32), this])?;
+                let inner_elems = if let Some(h) = mapped.as_handle()
+                    && let Some(HeapObject::Array(inner)) = vm.heap.get(h)
+                {
+                    Some(inner.clone())
+                } else {
+                    None
+                };
+                if let Some(inner) = inner_elems {
+                    for item in inner {
+                        if !item.is_empty() {
+                            vm.push_root(item);
+                            create_data_property_or_throw(vm, target, to, item)?;
+                            to += 1;
+                        }
+                    }
+                } else {
+                    vm.push_root(mapped);
+                    create_data_property_or_throw(vm, target, to, mapped)?;
+                    to += 1;
+                }
+            }
+            Ok(target)
+        });
+    }
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        let mut out = Vec::new();
+        for (i, e) in elems.iter().enumerate() {
+            if e.is_empty() {
+                continue;
+            }
+            let mapped = vm.call_value(cb, this_arg, &[*e, JsValue::from_int(i as i32), this])?;
+            if let Some(h) = mapped.as_handle()
+                && let Some(HeapObject::Array(inner)) = vm.heap.get(h)
+            {
+                out.extend_from_slice(inner);
+            } else {
+                out.push(mapped);
+            }
+        }
+        let h = vm.heap.alloc_array(out)?;
+        Ok(JsValue::from_handle(h))
+    })
 }
 
 fn arr_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
-    let raw = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    let ilen = elems.len() as isize;
-    let i = raw.trunc() as isize;
-    let idx = if i < 0 { ilen + i } else { i };
-    if idx < 0 || idx >= ilen {
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
+    let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let k = if rel >= 0.0 { rel } else { len as f64 + rel };
+    if k < 0.0 || k >= len as f64 {
         return Ok(JsValue::undefined());
     }
-    Ok(elems[idx as usize].or_undefined())
+    vm.get_index(this, Vm::number_to_value(k))
 }
 
 fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1676,16 +2521,14 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             _ => 0,
         };
         let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-        let start = args
-            .get(1)
-            .filter(|v| !v.is_undefined())
-            .map(|v| resolve_idx(vm.to_number(*v), len))
-            .unwrap_or(0);
-        let end = args
-            .get(2)
-            .filter(|v| !v.is_undefined())
-            .map(|v| resolve_idx(vm.to_number(*v), len))
-            .unwrap_or(len);
+        let start = match args.get(1) {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => 0,
+        };
+        let end = match args.get(2) {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => len,
+        };
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             for slot in a.iter_mut().take(end).skip(start) {
                 *slot = val;
@@ -1696,16 +2539,14 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     require_object_like(this)?;
     let len = to_length(vm, this)?;
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let start = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(0);
-    let end = args
-        .get(2)
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(len);
+    let start = match args.get(1) {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => 0,
+    };
+    let end = match args.get(2) {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => len,
+    };
     for i in start..end {
         vm.set_index(this, JsValue::from_int(i as i32), val)?;
     }
@@ -1713,33 +2554,60 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (opt_h, mut elems) = read_array_like(vm, this)?;
-    let len = elems.len();
+    require_object_like(this)?;
+    let len = to_length(vm, this)?;
     let target = resolve_idx(
-        vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined)),
+        to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?,
         len,
     );
     let start = resolve_idx(
-        vm.to_number(args.get(1).copied().unwrap_or_else(JsValue::undefined)),
+        to_integer_or_infinity(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?,
         len,
     );
-    let end = args
-        .get(2)
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_idx(vm.to_number(*v), len))
-        .unwrap_or(len);
+    let end = match args.get(2) {
+        Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+        _ => len,
+    };
     let count = end.saturating_sub(start).min(len.saturating_sub(target));
-    let copied: Vec<JsValue> = elems[start..start + count].to_vec();
-    for (i, v) in copied.into_iter().enumerate() {
-        elems[target + i] = v;
+    if count == 0 {
+        return Ok(this);
     }
-    if let Some(h) = opt_h {
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-            *a = elems;
-        }
+    if let Some(h) = dense_array_handle(vm, this)
+        && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+        && start + count <= a.len()
+        && target + count <= a.len()
+    {
+        a.copy_within(start..start + count, target);
+        return Ok(this);
+    }
+    let (mut from, mut to, backward) = if start < target && target < start + count {
+        (start + count - 1, target + count - 1, true)
     } else {
-        for (i, &val) in elems.iter().enumerate().skip(target).take(count) {
-            write_array_like_slot(vm, this, i, val)?;
+        (start, target, false)
+    };
+    let proxy_h = this.as_handle().filter(|h| h.kind() == HeapKind::Proxy);
+    for _ in 0..count {
+        let from_key = Vm::number_to_value(from as f64);
+        let to_key = Vm::number_to_value(to as f64);
+        let from_present = if let Some(h) = proxy_h {
+            crate::builtins::proxy_has(vm, h, from_key)?
+        } else {
+            vm.has_property(this, from_key)
+        };
+        if from_present {
+            let from_val = vm.get_index(this, from_key)?;
+            vm.set_index(this, to_key, from_val)?;
+        } else if !vm.delete_property(this, to_key)? {
+            return Err(EcmaError::TypeError(
+                "Cannot delete non-configurable property".into(),
+            ));
+        }
+        if backward {
+            from = from.saturating_sub(1);
+            to = to.saturating_sub(1);
+        } else {
+            from += 1;
+            to += 1;
         }
     }
     Ok(this)

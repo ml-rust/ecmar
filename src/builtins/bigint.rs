@@ -57,27 +57,52 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<i128> {
         return Ok(f as i128);
     }
     if let Some(s) = vm.heap.as_str(val) {
-        let trimmed = s.trim();
+        let is_ws = |c: char| {
+            matches!(c, '\u{0009}' | '\u{000B}' | '\u{000C}' | '\u{FEFF}') || c.is_whitespace()
+        };
+        let trimmed = s.trim_matches(is_ws);
         if trimmed.is_empty() {
             return Ok(0);
         }
-        let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        let syntax_err = || EcmaError::SyntaxError(format!("Cannot convert '{s}' to a BigInt"));
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(syntax_err());
+            }
+            return i128::from_str_radix(hex, 16).map_err(|_| syntax_err());
+        }
+        if let Some(bin) = trimmed
+            .strip_prefix("0b")
+            .or_else(|| trimmed.strip_prefix("0B"))
+        {
+            if bin.is_empty() || !bin.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                return Err(syntax_err());
+            }
+            return i128::from_str_radix(bin, 2).map_err(|_| syntax_err());
+        }
+        if let Some(oct) = trimmed
+            .strip_prefix("0o")
+            .or_else(|| trimmed.strip_prefix("0O"))
+        {
+            if oct.is_empty() || !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return Err(syntax_err());
+            }
+            return i128::from_str_radix(oct, 8).map_err(|_| syntax_err());
+        }
+        let (neg, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
             (true, rest)
         } else if let Some(rest) = trimmed.strip_prefix('+') {
             (false, rest)
         } else {
             (false, trimmed)
         };
-        let mag = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-            i128::from_str_radix(hex, 16)
-        } else if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-            i128::from_str_radix(bin, 2)
-        } else if let Some(oct) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-            i128::from_str_radix(oct, 8)
-        } else {
-            body.parse::<i128>()
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(syntax_err());
         }
-        .map_err(|_| EcmaError::SyntaxError(format!("Cannot convert '{s}' to a BigInt")))?;
+        let mag = digits.parse::<i128>().map_err(|_| syntax_err())?;
         return Ok(if neg { mag.wrapping_neg() } else { mag });
     }
     Err(EcmaError::TypeError(

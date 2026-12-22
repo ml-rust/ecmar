@@ -1,6 +1,6 @@
 //! Real ECMAScript `Error` constructors, `.stack`, `.cause`, and `Error.isError`.
 
-use crate::error::EcmaResult;
+use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -27,20 +27,38 @@ pub(crate) fn is_error_object(vm: &Vm, val: JsValue) -> bool {
     vm.heap.host_data::<ErrorBrand>(h).is_some()
 }
 
-/// Formats an `Error` object as `"Name: message"` (or `name` / `message` if one is empty).
+fn get_prop_proto_chain(vm: &Vm, start: Handle, key: &str) -> Option<JsValue> {
+    let mut cur = start;
+    for _ in 0..32 {
+        if let Some(v) = vm.heap.get_own_property(cur, key, &vm.shapes) {
+            return Some(v);
+        }
+        let HeapObject::Object(o) = vm.heap.get(cur)? else {
+            return None;
+        };
+        cur = o.proto?;
+    }
+    None
+}
+
+/// Formats an `Error` object (or ordinary object with `name`/`message` on its prototype chain)
+/// as `"Name: message"` (or `name` / `message` if one is empty).
 pub(crate) fn format_error_object(vm: &Vm, val: JsValue) -> Option<String> {
     let h = val.as_handle()?;
-    vm.heap.host_data::<ErrorBrand>(h)?;
-    let name = vm
-        .heap
-        .get_own_property(h, "name", &vm.shapes)
-        .map(|v| vm.format_value(v))
-        .unwrap_or_else(|| "Error".into());
-    let msg = vm
-        .heap
-        .get_own_property(h, "message", &vm.shapes)
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
+    let is_branded = vm.heap.host_data::<ErrorBrand>(h).is_some();
+    let name_val = get_prop_proto_chain(vm, h, "name");
+    let msg_val = get_prop_proto_chain(vm, h, "message");
+    if !is_branded && name_val.is_none() && msg_val.is_none() {
+        return None;
+    }
+    let name = name_val.map(|v| vm.format_value(v)).unwrap_or_else(|| {
+        if is_branded {
+            "Error".into()
+        } else {
+            String::new()
+        }
+    });
+    let msg = msg_val.map(|v| vm.format_value(v)).unwrap_or_default();
     if name.is_empty() {
         Some(msg)
     } else if msg.is_empty() {
@@ -98,12 +116,30 @@ pub(crate) fn format_stack(vm: &Vm, name: &str, message: &str) -> String {
     out
 }
 
+fn is_object_value(val: JsValue) -> Option<Handle> {
+    val.as_handle().filter(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    })
+}
+
 /// Allocates a real branded `Error` (or subclass) object with `.name`, `.message`, `.stack`,
 /// and optional `.cause`.
 pub(crate) fn alloc_error_object(
     vm: &mut Vm,
     name: &str,
     message: &str,
+    cause: Option<JsValue>,
+) -> EcmaResult<JsValue> {
+    alloc_error_object_opt_msg(vm, name, Some(message), cause)
+}
+
+fn alloc_error_object_opt_msg(
+    vm: &mut Vm,
+    name: &str,
+    message: Option<&str>,
     cause: Option<JsValue>,
 ) -> EcmaResult<JsValue> {
     let proto = vm
@@ -116,17 +152,19 @@ pub(crate) fn alloc_error_object(
     let _ = vm.heap.set_host_data(obj, Box::new(ErrorBrand));
 
     let name_val = vm.heap.alloc_string(name)?;
-    let msg_val = vm.heap.alloc_string(message)?;
-    let stack_str = format_stack(vm, name, message);
+    let stack_str = format_stack(vm, name, message.unwrap_or(""));
     let stack_val = vm.heap.alloc_string(stack_str)?;
 
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let _ = vm
         .heap
         .define_property(obj, "name", name_val, non_enum, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .define_property(obj, "message", msg_val, non_enum, &mut vm.shapes)?;
+    if let Some(msg) = message {
+        let msg_val = vm.heap.alloc_string(msg)?;
+        let _ = vm
+            .heap
+            .define_property(obj, "message", msg_val, non_enum, &mut vm.shapes)?;
+    }
     let _ = vm
         .heap
         .define_property(obj, "stack", stack_val, non_enum, &mut vm.shapes)?;
@@ -140,33 +178,42 @@ pub(crate) fn alloc_error_object(
     Ok(JsValue::from_handle(obj))
 }
 
-fn extract_cause(vm: &Vm, options: Option<&JsValue>) -> Option<JsValue> {
-    let opt = options.copied()?;
-    let h = opt.as_handle()?;
-    if h.kind() != HeapKind::Object {
-        return None;
+fn extract_cause(vm: &mut Vm, options: Option<&JsValue>) -> EcmaResult<Option<JsValue>> {
+    let Some(opt) = options.copied() else {
+        return Ok(None);
+    };
+    let Some(h) = is_object_value(opt) else {
+        return Ok(None);
+    };
+    let has_cause = if h.kind() == HeapKind::Proxy {
+        let key = vm.heap.alloc_string("cause")?;
+        crate::builtins::proxy_has(vm, h, key)?
+    } else {
+        vm.has_property_str(opt, "cause")
+    };
+    if !has_cause {
+        return Ok(None);
     }
-    vm.heap.get_own_property(h, "cause", &vm.shapes)
+    Ok(Some(vm.get_property(opt, "cause")?))
 }
 
 fn error_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
-        return vm.heap.alloc_string("Error");
+    if is_object_value(this).is_none() {
+        return Err(EcmaError::TypeError(
+            "Error.prototype.toString called on non-object".into(),
+        ));
+    }
+    let name_val = vm.get_property(this, "name")?;
+    let name = if name_val.is_undefined() {
+        "Error".to_owned()
+    } else {
+        vm.to_js_string(name_val)?
     };
-    let name = match vm.heap.get_own_property(h, "name", &vm.shapes) {
-        Some(v) if !v.is_undefined() => vm.format_value(v),
-        _ => match vm.heap.get(h) {
-            Some(HeapObject::Object(o)) => o
-                .proto
-                .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
-                .map(|v| vm.format_value(v))
-                .unwrap_or_else(|| "Error".into()),
-            _ => "Error".into(),
-        },
-    };
-    let msg = match vm.heap.get_own_property(h, "message", &vm.shapes) {
-        Some(v) if !v.is_undefined() => vm.format_value(v),
-        _ => String::new(),
+    let msg_val = vm.get_property(this, "message")?;
+    let msg = if msg_val.is_undefined() {
+        String::new()
+    } else {
+        vm.to_js_string(msg_val)?
     };
     let out = if name.is_empty() {
         msg
@@ -184,35 +231,30 @@ fn error_is_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let message = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
-    let cause = extract_cause(vm, args.get(1));
-    alloc_error_object(vm, error_name, &message, cause)
+    let message = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+        _ => None,
+    };
+    let cause = extract_cause(vm, args.get(1))?;
+    alloc_error_object_opt_msg(vm, error_name, message.as_deref(), cause)
 }
 
 fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let errors_val = match args.first().copied() {
-        Some(v) => match v.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::Array(items)) => {
-                let cloned = items.clone();
-                JsValue::from_handle(vm.heap.alloc_array(cloned)?)
-            }
-            _ => JsValue::from_handle(vm.heap.alloc_array(Vec::new())?),
-        },
-        None => JsValue::from_handle(vm.heap.alloc_array(Vec::new())?),
+    let message = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+        _ => None,
     };
-    let message = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
-    let cause = extract_cause(vm, args.get(2));
-    let err_val = alloc_error_object(vm, "AggregateError", &message, cause)?;
+    let cause = extract_cause(vm, args.get(2))?;
+    let errors_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let root_mark = vm.save_roots();
+    if let Some(c) = cause {
+        vm.push_root(c);
+    }
+    let items_res = crate::builtins::iterator::collect_iterable(vm, errors_arg);
+    vm.restore_roots(root_mark);
+    let items = items_res?;
+    let errors_val = JsValue::from_handle(vm.heap.alloc_array(items)?);
+    let err_val = alloc_error_object_opt_msg(vm, "AggregateError", message.as_deref(), cause)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm
@@ -225,14 +267,12 @@ fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
 fn make_suppressed_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let error_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let suppressed_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let message = args
-        .get(2)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v))
-        .unwrap_or_default();
-    let cause = extract_cause(vm, args.get(3));
-    let err_val = alloc_error_object(vm, "SuppressedError", &message, cause)?;
+    let message = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+        _ => None,
+    };
+    let cause = extract_cause(vm, args.get(3))?;
+    let err_val = alloc_error_object_opt_msg(vm, "SuppressedError", message.as_deref(), cause)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm
@@ -245,7 +285,7 @@ fn make_suppressed_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(err_val)
 }
 
-/// Installs `Error`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`,
+/// Installs `Error`, `EvalError`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`,
 /// `URIError`, `AggregateError`, `SuppressedError`, and `Error.isError`.
 pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let (err_ctor, error_proto) = vm.create_constructor(Box::new(|vm, _this, args| {
@@ -257,28 +297,87 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     vm.error_proto = Some(error_proto);
     vm.error_protos.insert("Error".into(), error_proto);
 
+    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let non_all = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+    let fn_meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let set_ctor_meta = |vm: &mut Vm, nid: u32, name: &str, length: i32| -> EcmaResult<()> {
+        let bag = match vm.native_props.get(&nid).copied() {
+            Some(h) => h,
+            None => {
+                let h = vm.heap.alloc_object(vm.object_proto)?;
+                vm.native_props.insert(nid, h);
+                vm.bump_proto_epoch();
+                h
+            }
+        };
+        let n = vm.heap.alloc_string(name)?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", n, fn_meta_desc, &mut vm.shapes)?;
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(length),
+            fn_meta_desc,
+            &mut vm.shapes,
+        )?;
+        Ok(())
+    };
+    let set_ctor_proto = |vm: &mut Vm, nid: u32, proto: Handle| -> EcmaResult<()> {
+        let bag = match vm.native_props.get(&nid).copied() {
+            Some(h) => h,
+            None => {
+                let h = vm.heap.alloc_object(vm.object_proto)?;
+                vm.native_props.insert(nid, h);
+                vm.bump_proto_epoch();
+                h
+            }
+        };
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            non_all,
+            &mut vm.shapes,
+        )?;
+        Ok(())
+    };
+
     let err_name = vm.heap.alloc_string("Error")?;
     let err_msg = vm.heap.alloc_string("")?;
     let to_str = vm.alloc_builtin(error_to_string)?;
+    if let Some(to_str_nid) = to_str.as_handle().and_then(|h| match vm.heap.get(h) {
+        Some(HeapObject::NativeFn(id)) => Some(id.0),
+        _ => None,
+    }) {
+        set_ctor_meta(vm, to_str_nid, "toString", 0)?;
+    }
     let _ = vm
         .heap
-        .set_property(error_proto, "name", err_name, &mut vm.shapes)?;
+        .define_property(error_proto, "name", err_name, non_enum, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .set_property(error_proto, "message", err_msg, &mut vm.shapes)?;
+        .define_property(error_proto, "message", err_msg, non_enum, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .set_property(error_proto, "toString", to_str, &mut vm.shapes)?;
+        .define_property(error_proto, "toString", to_str, non_enum, &mut vm.shapes)?;
 
-    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let err_nid = match vm.heap.get(err_ctor) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     };
     if let Some(nid) = err_nid {
         let is_err_fn = vm.alloc_builtin(error_is_error)?;
+        let is_err_nid = match is_err_fn.as_handle().and_then(|h| vm.heap.get(h)) {
+            Some(HeapObject::NativeFn(id)) => Some(id.0),
+            _ => None,
+        };
+        if let Some(is_err_nid) = is_err_nid {
+            set_ctor_meta(vm, is_err_nid, "isError", 1)?;
+        }
         vm.set_native_prop(nid, "isError", is_err_fn)?;
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(error_proto))?;
+        set_ctor_proto(vm, nid, error_proto)?;
+        set_ctor_meta(vm, nid, "Error", 1)?;
     }
     let _ = vm.heap.define_property(
         error_proto,
@@ -290,7 +389,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     vm.globals
         .insert("Error".into(), JsValue::from_handle(err_ctor));
 
-    let subclasses: [&'static str; 5] = [
+    let subclasses: [&'static str; 6] = [
+        "EvalError",
         "TypeError",
         "RangeError",
         "SyntaxError",
@@ -309,16 +409,18 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let m_val = vm.heap.alloc_string("")?;
         let _ = vm
             .heap
-            .set_property(sub_proto, "name", n_val, &mut vm.shapes)?;
+            .define_property(sub_proto, "name", n_val, non_enum, &mut vm.shapes)?;
         let _ = vm
             .heap
-            .set_property(sub_proto, "message", m_val, &mut vm.shapes)?;
+            .define_property(sub_proto, "message", m_val, non_enum, &mut vm.shapes)?;
         let sub_nid = match vm.heap.get(sub_ctor) {
             Some(HeapObject::NativeFn(id)) => Some(id.0),
             _ => None,
         };
         if let Some(nid) = sub_nid {
-            vm.set_native_prop(nid, "prototype", JsValue::from_handle(sub_proto))?;
+            vm.native_protos.insert(nid, err_ctor);
+            set_ctor_proto(vm, nid, sub_proto)?;
+            set_ctor_meta(vm, nid, name, 1)?;
         }
         let _ = vm.heap.define_property(
             sub_proto,
@@ -331,7 +433,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
 
-    for (name, is_aggregate) in [("AggregateError", true), ("SuppressedError", false)] {
+    for (name, is_aggregate, len) in [("AggregateError", true, 2), ("SuppressedError", false, 3)] {
         let (sub_ctor, sub_proto) = vm.create_constructor(Box::new(move |vm, _this, args| {
             if is_aggregate {
                 make_aggregate_error(vm, args)
@@ -347,16 +449,18 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let m_val = vm.heap.alloc_string("")?;
         let _ = vm
             .heap
-            .set_property(sub_proto, "name", n_val, &mut vm.shapes)?;
+            .define_property(sub_proto, "name", n_val, non_enum, &mut vm.shapes)?;
         let _ = vm
             .heap
-            .set_property(sub_proto, "message", m_val, &mut vm.shapes)?;
+            .define_property(sub_proto, "message", m_val, non_enum, &mut vm.shapes)?;
         let sub_nid = match vm.heap.get(sub_ctor) {
             Some(HeapObject::NativeFn(id)) => Some(id.0),
             _ => None,
         };
         if let Some(nid) = sub_nid {
-            vm.set_native_prop(nid, "prototype", JsValue::from_handle(sub_proto))?;
+            vm.native_protos.insert(nid, err_ctor);
+            set_ctor_proto(vm, nid, sub_proto)?;
+            set_ctor_meta(vm, nid, name, len)?;
         }
         let _ = vm.heap.define_property(
             sub_proto,
@@ -368,6 +472,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         vm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
+    vm.bump_proto_epoch();
 
     Ok(())
 }

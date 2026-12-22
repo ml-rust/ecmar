@@ -6,38 +6,88 @@ use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
+fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(h) = fn_val.as_handle() else {
+        return Ok(());
+    };
+    let bag = vm.resolve_prop_target(h)?;
+    let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+        false, false, true,
+    ));
+    let name_val = vm.heap.alloc_string(name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_int(length),
+        desc,
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
+fn set_to_string_tag(vm: &mut Vm, obj: Handle, tag: &str) -> EcmaResult<()> {
+    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+        && tag_sym
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        let key = vm.to_property_key(tag_sym).into_owned();
+        let val = vm.heap.alloc_string(tag)?;
+        let desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = vm
+            .heap
+            .define_property(obj, &key, val, desc, &mut vm.shapes)?;
+    }
+    Ok(())
+}
+
 /// Installs global `Proxy` and `Reflect` namespaces.
 pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let proxy_ctor = vm.alloc_builtin(proxy_ctor)?;
-    if let Some(nid) = proxy_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    set_fn_meta(vm, proxy_ctor, "Proxy", 2)?;
+    if let Some(h) = proxy_ctor.as_handle() {
+        let bag = vm.resolve_prop_target(h)?;
         let revocable = vm.alloc_builtin(proxy_revocable)?;
-        vm.set_native_prop(nid, "revocable", revocable)?;
+        set_fn_meta(vm, revocable, "revocable", 2)?;
+        let _ =
+            vm.heap
+                .define_property(bag, "revocable", revocable, method_desc, &mut vm.shapes)?;
     }
     vm.globals.insert("Proxy".into(), proxy_ctor);
 
     let reflect = vm.heap.alloc_object(Some(object_proto))?;
-    let methods: [(&str, crate::vm::BuiltinFn); 13] = [
-        ("get", reflect_get),
-        ("set", reflect_set),
-        ("has", reflect_has),
-        ("deleteProperty", reflect_delete_property),
-        ("apply", reflect_apply),
-        ("construct", reflect_construct),
-        ("ownKeys", reflect_own_keys),
-        ("getOwnPropertyDescriptor", reflect_get_own_prop_desc),
-        ("defineProperty", reflect_define_property),
-        ("getPrototypeOf", reflect_get_prototype_of),
-        ("setPrototypeOf", reflect_set_prototype_of),
-        ("isExtensible", reflect_is_extensible),
-        ("preventExtensions", reflect_prevent_extensions),
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 13] = [
+        ("get", reflect_get, 2),
+        ("set", reflect_set, 3),
+        ("has", reflect_has, 2),
+        ("deleteProperty", reflect_delete_property, 2),
+        ("apply", reflect_apply, 3),
+        ("construct", reflect_construct, 2),
+        ("ownKeys", reflect_own_keys, 1),
+        ("getOwnPropertyDescriptor", reflect_get_own_prop_desc, 2),
+        ("defineProperty", reflect_define_property, 3),
+        ("getPrototypeOf", reflect_get_prototype_of, 1),
+        ("setPrototypeOf", reflect_set_prototype_of, 2),
+        ("isExtensible", reflect_is_extensible, 1),
+        ("preventExtensions", reflect_prevent_extensions, 1),
     ];
-    for (name, f) in methods {
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(reflect, name, val, &mut vm.shapes)?;
+        set_fn_meta(vm, val, name, len)?;
+        let _ = vm
+            .heap
+            .define_property(reflect, name, val, method_desc, &mut vm.shapes)?;
     }
+    set_to_string_tag(vm, reflect, "Reflect")?;
     vm.globals
         .insert("Reflect".into(), JsValue::from_handle(reflect));
     Ok(())
@@ -239,6 +289,32 @@ pub(crate) fn proxy_set_with_handle(
     })
 }
 
+/// Returns `(value, Option<PropertyDescriptor>)` for an own property on `target` if it exists.
+fn target_own_descriptor(
+    vm: &Vm,
+    target: JsValue,
+    key: &str,
+) -> Option<(JsValue, Option<crate::property::PropertyDescriptor>)> {
+    let h = target.as_handle()?;
+    let HeapObject::Object(o) = vm.heap.get(h)? else {
+        return None;
+    };
+    if let Some(dict) = o.dict.as_ref() {
+        return dict.get(key);
+    }
+    let slot = vm.shapes.lookup(o.shape, key)?;
+    let val = vm
+        .heap
+        .get_object_slot(h, slot)
+        .unwrap_or_else(JsValue::undefined);
+    let desc = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+    Some((val, desc))
+}
+
+fn is_non_configurable(desc: &Option<crate::property::PropertyDescriptor>) -> bool {
+    desc.is_some_and(|d| !d.attrs.configurable)
+}
+
 /// Dispatches `Proxy` `has` trap or forwards to `target`.
 pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
@@ -246,7 +322,23 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "has")? {
             let out = vm.call_value(trap, handler, &[target, key])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if !result {
+                let key_str = vm.to_property_key(key);
+                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, &key_str) {
+                    if is_non_configurable(&desc_opt) {
+                        return Err(EcmaError::TypeError(
+                            "'has' on proxy: trap returned falsish for property which exists in the proxy target as non-configurable".into(),
+                        ));
+                    }
+                    if !crate::builtins::is_extensible_value(vm, target)? {
+                        return Err(EcmaError::TypeError(
+                            "'has' on proxy: trap returned falsish for property but the proxy target is not extensible".into(),
+                        ));
+                    }
+                }
+            }
+            return Ok(result);
         }
         Ok(vm.has_property(target, key))
     })
@@ -263,7 +355,23 @@ pub(crate) fn proxy_delete_property(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "deleteProperty")? {
             let out = vm.call_value(trap, handler, &[target, key])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if result {
+                let key_str = vm.to_property_key(key);
+                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, &key_str) {
+                    if is_non_configurable(&desc_opt) {
+                        return Err(EcmaError::TypeError(
+                            "'deleteProperty' on proxy: trap returned truish for property which is non-configurable in the proxy target".into(),
+                        ));
+                    }
+                    if !crate::builtins::is_extensible_value(vm, target)? {
+                        return Err(EcmaError::TypeError(
+                            "'deleteProperty' on proxy: trap returned truish for property but the proxy target is non-extensible".into(),
+                        ));
+                    }
+                }
+            }
+            return Ok(result);
         }
         vm.delete_property(target, key)
     })
@@ -345,7 +453,59 @@ pub(crate) fn proxy_get_own_descriptor(
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "getOwnPropertyDescriptor")? {
-            return vm.call_value(trap, handler, &[target, key]);
+            let out = vm.call_value(trap, handler, &[target, key])?;
+            if !out.is_undefined() && !is_object_like(out) {
+                return Err(EcmaError::TypeError(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined".into(),
+                ));
+            }
+            let key_str = vm.to_property_key(key);
+            let target_desc = target_own_descriptor(vm, target, &key_str);
+            if out.is_undefined() {
+                if let Some((_, desc_opt)) = target_desc {
+                    if is_non_configurable(&desc_opt) {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property which is non-configurable in the proxy target".into(),
+                        ));
+                    }
+                    if !crate::builtins::is_extensible_value(vm, target)? {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property which exists in the non-extensible proxy target".into(),
+                        ));
+                    }
+                }
+                return Ok(JsValue::undefined());
+            }
+            let extensible_target = crate::builtins::is_extensible_value(vm, target)?;
+            let cfg_val = vm.get_property(out, "configurable")?;
+            let result_configurable = vm.is_truthy(cfg_val);
+            match target_desc {
+                None => {
+                    if !extensible_target {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap reported non-extensible target has property".into(),
+                        ));
+                    }
+                    if !result_configurable {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for property which is non-existent in the proxy target".into(),
+                        ));
+                    }
+                }
+                Some((_, desc_opt)) => {
+                    if is_non_configurable(&desc_opt) && result_configurable {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap reported configurable for property which is non-configurable in the proxy target".into(),
+                        ));
+                    }
+                    if !is_non_configurable(&desc_opt) && !result_configurable {
+                        return Err(EcmaError::TypeError(
+                            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for property which is configurable in the proxy target".into(),
+                        ));
+                    }
+                }
+            }
+            return Ok(out);
         }
         reflect_get_own_prop_desc(vm, JsValue::undefined(), &[target, key])
     })
@@ -383,7 +543,42 @@ pub(crate) fn proxy_define_property(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "defineProperty")? {
             let out = vm.call_value(trap, handler, &[target, key, desc])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if result {
+                let key_str = vm.to_property_key(key);
+                let target_desc = target_own_descriptor(vm, target, &key_str);
+                let extensible_target = crate::builtins::is_extensible_value(vm, target)?;
+                let cfg_val = vm.get_property(desc, "configurable")?;
+                let setting_config_false = !cfg_val.is_undefined() && !vm.is_truthy(cfg_val);
+                match target_desc {
+                    None => {
+                        if !extensible_target {
+                            return Err(EcmaError::TypeError(
+                                "'defineProperty' on proxy: trap returned truish for adding property to the non-extensible proxy target".into(),
+                            ));
+                        }
+                        if setting_config_false {
+                            return Err(EcmaError::TypeError(
+                                "'defineProperty' on proxy: trap returned truish for defining non-configurable property which is non-existent in the proxy target".into(),
+                            ));
+                        }
+                    }
+                    Some((_, desc_opt)) => {
+                        if is_non_configurable(&desc_opt) {
+                            if !cfg_val.is_undefined() && vm.is_truthy(cfg_val) {
+                                return Err(EcmaError::TypeError(
+                                    "'defineProperty' on proxy: trap returned truish for redefining non-configurable property as configurable".into(),
+                                ));
+                            }
+                        } else if setting_config_false {
+                            return Err(EcmaError::TypeError(
+                                "'defineProperty' on proxy: trap returned truish for defining non-configurable property which is configurable in the proxy target".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(result);
         }
         let res = reflect_define_property(vm, JsValue::undefined(), &[target, key, desc])?;
         Ok(vm.is_truthy(res))
@@ -424,7 +619,14 @@ pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<bo
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "isExtensible")? {
             let out = vm.call_value(trap, handler, &[target])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            let target_ext = crate::builtins::is_extensible_value(vm, target)?;
+            if result != target_ext {
+                return Err(EcmaError::TypeError(
+                    "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target".into(),
+                ));
+            }
+            return Ok(result);
         }
         let res = reflect_is_extensible(vm, JsValue::undefined(), &[target])?;
         Ok(vm.is_truthy(res))
@@ -437,7 +639,13 @@ pub(crate) fn proxy_prevent_extensions(vm: &mut Vm, proxy_h: Handle) -> EcmaResu
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "preventExtensions")? {
             let out = vm.call_value(trap, handler, &[target])?;
-            return Ok(vm.is_truthy(out));
+            let result = vm.is_truthy(out);
+            if result && crate::builtins::is_extensible_value(vm, target)? {
+                return Err(EcmaError::TypeError(
+                    "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible".into(),
+                ));
+            }
+            return Ok(result);
         }
         let res = reflect_prevent_extensions(vm, JsValue::undefined(), &[target])?;
         Ok(vm.is_truthy(res))

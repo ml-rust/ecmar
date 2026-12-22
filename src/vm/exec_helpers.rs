@@ -7,7 +7,9 @@ use super::state::{
 };
 use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{GeneratorState, HeapObject, JsClosure, PromiseReaction, PromiseState};
+use crate::heap::{
+    GeneratorState, HeapObject, JsClosure, PrivateEntry, PromiseReaction, PromiseState,
+};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
     AsyncContinuation, CallFrame, FrameExit, Microtask, NativeCallable, TryHandler, Vm,
@@ -47,6 +49,7 @@ const MAX_PROTO_DEPTH: usize = 64;
 
 impl Vm {
     /// Executes numeric binary operator `op` and stores result into `dst`.
+    #[allow(dead_code)]
     pub(super) fn exec_num_bin<F>(&mut self, frame_idx: usize, dst: u16, a: u16, b: u16, op: F)
     where
         F: FnOnce(f64, f64) -> f64,
@@ -57,6 +60,7 @@ impl Vm {
     }
 
     /// Executes `OpCode::Add` / `OpCode::AddInt`.
+    #[allow(dead_code)]
     pub(super) fn exec_add(
         &mut self,
         frame_idx: usize,
@@ -211,7 +215,14 @@ impl Vm {
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            let _ = self.heap.set_property(t, name, fn_v, &mut self.shapes)?;
+            let attrs = crate::property::PropertyAttributes::new(true, false, true);
+            let _ = self.heap.define_property(
+                t,
+                name,
+                fn_v,
+                crate::property::PropertyDescriptor::data(attrs),
+                &mut self.shapes,
+            )?;
             if matches!(self.heap.get(t), Some(HeapObject::Object(o)) if o.is_prototype) {
                 self.bump_proto_epoch();
             }
@@ -233,7 +244,14 @@ impl Vm {
         let fn_v = self.read_reg(frame_idx, func);
         let name = self.to_property_key(key_v).into_owned();
         if let Some(t) = self.resolve_class_target(ctor_v, is_static)? {
-            let _ = self.heap.set_property(t, &name, fn_v, &mut self.shapes)?;
+            let attrs = crate::property::PropertyAttributes::new(true, false, true);
+            let _ = self.heap.define_property(
+                t,
+                &name,
+                fn_v,
+                crate::property::PropertyDescriptor::data(attrs),
+                &mut self.shapes,
+            )?;
             if matches!(self.heap.get(t), Some(HeapObject::Object(o)) if o.is_prototype) {
                 self.bump_proto_epoch();
             }
@@ -342,11 +360,24 @@ impl Vm {
         val: JsValue,
     ) -> EcmaResult<()> {
         let Some(bag) = self.private_bag_handle(obj, true)? else {
+            let display = name
+                .strip_prefix("\0get:")
+                .or_else(|| name.strip_prefix("\0set:"))
+                .or_else(|| name.strip_prefix("\0meth:"))
+                .unwrap_or(name);
             return Err(EcmaError::TypeError(format!(
-                "Cannot initialize private member '{name}' on non-object"
+                "Cannot initialize private member '{display}' on non-object"
             )));
         };
-        self.heap.init_private(bag, name, val)
+        if let Some(key) = name.strip_prefix("\0get:") {
+            self.heap.init_private_getter(bag, key, val)
+        } else if let Some(key) = name.strip_prefix("\0set:") {
+            self.heap.init_private_setter(bag, key, val)
+        } else if let Some(key) = name.strip_prefix("\0meth:") {
+            self.heap.init_private_method(bag, key, val)
+        } else {
+            self.heap.init_private(bag, name, val)
+        }
     }
 
     /// Reads a private member (`#name`) with brand checking.
@@ -356,11 +387,18 @@ impl Vm {
                 "Cannot read private member '{name}' from an object whose class did not declare it"
             )));
         };
-        self.heap.get_private(bag, name).ok_or_else(|| {
-            EcmaError::TypeError(format!(
+        let Some(entry) = self.heap.get_private(bag, name) else {
+            return Err(EcmaError::TypeError(format!(
                 "Cannot read private member '{name}' from an object whose class did not declare it"
-            ))
-        })
+            )));
+        };
+        match entry {
+            PrivateEntry::Field(v) | PrivateEntry::Method(v) => Ok(v),
+            PrivateEntry::Accessor { get: Some(g), .. } => self.call_value(g, obj, &[]),
+            PrivateEntry::Accessor { get: None, .. } => Err(EcmaError::TypeError(format!(
+                "Private accessor '{name}' has no getter"
+            ))),
+        }
     }
 
     /// Writes a private member (`#name`) with brand checking.
@@ -375,12 +413,27 @@ impl Vm {
                 "Cannot write private member '{name}' to an object whose class did not declare it"
             )));
         };
-        if !self.heap.set_private(bag, name, val) {
+        let Some(entry) = self.heap.get_private(bag, name) else {
             return Err(EcmaError::TypeError(format!(
                 "Cannot write private member '{name}' to an object whose class did not declare it"
             )));
+        };
+        match entry {
+            PrivateEntry::Field(_) => {
+                let _ = self.heap.set_private(bag, name, val);
+                Ok(())
+            }
+            PrivateEntry::Method(_) => Err(EcmaError::TypeError(format!(
+                "Cannot assign to private method '{name}'"
+            ))),
+            PrivateEntry::Accessor { set: Some(s), .. } => {
+                self.call_value(s, obj, &[val])?;
+                Ok(())
+            }
+            PrivateEntry::Accessor { set: None, .. } => Err(EcmaError::TypeError(format!(
+                "Private accessor '{name}' has no setter"
+            ))),
         }
-        Ok(())
     }
 
     /// Checks whether private member (`#name`) exists on an object or class constructor.
@@ -586,7 +639,15 @@ impl Vm {
                 {
                     return true;
                 }
-                self.typed_array_proto
+                match self.heap.get(handle) {
+                    Some(HeapObject::TypedArray(ta)) => self
+                        .typed_array_protos
+                        .get(ta.kind as usize)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto),
+                    _ => self.typed_array_proto,
+                }
             }
             HeapKind::RegExp => {
                 if matches!(
@@ -1455,6 +1516,56 @@ impl Vm {
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
             HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
+                if h.kind() == HeapKind::Array {
+                    if is_async {
+                        if let Some(iter) = self.lookup_symbol_iterator(val, true)? {
+                            self.write_reg(frame_idx, dst, iter);
+                            return Ok(());
+                        }
+                        return Err(EcmaError::TypeError("Object is not iterable".into()));
+                    }
+                    if let Some(sym_ctor) = self.globals.get("Symbol").copied() {
+                        let sym = self.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
+                        if !sym.is_undefined() {
+                            let key = self.to_property_key(sym).into_owned();
+                            let method =
+                                if self.array_props_len > 0 && self.array_props.contains_key(&h) {
+                                    self.get_prop_ic(val, &key, u32::MAX, 0)?
+                                } else {
+                                    self.get_proto_property(self.array_proto, val, &key)?
+                                };
+                            if method.is_nullish() {
+                                return Err(EcmaError::TypeError("Object is not iterable".into()));
+                            }
+                            let is_default = self.array_proto.is_some_and(|ap| {
+                                self.heap
+                                    .get_own_property(ap, "values", &self.shapes)
+                                    .is_some_and(|v| {
+                                        v.to_bits() == method.to_bits()
+                                            && method
+                                                .as_handle()
+                                                .is_some_and(|mh| mh.kind() == HeapKind::NativeFn)
+                                    })
+                            });
+                            if !is_default {
+                                let is_callable = method.as_handle().is_some_and(|mh| {
+                                    matches!(
+                                        mh.kind(),
+                                        HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+                                    )
+                                });
+                                if !is_callable {
+                                    return Err(EcmaError::TypeError(
+                                        "Symbol.iterator is not a function".into(),
+                                    ));
+                                }
+                                let iter = self.call_value(method, val, &[])?;
+                                self.write_reg(frame_idx, dst, iter);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let iter = self.heap.alloc_object(self.object_proto)?;
                 let _ = self
                     .heap

@@ -662,7 +662,12 @@ impl Compiler {
             for pm in private_methods {
                 let mreg = c.alloc_temp()?;
                 c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
-                let name_idx = c.cur_mut()?.add_string_const(&pm.name)?;
+                let encoded_name = match pm.kind {
+                    MethodKind::Getter => format!("\0get:{}", pm.name),
+                    MethodKind::Setter => format!("\0set:{}", pm.name),
+                    MethodKind::Normal => format!("\0meth:{}", pm.name),
+                };
+                let name_idx = c.cur_mut()?.add_string_const(&encoded_name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
                     obj: this_reg,
                     name_idx,
@@ -676,21 +681,31 @@ impl Compiler {
                 } else {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
                 }
-                let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
-                if field.is_private {
-                    c.cur_mut()?.emit(OpCode::InitPrivate {
+                if let Some(key_expr) = &field.computed_key {
+                    let key_reg = c.alloc_temp()?;
+                    c.compile_expr(key_expr, key_reg)?;
+                    c.cur_mut()?.emit(OpCode::SetIndex {
                         obj: this_reg,
-                        name_idx,
+                        key: key_reg,
                         val: val_reg,
                     });
                 } else {
-                    let ic_idx = c.cur_mut()?.add_ic()?;
-                    c.cur_mut()?.emit(OpCode::SetPropIc {
-                        obj: this_reg,
-                        name_idx,
-                        val: val_reg,
-                        ic_idx,
-                    });
+                    let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
+                    if field.is_private {
+                        c.cur_mut()?.emit(OpCode::InitPrivate {
+                            obj: this_reg,
+                            name_idx,
+                            val: val_reg,
+                        });
+                    } else {
+                        let ic_idx = c.cur_mut()?.add_ic()?;
+                        c.cur_mut()?.emit(OpCode::SetPropIc {
+                            obj: this_reg,
+                            name_idx,
+                            val: val_reg,
+                            ic_idx,
+                        });
+                    }
                 }
             }
             Ok(())
@@ -811,26 +826,29 @@ impl Compiler {
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
 
-        let mut param_defaults: Vec<(u16, &Expr)> = Vec::new();
-        let mut destruct_params: Vec<(u16, &Pattern)> = Vec::new();
+        type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
+        let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
-            let reg = match &param.pattern {
-                Pattern::Ident(name) => self.declare_local(name, false)?,
+            let (reg, destruct, inferred_name) = match &param.pattern {
+                Pattern::Ident(name) => {
+                    (self.declare_local(name, false)?, None, Some(name.as_str()))
+                }
                 pat => {
                     let r = self.declare_local(&format!("__param_{i}"), false)?;
-                    destruct_params.push((r, pat));
-                    r
+                    (r, Some(pat), None)
                 }
             };
-            if let Some(default_expr) = &param.default {
-                param_defaults.push((reg, default_expr));
+            if param.default.is_some() || destruct.is_some() {
+                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
         }
-        for (reg, default_expr) in param_defaults {
-            self.emit_default_if_undef(reg, default_expr)?;
-        }
-        for (reg, pat) in destruct_params {
-            self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+        for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
+            if let Some(default_expr) = default_expr {
+                self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+            }
+            if let Some(pat) = destruct_pat {
+                self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+            }
         }
 
         let param_shadows_arguments = func
@@ -937,26 +955,31 @@ impl Compiler {
         state.upvalues = vec![UpvalueDesc::Upvalue(0); lazy.upvalue_names.len()];
         compiler.funcs.push(state);
 
-        let mut param_defaults: Vec<(u16, &Expr)> = Vec::new();
-        let mut destruct_params: Vec<(u16, &Pattern)> = Vec::new();
+        type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
+        let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         for (i, param) in lazy.params.iter().enumerate() {
-            let reg = match &param.pattern {
-                Pattern::Ident(name) => compiler.declare_local(name, false)?,
+            let (reg, destruct, inferred_name) = match &param.pattern {
+                Pattern::Ident(name) => (
+                    compiler.declare_local(name, false)?,
+                    None,
+                    Some(name.as_str()),
+                ),
                 pat => {
                     let r = compiler.declare_local(&format!("__param_{i}"), false)?;
-                    destruct_params.push((r, pat));
-                    r
+                    (r, Some(pat), None)
                 }
             };
-            if let Some(default_expr) = &param.default {
-                param_defaults.push((reg, default_expr));
+            if param.default.is_some() || destruct.is_some() {
+                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
         }
-        for (reg, default_expr) in param_defaults {
-            compiler.emit_default_if_undef(reg, default_expr)?;
-        }
-        for (reg, pat) in destruct_params {
-            compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+        for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
+            if let Some(default_expr) = default_expr {
+                compiler.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+            }
+            if let Some(pat) = destruct_pat {
+                compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+            }
         }
 
         let param_shadows_arguments = lazy
@@ -1000,14 +1023,14 @@ impl Compiler {
         if self.cur()?.is_script {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
-                c.compile_class_value_with_binding(class, tmp, Some(&name))
+                c.compile_class_value_with_binding(class, tmp, Some(&name), None)
             })
         } else {
             let reg = match self.lookup_local_in_scope(&name) {
                 Some((existing, _)) => existing,
                 None => self.declare_local(&name, false)?,
             };
-            self.compile_class_value_with_binding(class, reg, None)?;
+            self.compile_class_value_with_binding(class, reg, None, None)?;
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(&name, reg)?;
             }
@@ -1016,7 +1039,16 @@ impl Compiler {
     }
 
     pub(super) fn compile_class_value(&mut self, class: &ClassDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_class_value_with_binding(class, dst, None)
+        self.compile_class_value_with_binding(class, dst, None, None)
+    }
+
+    pub(super) fn compile_class_value_named(
+        &mut self,
+        class: &ClassDecl,
+        dst: u16,
+        inferred_name: Option<&str>,
+    ) -> EcmaResult<()> {
+        self.compile_class_value_with_binding(class, dst, None, inferred_name)
     }
 
     fn compile_class_value_with_binding(
@@ -1024,6 +1056,7 @@ impl Compiler {
         class: &ClassDecl,
         dst: u16,
         bind_global: Option<&str>,
+        inferred_name: Option<&str>,
     ) -> EcmaResult<()> {
         let inner_binding_reg = if bind_global.is_none() {
             if let Some(inner_name) = class.name.as_deref().filter(|n| !n.is_empty()) {
@@ -1074,7 +1107,7 @@ impl Compiler {
             .map(|(name, _)| (name.clone(), false));
         let static_super_ctx = super_binding.as_ref().map(|(name, _)| (name.clone(), true));
 
-        let ctor_decl = class
+        let mut ctor_decl = class
             .methods
             .iter()
             .find(|m| {
@@ -1110,6 +1143,11 @@ impl Compiler {
                     }
                 }
             });
+        if class.name.as_deref().is_none_or(str::is_empty)
+            && let Some(name) = inferred_name
+        {
+            ctor_decl.name = Some(name.to_owned());
+        }
         let inst_fields: Vec<ClassField> = class
             .fields
             .iter()

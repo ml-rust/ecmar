@@ -388,7 +388,7 @@ impl JsonParser {
 
     fn skip_ws(&mut self) {
         while let Some(ch) = self.peek() {
-            if ch.is_whitespace() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 self.advance();
             } else {
                 break;
