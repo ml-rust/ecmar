@@ -3445,4 +3445,65 @@ mod tests {
         assert_eq!(ok, JsValue::from_bool(true));
         Ok(())
     }
+
+    #[test]
+    fn array_destructuring_locals_not_clobbered_by_body_temps() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            // 1. Arrow / function array-destructured params + heavy body temp pressure.
+            const sumPair = ([a, b]) => {
+              const t = (((1 + 2) * (3 + 4)) + ((5 + 6) * (7 + 8))) + ((9 + 10) * (11 + 12));
+              let acc = t - t;
+              for (const x of a) acc += x;
+              for (const y of b) acc += y;
+              return acc;
+            };
+            const r1 = sumPair([[1, 2, 3], [4, 5, 6]]);
+
+            // 2. for (const [k, v] of entries) + heavy body temp pressure before iterating v.
+            const entries = [['x', [10, 20]], ['y', [30, 40]]];
+            let r2 = 0;
+            for (const [k, v] of entries) {
+              const noise = (((1 + 2) * (3 + 4)) + ((5 + 6) * (7 + 8))) + k.length;
+              r2 += noise - noise;
+              for (const n of v) r2 += n;
+            }
+
+            // 3. catch ([a, b]) + heavy body temp pressure.
+            let r3 = 0;
+            try {
+              throw [[7, 8], [9, 10]];
+            } catch ([a, b]) {
+              const noise = (((1 + 2) * (3 + 4)) + ((5 + 6) * (7 + 8)));
+              r3 += noise - noise;
+              for (const n of [...a, ...b]) r3 += n;
+            }
+
+            // 4. Promise.all(...).then(([a, b]) => ...)
+            globalThis.__pRes = 0;
+            Promise.all([[1, 2], [3, 4]]).then(([a, b]) => {
+              const noise = (((1 + 2) * (3 + 4)) + ((5 + 6) * (7 + 8)));
+              let s = noise - noise;
+              for (const n of a) s += n;
+              for (const n of b) s += n;
+              globalThis.__pRes = s;
+            });
+
+            // 5. Custom [Symbol.iterator] on a Function object.
+            function fnIter() {}
+            fnIter[Symbol.iterator] = function* () { yield 11; yield 22; };
+            let r5 = 0;
+            for (const n of fnIter) r5 += n;
+            const r5b = Array.from(fnIter);
+
+            r1 === 21 && r2 === 100 && r3 === 34 && r5 === 33 && r5b.length === 2 && r5b[1] === 22
+            "#,
+        )?;
+        realm.vm_mut().drain_microtasks()?;
+        let p_res = realm.eval("globalThis.__pRes")?;
+        assert_eq!(ok, JsValue::from_bool(true));
+        assert_eq!(p_res, JsValue::from_int(10));
+        Ok(())
+    }
 }

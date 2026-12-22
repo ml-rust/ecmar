@@ -180,7 +180,22 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
                 return Err(EcmaError::TypeError("Object is not iterable".into()));
             }
         }
-        _ => return Err(EcmaError::TypeError("Value is not iterable".into())),
+        _ => {
+            if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
+                let Some(ih) = iter.as_handle() else {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                };
+                if ih.kind() == HeapKind::Iterator {
+                    return Ok(ih);
+                }
+                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
+                    source: IteratorSource::Wrapped(iter),
+                }));
+            }
+            return Err(EcmaError::TypeError("Value is not iterable".into()));
+        }
     };
     vm.heap.alloc(HeapObject::Iterator(JsIterator { source }))
 }

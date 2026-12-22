@@ -1613,7 +1613,13 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_handle(iter));
                 Ok(())
             }
-            _ => Err(EcmaError::TypeError("Value is not iterable".into())),
+            _ => {
+                if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
+                    self.write_reg(frame_idx, dst, iter);
+                    return Ok(());
+                }
+                Err(EcmaError::TypeError("Value is not iterable".into()))
+            }
         }
     }
 

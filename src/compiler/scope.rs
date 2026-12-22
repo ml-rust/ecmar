@@ -142,7 +142,13 @@ impl FuncState {
     }
 
     pub(super) fn restore_regs(&mut self, saved: u16) {
-        self.next_reg = saved.max(self.boxed_reg_watermark);
+        let local_watermark = self
+            .locals
+            .iter()
+            .map(|l| l.reg.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.next_reg = saved.max(self.boxed_reg_watermark).max(local_watermark);
     }
 
     pub(super) fn add_const(&mut self, c: Constant) -> EcmaResult<u16> {

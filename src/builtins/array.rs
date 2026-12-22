@@ -438,6 +438,11 @@ fn array_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             | HeapKind::Iterator,
         ) => array_from_iterable(vm, src, map_fn, this_arg),
         _ => {
+            if src.as_handle().is_some()
+                && let Some(iter) = vm.lookup_symbol_iterator(src, false)?
+            {
+                return array_from_iterable(vm, iter, map_fn, this_arg);
+            }
             let h = vm.heap.alloc_array(Vec::new())?;
             Ok(JsValue::from_handle(h))
         }
