@@ -2001,7 +2001,7 @@ impl Vm {
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
-        let osr_tier_up_threshold = if is_large_fn { 8 } else { 1 };
+        let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
             let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
@@ -2081,7 +2081,7 @@ impl Vm {
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                if !self.sync_jit {
+                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
@@ -2117,6 +2117,7 @@ impl Vm {
                     self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                     self.stats.jit_fg_compile_ns =
                         self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    self.record_sync_tier2_ns(fg_ns);
                     if recompiled.is_some() {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_tier2_compiles += 1;
@@ -2281,7 +2282,7 @@ impl Vm {
                 );
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
-                if !self.sync_jit {
+                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
@@ -2313,10 +2314,11 @@ impl Vm {
                             .map(std::sync::Arc::new),
                         _ => None,
                     };
-                    self.stats.jit_compile_ns = self
-                        .stats
-                        .jit_compile_ns
-                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                    self.stats.jit_fg_compile_ns =
+                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    self.record_sync_tier2_ns(fg_ns);
                     if recompiled.is_some() {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_tier2_compiles += 1;
@@ -2490,7 +2492,7 @@ impl Vm {
 
         match outcome {
             crate::jit::JitOutcome::Value(bits) => {
-                if !self.sync_jit {
+                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
                     let should_enqueue = match &boxed_key {
                         Some(boxed) => self
                             .osr_boxed_cache
@@ -3199,10 +3201,19 @@ impl Vm {
                 .fast_execs
                 .saturating_add(u32::try_from(elem_len).unwrap_or(u32::MAX));
         }
-        let is_small_cmp = self
-            .protos
-            .get(proto_id as usize)
-            .is_some_and(|p| p.code.len() <= 64 && p.reg_count <= 32);
+        let (is_small_cmp, has_cold_ics, proto_ic_epoch) =
+            self.protos.get(proto_id as usize).map(|p| {
+                (
+                    p.code.len() <= 64 && p.reg_count <= 32,
+                    !p.ics.is_empty() && p.ic_epoch == 0,
+                    p.ic_epoch,
+                )
+            })?;
+        // Avoid compiling a comparator with completely empty property ICs; let
+        // the initial sort calls warm the ICs in the interpreter/baseline first.
+        if has_cold_ics {
+            return None;
+        }
         let needs_compile = self
             .jit_table
             .get(proto_id as usize)
@@ -3211,7 +3222,8 @@ impl Vm {
                 !entry.disabled
                     && (entry.compiled.is_none()
                         || entry.tier == JitCodeTier::Baseline
-                        || !entry.optimized)
+                        || !entry.optimized
+                        || entry.compiled_ic_epoch != proto_ic_epoch)
             });
         if needs_compile {
             if is_small_cmp && elem_len >= 64 && self.can_spend_sync_tier2_budget() {
@@ -3512,6 +3524,7 @@ mod jit_deopt_tests {
     fn sync_jit_cfg() -> VmConfig {
         VmConfig {
             sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
             baseline_threshold: u32::MAX,
             ..VmConfig::default()
         }
