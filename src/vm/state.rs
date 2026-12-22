@@ -11,7 +11,7 @@ use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
-use crate::shape::ShapeTable;
+use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
 
 /// Default cooperative fuel budget (50 million loop/call ticks).
@@ -265,6 +265,7 @@ pub(crate) struct LastRegExpMatch {
     pub(crate) end: usize,
     pub(crate) groups: [Option<(usize, usize)>; 10],
     pub(crate) last_paren: Option<(usize, usize)>,
+    pub(crate) pending_regex: Option<(std::sync::Arc<regexr::Regex>, usize)>,
 }
 
 /// `#[repr(C)]` entry in the epoch-gated `GetGlobal` inline cache.
@@ -408,6 +409,8 @@ pub struct Vm {
     pub(crate) template_cache: FxHashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
+    /// Cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
+    pub(crate) regexp_match_bag_shape: Option<ShapeId>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
     pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
@@ -576,6 +579,7 @@ impl Vm {
             array_props_len: 0,
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
+            regexp_match_bag_shape: None,
             regex_cache: FxHashMap::default(),
             pending_exception: None,
             async_continuations: FxHashMap::default(),
@@ -701,7 +705,37 @@ impl Vm {
             end,
             groups,
             last_paren,
+            pending_regex: None,
         });
+    }
+
+    /// Records a match lazily from `RegExp.prototype.test` without running capture extraction.
+    pub(crate) fn record_regexp_match_lazy(
+        &mut self,
+        input: Handle,
+        regex: std::sync::Arc<regexr::Regex>,
+        start_byte: usize,
+    ) {
+        self.last_regexp_match = Some(LastRegExpMatch {
+            input,
+            start: 0,
+            end: 0,
+            groups: [None; 10],
+            last_paren: None,
+            pending_regex: Some((regex, start_byte)),
+        });
+    }
+
+    /// Returns the cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
+    pub(crate) fn regexp_match_bag_shape(&mut self) -> EcmaResult<ShapeId> {
+        if let Some(shape) = self.regexp_match_bag_shape {
+            return Ok(shape);
+        }
+        let (s1, _, _) = self.shapes.try_transition(ShapeId::ROOT, "index")?;
+        let (s2, _, _) = self.shapes.try_transition(s1, "input")?;
+        let (s3, _, _) = self.shapes.try_transition(s2, "groups")?;
+        self.regexp_match_bag_shape = Some(s3);
+        Ok(s3)
     }
 
     /// Attaches a static property onto a native function or constructor by `NativeFnId`.

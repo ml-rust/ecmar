@@ -2170,6 +2170,36 @@ impl Heap {
         }))
     }
 
+    /// Allocates an ordinary object with `shape` and three initialized inline slots.
+    pub(crate) fn alloc_object_with_inline_3(
+        &mut self,
+        proto: Option<Handle>,
+        shape: ShapeId,
+        slots: [JsValue; 3],
+    ) -> EcmaResult<Handle> {
+        let handle = self.alloc(HeapObject::Object(JsObject {
+            shape,
+            slot_len: 3,
+            overflow: None,
+            proto,
+            descriptors: None,
+            dict: None,
+            private_fields: None,
+            frozen: false,
+            extensible: true,
+            is_prototype: false,
+            host_data: None,
+        }))?;
+        let idx = handle.index() as usize;
+        if let Some(dst) = self.inline_slots.get_mut(idx).and_then(|r| r.get_mut(..3)) {
+            dst.copy_from_slice(&slots);
+        }
+        if self.fast_meta_enabled {
+            self.refresh_fast_meta(handle);
+        }
+        Ok(handle)
+    }
+
     /// Marks an ordinary object as having been installed as a prototype.
     #[inline]
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
