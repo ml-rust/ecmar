@@ -17,36 +17,34 @@ pub fn optimize_proto(proto: &mut FunctionProto, captured_locals: &[u16]) -> boo
         return false;
     }
 
-    let len = proto.code.len();
-    let is_target = compute_jump_targets(&proto.code);
-    let has_try = proto
-        .code
-        .iter()
-        .any(|op| matches!(op, OpCode::PushTry { .. }));
+    let code = std::sync::Arc::make_mut(&mut proto.code);
+    let len = code.len();
+    let is_target = compute_jump_targets(code);
+    let has_try = code.iter().any(|op| matches!(op, OpCode::PushTry { .. }));
     let mut i = 0;
     while i < len {
         if i + 1 < len
             && let (OpCode::LoadSmi { dst: tmp, val: 1 }, OpCode::Add { dst, a, b }) =
-                (proto.code[i], proto.code[i + 1])
+                (code[i], code[i + 1])
             && dst == a
             && b == tmp
             && dst != tmp
             && !is_target[i + 1]
             && !captured_locals.contains(&tmp)
-            && is_reg_dead_after(&proto.code, i + 2, tmp, has_try)
+            && is_reg_dead_after(code, i + 2, tmp, has_try)
         {
-            proto.code[i] = OpCode::IncLocal { dst };
-            proto.code[i + 1] = OpCode::Nop;
+            code[i] = OpCode::IncLocal { dst };
+            code[i + 1] = OpCode::Nop;
             i += 2;
             continue;
         }
 
-        match proto.code[i] {
+        match code[i] {
             OpCode::Add { dst, a, b } => {
-                proto.code[i] = OpCode::AddInt { dst, a, b };
+                code[i] = OpCode::AddInt { dst, a, b };
             }
             OpCode::Lt { dst, a, b } => {
-                proto.code[i] = OpCode::LessInt { dst, a, b };
+                code[i] = OpCode::LessInt { dst, a, b };
             }
             _ => {}
         }
@@ -197,8 +195,8 @@ mod tests {
             is_arrow: false,
             is_strict: false,
             arguments_reg: None,
-            code,
-            constants: Vec::new(),
+            code: std::sync::Arc::new(code),
+            constants: std::sync::Arc::new(Vec::new()),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),

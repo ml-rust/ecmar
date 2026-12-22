@@ -727,7 +727,8 @@ impl Compiler {
             && extra_stmts.is_empty()
             && bind_this_as.is_none()
             && effective_super.is_none()
-            && self.cur()?.with_depth == 0;
+            && self.cur()?.with_depth == 0
+            && func.body.len() >= 3;
         if can_defer
             && let Some(candidate_names) =
                 super::scope::collect_free_identifiers(&func.params, &func.body)
@@ -770,8 +771,8 @@ impl Compiler {
                 is_arrow: func.is_arrow,
                 is_strict,
                 arguments_reg: None,
-                code: Vec::new(),
-                constants: Vec::new(),
+                code: std::sync::Arc::new(Vec::new()),
+                constants: std::sync::Arc::new(Vec::new()),
                 upvalues,
                 ics: Vec::new(),
                 live_proto_ics: Box::new([]),

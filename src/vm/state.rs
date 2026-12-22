@@ -1029,7 +1029,7 @@ impl Vm {
         let base_id = self.protos.len() as u32;
         if base_id > 0 {
             for proto in new_protos.iter_mut() {
-                for op in &mut proto.code {
+                for op in std::sync::Arc::make_mut(&mut proto.code) {
                     if let OpCode::MakeClosure { proto_id, .. } = op {
                         *proto_id = proto_id.saturating_add(base_id);
                     }
@@ -1060,7 +1060,7 @@ impl Vm {
         };
         let base_nested = self.rebase_and_load_protos(&mut nested);
         if base_nested > 0 {
-            for op in &mut compiled.code {
+            for op in std::sync::Arc::make_mut(&mut compiled.code) {
                 if let OpCode::MakeClosure {
                     proto_id: child_id, ..
                 } = op

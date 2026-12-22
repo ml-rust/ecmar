@@ -227,8 +227,8 @@ impl FuncState {
             is_arrow: self.is_arrow,
             is_strict: self.is_strict,
             arguments_reg: self.arguments_reg,
-            code: self.code,
-            constants: self.constants,
+            code: std::sync::Arc::new(self.code),
+            constants: std::sync::Arc::new(self.constants),
             upvalues: self.upvalues,
             live_proto_ics: if self.ics.is_empty() {
                 Box::new([])
@@ -974,83 +974,280 @@ pub(super) fn collect_free_identifiers<'a>(
 ) -> Option<Vec<&'a str>> {
     let mut out = Vec::new();
     let mut seen = crate::fxhash::FxHashSet::default();
+    let mut bound = crate::fxhash::FxHashSet::default();
+    let mut added = Vec::new();
     for param in params {
-        if !collect_pattern_free_idents(&param.pattern, &mut seen, &mut out) {
+        if !collect_pattern_free_idents(&param.pattern, &mut bound, &mut seen, &mut out) {
             return None;
         }
         if let Some(default_expr) = &param.default
-            && !collect_expr_free_idents(default_expr, &mut seen, &mut out)
+            && !collect_expr_free_idents(default_expr, &mut bound, &mut seen, &mut out)
         {
             return None;
         }
+        bind_pattern_names(&param.pattern, &mut bound, &mut added);
     }
-    if !collect_stmts_free_idents(body, &mut seen, &mut out) {
+    bind_hoisted_vars_in_stmts(body, &mut bound, &mut added);
+    bind_lexical_decls_in_stmts(body, &mut bound, &mut added);
+    if !collect_stmts_free_idents(body, &mut bound, &mut seen, &mut out) {
         return None;
     }
+    unbind_names(&mut bound, added);
     Some(out)
+}
+
+fn bind_name<'a>(
+    name: &'a str,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    added: &mut Vec<&'a str>,
+) {
+    if bound.insert(name) {
+        added.push(name);
+    }
+}
+
+fn unbind_names<'a>(bound: &mut crate::fxhash::FxHashSet<&'a str>, added: Vec<&'a str>) {
+    for name in added {
+        bound.remove(name);
+    }
+}
+
+fn bind_pattern_names<'a>(
+    pattern: &'a crate::ast::Pattern,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    added: &mut Vec<&'a str>,
+) {
+    match pattern {
+        crate::ast::Pattern::Ident(name) => bind_name(name, bound, added),
+        crate::ast::Pattern::Array(elems) => {
+            for e in elems {
+                if let Some(p) = &e.pattern {
+                    bind_pattern_names(p, bound, added);
+                }
+            }
+        }
+        crate::ast::Pattern::Object(props) => {
+            for p in props {
+                match p {
+                    crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                        bind_pattern_names(pattern, bound, added);
+                    }
+                    crate::ast::ObjectPatProp::Rest(name) => {
+                        bind_name(name, bound, added);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bind_hoisted_vars_in_stmts<'a>(
+    stmts: &'a [Stmt],
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    added: &mut Vec<&'a str>,
+) {
+    for stmt in stmts {
+        bind_hoisted_vars_in_stmt(stmt, bound, added);
+    }
+}
+
+fn bind_hoisted_vars_in_stmt<'a>(
+    stmt: &'a Stmt,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    added: &mut Vec<&'a str>,
+) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: crate::ast::VarKind::Var,
+            pattern,
+            ..
+        } => bind_pattern_names(pattern, bound, added),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => bind_hoisted_vars_in_stmts(ss, bound, added),
+        Stmt::Labeled { body, .. } => bind_hoisted_vars_in_stmt(body, bound, added),
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                bind_hoisted_vars_in_stmts(&c.body, bound, added);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            bind_hoisted_vars_in_stmt(then_branch, bound, added);
+            if let Some(eb) = else_branch.as_deref() {
+                bind_hoisted_vars_in_stmt(eb, bound, added);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            bind_hoisted_vars_in_stmt(body, bound, added);
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = init {
+                for (pat, _) in decls {
+                    bind_pattern_names(pat, bound, added);
+                }
+            }
+            bind_hoisted_vars_in_stmt(body, bound, added);
+        }
+        Stmt::ForOf {
+            kind,
+            pattern,
+            body,
+            ..
+        }
+        | Stmt::ForIn {
+            kind,
+            pattern,
+            body,
+            ..
+        } => {
+            if *kind == Some(crate::ast::VarKind::Var) {
+                bind_pattern_names(pattern, bound, added);
+            }
+            bind_hoisted_vars_in_stmt(body, bound, added);
+        }
+        Stmt::Try(t) => {
+            bind_hoisted_vars_in_stmts(&t.block, bound, added);
+            if let Some(cb) = t.catch_body.as_deref() {
+                bind_hoisted_vars_in_stmts(cb, bound, added);
+            }
+            if let Some(fb) = t.finally_body.as_deref() {
+                bind_hoisted_vars_in_stmts(fb, bound, added);
+            }
+        }
+        // Do not cross into nested function bodies.
+        Stmt::Function(_)
+        | Stmt::VarDecl { .. }
+        | Stmt::Empty
+        | Stmt::Expr(_)
+        | Stmt::Class(_)
+        | Stmt::Return(_)
+        | Stmt::Throw(_)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::With { .. }
+        | Stmt::Import(_)
+        | Stmt::Export(_) => {}
+    }
+}
+
+fn bind_lexical_decls_in_stmts<'a>(
+    stmts: &'a [Stmt],
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    added: &mut Vec<&'a str>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl {
+                kind: crate::ast::VarKind::Let | crate::ast::VarKind::Const,
+                pattern,
+                ..
+            } => bind_pattern_names(pattern, bound, added),
+            Stmt::VarDeclList(ss) => bind_lexical_decls_in_stmts(ss, bound, added),
+            Stmt::Function(f) => {
+                if let Some(name) = f.name.as_deref() {
+                    bind_name(name, bound, added);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn push_free_ident<'a>(
     name: &'a str,
+    bound: &crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) {
-    if seen.insert(name) {
+    if !bound.contains(name) && seen.insert(name) {
         out.push(name);
     }
 }
 
 fn collect_stmts_free_idents<'a>(
     stmts: &'a [Stmt],
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
-    stmts.iter().all(|s| collect_stmt_free_idents(s, seen, out))
+    stmts
+        .iter()
+        .all(|s| collect_stmt_free_idents(s, bound, seen, out))
+}
+
+fn collect_scoped_stmts_free_idents<'a>(
+    stmts: &'a [Stmt],
+    extra_binding: Option<&'a str>,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    let mut added = Vec::new();
+    if let Some(name) = extra_binding {
+        bind_name(name, bound, &mut added);
+    }
+    bind_lexical_decls_in_stmts(stmts, bound, &mut added);
+    let ok = collect_stmts_free_idents(stmts, bound, seen, out);
+    unbind_names(bound, added);
+    ok
 }
 
 fn collect_stmt_free_idents<'a>(
     stmt: &'a Stmt,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::With { .. } | Stmt::Class(_) | Stmt::Import(_) | Stmt::Export(_) => false,
-        Stmt::Function(f) => collect_func_free_idents(f, seen, out),
-        Stmt::Expr(e) | Stmt::Throw(e) => collect_expr_free_idents(e, seen, out),
+        Stmt::Function(f) => collect_func_free_idents(f, bound, seen, out),
+        Stmt::Expr(e) | Stmt::Throw(e) => collect_expr_free_idents(e, bound, seen, out),
         Stmt::Return(opt) => opt
             .as_ref()
-            .is_none_or(|e| collect_expr_free_idents(e, seen, out)),
-        Stmt::Block(ss) | Stmt::VarDeclList(ss) => collect_stmts_free_idents(ss, seen, out),
+            .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),
+        Stmt::Block(ss) => collect_scoped_stmts_free_idents(ss, None, bound, seen, out),
+        Stmt::VarDeclList(ss) => collect_stmts_free_idents(ss, bound, seen, out),
         Stmt::VarDecl { pattern, init, .. } => {
-            collect_pattern_free_idents(pattern, seen, out)
+            collect_pattern_free_idents(pattern, bound, seen, out)
                 && init
                     .as_ref()
-                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+                    .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
         }
-        Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, seen, out),
+        Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, bound, seen, out),
         Stmt::Switch { discr, cases } => {
-            collect_expr_free_idents(discr, seen, out)
-                && cases.iter().all(|c| {
-                    c.test
-                        .as_ref()
-                        .is_none_or(|e| collect_expr_free_idents(e, seen, out))
-                        && collect_stmts_free_idents(&c.body, seen, out)
-                })
+            if !collect_expr_free_idents(discr, bound, seen, out) {
+                return false;
+            }
+            let mut added = Vec::new();
+            for c in cases {
+                bind_lexical_decls_in_stmts(&c.body, bound, &mut added);
+            }
+            let ok = cases.iter().all(|c| {
+                c.test
+                    .as_ref()
+                    .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
+                    && collect_stmts_free_idents(&c.body, bound, seen, out)
+            });
+            unbind_names(bound, added);
+            ok
         }
         Stmt::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            collect_expr_free_idents(cond, seen, out)
-                && collect_stmt_free_idents(then_branch, seen, out)
+            collect_expr_free_idents(cond, bound, seen, out)
+                && collect_stmt_free_idents(then_branch, bound, seen, out)
                 && else_branch
                     .as_deref()
-                    .is_none_or(|s| collect_stmt_free_idents(s, seen, out))
+                    .is_none_or(|s| collect_stmt_free_idents(s, bound, seen, out))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            collect_expr_free_idents(cond, seen, out) && collect_stmt_free_idents(body, seen, out)
+            collect_expr_free_idents(cond, bound, seen, out)
+                && collect_stmt_free_idents(body, bound, seen, out)
         }
         Stmt::For {
             init,
@@ -1058,76 +1255,121 @@ fn collect_stmt_free_idents<'a>(
             update,
             body,
         } => {
+            let mut added = Vec::new();
+            if let Some(crate::ast::ForInit::Vars(
+                crate::ast::VarKind::Let | crate::ast::VarKind::Const,
+                decls,
+            )) = init
+            {
+                for (pat, _) in decls {
+                    bind_pattern_names(pat, bound, &mut added);
+                }
+            }
             let init_ok = match init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().all(|(pat, e)| {
-                    collect_pattern_free_idents(pat, seen, out)
+                    collect_pattern_free_idents(pat, bound, seen, out)
                         && e.as_ref()
-                            .is_none_or(|expr| collect_expr_free_idents(expr, seen, out))
+                            .is_none_or(|expr| collect_expr_free_idents(expr, bound, seen, out))
                 }),
-                Some(crate::ast::ForInit::Expr(e)) => collect_expr_free_idents(e, seen, out),
+                Some(crate::ast::ForInit::Expr(e)) => collect_expr_free_idents(e, bound, seen, out),
                 None => true,
             };
-            init_ok
+            let ok = init_ok
                 && cond
                     .as_ref()
-                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
+                    .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
                 && update
                     .as_ref()
-                    .is_none_or(|e| collect_expr_free_idents(e, seen, out))
-                && collect_stmt_free_idents(body, seen, out)
+                    .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
+                && collect_stmt_free_idents(body, bound, seen, out);
+            unbind_names(bound, added);
+            ok
         }
         Stmt::ForOf {
+            kind,
             pattern,
             iterable,
             body,
             ..
         } => {
-            collect_pattern_free_idents(pattern, seen, out)
-                && collect_expr_free_idents(iterable, seen, out)
-                && collect_stmt_free_idents(body, seen, out)
+            let mut added = Vec::new();
+            if matches!(
+                kind,
+                Some(crate::ast::VarKind::Let | crate::ast::VarKind::Const)
+            ) {
+                bind_pattern_names(pattern, bound, &mut added);
+            }
+            let ok = collect_pattern_free_idents(pattern, bound, seen, out)
+                && collect_expr_free_idents(iterable, bound, seen, out)
+                && collect_stmt_free_idents(body, bound, seen, out);
+            unbind_names(bound, added);
+            ok
         }
         Stmt::ForIn {
+            kind,
             pattern,
             object,
             body,
             ..
         } => {
-            collect_pattern_free_idents(pattern, seen, out)
-                && collect_expr_free_idents(object, seen, out)
-                && collect_stmt_free_idents(body, seen, out)
+            let mut added = Vec::new();
+            if matches!(
+                kind,
+                Some(crate::ast::VarKind::Let | crate::ast::VarKind::Const)
+            ) {
+                bind_pattern_names(pattern, bound, &mut added);
+            }
+            let ok = collect_pattern_free_idents(pattern, bound, seen, out)
+                && collect_expr_free_idents(object, bound, seen, out)
+                && collect_stmt_free_idents(body, bound, seen, out);
+            unbind_names(bound, added);
+            ok
         }
         Stmt::Try(t) => {
-            collect_stmts_free_idents(&t.block, seen, out)
-                && t.catch_body
-                    .as_deref()
-                    .is_none_or(|ss| collect_stmts_free_idents(ss, seen, out))
+            collect_scoped_stmts_free_idents(&t.block, None, bound, seen, out)
+                && t.catch_body.as_deref().is_none_or(|ss| {
+                    collect_scoped_stmts_free_idents(ss, t.catch_param.as_deref(), bound, seen, out)
+                })
                 && t.finally_body
                     .as_deref()
-                    .is_none_or(|ss| collect_stmts_free_idents(ss, seen, out))
+                    .is_none_or(|ss| collect_scoped_stmts_free_idents(ss, None, bound, seen, out))
         }
     }
 }
 
 fn collect_func_free_idents<'a>(
     func: &'a crate::ast::FuncDecl,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
+    let mut added = Vec::new();
+    let mut ok = true;
     for param in &func.params {
-        if !collect_pattern_free_idents(&param.pattern, seen, out) {
-            return false;
+        if !collect_pattern_free_idents(&param.pattern, bound, seen, out) {
+            ok = false;
+            break;
         }
         if let Some(default_expr) = &param.default
-            && !collect_expr_free_idents(default_expr, seen, out)
+            && !collect_expr_free_idents(default_expr, bound, seen, out)
         {
-            return false;
+            ok = false;
+            break;
         }
+        bind_pattern_names(&param.pattern, bound, &mut added);
     }
-    collect_stmts_free_idents(&func.body, seen, out)
+    if ok {
+        bind_hoisted_vars_in_stmts(&func.body, bound, &mut added);
+        bind_lexical_decls_in_stmts(&func.body, bound, &mut added);
+        ok = collect_stmts_free_idents(&func.body, bound, seen, out);
+    }
+    unbind_names(bound, added);
+    ok
 }
 
 fn collect_expr_free_idents<'a>(
     expr: &'a Expr,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
@@ -1136,7 +1378,7 @@ fn collect_expr_free_idents<'a>(
             if name == "eval" {
                 return false;
             }
-            push_free_ident(name, seen, out);
+            push_free_ident(name, bound, seen, out);
             true
         }
         Expr::NewTarget | Expr::Super | Expr::Class(_) | Expr::DynamicImport(_) => false,
@@ -1149,10 +1391,10 @@ fn collect_expr_free_idents<'a>(
         | Expr::This
         | Expr::TemplateObject { .. }
         | Expr::ImportMeta => true,
-        Expr::Function(f) => collect_func_free_idents(f, seen, out),
+        Expr::Function(f) => collect_func_free_idents(f, bound, seen, out),
         Expr::Array(elems) => elems.iter().all(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
-                collect_expr_free_idents(x, seen, out)
+                collect_expr_free_idents(x, bound, seen, out)
             }
         }),
         Expr::Object(props) => props.iter().all(|p| match p {
@@ -1162,8 +1404,8 @@ fn collect_expr_free_idents<'a>(
                 value,
                 ..
             } => {
-                (!*computed || collect_expr_free_idents(key, seen, out))
-                    && collect_expr_free_idents(value, seen, out)
+                (!*computed || collect_expr_free_idents(key, bound, seen, out))
+                    && collect_expr_free_idents(value, bound, seen, out)
             }
             crate::ast::ObjectProp::Accessor {
                 key,
@@ -1171,55 +1413,57 @@ fn collect_expr_free_idents<'a>(
                 func,
                 ..
             } => {
-                (!*computed || collect_expr_free_idents(key, seen, out))
-                    && collect_func_free_idents(func, seen, out)
+                (!*computed || collect_expr_free_idents(key, bound, seen, out))
+                    && collect_func_free_idents(func, bound, seen, out)
             }
-            crate::ast::ObjectProp::Spread(x) => collect_expr_free_idents(x, seen, out),
+            crate::ast::ObjectProp::Spread(x) => collect_expr_free_idents(x, bound, seen, out),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().all(|e| collect_expr_free_idents(e, seen, out))
-        }
-        Expr::Unary { arg, .. } => collect_expr_free_idents(arg, seen, out),
-        Expr::Update { target, .. } => collect_expr_free_idents(target, seen, out),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs
+            .iter()
+            .all(|e| collect_expr_free_idents(e, bound, seen, out)),
+        Expr::Unary { arg, .. } => collect_expr_free_idents(arg, bound, seen, out),
+        Expr::Update { target, .. } => collect_expr_free_idents(target, bound, seen, out),
         Expr::Binary { left, right, .. } => {
-            collect_expr_free_idents(left, seen, out) && collect_expr_free_idents(right, seen, out)
+            collect_expr_free_idents(left, bound, seen, out)
+                && collect_expr_free_idents(right, bound, seen, out)
         }
-        Expr::HasPrivate { object, .. } => collect_expr_free_idents(object, seen, out),
+        Expr::HasPrivate { object, .. } => collect_expr_free_idents(object, bound, seen, out),
         Expr::Conditional {
             cond,
             then_expr,
             else_expr,
         } => {
-            collect_expr_free_idents(cond, seen, out)
-                && collect_expr_free_idents(then_expr, seen, out)
-                && collect_expr_free_idents(else_expr, seen, out)
+            collect_expr_free_idents(cond, bound, seen, out)
+                && collect_expr_free_idents(then_expr, bound, seen, out)
+                && collect_expr_free_idents(else_expr, bound, seen, out)
         }
         Expr::Assign { target, value, .. } => {
-            collect_expr_free_idents(target, seen, out)
-                && collect_expr_free_idents(value, seen, out)
+            collect_expr_free_idents(target, bound, seen, out)
+                && collect_expr_free_idents(value, bound, seen, out)
         }
-        Expr::Member { object, .. } => collect_expr_free_idents(object, seen, out),
+        Expr::Member { object, .. } => collect_expr_free_idents(object, bound, seen, out),
         Expr::Index { object, index, .. } => {
-            collect_expr_free_idents(object, seen, out)
-                && collect_expr_free_idents(index, seen, out)
+            collect_expr_free_idents(object, bound, seen, out)
+                && collect_expr_free_idents(index, bound, seen, out)
         }
         Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            collect_expr_free_idents(callee, seen, out)
+            collect_expr_free_idents(callee, bound, seen, out)
                 && args.iter().all(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        collect_expr_free_idents(x, seen, out)
+                        collect_expr_free_idents(x, bound, seen, out)
                     }
                 })
         }
         Expr::Yield { arg, .. } => arg
             .as_deref()
-            .is_none_or(|e| collect_expr_free_idents(e, seen, out)),
-        Expr::Await(e) => collect_expr_free_idents(e, seen, out),
+            .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),
+        Expr::Await(e) => collect_expr_free_idents(e, bound, seen, out),
     }
 }
 
 fn collect_pattern_free_idents<'a>(
     pattern: &'a crate::ast::Pattern,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
@@ -1228,10 +1472,10 @@ fn collect_pattern_free_idents<'a>(
         crate::ast::Pattern::Array(elems) => elems.iter().all(|e| {
             e.pattern
                 .as_ref()
-                .is_none_or(|p| collect_pattern_free_idents(p, seen, out))
+                .is_none_or(|p| collect_pattern_free_idents(p, bound, seen, out))
                 && e.default
                     .as_ref()
-                    .is_none_or(|d| collect_expr_free_idents(d, seen, out))
+                    .is_none_or(|d| collect_expr_free_idents(d, bound, seen, out))
         }),
         crate::ast::Pattern::Object(props) => props.iter().all(|p| match p {
             crate::ast::ObjectPatProp::Key {
@@ -1240,11 +1484,11 @@ fn collect_pattern_free_idents<'a>(
                 pattern,
                 default,
             } => {
-                (!*computed || collect_expr_free_idents(key, seen, out))
-                    && collect_pattern_free_idents(pattern, seen, out)
+                (!*computed || collect_expr_free_idents(key, bound, seen, out))
+                    && collect_pattern_free_idents(pattern, bound, seen, out)
                     && default
                         .as_ref()
-                        .is_none_or(|d| collect_expr_free_idents(d, seen, out))
+                        .is_none_or(|d| collect_expr_free_idents(d, bound, seen, out))
             }
             crate::ast::ObjectPatProp::Rest(_) => true,
         }),

@@ -555,7 +555,7 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     let mut has_loop_back = false;
     let mut single_op_count = 0usize;
     let mut call_ops = 0usize;
-    for op in &proto.code {
+    for op in proto.code.iter() {
         if !is_op_supported(*op, proto, reg_count, code_len) {
             return false;
         }
@@ -787,7 +787,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
 
 pub(crate) fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
     let mut set: HashSet<u16> = initial_boxed.iter().copied().collect();
-    for op in &proto.code {
+    for op in proto.code.iter() {
         if let OpCode::BoxLocal { reg } = *op {
             set.insert(reg);
         }
@@ -4215,7 +4215,7 @@ fn emit_inlined_pure_callee(
 
     // Create a block for every jump target in the callee.
     let mut target_blocks: Vec<Option<Block>> = vec![None; callee.code.len()];
-    for op in &callee.code {
+    for op in callee.code.iter() {
         let target = match *op {
             OpCode::Jump { target }
             | OpCode::JumpIfFalse { target, .. }
@@ -10835,8 +10835,8 @@ mod tests {
             is_arrow: false,
             is_strict: false,
             arguments_reg: None,
-            code,
-            constants,
+            code: std::sync::Arc::new(code),
+            constants: std::sync::Arc::new(constants),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),

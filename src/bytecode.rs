@@ -916,9 +916,9 @@ pub struct FunctionProto {
     /// Optional register holding the `arguments` array for non-arrow functions.
     pub arguments_reg: Option<u16>,
     /// Instruction stream.
-    pub code: Vec<OpCode>,
+    pub code: std::sync::Arc<Vec<OpCode>>,
     /// Constant pool.
-    pub constants: Vec<Constant>,
+    pub constants: std::sync::Arc<Vec<Constant>>,
     /// Upvalue capture descriptors.
     pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.

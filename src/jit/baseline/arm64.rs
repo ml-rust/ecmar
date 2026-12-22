@@ -1208,7 +1208,7 @@ mod tests {
             is_arrow: false,
             is_strict: false,
             arguments_reg: None,
-            code: vec![
+            code: std::sync::Arc::new(vec![
                 OpCode::LoadSmi { dst: 1, val: 0 },
                 OpCode::LoadConst { dst: 2, idx: 0 },
                 OpCode::LoadThis { dst: 3 },
@@ -1231,8 +1231,8 @@ mod tests {
                 OpCode::LoopBack { target: 3 },
                 OpCode::PopTry,
                 OpCode::Return { src: 1 },
-            ],
-            constants: vec![Constant::Number(1.0)],
+            ]),
+            constants: std::sync::Arc::new(vec![Constant::Number(1.0)]),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),

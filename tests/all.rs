@@ -3953,8 +3953,8 @@ fn baseline_jit_compile_speed_under_50us() {
         is_arrow: false,
         is_strict: false,
         arguments_reg: None,
-        code,
-        constants: Vec::new(),
+        code: std::sync::Arc::new(code),
+        constants: std::sync::Arc::new(Vec::new()),
         upvalues: Vec::new(),
         ics: Vec::new(),
         live_proto_ics: Box::new([]),
@@ -4219,7 +4219,7 @@ fn lazy_inner_function_skips_uncalled_and_preserves_closures() -> ecmar::EcmaRes
     let mut src = String::new();
     for i in 0..20 {
         src.push_str(&format!(
-            "function uncalled_{i}(a, b) {{ var z = a + b + {i}; return z * 2; }}\n"
+            "function uncalled_{i}(a, b) {{ var z = a + b + {i}; var w = z * 2; return w; }}\n"
         ));
     }
     src.push_str(
@@ -4227,15 +4227,25 @@ fn lazy_inner_function_skips_uncalled_and_preserves_closures() -> ecmar::EcmaRes
            let acc = 10;\n\
            const fns = [];\n\
            for (let i = 0; i < 4; i++) {\n\
-             fns.push(() => i + acc);\n\
+             fns.push(() => {\n\
+               const v = i + acc;\n\
+               const w = v;\n\
+               return w;\n\
+             });\n\
            }\n\
            const mutate = (d) => {\n\
-             acc += d;\n\
+             const next = acc + d;\n\
+             acc = next;\n\
              return acc;\n\
            };\n\
            const outer = (x) => {\n\
-             const inner = (y) => x + y + acc;\n\
-             return inner;\n\
+             const inner = (y) => {\n\
+               const sum = x + y;\n\
+               const total = sum + acc;\n\
+               return total;\n\
+             };\n\
+             const fnRef = inner;\n\
+             return fnRef;\n\
            };\n\
            const r1 = mutate(5);\n\
            const r2 = fns[0]() + fns[3]();\n\
@@ -4250,6 +4260,31 @@ fn lazy_inner_function_skips_uncalled_and_preserves_closures() -> ecmar::EcmaRes
     assert_eq!(res.as_number(), Some(15447.0));
     // Materialized protos: run, loop arrow, mutate, outer, inner = 5 (none of the 20 uncalled_*).
     assert_eq!(realm.stats().lazy_compilations, 5);
+    Ok(())
+}
+
+#[test]
+fn lazy_inner_function_recursive_and_default_param_shadowing() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let res = realm.eval(
+        "function run() {\n\
+           function fact(n) {\n\
+             const one = 1;\n\
+             if (n <= one) return one;\n\
+             return n * fact(n - one);\n\
+           }\n\
+           const x = 10;\n\
+           function f(a = x) {\n\
+             const b = 1;\n\
+             var x = 2;\n\
+             return a + b + x;\n\
+           }\n\
+           return fact(5) * 100 + f();\n\
+         }\n\
+         run();",
+    )?;
+    // fact(5) = 120, f() = 10 + 1 + 2 = 13 => 12013
+    assert_eq!(res.as_number(), Some(12013.0));
     Ok(())
 }
 

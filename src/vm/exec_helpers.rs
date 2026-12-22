@@ -1791,6 +1791,24 @@ impl Vm {
                 continue;
             }
             self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(res.compile_ns);
+            if self.code_arena.allocated_bytes().saturating_mul(8)
+                >= self.code_arena.max_bytes().saturating_mul(7)
+            {
+                let active_protos: crate::fxhash::FxHashSet<u32> = self
+                    .frames
+                    .iter()
+                    .map(|f| f.proto_id)
+                    .chain(
+                        self.jit_frames[..self.jit_frames_len]
+                            .iter()
+                            .map(|jf| jf.proto_id),
+                    )
+                    .collect();
+                self.osr_unboxed_cache
+                    .retain(|(pid, _), _| active_protos.contains(pid));
+                self.osr_boxed_cache
+                    .retain(|(pid, _, _), _| active_protos.contains(pid));
+            }
             let slot_count = match res.kind {
                 crate::jit::bg::BgJobKind::WholeFn { .. } => param_count,
                 crate::jit::bg::BgJobKind::Osr { .. } => reg_count,
@@ -2519,7 +2537,7 @@ impl Vm {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for op in &proto.code {
+        for op in proto.code.iter() {
             if let crate::bytecode::OpCode::MakeClosure {
                 proto_id: child_id, ..
             } = *op

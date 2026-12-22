@@ -413,6 +413,12 @@ impl CodeArena {
         self.allocated_bytes
     }
 
+    /// Returns the configured maximum byte capacity for this arena.
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     fn ensure_slab_for(&mut self, len: usize) -> Result<usize, String> {
         if let Some(slab) = &self.current_slab {
             let aligned = align_up(self.cursor, CODE_ALIGN)?;
