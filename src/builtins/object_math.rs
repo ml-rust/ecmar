@@ -3781,10 +3781,11 @@ fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => match vm.array_props.get(&h).copied() {
-            Some(crate::vm::ArrayPropBag::Obj(bag)) => Some(bag),
-            None => None,
-        },
+        | HeapKind::FinalizationRegistry => vm
+            .array_props
+            .get(&h)
+            .copied()
+            .map(|crate::vm::ArrayPropBag::Obj(bag)| bag),
         HeapKind::Function => match vm.heap.get(h) {
             Some(HeapObject::Function(f)) => f.props,
             _ => None,
