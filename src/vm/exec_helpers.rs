@@ -3681,7 +3681,10 @@ impl Vm {
                 && (self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
                     || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
             let use_sync_tier2 = self.sync_jit
-                || (has_osr && self.jit_frames_len == 0 && self.can_spend_sync_tier2_budget());
+                || (has_osr
+                    && self.frames.len() <= 2
+                    && self.jit_frames_len == 0
+                    && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {
