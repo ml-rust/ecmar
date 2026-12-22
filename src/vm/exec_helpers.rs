@@ -2629,8 +2629,8 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    fn baseline_tier_up_threshold(has_loop: bool) -> u32 {
-        if has_loop { 16 } else { 256 }
+    fn baseline_tier_up_threshold() -> u32 {
+        256
     }
 
     #[cfg(feature = "jit")]
@@ -2718,7 +2718,7 @@ impl Vm {
                 && entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles;
             let tier_up = if is_baseline {
-                entry.fast_execs >= Self::baseline_tier_up_threshold(has_loop)
+                entry.fast_execs >= Self::baseline_tier_up_threshold()
             } else {
                 !entry.optimized
                     && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
@@ -2949,7 +2949,7 @@ impl Vm {
                 }
                 let has_loop = proto.is_some_and(|p| p.has_loop);
                 if entry.tier == JitCodeTier::Baseline {
-                    entry.fast_execs >= Self::baseline_tier_up_threshold(has_loop)
+                    entry.fast_execs >= Self::baseline_tier_up_threshold()
                 } else {
                     (entry.compiled_ic_epoch != proto_ic_epoch
                         && entry.recompile_count < max_recompiles)

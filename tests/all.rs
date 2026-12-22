@@ -4502,3 +4502,152 @@ fn baseline_jit_try_finally_return_no_double_exec() -> ecmar::EcmaResult<()> {
     assert_eq!(out.as_int(), Some(20190));
     Ok(())
 }
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn baseline_jit_fast_getter_new_obj_arr_typeof_and_str_eq() -> ecmar::EcmaResult<()> {
+    use core::ffi::c_void;
+    use ecmar::{FastGetterSpec, JsValue, PropertyAttributes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct GetterData {
+        hits: Arc<AtomicUsize>,
+    }
+
+    unsafe extern "C" fn drop_getter_data(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            unsafe { drop(Box::from_raw(ptr.cast::<GetterData>())) };
+        }
+    }
+
+    unsafe extern "C" fn fast_get_or_fallback(
+        user_data: *mut c_void,
+        this_bits: u64,
+        embedder_slots: *mut u64,
+        embedder_slots_len: usize,
+        out_status: *mut i32,
+    ) -> u64 {
+        let Some(handle) = JsValue::from_bits(this_bits).as_handle() else {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        };
+        let idx = handle.index() as usize;
+        if idx >= embedder_slots_len {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let slot = unsafe { *embedder_slots.add(idx) };
+        if slot == 99 {
+            // Force slow-path fallback on sentinel value.
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let data = unsafe { &*user_data.cast::<GetterData>() };
+        data.hits.fetch_add(1, Ordering::SeqCst);
+        unsafe { *out_status = 0 };
+        JsValue::from_int(slot as i32).to_bits()
+    }
+
+    let mut realm = Realm::with_config(VmConfig {
+        baseline_threshold: 1,
+        ..VmConfig::default()
+    })?;
+    let proto =
+        realm.register_constructor("BaseNode", Box::new(|_, _, _| Ok(JsValue::undefined())))?;
+    let (obj_hit, obj_fb) = {
+        let vm = realm.vm_mut();
+        let hit = vm.heap.alloc_object(Some(proto))?;
+        let fb = vm.heap.alloc_object(Some(proto))?;
+        (hit, fb)
+    };
+    realm.set_embedder_slot(obj_hit, 7);
+    realm.set_embedder_slot(obj_fb, 99);
+
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let g_data = Box::into_raw(Box::new(GetterData {
+        hits: Arc::clone(&fast_hits),
+    }))
+    .cast::<c_void>();
+    let slow_hits_cb = Arc::clone(&slow_hits);
+    let getter_val = unsafe {
+        realm.alloc_host_getter_fast(
+            Box::new(move |vm, this_val, _args| {
+                slow_hits_cb.fetch_add(1, Ordering::SeqCst);
+                let cur = this_val
+                    .as_handle()
+                    .map(|h| vm.get_embedder_slot(h))
+                    .unwrap_or(0);
+                Ok(JsValue::from_int(cur as i32))
+            }),
+            FastGetterSpec {
+                func: fast_get_or_fallback,
+                user_data: g_data,
+                user_data_drop: Some(drop_getter_data),
+            },
+        )?
+    };
+    realm.define_accessor(
+        proto,
+        "slotVal",
+        Some(getter_val),
+        None,
+        PropertyAttributes::default(),
+    )?;
+    {
+        let vm = realm.vm_mut();
+        vm.set_global("gHit", JsValue::from_handle(obj_hit));
+        vm.set_global("gFb", JsValue::from_handle(obj_fb));
+    }
+
+    let out = realm.eval(
+        r#"
+        function check(x, s) {
+            let o = { a: 1 };
+            let arr = [1, 2, 3];
+            let t =
+                (typeof undefined === "undefined" ? 1 : 0) +
+                (typeof null === "object" ? 1 : 0) +
+                (typeof true === "boolean" ? 1 : 0) +
+                (typeof 42 === "number" ? 1 : 0) +
+                (typeof 3.5 === "number" ? 1 : 0) +
+                (typeof "hi" === "string" ? 1 : 0) +
+                (typeof o === "object" ? 1 : 0) +
+                (typeof arr === "object" ? 1 : 0) +
+                (typeof check === "function" ? 1 : 0);
+            let same = (s === "hello") ? 10 : 0;
+            let diff = (s !== "world") ? 100 : 0;
+            return o.a + arr.length + t + same + diff + x;
+        }
+        function readGetter(n) {
+            return n.slotVal;
+        }
+        function protoMethodSum(obj, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += obj.getVal();
+            }
+            return acc;
+        }
+        let base = { getVal() { return 2; } };
+        let inst = Object.create(base);
+        let r = 0;
+        for (let i = 0; i < 4; i++) {
+            r += check(i, i % 2 === 0 ? "hello" : "other");
+        }
+        let g = 0;
+        for (let i = 0; i < 6; i++) {
+            g += readGetter(gHit);
+        }
+        g += readGetter(gFb);
+        let p = protoMethodSum(inst, 10);
+        r * 1000000 + p * 1000 + g;
+        "#,
+    )?;
+    // r = 478, protoMethodSum(inst, 10) = 20, g = 6*7 + 99 = 141
+    assert_eq!(out.as_int(), Some(478_020_141));
+    assert!(fast_hits.load(Ordering::SeqCst) > 0);
+    assert!(slow_hits.load(Ordering::SeqCst) > 0);
+    Ok(())
+}

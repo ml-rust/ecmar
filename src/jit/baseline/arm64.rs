@@ -22,7 +22,7 @@ use crate::value::JsValue;
 
 const MAX_BASELINE_ARM64_CODE_LEN: usize = 16_384;
 
-const TAG_MASK: u64 = 0xfff8_0000_0000_0000;
+const TAG_MASK: u64 = 0xffff_0000_0000_0000;
 const TAG_INT: u64 = 0xfff9_0000_0000_0000;
 const TAG_BOOL: u64 = 0xfffa_0000_0000_0000;
 const TAG_NULL: u64 = 0xfffb_0000_0000_0000;
