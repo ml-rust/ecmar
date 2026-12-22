@@ -61,6 +61,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::Not { dst, .. }
         | OpCode::BitNot { dst, .. }
         | OpCode::Typeof { dst, .. }
+        | OpCode::ToString { dst, .. }
         | OpCode::Call { dst, .. }
         | OpCode::CallMethod { dst, .. }
         | OpCode::SuperCall { dst, .. }
@@ -439,7 +440,7 @@ impl Vm {
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };
         self.materialize_lazy_proto(proto_id)?;
-        let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict) =
+        let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict, is_class_ctor) =
             match self.protos.get(proto_id as usize) {
                 Some(p) => (
                     p.reg_count,
@@ -448,9 +449,16 @@ impl Vm {
                     p.arguments_reg,
                     p.is_arrow,
                     p.is_strict,
+                    p.is_class_ctor,
                 ),
                 None => return Err(EcmaError::TypeError("Missing function prototype".into())),
             };
+        let effective_new_target = bound_new_target.unwrap_or(new_target);
+        if is_class_ctor && effective_new_target.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Class constructor cannot be invoked without 'new'".into(),
+            ));
+        }
         let mut effective_this = bound_this.unwrap_or(this_val);
         if is_derived_ctor {
             effective_this = JsValue::empty();
@@ -461,7 +469,6 @@ impl Vm {
         {
             effective_this = self.global_this;
         }
-        let effective_new_target = bound_new_target.unwrap_or(new_target);
         if !is_generator {
             #[cfg(feature = "jit")]
             self.poll_bg_compilations();
@@ -3119,6 +3126,47 @@ impl Vm {
                 let val = self.read_reg(frame_idx, src);
                 let ty = self.typeof_value(val)?;
                 self.write_reg(frame_idx, dst, ty);
+            }
+            OpCode::ToString { dst, src } => {
+                let val = self.read_reg(frame_idx, src);
+                let out = if let Some(h) = val.as_handle() {
+                    match h.kind() {
+                        HeapKind::String => val,
+                        HeapKind::Symbol => {
+                            return Err(EcmaError::TypeError(
+                                "Cannot convert a Symbol value to a string".into(),
+                            ));
+                        }
+                        HeapKind::BigInt => {
+                            let s = self.format_value(val);
+                            self.heap.alloc_string(s)?
+                        }
+                        _ => {
+                            let prim = self.to_primitive_hint(val, "string")?;
+                            if let Some(ph) = prim.as_handle() {
+                                match ph.kind() {
+                                    HeapKind::String => prim,
+                                    HeapKind::Symbol => {
+                                        return Err(EcmaError::TypeError(
+                                            "Cannot convert a Symbol value to a string".into(),
+                                        ));
+                                    }
+                                    _ => {
+                                        let s = self.format_value(prim);
+                                        self.heap.alloc_string(s)?
+                                    }
+                                }
+                            } else {
+                                let s = self.format_value(prim);
+                                self.heap.alloc_string(s)?
+                            }
+                        }
+                    }
+                } else {
+                    let s = self.format_value(val);
+                    self.heap.alloc_string(s)?
+                };
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::Jump { target } => {
                 if let Some(f) = self.frames.get_mut(frame_idx) {

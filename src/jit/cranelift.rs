@@ -611,6 +611,7 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::InheritClass { .. }
             | OpCode::SetPrivate { .. }
             | OpCode::InitPrivate { .. }
+            | OpCode::ToString { .. }
     )
 }
 
@@ -648,7 +649,8 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::Pos { dst, src }
         | OpCode::Not { dst, src }
         | OpCode::BitNot { dst, src }
-        | OpCode::Typeof { dst, src } => valid_reg(dst) && valid_reg(src),
+        | OpCode::Typeof { dst, src }
+        | OpCode::ToString { dst, src } => valid_reg(dst) && valid_reg(src),
         OpCode::GetPropIc { dst, obj, .. } => valid_reg(dst) && valid_reg(obj),
         OpCode::SetPropIc { obj, val, .. } => valid_reg(obj) && valid_reg(val),
         OpCode::GetIndex { dst, obj, key } => valid_reg(dst) && valid_reg(obj) && valid_reg(key),
@@ -1909,6 +1911,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::Not { dst, src }
         | OpCode::BitNot { dst, src }
         | OpCode::Typeof { dst, src }
+        | OpCode::ToString { dst, src }
         | OpCode::GetPropIc { dst, obj: src, .. }
         | OpCode::GetPrivate { dst, obj: src, .. }
         | OpCode::HasPrivate { dst, obj: src, .. }
@@ -10855,6 +10858,7 @@ mod tests {
             is_generator: false,
             is_arrow: false,
             is_strict: false,
+            is_class_ctor: false,
             arguments_reg: None,
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),

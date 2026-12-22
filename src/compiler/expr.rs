@@ -611,6 +611,8 @@ impl Compiler {
         for (i, expr) in exprs.iter().enumerate() {
             let tmp = self.alloc_temp()?;
             self.compile_expr(expr, tmp)?;
+            self.cur_mut()?
+                .emit(OpCode::ToString { dst: tmp, src: tmp });
             self.cur_mut()?.emit(OpCode::Add {
                 dst,
                 a: dst,

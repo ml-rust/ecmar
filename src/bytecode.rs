@@ -611,6 +611,13 @@ pub enum OpCode {
         /// Operand register.
         src: u16,
     },
+    /// ECMAScript `ToString(src)` conversion (calls `toString` before `valueOf`, throws on Symbol).
+    ToString {
+        /// Destination register.
+        dst: u16,
+        /// Operand register.
+        src: u16,
+    },
     /// Unconditional forward/arbitrary jump.
     Jump {
         /// Target instruction index.
@@ -913,6 +920,8 @@ pub struct FunctionProto {
     pub is_arrow: bool,
     /// Whether this function executes in ECMAScript strict mode.
     pub is_strict: bool,
+    /// Whether this function is a class constructor (requires `new`).
+    pub is_class_ctor: bool,
     /// Optional register holding the `arguments` array for non-arrow functions.
     pub arguments_reg: Option<u16>,
     /// Instruction stream.

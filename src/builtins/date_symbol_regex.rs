@@ -202,7 +202,12 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         }
     }
 
-    let ctor = vm.alloc_builtin(regexp_ctor)?;
+    let regexp_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: regexp_ctor,
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(regexp_ctor_id))?);
     let ctor_nid = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,

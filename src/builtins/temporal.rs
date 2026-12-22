@@ -1818,7 +1818,11 @@ fn strip_annotations(input: &str) -> EcmaResult<(&str, Option<String>, Option<St
                 // Scanning right-to-left: overwrite so the leftmost calendar annotation wins.
                 cal = Some(val.to_string());
             }
-        } else if tz.is_none() {
+        } else if tz.is_some() {
+            return Err(EcmaError::RangeError(
+                "Multiple time zone annotations are not allowed".into(),
+            ));
+        } else {
             tz = Some(inner.to_string());
         }
         rest = &rest[..open];
@@ -2052,6 +2056,11 @@ fn parse_iso_time_core(s: &str) -> EcmaResult<TemporalPlainTimeData> {
     if !(1..=3).contains(&parts.len()) {
         return Err(EcmaError::RangeError(format!("Invalid ISO time: {s}")));
     }
+    if frac.is_some() && parts.len() != 3 {
+        return Err(EcmaError::RangeError(format!(
+            "Fractional hours or minutes are not allowed in ISO time: {s}"
+        )));
+    }
     let hour = parse_digits(parts[0])? as u8;
     let minute = if parts.len() >= 2 {
         parse_digits(parts[1])? as u8
@@ -2173,6 +2182,7 @@ fn parse_iso_duration(raw: &str) -> EcmaResult<TemporalDurationData> {
     let mut dur = TemporalDurationData::default();
     let mut num_buf = String::new();
     let mut saw_any = false;
+    let mut last_date_unit: i8 = -1;
     for ch in date_part.chars() {
         if ch.is_ascii_digit() {
             num_buf.push(ch);
@@ -2182,17 +2192,35 @@ fn parse_iso_duration(raw: &str) -> EcmaResult<TemporalDurationData> {
                 .map_err(|_| EcmaError::RangeError(format!("Invalid ISO duration: {raw}")))?;
             num_buf.clear();
             saw_any = true;
-            match ch {
-                'Y' | 'y' => dur.years = val * sign,
-                'M' | 'm' => dur.months = val * sign,
-                'W' | 'w' => dur.weeks = val * sign,
-                'D' | 'd' => dur.days = val * sign,
+            let unit_rank = match ch {
+                'Y' | 'y' => {
+                    dur.years = val * sign;
+                    0
+                }
+                'M' | 'm' => {
+                    dur.months = val * sign;
+                    1
+                }
+                'W' | 'w' => {
+                    dur.weeks = val * sign;
+                    2
+                }
+                'D' | 'd' => {
+                    dur.days = val * sign;
+                    3
+                }
                 _ => {
                     return Err(EcmaError::RangeError(format!(
                         "Invalid duration designator '{ch}'"
                     )));
                 }
+            };
+            if unit_rank <= last_date_unit {
+                return Err(EcmaError::RangeError(format!(
+                    "Duplicate or out-of-order duration unit '{ch}': {raw}"
+                )));
             }
+            last_date_unit = unit_rank;
         }
     }
     if !num_buf.is_empty() {
@@ -2208,6 +2236,7 @@ fn parse_iso_duration(raw: &str) -> EcmaResult<TemporalDurationData> {
         }
         let apply_sign = |v: i128| -> f64 { if v == 0 { 0.0 } else { (v as f64) * sign } };
         let mut saw_fraction = false;
+        let mut last_time_unit: i8 = -1;
         for ch in tp.chars() {
             if ch.is_ascii_digit() || ch == '.' || ch == ',' {
                 num_buf.push(if ch == ',' { '.' } else { ch });
@@ -2217,6 +2246,22 @@ fn parse_iso_duration(raw: &str) -> EcmaResult<TemporalDurationData> {
                         "Invalid ISO duration: {raw}"
                     )));
                 }
+                let unit_rank = match ch {
+                    'H' | 'h' => 0,
+                    'M' | 'm' => 1,
+                    'S' | 's' => 2,
+                    _ => {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid duration designator '{ch}'"
+                        )));
+                    }
+                };
+                if unit_rank <= last_time_unit {
+                    return Err(EcmaError::RangeError(format!(
+                        "Duplicate or out-of-order duration unit '{ch}': {raw}"
+                    )));
+                }
+                last_time_unit = unit_rank;
                 let (int_str, frac_str) = match num_buf.split_once('.') {
                     Some((i, f)) => {
                         if i.is_empty()
@@ -3551,6 +3596,25 @@ fn opt_prop_str(vm: &mut Vm, obj: JsValue, key: &str) -> EcmaResult<Option<Strin
     Ok(Some(vm.to_js_string(v)?))
 }
 
+fn opt_prop_tz_str(vm: &mut Vm, obj: JsValue, key: &str) -> EcmaResult<Option<String>> {
+    if obj.is_undefined() || obj.is_null() {
+        return Ok(None);
+    }
+    let v = vm.get_property(obj, key)?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(s) = vm.heap.as_str(v) {
+        return Ok(Some(s.into_owned()));
+    }
+    if let Ok(z) = get_host::<TemporalZonedDateTimeData>(vm, v, "Temporal.ZonedDateTime") {
+        return Ok(Some(z.time_zone.clone()));
+    }
+    Err(EcmaError::TypeError(
+        "timeZone must be a string or Temporal.ZonedDateTime".into(),
+    ))
+}
+
 fn to_calendar_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
     if val.is_undefined() {
         return Ok(ISO_CALENDAR.to_string());
@@ -4065,7 +4129,7 @@ fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZone
         microsecond: opt_prop_f64(vm, val, "microsecond")?.unwrap_or(0.0).trunc() as u16,
         nanosecond: opt_prop_f64(vm, val, "nanosecond")?.unwrap_or(0.0).trunc() as u16,
     };
-    let time_zone = opt_prop_str(vm, val, "timeZone")?
+    let time_zone = opt_prop_tz_str(vm, val, "timeZone")?
         .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
     let off = parse_tz_offset_ns(&time_zone)?;
     let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
@@ -5021,13 +5085,35 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             if let Some(y) = opt_prop_f64(vm, like, "year")? {
                 cy = y.trunc() as i32;
             }
-            if let Some(m) = opt_prop_f64(vm, like, "month")? {
-                let mi = m.trunc() as i32;
-                let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
-                if mi < 1 || (mi > max_m && overflow == "reject") {
-                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+            match (month_opt, mc_opt) {
+                (Some(m), Some(mc)) => {
+                    let mi = m.trunc() as i32;
+                    let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    cm = mi.min(max_m) as u8;
                 }
-                cm = mi.min(max_m) as u8;
+                (Some(m), None) => {
+                    let mi = m.trunc() as i32;
+                    let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    cm = mi.min(max_m) as u8;
+                }
+                (None, Some(mc)) => {
+                    cm = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                }
+                (None, None) => {}
             }
             if let Some(day) = opt_prop_f64(vm, like, "day")? {
                 let di = day.trunc() as i32;
@@ -5053,12 +5139,33 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         if let Some(y) = opt_prop_f64(vm, like, "year")? {
             d.year = y.trunc() as i32;
         }
-        if let Some(m) = opt_prop_f64(vm, like, "month")? {
-            let mi = m.trunc() as i32;
-            if mi < 1 || (mi > 12 && overflow == "reject") {
-                return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        match (month_opt, mc_opt) {
+            (Some(m), Some(mc)) => {
+                let mi = m.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                if mi as u8 != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({mi}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                d.month = mi.min(12) as u8;
             }
-            d.month = mi.min(12) as u8;
+            (Some(m), None) => {
+                let mi = m.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                d.month = mi.min(12) as u8;
+            }
+            (None, Some(mc)) => {
+                d.month = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+            }
+            (None, None) => {}
         }
         if let Some(day) = opt_prop_f64(vm, like, "day")? {
             let di = day.trunc() as i32;
@@ -5217,7 +5324,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let (tz, time) = if let Some(s) = vm.heap.as_str(a) {
             (s.into_owned(), TemporalPlainTimeData::default())
         } else {
-            let tz = opt_prop_str(vm, a, "timeZone")?
+            let tz = opt_prop_tz_str(vm, a, "timeZone")?
                 .ok_or_else(|| EcmaError::TypeError("timeZone is required".into()))?;
             let pt = vm.get_property(a, "plainTime")?;
             let time = if pt.is_undefined() {
@@ -5665,12 +5772,43 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         if let Some(v) = opt_prop_f64(vm, like, "year")? {
             dt.date.year = v.trunc() as i32;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "month")? {
-            let mi = v.trunc() as i32;
-            if mi < 1 || (mi > 12 && overflow == "reject") {
-                return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        match (month_opt, mc_opt) {
+            (Some(v), Some(mc)) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                let mc_m = parse_month_code_for_calendar(
+                    &mc,
+                    &dt.date.calendar,
+                    Some(dt.date.year),
+                    overflow,
+                )?;
+                if mi as u8 != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({mi}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                dt.date.month = mi.min(12) as u8;
             }
-            dt.date.month = mi.min(12) as u8;
+            (Some(v), None) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                dt.date.month = mi.min(12) as u8;
+            }
+            (None, Some(mc)) => {
+                dt.date.month = parse_month_code_for_calendar(
+                    &mc,
+                    &dt.date.calendar,
+                    Some(dt.date.year),
+                    overflow,
+                )?;
+            }
+            (None, None) => {}
         }
         if let Some(v) = opt_prop_f64(vm, like, "day")? {
             let di = v.trunc() as i32;
@@ -6605,12 +6743,33 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         if let Some(v) = opt_prop_f64(vm, like, "year")? {
             d.year = v.trunc() as i32;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "month")? {
-            let mi = v.trunc() as i32;
-            if mi < 1 || (mi > 12 && overflow == "reject") {
-                return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_str(vm, like, "monthCode")?;
+        match (month_opt, mc_opt) {
+            (Some(v), Some(mc)) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                if mi as u8 != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({mi}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                d.month = mi.min(12) as u8;
             }
-            d.month = mi.min(12) as u8;
+            (Some(v), None) => {
+                let mi = v.trunc() as i32;
+                if mi < 1 || (mi > 12 && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                d.month = mi.min(12) as u8;
+            }
+            (None, Some(mc)) => {
+                d.month = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+            }
+            (None, None) => {}
         }
         if let Some(v) = opt_prop_f64(vm, like, "day")? {
             let di = v.trunc() as i32;
@@ -6883,6 +7042,37 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             "PlainDateTime",
             TemporalPlainDateTimeData { date, time },
         )
+    })?;
+    define_method(vm, proto, "getTimeZoneTransition", 1, |vm, this, args| {
+        let _z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
+        let param = arg(args, 0);
+        if param.is_undefined() {
+            return Err(EcmaError::RangeError(
+                "direction is required for getTimeZoneTransition".into(),
+            ));
+        }
+        let direction = if let Some(s) = vm.heap.as_str(param) {
+            s.into_owned()
+        } else if is_js_object(param) {
+            let dir_v = vm.get_property(param, "direction")?;
+            if dir_v.is_undefined() {
+                return Err(EcmaError::RangeError(
+                    "direction option is required for getTimeZoneTransition".into(),
+                ));
+            }
+            vm.to_js_string(dir_v)?
+        } else {
+            return Err(EcmaError::RangeError(
+                "Invalid direction for getTimeZoneTransition".into(),
+            ));
+        };
+        if direction != "next" && direction != "previous" {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid direction for getTimeZoneTransition: {direction}"
+            )));
+        }
+        // Offset/UTC time zones have no DST transitions.
+        Ok(JsValue::null())
     })?;
     define_method(vm, proto, "startOfDay", 0, |vm, this, _| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();

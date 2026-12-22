@@ -138,11 +138,6 @@ fn global_is_finite(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::from_bool(vm.to_number(val).is_finite()))
 }
 
-fn is_symbol_val(v: JsValue) -> bool {
-    v.as_handle()
-        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
-}
-
 /// Internal `[[NumberData]]` slot attached to boxed `Number` wrapper objects.
 struct NumberData(f64);
 
@@ -246,13 +241,8 @@ fn num_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let radix = match args.first().copied() {
         None => 10u32,
         Some(v) if v.is_undefined() => 10u32,
-        Some(v) if is_symbol_val(v) => {
-            return Err(EcmaError::TypeError(
-                "Cannot convert a Symbol value to a number".into(),
-            ));
-        }
         Some(v) => {
-            let r_f = vm.to_number(v);
+            let r_f = vm.to_number_checked(v)?;
             if r_f.is_nan() || !r_f.is_finite() {
                 return Err(EcmaError::RangeError(
                     "toString() radix argument must be between 2 and 36".into(),
@@ -342,13 +332,8 @@ fn num_to_fixed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let digits = match args.first().copied() {
         None => 0usize,
         Some(v) if v.is_undefined() => 0usize,
-        Some(v) if is_symbol_val(v) => {
-            return Err(EcmaError::TypeError(
-                "Cannot convert a Symbol value to a number".into(),
-            ));
-        }
         Some(v) => {
-            let d = vm.to_number(v);
+            let d = vm.to_number_checked(v)?;
             if d.is_nan() {
                 0usize
             } else {
@@ -397,28 +382,10 @@ fn format_exponential(norm: f64, frac_digits: Option<usize>) -> String {
 fn num_to_exponential(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let n = receiver_num(vm, this)?;
     let norm = if n == 0.0 { 0.0 } else { n };
-    let frac = match args.first().copied() {
+    let arg = args.first().copied().filter(|v| !v.is_undefined());
+    let frac_f = match arg {
+        Some(v) => Some(vm.to_number_checked(v)?),
         None => None,
-        Some(v) if v.is_undefined() => None,
-        Some(v) if is_symbol_val(v) => {
-            return Err(EcmaError::TypeError(
-                "Cannot convert a Symbol value to a number".into(),
-            ));
-        }
-        Some(v) => {
-            let f = vm.to_number(v);
-            if f.is_nan() {
-                Some(0usize)
-            } else {
-                let t = f.trunc();
-                if !t.is_finite() || !(0.0..=100.0).contains(&t) {
-                    return Err(EcmaError::RangeError(
-                        "toExponential() argument must be between 0 and 100".into(),
-                    ));
-                }
-                Some(t as usize)
-            }
-        }
     };
     if n.is_nan() {
         return vm.heap.alloc_string("NaN");
@@ -428,6 +395,19 @@ fn num_to_exponential(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             .heap
             .alloc_string(if n < 0.0 { "-Infinity" } else { "Infinity" });
     }
+    let frac = match frac_f {
+        None => None,
+        Some(f) if f.is_nan() => Some(0usize),
+        Some(f) => {
+            let t = f.trunc();
+            if !t.is_finite() || !(0.0..=100.0).contains(&t) {
+                return Err(EcmaError::RangeError(
+                    "toExponential() argument must be between 0 and 100".into(),
+                ));
+            }
+            Some(t as usize)
+        }
+    };
     vm.heap.alloc_string(format_exponential(norm, frac))
 }
 
@@ -436,11 +416,7 @@ fn num_to_precision(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(arg) = args.first().copied().filter(|v| !v.is_undefined()) else {
         return num_to_string(vm, this, &[]);
     };
-    if is_symbol_val(arg) {
-        return Err(EcmaError::TypeError(
-            "Cannot convert a Symbol value to a number".into(),
-        ));
-    }
+    let p_f = vm.to_number_checked(arg)?;
     if n.is_nan() {
         return vm.heap.alloc_string("NaN");
     }
@@ -449,7 +425,6 @@ fn num_to_precision(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             .heap
             .alloc_string(if n < 0.0 { "-Infinity" } else { "Infinity" });
     }
-    let p_f = vm.to_number(arg);
     let t = p_f.trunc();
     if !t.is_finite() || !(1.0..=100.0).contains(&t) {
         return Err(EcmaError::RangeError(

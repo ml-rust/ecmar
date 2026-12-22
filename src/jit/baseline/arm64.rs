@@ -2248,6 +2248,7 @@ mod tests {
             is_generator: false,
             is_arrow: false,
             is_strict: false,
+            is_class_ctor: false,
             arguments_reg: None,
             code: std::sync::Arc::new(vec![
                 OpCode::LoadSmi { dst: 1, val: 0 },

@@ -1124,6 +1124,39 @@ impl Vm {
                         .or(self.function_proto)
                         .or(self.object_proto);
                 }
+                Some(HeapObject::Array(_)) => {
+                    if name == "length" {
+                        let len = self.array_logical_len(h);
+                        return Ok(Self::number_to_value(len as f64));
+                    }
+                    let entry = if self.array_props_len > 0 {
+                        self.array_props.get(&h).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(entry) = entry {
+                        let hit = match entry {
+                            ArrayPropBag::Obj(bag) => {
+                                self.read_bag_property(bag, name, receiver)?
+                            }
+                            ArrayPropBag::RegExpMatch {
+                                index,
+                                input,
+                                groups,
+                            } => ArrayPropBag::regexp_prop(index, input, groups, name),
+                        };
+                        if let Some(val) = hit {
+                            return Ok(val);
+                        }
+                    }
+                    if let Some(idx) = parse_array_index(name)
+                        && let Some(HeapObject::Array(a)) = self.heap.get(h)
+                        && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                    {
+                        return Ok(v);
+                    }
+                    proto = self.array_proto;
+                }
                 Some(HeapObject::Proxy(_)) => {
                     let key = self.heap.alloc_string(name)?;
                     return if let Some(kh) = key.as_handle() {
@@ -1205,6 +1238,15 @@ impl Vm {
                         return found;
                     }
                     handle = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::Array(_)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && let Some(found) = self.find_own_accessor_setter(bag, name)
+                    {
+                        return found;
+                    }
+                    handle = self.array_proto;
                 }
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;
@@ -1688,6 +1730,57 @@ impl Vm {
         }
     }
 
+    /// Sets property `key` on `obj` with ECMAScript `Throw = true` semantics.
+    pub(crate) fn set_index_strict(
+        &mut self,
+        obj: JsValue,
+        key: JsValue,
+        val: JsValue,
+    ) -> EcmaResult<()> {
+        if let Some(handle) = obj.as_handle()
+            && handle.kind() == HeapKind::Object
+        {
+            let name = self.to_property_key(key).into_owned();
+            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                if let Some(setter) = setter_opt {
+                    let _ = self.call_value(setter, obj, &[val])?;
+                    return Ok(());
+                }
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot set property '{name}' which has only a getter{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            let (frozen, extensible) = match self.heap.get(handle) {
+                Some(HeapObject::Object(o)) => (o.frozen, o.extensible),
+                _ => (false, true),
+            };
+            let own_desc = self
+                .heap
+                .get_property_descriptor(handle, &name, &self.shapes);
+            let can_write = match own_desc {
+                Some((_, desc)) => !frozen && desc.attrs.writable,
+                None => !frozen && extensible,
+            };
+            if !can_write {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot assign to read only property '{name}'{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            let _ = self
+                .heap
+                .set_property(handle, &name, val, &mut self.shapes)?;
+            if matches!(
+                self.heap.get(handle),
+                Some(HeapObject::Object(o)) if o.is_prototype
+            ) {
+                self.bump_proto_epoch();
+            }
+            return Ok(());
+        }
+        self.set_index(obj, key, val)
+    }
     pub(crate) fn set_index(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
             if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
@@ -2283,6 +2376,27 @@ impl Vm {
                         return true;
                     }
                     cur = f.proto.or(self.function_proto).or(self.object_proto);
+                }
+                Some(HeapObject::Array(a)) => {
+                    if key_str == "length" {
+                        return true;
+                    }
+                    if let Some(i) = parse_array_index(&key_str)
+                        && let Some(slot) = a.get(i as usize)
+                        && !slot.is_empty()
+                    {
+                        return true;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && self
+                            .heap
+                            .get_own_property(bag, &key_str, &self.shapes)
+                            .is_some()
+                    {
+                        return true;
+                    }
+                    cur = self.array_proto;
                 }
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;

@@ -1220,14 +1220,22 @@ fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
     vm.has_property(this, Vm::number_to_value(idx as f64))
 }
 
-fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
+fn read_array_like_impl(
+    vm: &mut Vm,
+    this: JsValue,
+    check_u32_limit: bool,
+) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
     if let Some(h) = array_handle(vm, this)
         && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
     {
         return Ok((Some(h), elems.clone()));
     }
     require_object_like(this)?;
-    let len = to_length(vm, this)?.min(65_535);
+    let raw_len = to_length(vm, this)?;
+    if check_u32_limit && raw_len > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let len = raw_len.min(65_535);
     let mut elems = Vec::with_capacity(len.min(1024));
     for i in 0..len {
         let key = Vm::number_to_value(i as f64);
@@ -1238,6 +1246,17 @@ fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Ve
         }
     }
     Ok((None, elems))
+}
+
+fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
+    read_array_like_impl(vm, this, false)
+}
+
+fn read_array_like_checked_u32(
+    vm: &mut Vm,
+    this: JsValue,
+) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
+    read_array_like_impl(vm, this, true)
 }
 
 fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) -> EcmaResult<()> {
@@ -1435,7 +1454,7 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         return Err(EcmaError::TypeError("Invalid array length".into()));
     }
     for arg in args {
-        vm.set_index(this, Vm::number_to_value(len as f64), *arg)?;
+        vm.set_index_strict(this, Vm::number_to_value(len as f64), *arg)?;
         len += 1;
     }
     let new_len = Vm::number_to_value(len as f64);
@@ -2982,7 +3001,7 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "Array.prototype.toSorted comparator must be a function or undefined".into(),
         ));
     }
-    let (_, mut elems) = read_array_like(vm, this)?;
+    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
     sort_elements(vm, &mut elems, cmp)?;
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
@@ -3047,14 +3066,14 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like(vm, this)?;
+    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
     elems.reverse();
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
 }
 
 fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like(vm, this)?;
+    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
     let raw = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let ilen = elems.len() as isize;
     let i = raw.trunc() as isize;

@@ -406,13 +406,14 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let meta_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(false, false, true),
     );
-    let methods: [(&str, i32, crate::vm::BuiltinFn); 45] = [
+    let methods: [(&str, i32, crate::vm::BuiltinFn); 46] = [
         ("getTime", 0, date_get_time),
         ("valueOf", 0, date_get_time),
         ("setTime", 1, date_set_time),
         ("getTimezoneOffset", 0, date_get_tz_offset),
         ("toISOString", 0, date_to_iso_string),
         ("toJSON", 1, date_to_json),
+        ("toTemporalInstant", 0, date_to_temporal_instant),
         ("toString", 0, date_to_string),
         ("toUTCString", 0, date_to_utc_string),
         ("toDateString", 0, date_to_date_string),
@@ -798,6 +799,30 @@ fn date_to_iso_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     let (_, ms) = get_ms(vm, this)?;
     let text = format_iso(ms).ok_or_else(|| EcmaError::RangeError("Invalid time value".into()))?;
     vm.heap.alloc_string(text)
+}
+
+/// Implements `Date.prototype.toTemporalInstant()` (ES2026 / Temporal proposal).
+fn date_to_temporal_instant(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, ms) = get_ms(vm, this)?;
+    let t = time_clip(ms);
+    if !t.is_finite() {
+        return Err(EcmaError::RangeError("Invalid time value".into()));
+    }
+    let epoch_ns = (t as i128) * 1_000_000;
+    let instant_proto = vm
+        .globals
+        .get("Temporal")
+        .copied()
+        .and_then(|obj| vm.get_property(obj, "Instant").ok())
+        .and_then(|ctor| vm.get_property(ctor, "prototype").ok())
+        .and_then(|proto| proto.as_handle())
+        .or(vm.object_proto);
+    let h = vm.heap.alloc_object(instant_proto)?;
+    vm.heap.set_host_data(
+        h,
+        Box::new(crate::builtins::temporal::TemporalInstantData { epoch_ns }),
+    )?;
+    Ok(JsValue::from_handle(h))
 }
 
 /// Implements `Date.prototype.toJSON(key)` (ES2024 §21.4.4.37).

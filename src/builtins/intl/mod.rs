@@ -34,12 +34,13 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
     set_fn_meta(vm, gcl, "getCanonicalLocales", 1)?;
     let sv = vm.alloc_builtin(intl_supported_values_of)?;
     set_fn_meta(vm, sv, "supportedValuesOf", 1)?;
+    let fn_desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let _ = vm
         .heap
-        .set_property(intl, "getCanonicalLocales", gcl, &mut vm.shapes)?;
+        .define_property(intl, "getCanonicalLocales", gcl, fn_desc, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .set_property(intl, "supportedValuesOf", sv, &mut vm.shapes)?;
+        .define_property(intl, "supportedValuesOf", sv, fn_desc, &mut vm.shapes)?;
 
     locale::install(vm, intl, object_proto)?;
     formatters::install(vm, intl, object_proto)?;
@@ -296,12 +297,12 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             }
             return Ok(out);
         }
-        if h.kind() == HeapKind::Object {
+        if matches!(h.kind(), HeapKind::Object | HeapKind::Proxy) {
             let len_val = vm.get_prop_ic(arg, "length", u32::MAX, 0)?;
             let len = if len_val.is_undefined() {
                 0usize
             } else {
-                let n = vm.to_number(len_val);
+                let n = vm.to_number_checked(len_val)?;
                 if !n.is_finite() || n <= 0.0 {
                     0usize
                 } else {
@@ -311,6 +312,9 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 let key = i.to_string();
+                if !vm.has_property_str(arg, &key) {
+                    continue;
+                }
                 let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;
                 if elem.is_undefined() {
                     continue;
@@ -345,7 +349,16 @@ fn coerce_locale_tag(vm: &mut Vm, elem: JsValue) -> EcmaResult<String> {
     if let Some(loc) = vm.heap.host_data::<locale::LocaleData>(h) {
         return Ok(loc.0.to_tag());
     }
-    let s = vm.format_value(elem);
+    let prim = vm.to_primitive_hint(elem, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|ph| ph.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let s = vm.format_value(prim);
     canonicalize_tag(&s)
 }
 
@@ -377,13 +390,33 @@ fn intl_get_canonical_locales(
 
 /// `Intl.supportedValuesOf(key)`
 fn intl_supported_values_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let key = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let raw_key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if raw_key
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let prim_key = if raw_key.as_handle().is_some() {
+        let p = vm.to_primitive_hint(raw_key, "string")?;
+        if p.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol) {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        p
+    } else {
+        raw_key
+    };
+    let key = vm.format_value(prim_key);
     let items: &[&str] = match key.as_str() {
         "calendar" => &[
             "buddhist", "chinese", "gregory", "hebrew", "islamic", "japanese",
         ],
         "collation" => &[
-            "default", "dict", "emoji", "eor", "phonebk", "pinyin", "search", "standard",
+            "default", "dict", "emoji", "eor", "phonebk", "pinyin", "search",
         ],
         "currency" => &[
             "AUD", "BRL", "CAD", "CHF", "CNY", "EUR", "GBP", "HKD", "IDR", "INR", "JPY", "KRW",

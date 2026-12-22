@@ -194,6 +194,7 @@ mod tests {
             is_generator: false,
             is_arrow: false,
             is_strict: false,
+            is_class_ctor: false,
             arguments_reg: None,
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(Vec::new()),

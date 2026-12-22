@@ -785,6 +785,7 @@ impl Compiler {
                 is_generator: false,
                 is_arrow: func.is_arrow,
                 is_strict,
+                is_class_ctor: false,
                 arguments_reg: None,
                 code: std::sync::Arc::new(Vec::new()),
                 constants: std::sync::Arc::new(Vec::new()),
@@ -1177,6 +1178,9 @@ impl Compiler {
             None,
             inst_super_ctx.clone(),
         )?;
+        if let Some(proto) = self.finished.last_mut() {
+            proto.is_class_ctor = true;
+        }
 
         if let Some((super_name, local_reg)) = &super_binding {
             if let Some(sreg) = local_reg {

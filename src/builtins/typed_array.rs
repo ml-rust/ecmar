@@ -357,7 +357,12 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, ab_proto, "detached", ab_get_detached)?;
     install_getter(vm, ab_proto, "immutable", ab_get_immutable)?;
     vm.array_buffer_proto = Some(ab_proto);
-    let ctor = vm.alloc_builtin(array_buffer_ctor)?;
+    let ab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: array_buffer_ctor,
+        prototype: ab_proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(ab_ctor_id))?);
     set_fn_meta(vm, ctor, "ArrayBuffer", 1)?;
     let is_view_fn = vm.alloc_builtin(ab_is_view)?;
     set_fn_meta(vm, is_view_fn, "isView", 1)?;
@@ -383,7 +388,12 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, sab_proto, "maxByteLength", sab_get_max_byte_length)?;
     install_getter(vm, sab_proto, "growable", sab_get_growable)?;
     vm.shared_array_buffer_proto = Some(sab_proto);
-    let sab_ctor = vm.alloc_builtin(shared_array_buffer_ctor)?;
+    let sab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: shared_array_buffer_ctor,
+        prototype: sab_proto,
+    });
+    let sab_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(sab_ctor_id))?);
     set_fn_meta(vm, sab_ctor, "SharedArrayBuffer", 1)?;
     if let Some(nid) = sab_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
@@ -716,7 +726,12 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     install_getter(vm, dv_proto, "byteLength", dv_get_byte_length)?;
     install_getter(vm, dv_proto, "byteOffset", dv_get_byte_offset)?;
     vm.data_view_proto = Some(dv_proto);
-    let dv_ctor = vm.alloc_builtin(data_view_ctor)?;
+    let dv_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: data_view_ctor,
+        prototype: dv_proto,
+    });
+    let dv_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(dv_ctor_id))?);
     if let Some(nid) = dv_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,

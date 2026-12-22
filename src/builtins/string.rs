@@ -462,7 +462,7 @@ fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsValue> {
             _ => {}
         }
     }
-    let s = vm.to_js_string(this)?;
+    let s = to_string_checked(vm, this)?;
     vm.heap.alloc_string(s)
 }
 
@@ -616,8 +616,9 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     vm.heap.alloc_string(out)
 }
 
-fn to_string_no_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
-    if val
+fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    let prim = vm.to_primitive_hint(val, "string")?;
+    if prim
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
     {
@@ -625,7 +626,11 @@ fn to_string_no_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
             "Cannot convert a Symbol value to a string".into(),
         ));
     }
-    vm.to_js_string(val)
+    Ok(vm.format_value(prim))
+}
+
+fn to_string_no_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    to_string_checked(vm, val)
 }
 
 fn create_html(
@@ -875,7 +880,7 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             let lim: u32 = if limit_arg.is_undefined() {
                 u32::MAX
             } else {
-                let n = vm.to_number(limit_arg);
+                let n = vm.to_number_checked(limit_arg)?;
                 if !n.is_finite() || n == 0.0 {
                     0
                 } else {
@@ -900,7 +905,7 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let lim: u32 = if limit_arg.is_undefined() {
         u32::MAX
     } else {
-        let n = vm.to_number(limit_arg);
+        let n = vm.to_number_checked(limit_arg)?;
         if !n.is_finite() || n == 0.0 {
             0
         } else {
@@ -1657,7 +1662,11 @@ pub(crate) fn str_replace_plain(
             };
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
-        let rep_cow = value_as_cow(vm, rep_arg);
+        let rep_str = if let Some(s) = vm.heap.as_str(rep_arg) {
+            s.into_owned()
+        } else {
+            to_string_checked(vm, rep_arg)?
+        };
         let max_len = vm.heap.max_heap_bytes();
         let (out, cache_update) = {
             let s = vm
@@ -1675,7 +1684,7 @@ pub(crate) fn str_replace_plain(
                 &regex,
                 global,
                 sticky,
-                rep_cow.as_ref(),
+                &rep_str,
                 cached_hit,
                 !global && !sticky,
                 max_len,
@@ -1699,16 +1708,19 @@ pub(crate) fn str_replace_plain(
             None => Ok(this),
         };
     }
-    let needle = value_as_cow(vm, search);
+    let needle = if let Some(s) = vm.heap.as_str(search) {
+        s.into_owned()
+    } else {
+        to_string_checked(vm, search)?
+    };
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
             (s.into_owned(), a)
         };
-        if let Some(pos) = s.find(needle.as_ref()) {
+        if let Some(pos) = s.find(&needle) {
             let needle_len = needle.len();
-            let needle_owned = needle.into_owned();
-            let m_val = vm.heap.alloc_string(needle_owned)?;
+            let m_val = vm.heap.alloc_string(needle)?;
             let char_idx = if is_ascii {
                 pos
             } else {
@@ -1728,18 +1740,22 @@ pub(crate) fn str_replace_plain(
         }
         return Ok(this);
     }
-    let replacement = value_as_cow(vm, rep_arg);
+    let replacement = if let Some(s) = vm.heap.as_str(rep_arg) {
+        s.into_owned()
+    } else {
+        to_string_checked(vm, rep_arg)?
+    };
     let max_len = vm.heap.max_heap_bytes();
     let out: EcmaResult<Option<SmallStrBuf>> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;
-        match s.find(needle.as_ref()) {
+        match s.find(&needle) {
             None => Ok(None),
             Some(pos) => {
                 let new_len = s.len() - needle.len() + replacement.len();
                 if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$') {
                     let mut buf = SmallStrBuf::new();
                     buf.push_str(&s[..pos]);
-                    buf.push_str(replacement.as_ref());
+                    buf.push_str(&replacement);
                     buf.push_str(&s[pos + needle.len()..]);
                     Ok(Some(buf))
                 } else {
@@ -1747,8 +1763,8 @@ pub(crate) fn str_replace_plain(
                     buf.push_str(&s[..pos]);
                     expand_replacement_into(
                         &mut buf,
-                        replacement.as_ref(),
-                        needle.as_ref(),
+                        &replacement,
+                        &needle,
                         &s,
                         pos,
                         pos + needle.len(),
@@ -1789,32 +1805,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         }
     }
     let this = require_string_this(vm, this)?;
-    if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
-        if !global {
-            return Err(EcmaError::TypeError(
-                "String.prototype.replaceAll called with a non-global RegExp".into(),
-            ));
-        }
-        set_regexp_last_index(vm, handle, 0);
-        if is_callable(rep_arg) {
-            let (s, is_ascii) = {
-                let (s, a) = receiver_str_info(vm, this)?;
-                (s.into_owned(), a)
-            };
-            return replace_with_regex_fn(vm, &s, is_ascii, &regex, true, rep_arg);
-        }
-        let rep_str = vm.to_js_string(rep_arg)?;
-        let max_len = vm.heap.max_heap_bytes();
-        let (out, _) = {
-            let (s, _) = receiver_str_info(vm, this)?;
-            replace_with_regex_plain(&s, &regex, true, false, &rep_str, None, false, max_len)?
-        };
-        return match out {
-            Some(s) => s.alloc_in(&mut vm.heap),
-            None => Ok(this),
-        };
-    }
-    let needle = vm.to_js_string(search)?;
+    let needle = to_string_checked(vm, search)?;
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
@@ -1868,7 +1859,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         out.push_str(&s[pos..]);
         return vm.heap.alloc_string(out);
     }
-    let replacement = vm.to_js_string(rep_arg)?;
+    let replacement = to_string_checked(vm, rep_arg)?;
     let max_len = vm.heap.max_heap_bytes();
     let out: EcmaResult<String> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;

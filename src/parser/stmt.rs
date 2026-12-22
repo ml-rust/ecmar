@@ -817,35 +817,36 @@ impl Parser {
 
     pub(super) fn parse_class_decl(&mut self, require_name: bool) -> EcmaResult<ClassDecl> {
         self.expect(&TokenKind::Class)?;
-        let name = if Self::is_contextual_ident(self.peek()) {
-            Some(self.expect_ident()?)
-        } else if require_name {
-            return Err(EcmaError::SyntaxError("Expected class name".into()));
-        } else {
-            None
-        };
-        if let Some(n) = &name {
-            self.validate_binding_name(n)?;
-        }
-        let super_class = if self.eat(&TokenKind::Extends) {
-            Some(Box::new(self.parse_left_hand_expr()?))
-        } else {
-            None
-        };
-        self.expect(&TokenKind::LBrace)?;
         let class_saved = self.save_ctx();
         self.is_strict = true;
-        let mut methods = Vec::new();
-        let mut fields = Vec::new();
-        let mut static_blocks = Vec::new();
-        let mut has_constructor = false;
-        let mut private_decls: HashMap<String, (u8, bool)> = HashMap::new();
         let res = (|| {
+            let name = if Self::is_contextual_ident(self.peek()) {
+                Some(self.expect_ident()?)
+            } else if require_name {
+                return Err(EcmaError::SyntaxError("Expected class name".into()));
+            } else {
+                None
+            };
+            if let Some(n) = &name {
+                self.validate_binding_name(n)?;
+            }
+            let super_class = if self.eat(&TokenKind::Extends) {
+                Some(Box::new(self.parse_left_hand_expr()?))
+            } else {
+                None
+            };
+            self.expect(&TokenKind::LBrace)?;
+            let mut methods = Vec::new();
+            let mut fields = Vec::new();
+            let mut static_blocks = Vec::new();
+            let mut has_constructor = false;
+            let mut private_decls: HashMap<String, (u8, bool)> = HashMap::new();
             while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
                 if self.eat(&TokenKind::Semi) {
                     continue;
                 }
-                let is_static = self.eat(&TokenKind::Static);
+                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+                let is_static = !cur_has_escape && self.eat(&TokenKind::Static);
                 if is_static && matches!(self.peek(), TokenKind::LBrace) {
                     let saved = self.save_ctx();
                     self.in_async = false;
@@ -859,10 +860,22 @@ impl Parser {
                     self.active_labels.clear();
                     let block_res = self.parse_block();
                     self.restore_ctx(saved);
-                    static_blocks.push(block_res?);
+                    let block_stmts = block_res?;
+                    validate_block_redeclarations(&block_stmts, true)?;
+                    if block_stmts
+                        .iter()
+                        .any(|s| stmt_contains(s, InitCheck::Arguments))
+                    {
+                        return Err(EcmaError::SyntaxError(
+                            "'arguments' is not allowed in class static block".into(),
+                        ));
+                    }
+                    static_blocks.push(block_stmts);
                     continue;
                 }
-                let is_async = matches!(self.peek(), TokenKind::Async)
+                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+                let is_async = !cur_has_escape
+                    && matches!(self.peek(), TokenKind::Async)
                     && !matches!(
                         self.peek_at(1),
                         TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
@@ -871,7 +884,8 @@ impl Parser {
                     self.advance();
                 }
                 let is_generator = self.eat(&TokenKind::Star);
-                let kind = if !is_async && !is_generator {
+                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+                let kind = if !is_async && !is_generator && !cur_has_escape {
                     match self.peek() {
                         TokenKind::Ident(s)
                             if s == "get"
@@ -991,6 +1005,19 @@ impl Parser {
                     self.active_labels.clear();
                     let m_res = (|| {
                         let params = self.parse_params()?;
+                        match kind {
+                            MethodKind::Getter if !params.is_empty() => {
+                                return Err(EcmaError::SyntaxError(
+                                    "Getter must not have any formal parameters".into(),
+                                ));
+                            }
+                            MethodKind::Setter if params.len() != 1 || params[0].is_rest => {
+                                return Err(EcmaError::SyntaxError(
+                                    "Setter must have exactly one formal parameter".into(),
+                                ));
+                            }
+                            _ => {}
+                        }
                         self.in_async_params = false;
                         let body = self.parse_block()?;
                         Self::check_use_strict_params(&params, &body)?;

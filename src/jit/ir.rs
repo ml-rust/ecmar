@@ -419,6 +419,7 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::Not { dst, .. }
         | OpCode::BitNot { dst, .. }
         | OpCode::Typeof { dst, .. }
+        | OpCode::ToString { dst, .. }
         | OpCode::Lt { dst, .. }
         | OpCode::LessInt { dst, .. }
         | OpCode::LtEq { dst, .. }
@@ -2193,6 +2194,7 @@ mod tests {
             is_generator: false,
             is_arrow: false,
             is_strict: false,
+            is_class_ctor: false,
             arguments_reg: None,
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),

@@ -52,7 +52,12 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let method_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
-    let proxy_ctor = vm.alloc_builtin(proxy_ctor)?;
+    let proxy_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: proxy_ctor,
+        prototype: object_proto,
+    });
+    let proxy_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(proxy_ctor_id))?);
     set_fn_meta(vm, proxy_ctor, "Proxy", 2)?;
     if let Some(h) = proxy_ctor.as_handle() {
         let bag = vm.resolve_prop_target(h)?;

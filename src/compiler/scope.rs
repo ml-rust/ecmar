@@ -232,6 +232,7 @@ impl FuncState {
             is_generator: self.is_generator,
             is_arrow: self.is_arrow,
             is_strict: self.is_strict,
+            is_class_ctor: false,
             arguments_reg: self.arguments_reg,
             code: std::sync::Arc::new(self.code),
             constants: std::sync::Arc::new(self.constants),
