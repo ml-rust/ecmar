@@ -219,6 +219,18 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         set_fn_meta(vm, esc_fn, "escape", 1)?;
         vm.set_native_prop(nid, "escape", esc_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+        if let Some(&bag) = vm.native_props.get(&nid) {
+            let proto_desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(false, false, false),
+            );
+            let _ = vm.heap.define_property(
+                bag,
+                "prototype",
+                JsValue::from_handle(proto),
+                proto_desc,
+                &mut vm.shapes,
+            )?;
+        }
     }
     let getter_attrs = crate::property::PropertyAttributes::new(false, false, true);
     type GetterFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
@@ -699,10 +711,49 @@ fn is_regexp_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
         .is_some_and(|o| matches!(o, HeapObject::RegExp(_))))
 }
 
-fn regexp_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
     let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let pattern_is_re = is_regexp_value(vm, pattern)?;
+    // ES2024 §22.2.4.1 step 4: When called without `new`, pattern is a RegExp, flags is
+    // undefined, and SameValue(RegExp, pattern.constructor), return pattern unchanged.
+    if pattern_is_re && flags_arg.is_undefined() {
+        let is_construct = this.as_handle().is_some_and(|h| {
+            if h.kind() != crate::value::HeapKind::Object {
+                return false;
+            }
+            let mut cur = match vm.heap.get(h) {
+                Some(HeapObject::Object(o)) => o.proto,
+                _ => None,
+            };
+            let mut depth = 0usize;
+            while let Some(ph) = cur {
+                if Some(ph) == vm.regexp_proto {
+                    return true;
+                }
+                if depth >= 64 {
+                    break;
+                }
+                cur = match vm.heap.get(ph) {
+                    Some(HeapObject::Object(o)) => o.proto,
+                    _ => None,
+                };
+                depth += 1;
+            }
+            false
+        });
+        if !is_construct {
+            let pattern_ctor = vm.get_property(pattern, "constructor")?;
+            let regexp_ctor_val = vm
+                .globals
+                .get("RegExp")
+                .copied()
+                .unwrap_or_else(JsValue::undefined);
+            if pattern_ctor.to_bits() == regexp_ctor_val.to_bits() {
+                return Ok(pattern);
+            }
+        }
+    }
     let (source, raw_flags) = if pattern_is_re {
         let src = match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
             Some(HeapObject::RegExp(re)) => re.source.clone(),

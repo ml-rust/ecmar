@@ -736,6 +736,15 @@ impl Vm {
         for stmt in &program.body {
             match stmt {
                 Stmt::Import(imp) => {
+                    if imp.source_phase {
+                        return Err((
+                            EvalPhase::Resolution,
+                            EcmaError::SyntaxError(format!(
+                                "Source phase import is not supported for module '{}'",
+                                imp.source
+                            )),
+                        ));
+                    }
                     if imp.deferred {
                         let (_, dep_ns) = self.resolve_and_defer_module(
                             &imp.source,

@@ -507,7 +507,7 @@ impl Parser {
             .map_or(0, |t| t.span.line)
     }
 
-    fn is_unescaped_ident(&self, offset: usize, name: &str) -> bool {
+    pub(super) fn is_unescaped_ident(&self, offset: usize, name: &str) -> bool {
         match self.tokens.get(self.pos + offset) {
             Some(t) => !t.has_escape && matches!(&t.kind, TokenKind::Ident(s) if s == name),
             None => false,
@@ -1823,12 +1823,16 @@ impl Parser {
                 source,
                 import_type,
                 deferred: false,
+                source_phase: false,
             }));
         }
         let mut deferred = false;
+        let mut source_phase = false;
         let mut default_binding = None;
         let mut namespace_binding = None;
         let mut named = Vec::new();
+        let is_source_from_default =
+            self.is_unescaped_ident(1, "from") && matches!(self.peek_at(2), TokenKind::String(_));
         if self.is_unescaped_ident(0, "defer")
             && matches!(self.peek_at(1), TokenKind::Star)
             && self.peek_line_at(1) == self.current_line()
@@ -1836,6 +1840,15 @@ impl Parser {
             deferred = true;
             self.advance();
             self.parse_import_clause_tail(&mut namespace_binding, &mut named)?;
+        } else if self.is_unescaped_ident(0, "source")
+            && self.is_using_binding_start(1)
+            && !is_source_from_default
+        {
+            source_phase = true;
+            self.advance();
+            let name = self.expect_ident()?;
+            self.validate_binding_name(&name)?;
+            default_binding = Some(name);
         } else if matches!(self.peek(), TokenKind::Ident(_)) {
             let name = self.expect_ident()?;
             self.validate_binding_name(&name)?;
@@ -1857,6 +1870,7 @@ impl Parser {
             source,
             import_type,
             deferred,
+            source_phase,
         }))
     }
 

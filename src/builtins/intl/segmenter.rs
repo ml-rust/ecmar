@@ -4,7 +4,7 @@
 use crate::builtins::iterator::{make_iterator_handle, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
 use crate::property::HostData;
-use crate::value::{Handle, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 use super::{
@@ -271,7 +271,34 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             "Expected Intl.Segmenter receiver".into(),
         ));
     };
-    let input = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let raw_input = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if raw_input
+        .as_handle()
+        .is_some_and(|sh| sh.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let prim_input = if raw_input.as_handle().is_some_and(|sh| {
+        matches!(
+            sh.kind(),
+            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn
+        )
+    }) {
+        let p = vm.to_primitive_hint(raw_input, "string")?;
+        if p.as_handle()
+            .is_some_and(|sh| sh.kind() == HeapKind::Symbol)
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        p
+    } else {
+        raw_input
+    };
+    let input = vm.format_value(prim_input);
     let Some(d) = vm.heap.host_data::<SegmenterData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.Segmenter receiver".into(),
@@ -448,6 +475,7 @@ fn list_connectors(
         return match (kind, style) {
             ("disjunction", _) => (", ", " o ", " o "),
             ("unit", "narrow") => (" ", " ", " "),
+            ("unit", "short") => (", ", " y ", ", "),
             _ => (", ", " y ", " y "),
         };
     }
@@ -491,6 +519,22 @@ fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaR
         let obj = require_ctor_instance::<ListFormatData>(vm, this, proto, "ListFormat")?;
         let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        if !opts.is_undefined()
+            && !opts.as_handle().is_some_and(|h| {
+                matches!(
+                    h.kind(),
+                    HeapKind::Object
+                        | HeapKind::Array
+                        | HeapKind::Function
+                        | HeapKind::NativeFn
+                        | HeapKind::Proxy
+                )
+            })
+        {
+            return Err(EcmaError::TypeError(
+                "Options argument must be an object".into(),
+            ));
+        }
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
         {

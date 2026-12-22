@@ -902,6 +902,10 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let _ = vm
         .heap
         .set_property(wrapper, "next", next_fn, &mut vm.shapes)?;
+    let return_fn = vm.alloc_builtin(wrap_for_valid_iterator_return)?;
+    let _ = vm
+        .heap
+        .set_property(wrapper, "return", return_fn, &mut vm.shapes)?;
     let _ = vm
         .heap
         .set_property(wrapper, ITER_FROM_TARGET, target, &mut vm.shapes)?;
@@ -2161,11 +2165,45 @@ fn get_iterator_flattenable(vm: &mut Vm, obj: JsValue) -> EcmaResult<(JsValue, J
 }
 
 fn close_all_open_iters(vm: &mut Vm, iters: &[JsValue]) {
+    let saved_exc = vm.pending_exception.take();
+    let root_mark = vm.save_roots();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     for &it in iters.iter().rev() {
         if !it.is_null() && !it.is_undefined() {
             let _ = iterator_close_value(vm, it);
         }
     }
+    vm.restore_roots(root_mark);
+    vm.pending_exception = saved_exc;
+}
+
+fn close_all_open_iters_normal(vm: &mut Vm, iters: &[JsValue]) -> EcmaResult<()> {
+    let mut first_err: Option<(EcmaError, Option<JsValue>)> = None;
+    let root_mark = vm.save_roots();
+    for &it in iters.iter().rev() {
+        if !it.is_null()
+            && !it.is_undefined()
+            && let Err(e) = iterator_close_value(vm, it)
+        {
+            if first_err.is_none() {
+                let exc = vm.pending_exception.take();
+                if let Some(ex) = exc {
+                    vm.push_root(ex);
+                }
+                first_err = Some((e, exc));
+            } else {
+                vm.pending_exception = None;
+            }
+        }
+    }
+    vm.restore_roots(root_mark);
+    if let Some((err, exc)) = first_err {
+        vm.pending_exception = exc;
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn alloc_zip_helper(
@@ -2268,7 +2306,8 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             }
             Err(e) => {
                 vm.restore_roots(root_mark);
-                let _ = iterator_close_value(vm, JsValue::from_handle(outer_iter));
+                let outer_val = JsValue::from_handle(outer_iter);
+                close_all_open_iters(vm, std::slice::from_ref(&outer_val));
                 close_all_open_iters(vm, &iters);
                 return Err(e);
             }
@@ -2605,7 +2644,7 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             _ => None,
         })
         .unwrap_or_default();
-    close_all_open_iters(vm, &iters);
+    close_all_open_iters_normal(vm, &iters)?;
     make_iter_result(vm, JsValue::undefined(), true)
 }
 

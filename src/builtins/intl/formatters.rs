@@ -1287,8 +1287,9 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "latn".to_owned()
             }
         };
+        let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
         let compact_display = if notation == "compact" {
-            let cd = get_opt_str(vm, opts, "compactDisplay")?.unwrap_or_else(|| "short".to_owned());
+            let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
             if !matches!(cd.as_str(), "short" | "long") {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid compactDisplay value '{cd}'"
@@ -2029,6 +2030,37 @@ fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
         "America/New_York" => Ok(-5 * 60),
         "America/Los_Angeles" => Ok(-8 * 60),
         _ => {
+            if let Some(rest) = tz.strip_prefix("Etc/GMT") {
+                if rest.is_empty() || rest == "0" || rest == "+0" || rest == "-0" {
+                    return Ok(0);
+                }
+                // POSIX Etc/GMT sign is inverted relative to ISO 8601:
+                // Etc/GMT-3 is UTC+3 (+180 min), Etc/GMT+7 is UTC-7 (-420 min).
+                let (sign, num_str) = if let Some(n) = rest.strip_prefix('-') {
+                    (1i64, n)
+                } else if let Some(n) = rest.strip_prefix('+') {
+                    (-1i64, n)
+                } else {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid timeZone value '{tz}'"
+                    )));
+                };
+                if num_str.is_empty()
+                    || !num_str.bytes().all(|b| b.is_ascii_digit())
+                    || num_str.starts_with('0')
+                {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid timeZone value '{tz}'"
+                    )));
+                }
+                let h = num_str.parse::<i64>().unwrap_or(99);
+                if (sign == 1 && h > 14) || (sign == -1 && h > 12) {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid timeZone value '{tz}'"
+                    )));
+                }
+                return Ok(sign * h * 60);
+            }
             if let Some(rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
                 let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
                 let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
@@ -3647,6 +3679,15 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
             return Err(EcmaError::RangeError(format!(
                 "Invalid notation value '{notation}'"
             )));
+        }
+        let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
+        if notation == "compact" {
+            let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
+            if !matches!(cd.as_str(), "short" | "long") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid compactDisplay value '{cd}'"
+                )));
+            }
         }
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
         let min_sig = get_opt_usize(vm, opts, "minimumSignificantDigits")?;

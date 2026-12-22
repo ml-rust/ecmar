@@ -635,7 +635,9 @@ impl Parser {
                 Expr::NewTarget
             } else {
                 if matches!(self.peek(), TokenKind::Import)
-                    && matches!(self.peek_at(1), TokenKind::LParen)
+                    && (matches!(self.peek_at(1), TokenKind::LParen)
+                        || (matches!(self.peek_at(1), TokenKind::Dot)
+                            && self.is_unescaped_ident(2, "source")))
                 {
                     return Err(EcmaError::SyntaxError(
                         "Cannot use new with import()".into(),
@@ -957,6 +959,14 @@ impl Parser {
                     .tokens
                     .get(self.pos.saturating_sub(1))
                     .is_some_and(|t| t.has_escape);
+                if prop == "source" && !prop_has_escape {
+                    if !matches!(self.peek(), TokenKind::LParen) {
+                        return Err(EcmaError::SyntaxError(
+                            "Expected '(' after 'import.source'".into(),
+                        ));
+                    }
+                    return self.parse_import_call_args();
+                }
                 if prop != "meta" || prop_has_escape {
                     return Err(EcmaError::SyntaxError(format!(
                         "Expected 'meta' after 'import.', got '{prop}'"
@@ -971,29 +981,7 @@ impl Parser {
             }
             TokenKind::Import if matches!(self.peek_at(1), TokenKind::LParen) => {
                 self.advance();
-                self.expect(&TokenKind::LParen)?;
-                if matches!(self.peek(), TokenKind::RParen) {
-                    return Err(EcmaError::SyntaxError(
-                        "import() requires a specifier".into(),
-                    ));
-                }
-                if matches!(self.peek(), TokenKind::Ellipsis) {
-                    return Err(EcmaError::SyntaxError(
-                        "import() does not allow spread arguments".into(),
-                    ));
-                }
-                let spec = self.parse_assign_expr()?;
-                if self.eat(&TokenKind::Comma) && !matches!(self.peek(), TokenKind::RParen) {
-                    if matches!(self.peek(), TokenKind::Ellipsis) {
-                        return Err(EcmaError::SyntaxError(
-                            "import() does not allow spread arguments".into(),
-                        ));
-                    }
-                    let _options = self.parse_assign_expr()?;
-                    let _ = self.eat(&TokenKind::Comma);
-                }
-                self.expect(&TokenKind::RParen)?;
-                Ok(Expr::DynamicImport(Box::new(spec)))
+                self.parse_import_call_args()
             }
             TokenKind::Ident(s) => {
                 self.validate_ident_ref(&s)?;
@@ -1321,6 +1309,32 @@ impl Parser {
                 computed: false,
             })
         }
+    }
+
+    fn parse_import_call_args(&mut self) -> EcmaResult<Expr> {
+        self.expect(&TokenKind::LParen)?;
+        if matches!(self.peek(), TokenKind::RParen) {
+            return Err(EcmaError::SyntaxError(
+                "import() requires a specifier".into(),
+            ));
+        }
+        if matches!(self.peek(), TokenKind::Ellipsis) {
+            return Err(EcmaError::SyntaxError(
+                "import() does not allow spread arguments".into(),
+            ));
+        }
+        let spec = self.parse_assign_expr()?;
+        if self.eat(&TokenKind::Comma) && !matches!(self.peek(), TokenKind::RParen) {
+            if matches!(self.peek(), TokenKind::Ellipsis) {
+                return Err(EcmaError::SyntaxError(
+                    "import() does not allow spread arguments".into(),
+                ));
+            }
+            let _options = self.parse_assign_expr()?;
+            let _ = self.eat(&TokenKind::Comma);
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::DynamicImport(Box::new(spec)))
     }
 
     fn is_strict_future_reserved(name: &str) -> bool {

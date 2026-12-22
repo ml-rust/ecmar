@@ -662,110 +662,119 @@ fn parse_tz_offset_ns_inner(tz: &str, allow_sub_minute: bool) -> EcmaResult<i128
         }
         return Err(EcmaError::RangeError(format!("Invalid time zone: {tz}")));
     }
-    if let Some(rest) = t.strip_prefix('+').or_else(|| t.strip_prefix('-')) {
-        let sign: i128 = if t.starts_with('-') { -1 } else { 1 };
-        let (hms_part, frac_part) = match rest.split_once(['.', ',']) {
-            Some((a, b)) => (a, Some(b)),
-            None => (rest, None),
-        };
-        let (h, m, s, has_seconds) = match hms_part.as_bytes() {
-            [h1, h2] if h1.is_ascii_digit() && h2.is_ascii_digit() => {
-                (parse_digits(hms_part)?, 0u64, 0u64, false)
-            }
-            [h1, h2, m1, m2]
-                if h1.is_ascii_digit()
-                    && h2.is_ascii_digit()
-                    && m1.is_ascii_digit()
-                    && m2.is_ascii_digit() =>
-            {
-                (
-                    parse_digits(&hms_part[0..2])?,
-                    parse_digits(&hms_part[2..4])?,
-                    0u64,
-                    false,
-                )
-            }
-            [h1, h2, b':', m1, m2]
-                if h1.is_ascii_digit()
-                    && h2.is_ascii_digit()
-                    && m1.is_ascii_digit()
-                    && m2.is_ascii_digit() =>
-            {
-                (
-                    parse_digits(&hms_part[0..2])?,
-                    parse_digits(&hms_part[3..5])?,
-                    0u64,
-                    false,
-                )
-            }
-            [h1, h2, m1, m2, s1, s2]
-                if h1.is_ascii_digit()
-                    && h2.is_ascii_digit()
-                    && m1.is_ascii_digit()
-                    && m2.is_ascii_digit()
-                    && s1.is_ascii_digit()
-                    && s2.is_ascii_digit() =>
-            {
-                (
-                    parse_digits(&hms_part[0..2])?,
-                    parse_digits(&hms_part[2..4])?,
-                    parse_digits(&hms_part[4..6])?,
-                    true,
-                )
-            }
-            [h1, h2, b':', m1, m2, b':', s1, s2]
-                if h1.is_ascii_digit()
-                    && h2.is_ascii_digit()
-                    && m1.is_ascii_digit()
-                    && m2.is_ascii_digit()
-                    && s1.is_ascii_digit()
-                    && s2.is_ascii_digit() =>
-            {
-                (
-                    parse_digits(&hms_part[0..2])?,
-                    parse_digits(&hms_part[3..5])?,
-                    parse_digits(&hms_part[6..8])?,
-                    true,
-                )
-            }
-            _ => {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid time zone offset: {tz}"
-                )));
-            }
-        };
-        if !allow_sub_minute && (has_seconds || frac_part.is_some()) {
-            return Err(EcmaError::RangeError(format!(
-                "Sub-minute offset not allowed in time zone identifier: {tz}"
-            )));
-        }
-        if h > 23 || m > 59 || s > 59 {
-            return Err(EcmaError::RangeError(format!(
-                "Time zone offset out of range: {tz}"
-            )));
-        }
-        let sub_ns: i128 = if let Some(f) = frac_part {
-            if !has_seconds || f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid time zone offset fraction: {tz}"
-                )));
-            }
-            let mut padded = f.to_string();
-            while padded.len() < 9 {
-                padded.push('0');
-            }
-            i128::from(parse_digits(&padded)?)
-        } else {
-            0
-        };
-        let mag = i128::from(h) * NS_PER_HOUR
-            + i128::from(m) * NS_PER_MIN
-            + i128::from(s) * NS_PER_SEC
-            + sub_ns;
-        return Ok(sign * mag);
+    if t.starts_with(['+', '-']) {
+        return parse_numeric_utc_offset_ns(t, allow_sub_minute);
     }
     parse_tz_offset_ns_simple(t)
+}
+
+/// Strictly parses a signed numeric UTC offset string (`±HH`, `±HHMM`, `±HH:MM`, `±HHMMSS[.frac]`, `±HH:MM:SS[.frac]`).
+fn parse_numeric_utc_offset_ns(t: &str, allow_sub_minute: bool) -> EcmaResult<i128> {
+    let Some(rest) = t.strip_prefix('+').or_else(|| t.strip_prefix('-')) else {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid UTC offset string: {t}"
+        )));
+    };
+    let sign: i128 = if t.starts_with('-') { -1 } else { 1 };
+    let (hms_part, frac_part) = match rest.split_once(['.', ',']) {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (h, m, s, has_seconds) = match hms_part.as_bytes() {
+        [h1, h2] if h1.is_ascii_digit() && h2.is_ascii_digit() => {
+            (parse_digits(hms_part)?, 0u64, 0u64, false)
+        }
+        [h1, h2, m1, m2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit() =>
+        {
+            (
+                parse_digits(&hms_part[0..2])?,
+                parse_digits(&hms_part[2..4])?,
+                0u64,
+                false,
+            )
+        }
+        [h1, h2, b':', m1, m2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit() =>
+        {
+            (
+                parse_digits(&hms_part[0..2])?,
+                parse_digits(&hms_part[3..5])?,
+                0u64,
+                false,
+            )
+        }
+        [h1, h2, m1, m2, s1, s2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit()
+                && s1.is_ascii_digit()
+                && s2.is_ascii_digit() =>
+        {
+            (
+                parse_digits(&hms_part[0..2])?,
+                parse_digits(&hms_part[2..4])?,
+                parse_digits(&hms_part[4..6])?,
+                true,
+            )
+        }
+        [h1, h2, b':', m1, m2, b':', s1, s2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit()
+                && s1.is_ascii_digit()
+                && s2.is_ascii_digit() =>
+        {
+            (
+                parse_digits(&hms_part[0..2])?,
+                parse_digits(&hms_part[3..5])?,
+                parse_digits(&hms_part[6..8])?,
+                true,
+            )
+        }
+        _ => {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid time zone offset: {t}"
+            )));
+        }
+    };
+    if !allow_sub_minute && (has_seconds || frac_part.is_some()) {
+        return Err(EcmaError::RangeError(format!(
+            "Sub-minute offset not allowed in time zone identifier: {t}"
+        )));
+    }
+    if h > 23 || m > 59 || s > 59 {
+        return Err(EcmaError::RangeError(format!(
+            "Time zone offset out of range: {t}"
+        )));
+    }
+    let sub_ns: i128 = if let Some(f) = frac_part {
+        if !has_seconds || f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid time zone offset fraction: {t}"
+            )));
+        }
+        let mut padded = f.to_string();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        i128::from(parse_digits(&padded)?)
+    } else {
+        0
+    };
+    let mag = i128::from(h) * NS_PER_HOUR
+        + i128::from(m) * NS_PER_MIN
+        + i128::from(s) * NS_PER_SEC
+        + sub_ns;
+    Ok(sign * mag)
 }
 
 /// Parses a bare time zone identifier or offset string (without ISO date-time wrapper).
@@ -3686,6 +3695,31 @@ fn parse_offset_option(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
     }
 }
 
+/// Validates and returns the Temporal `toString` `offset` option (`"auto"` or `"never"`).
+fn parse_show_offset(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
+    if opt.is_undefined() {
+        return Ok("auto");
+    }
+    ensure_options_object(opt)?;
+    let v = vm.get_property(opt, "offset")?;
+    if v.is_undefined() {
+        return Ok("auto");
+    }
+    if v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol) {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let raw = vm.to_js_string(v)?;
+    match raw.as_str() {
+        "auto" => Ok("auto"),
+        "never" => Ok("never"),
+        _ => Err(EcmaError::RangeError(format!(
+            "Invalid offset option: {raw}"
+        ))),
+    }
+}
+
 /// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, `"M05L"` for Hebrew, or `"M01L"`..`"M12L"` for lunisolar calendars).
 fn parse_month_code_for_calendar(
     mc: &str,
@@ -4286,6 +4320,31 @@ fn opt_prop_month_code(vm: &mut Vm, obj: JsValue) -> EcmaResult<Option<String>> 
     Err(EcmaError::TypeError("monthCode must be a string".into()))
 }
 
+fn opt_prop_strict_offset_str(vm: &mut Vm, obj: JsValue) -> EcmaResult<Option<String>> {
+    if obj.is_undefined() || obj.is_null() {
+        return Ok(None);
+    }
+    let v = vm.get_property(obj, "offset")?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(s) = vm.heap.as_str(v) {
+        return Ok(Some(s.into_owned()));
+    }
+    if v.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) {
+        let prim = vm.to_primitive_hint(v, "string")?;
+        if let Some(s) = vm.heap.as_str(prim) {
+            return Ok(Some(s.into_owned()));
+        }
+    }
+    Err(EcmaError::TypeError("offset must be a string".into()))
+}
+
 fn to_tz_id_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     if let Some(s) = vm.heap.as_str(val) {
         return Ok(s.into_owned());
@@ -4613,12 +4672,27 @@ fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPla
             || vm.host_data::<TemporalPlainDateTimeData>(h).is_some()
             || vm.host_data::<TemporalZonedDateTimeData>(h).is_some()
     });
+    let pre_offset_ns = if !is_temporal_obj
+        && is_js_object(val)
+        && let Some(off_s) = opt_prop_strict_offset_str(vm, val)?
+    {
+        Some(parse_numeric_utc_offset_ns(&off_s, true)?)
+    } else {
+        None
+    };
     let date = to_plain_date_data(vm, val)?;
     if !is_temporal_obj
         && is_js_object(val)
         && let Some(tz) = opt_prop_tz_str(vm, val, "timeZone")?
     {
-        let _ = parse_tz_id_offset_ns(&tz)?;
+        let tz_off = parse_tz_id_offset_ns(&tz)?;
+        if let Some(off_ns) = pre_offset_ns
+            && off_ns != tz_off
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Offset does not match time zone {tz}"
+            )));
+        }
     }
     Ok(date)
 }
@@ -4815,7 +4889,12 @@ fn to_plain_year_month_data_with_overflow(
                 if let Some(rest) = core.strip_prefix('+').or_else(|| core.strip_prefix('-')) {
                     let sign = if core.starts_with('-') { -1i32 } else { 1i32 };
                     if let Some((y_part, after_y)) = rest.split_once('-') {
-                        let m_part = after_y.split('-').next().unwrap_or(after_y);
+                        let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
+                            let _ = parse_iso_date_core_inner(core, false)?;
+                            m_p
+                        } else {
+                            after_y
+                        };
                         (sign, y_part, m_part)
                     } else if rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
                         (sign, &rest[..6], &rest[6..8])
@@ -4845,7 +4924,12 @@ fn to_plain_year_month_data_with_overflow(
                         )));
                     }
                 } else if let Some((y_part, after_y)) = core.split_once('-') {
-                    let m_part = after_y.split('-').next().unwrap_or(after_y);
+                    let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
+                        let _ = parse_iso_date_core_inner(core, false)?;
+                        m_p
+                    } else {
+                        after_y
+                    };
                     (1i32, y_part, m_part)
                 } else if core.len() == 6 && core.bytes().all(|b| b.is_ascii_digit()) {
                     (1i32, &core[..4], &core[4..6])
@@ -5054,6 +5138,11 @@ fn to_zoned_date_time_data_with_offset(
     if !is_js_object(val) {
         return Err(EcmaError::TypeError("Invalid ZonedDateTime value".into()));
     }
+    let pre_offset = if let Some(off_s) = opt_prop_strict_offset_str(vm, val)? {
+        Some((parse_numeric_utc_offset_ns(&off_s, true)?, off_s))
+    } else {
+        None
+    };
     let date = to_plain_date_data(vm, val)?;
     let mut second = opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8;
     if second == 60 {
@@ -5070,8 +5159,7 @@ fn to_zoned_date_time_data_with_offset(
     let raw_tz = opt_prop_tz_str(vm, val, "timeZone")?
         .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
     let (time_zone, tz_off) = canonicalize_tz_id(&raw_tz)?;
-    let off = if let Some(off_s) = opt_prop_str(vm, val, "offset")? {
-        let parsed_off = parse_tz_offset_ns(&off_s)?;
+    let off = if let Some((parsed_off, off_s)) = pre_offset {
         match offset_opt {
             "reject" => {
                 if parsed_off != tz_off {
@@ -7820,14 +7908,27 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let ym =
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
         let dv = vm.get_property(arg(args, 0), "day")?;
-        let day = req_i32(vm, dv)? as u8;
-        validate_iso_date(ym.year, ym.month, day)?;
+        let raw_day = req_i32(vm, dv)?;
+        if raw_day < 1 {
+            return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+        }
+        let (year, month, day) = if is_arithmetic_calendar(&ym.calendar) {
+            let (cy, cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
+            let max_d = cal_days_in_month(&ym.calendar, cy, cm);
+            let cd = raw_day.min(i32::from(max_d)) as u8;
+            cal_to_iso_ymd(&ym.calendar, cy, cm, cd)
+        } else {
+            let max_d = days_in_month(ym.year, ym.month);
+            let d = raw_day.min(i32::from(max_d)) as u8;
+            (ym.year, ym.month, d)
+        };
+        validate_iso_date(year, month, day)?;
         alloc_with_data(
             vm,
             "PlainDate",
             TemporalPlainDateData {
-                year: ym.year,
-                month: ym.month,
+                year,
+                month,
                 day,
                 calendar: ym.calendar,
             },
@@ -8257,7 +8358,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         reject_temporal_like_calendar_tz(vm, like)?;
         let opts = arg(args, 1);
         let _ = parse_disambiguation(vm, opts)?;
-        let _ = parse_offset_option(vm, opts)?;
+        let offset_opt = parse_offset_option(vm, opts)?;
         let overflow = parse_overflow(vm, opts)?;
         let mut any_defined = false;
         if is_arithmetic_calendar(&d.calendar) {
@@ -8396,9 +8497,24 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             any_defined = true;
             time.nanosecond = v.trunc() as u16;
         }
-        if opt_prop_str(vm, like, "offset")?.is_some()
-            || opt_prop_str(vm, like, "era")?.is_some()
-            || opt_prop_f64(vm, like, "eraYear")?.is_some()
+        let mut eff_off = off;
+        if let Some(off_s) = opt_prop_strict_offset_str(vm, like)? {
+            any_defined = true;
+            let parsed_off = parse_numeric_utc_offset_ns(&off_s, true)?;
+            match offset_opt {
+                "reject" => {
+                    if parsed_off != off {
+                        return Err(EcmaError::RangeError(format!(
+                            "Offset {off_s} does not match time zone {}",
+                            z.time_zone
+                        )));
+                    }
+                }
+                "use" => eff_off = parsed_off,
+                _ => {}
+            }
+        }
+        if opt_prop_str(vm, like, "era")?.is_some() || opt_prop_f64(vm, like, "eraYear")?.is_some()
         {
             any_defined = true;
         }
@@ -8410,7 +8526,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         }
         validate_iso_date(d.year, d.month, d.day)?;
         validate_iso_time(&time)?;
-        let epoch_ns = ymd_time_to_epoch_ns(&d, &time, off)?;
+        let epoch_ns = ymd_time_to_epoch_ns(&d, &time, eff_off)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
@@ -8708,16 +8824,22 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "toString", 0, |vm, this, args| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let calendar_name = parse_calendar_name(vm, arg(args, 0))?;
+        let show_offset = parse_show_offset(vm, arg(args, 0))?;
         let opts = parse_to_string_options(vm, arg(args, 0))?;
         let rounded_ns =
             round_i128_mode(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
         let off = parse_tz_offset_ns(&z.time_zone)?;
         let (d, t) = epoch_ns_to_date_time(rounded_ns, off, &z.calendar);
+        let offset_str = if show_offset == "never" {
+            String::new()
+        } else {
+            format_offset_ns(off)
+        };
         let base = format!(
             "{}T{}{}[{}]",
             format_iso_date(&d),
             format_iso_time_with_precision(&t, opts.precision),
-            format_offset_ns(off),
+            offset_str,
             z.time_zone
         );
         let s = append_calendar_annotation(base, &z.calendar, calendar_name);

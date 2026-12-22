@@ -1813,8 +1813,21 @@ fn resolve_rel_idx(n: f64, len: usize) -> usize {
     resolved.clamp(0, ilen) as usize
 }
 
+fn ensure_ta_writable(vm: &Vm, ta: JsTypedArray) -> EcmaResult<()> {
+    if matches!(
+        vm.heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.immutable
+    ) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn typed_array_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_h, ta) = require_ta(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let raw_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let (num, bi) = if ta.kind.is_bigint() {
         (0.0, to_bigint_strict(vm, raw_val)?)
@@ -1859,35 +1872,59 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     } else {
         0
     };
-    let end = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
-        resolve_rel_idx(to_integer_or_infinity(vm, v)?, src_len)
+    let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let end = if !end_arg.is_undefined() {
+        resolve_rel_idx(to_integer_or_infinity(vm, end_arg)?, src_len)
     } else {
         src_len
     };
     if typed_array_buffer_detached(&vm.heap, ta.buffer) {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
     }
+    let auto_length = ta.auto_length && end_arg.is_undefined();
     let new_len = end.saturating_sub(begin);
-    let new_off = ta
-        .byte_offset
-        .saturating_add(begin.saturating_mul(ta.kind.byte_width()));
+    let width = ta.kind.byte_width();
+    let new_off = ta.byte_offset.saturating_add(begin.saturating_mul(width));
     let (default_ctor, ctor) = resolve_typed_array_species_ctor(vm, this, ta)?;
     if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
+        let buf_len = vm.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
+        let final_len = if auto_length {
+            if new_off > buf_len {
+                return Err(EcmaError::RangeError("Invalid typed array offset".into()));
+            }
+            (buf_len - new_off) / width
+        } else {
+            let new_byte_length = new_len
+                .checked_mul(width)
+                .ok_or_else(|| EcmaError::RangeError("Invalid typed array length".into()))?;
+            if new_off
+                .checked_add(new_byte_length)
+                .is_none_or(|end_b| end_b > buf_len)
+            {
+                return Err(EcmaError::RangeError("Invalid typed array length".into()));
+            }
+            new_len
+        };
         let h = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
             kind: ta.kind,
             buffer: ta.buffer,
             byte_offset: new_off,
-            length: new_len,
-            auto_length: false,
+            length: final_len,
+            auto_length,
         }))?;
         return Ok(JsValue::from_handle(h));
     }
-    let ctor_args = [
+    let ctor_args_buf = [
         JsValue::from_handle(ta.buffer),
         JsValue::from_f64(new_off as f64),
         JsValue::from_f64(new_len as f64),
     ];
-    let result = vm.exec_new_with_target(ctor, &ctor_args, None)?;
+    let ctor_args: &[JsValue] = if auto_length {
+        &ctor_args_buf[..2]
+    } else {
+        &ctor_args_buf[..]
+    };
+    let result = vm.exec_new_with_target(ctor, ctor_args, None)?;
     let Some(res_h) = result.as_handle() else {
         return Err(EcmaError::TypeError(
             "Species constructor did not return a TypedArray".into(),
@@ -1911,6 +1948,7 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
     let offset = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
         let n = to_integer_or_infinity(vm, v)?;
@@ -2028,6 +2066,7 @@ fn typed_array_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 
 fn typed_array_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let target = resolve_rel_idx(
         to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?,
@@ -2562,6 +2601,7 @@ fn typed_array_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn typed_array_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let mut vals = Vec::with_capacity(ta.length);
     for i in 0..ta.length {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
@@ -2577,6 +2617,7 @@ fn typed_array_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let mut vals = Vec::with_capacity(ta.length);
     for i in 0..ta.length {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {

@@ -326,6 +326,8 @@ pub struct ImportDecl {
     pub import_type: Option<String>,
     /// Whether this is a deferred namespace import (`import defer * as ns from "..."`).
     pub deferred: bool,
+    /// Whether this is a source-phase import (`import source x from "..."`).
+    pub source_phase: bool,
 }
 
 /// Named export specifier (`local` or `local as exported`).

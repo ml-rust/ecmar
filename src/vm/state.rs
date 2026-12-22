@@ -3093,6 +3093,20 @@ impl Vm {
             if f == 0.0 {
                 return "0".into();
             }
+            let abs = f.abs();
+            if !(1e-6..1e21).contains(&abs) {
+                let s = format!("{f:e}");
+                if let Some((mant, exp_str)) = s.split_once('e')
+                    && let Ok(exp) = exp_str.parse::<i32>()
+                {
+                    return if exp >= 0 {
+                        format!("{mant}e+{exp}")
+                    } else {
+                        format!("{mant}e{exp}")
+                    };
+                }
+                return s;
+            }
             return format!("{f}");
         }
         if let Some(h) = val.as_handle() {

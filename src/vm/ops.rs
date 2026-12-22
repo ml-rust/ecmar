@@ -789,6 +789,20 @@ impl Vm {
                     let len = self.heap.str_utf16_len(handle).unwrap_or(0);
                     return Ok(JsValue::from_int(len as i32));
                 }
+                if let Some(idx) = parse_array_index(name) {
+                    let idx = idx as usize;
+                    let ch = match self.heap.flatten_string_info(handle) {
+                        Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
+                        Some((s, false)) => crate::builtins::non_ascii_char_at_utf16(s, idx)
+                            .map(|c| Err(c.to_string())),
+                        None => None,
+                    };
+                    match ch {
+                        Some(Ok(byte)) => return self.get_or_alloc_ascii_char(byte),
+                        Some(Err(out)) => return self.heap.alloc_string(out),
+                        None => {}
+                    }
+                }
                 if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
                     return res;
                 }
@@ -2963,9 +2977,34 @@ impl Vm {
             Some(HeapObject::DataView(_)) => {
                 self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
             }
+            Some(HeapObject::String(_)) => {
+                if key_str == "length" {
+                    return true;
+                }
+                if let Some(i) = parse_array_index(&key_str)
+                    && (i as usize) < self.heap.str_utf16_len(handle).unwrap_or(0)
+                {
+                    return true;
+                }
+                self.string_proto
+            }
             Some(HeapObject::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
             Some(HeapObject::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
-            Some(HeapObject::RegExp(_)) => self.effective_builtin_proto(handle, self.regexp_proto),
+            Some(HeapObject::RegExp(_)) => {
+                if key_str == "lastIndex" {
+                    return true;
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && self
+                        .heap
+                        .get_own_property(bag, &key_str, &self.shapes)
+                        .is_some()
+                {
+                    return true;
+                }
+                self.effective_builtin_proto(handle, self.regexp_proto)
+            }
             Some(HeapObject::TypedArray(ta)) => {
                 if let Some(n) = canonical_numeric_index_string(&key_str) {
                     return typed_array_valid_index(&self.heap, handle, n).is_some();

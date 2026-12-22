@@ -1431,11 +1431,23 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(map_ctor_id))?);
     set_fn_meta(vm, ctor, "Map", 0)?;
+    if let Some(ctor_h) = ctor.as_handle() {
+        let bag = vm.resolve_prop_target(ctor_h)?;
+        let proto_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
+    }
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
     }) {
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
         let group_by_fn = vm.alloc_builtin(map_group_by)?;
         set_fn_meta(vm, group_by_fn, "groupBy", 2)?;
         vm.set_native_prop(nid, "groupBy", group_by_fn)?;
@@ -2034,7 +2046,16 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     set_to_string_tag(vm, proto, "Set")?;
     let set_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
-        ctor: |vm, _, args| {
+        ctor: |vm, this, args| {
+            if this
+                .as_handle()
+                .is_none_or(|h| h.kind() != HeapKind::Object)
+                || this.as_handle() == vm.global_this.as_handle()
+            {
+                return Err(EcmaError::TypeError(
+                    "Constructor Set requires 'new'".into(),
+                ));
+            }
             let h = vm.heap.alloc(HeapObject::Set(Box::default()))?;
             let set_val = JsValue::from_handle(h);
             if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
@@ -2080,11 +2101,18 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(set_ctor_id))?);
     set_fn_meta(vm, ctor, "Set", 0)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    if let Some(ctor_h) = ctor.as_handle() {
+        let bag = vm.resolve_prop_target(ctor_h)?;
+        let proto_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
     }
     let _ = vm
         .heap

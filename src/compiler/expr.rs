@@ -2056,7 +2056,7 @@ impl Compiler {
                         ic_idx: get_ic,
                     });
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                        self.compile_expr(value, dst)?;
+                        self.compile_expr_named(value, dst, name)?;
                         let set_ic = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::SetPropIc {
                             obj: obj_reg,
@@ -2094,7 +2094,7 @@ impl Compiler {
                 if is_logical {
                     self.emit_read_ident_lexical(name, dst)?;
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                        self.compile_expr(value, dst)?;
+                        self.compile_expr_named(value, dst, name)?;
                         self.emit_assign_ident_lexical(name, dst)?;
                         let end_miss = self.cur()?.code.len() as u32;
                         self.cur_mut()?.patch_jump(j_skip, end_miss);
@@ -2316,7 +2316,11 @@ impl Compiler {
         if is_logical {
             self.compile_expr(target, dst)?;
             if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                self.compile_expr(value, dst)?;
+                if let Expr::Ident(name) = target {
+                    self.compile_expr_named(value, dst, name)?;
+                } else {
+                    self.compile_expr(value, dst)?;
+                }
                 self.emit_write_target(target, dst)?;
                 let end = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_skip, end);
