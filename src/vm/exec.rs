@@ -707,7 +707,7 @@ impl Vm {
             let target_jit_threshold = if proto.has_loop {
                 self.jit_threshold
             } else {
-                self.jit_loop_free_threshold
+                self.loop_free_work_call_threshold(proto.code.len())
             };
             #[cfg(feature = "jit")]
             let jit_crossed = proto.hotness == target_jit_threshold;
@@ -739,6 +739,27 @@ impl Vm {
         #[cfg(not(feature = "jit"))]
         let _ = (baseline_crossed, jit_crossed);
         is_hot
+    }
+
+    /// Returns the call count needed for a loop-free function of `code_len` ops
+    /// to accumulate `jit_loop_free_threshold * 64` bytecode ops of work.
+    ///
+    /// - Default `jit_loop_free_threshold = 256` -> 16,384 ops:
+    ///   - 5-op callback -> 3,277 calls (300 calls = 1,500 ops stays in interp/Baseline)
+    ///   - 64-op function -> 256 calls (unchanged)
+    ///   - 200-op straight-line function -> 82 calls (promotes 3x faster!)
+    #[cfg(feature = "jit")]
+    pub(super) fn loop_free_work_call_threshold(&self, code_len: usize) -> u32 {
+        if self.jit_loop_free_threshold == u32::MAX {
+            return u32::MAX;
+        }
+        if self.sync_jit {
+            return self.jit_loop_free_threshold;
+        }
+        let ops = (code_len as u64).max(1);
+        let work_target = u64::from(self.jit_loop_free_threshold.max(64)).saturating_mul(64);
+        let calls = work_target.div_ceil(ops);
+        u32::try_from(calls.clamp(32, 4_096)).unwrap_or(4_096)
     }
 
     pub(crate) fn read_const_str_arc(
@@ -1699,6 +1720,8 @@ impl Vm {
                 }
                 OpCode::LoopBack { target } => {
                     self.consume_fuel()?;
+                    #[cfg(feature = "jit")]
+                    self.add_proto_backedge_work(proto_id, 1);
                     #[cfg(feature = "jit")]
                     self.poll_bg_compilations();
                     let is_hot = self.maybe_promote_tier1(proto_id);
@@ -3243,6 +3266,8 @@ impl Vm {
             }
             OpCode::LoopBack { target } => {
                 self.consume_fuel()?;
+                #[cfg(feature = "jit")]
+                self.add_proto_backedge_work(proto_id, 1);
                 #[cfg(feature = "jit")]
                 self.poll_bg_compilations();
                 let is_hot = self.maybe_promote_tier1(proto_id);

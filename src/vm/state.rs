@@ -760,6 +760,9 @@ pub struct Vm {
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
+    /// Accumulated loop backedge / OSR work per `proto_id`, used to gate Tier-2 promotion.
+    #[cfg(feature = "jit")]
+    pub(crate) proto_backedge_work: Vec<u32>,
     /// Flat O(1) table of direct native-to-native call descriptors indexed by `proto_id`.
     #[cfg(feature = "jit")]
     pub(crate) jit_direct_targets: Vec<crate::jit::runtime::DirectCallTarget>,
@@ -1033,6 +1036,8 @@ impl Vm {
             code_arena: crate::jit::CodeArena::new(config.max_jit_code_bytes),
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
+            #[cfg(feature = "jit")]
+            proto_backedge_work: Vec::new(),
             #[cfg(feature = "jit")]
             jit_direct_targets: Vec::new(),
             #[cfg(feature = "jit")]
@@ -2798,6 +2803,26 @@ impl Vm {
 
     /// Hollows out unreachable `FunctionProto`s and drops their cached constant strings,
     /// tagged template entries, global ICs, and JIT code entries.
+    /// Adds `delta` (saturating) to the accumulated backedge/OSR work for `proto_id`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn add_proto_backedge_work(&mut self, proto_id: u32, delta: u32) {
+        let idx = proto_id as usize;
+        if idx >= self.proto_backedge_work.len() {
+            self.proto_backedge_work.resize(idx + 1, 0);
+        }
+        self.proto_backedge_work[idx] = self.proto_backedge_work[idx].saturating_add(delta);
+    }
+
+    /// Returns the accumulated backedge/OSR work for `proto_id`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn proto_backedge_work(&self, proto_id: u32) -> u32 {
+        self.proto_backedge_work
+            .get(proto_id as usize)
+            .copied()
+            .unwrap_or(0)
+    }
     fn reclaim_dead_protos(&mut self, live_protos: &[bool]) {
         let mut reclaimed_any = false;
         for (pid, &is_live) in live_protos.iter().enumerate() {
@@ -2858,6 +2883,9 @@ impl Vm {
             }
             #[cfg(feature = "jit")]
             {
+                if let Some(work) = self.proto_backedge_work.get_mut(pid) {
+                    *work = 0;
+                }
                 if let Some(slot) = self.jit_table.get_mut(pid)
                     && let Some(entry) = slot.take()
                     && let Some(code) = entry.compiled
@@ -2904,6 +2932,7 @@ impl Vm {
             if self.jit_frames_len == 0 {
                 self.code_arena.release_unused_slab();
             }
+            self.proto_backedge_work.truncate(self.protos.len());
         }
         let mut truncated = false;
         while self.protos.last().is_some_and(FunctionProto::is_dead) {

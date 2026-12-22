@@ -3536,6 +3536,7 @@ impl Vm {
             pending_error: None,
             baseline_osr_budget,
         };
+        self.add_proto_backedge_work(proto_id, self.osr_threshold.max(32));
         let outcome = compiled.execute(&mut ctx);
         self.fuel = ctx.fuel;
         self.stats.ic_hits += ctx.ic_hits;
@@ -3593,6 +3594,7 @@ impl Vm {
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
                 if tier_up_capped && ctx.baseline_osr_budget == 0 && ctx.fuel != 0 {
+                    self.add_proto_backedge_work(proto_id, BASELINE_OSR_TIER_UP_SLICE as u32);
                     if !self.sync_jit {
                         let should_enqueue = match &boxed_key {
                             Some(boxed) => self
@@ -3775,8 +3777,33 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    fn baseline_tier_up_threshold(&self) -> u32 {
-        self.jit_loop_free_threshold.max(64)
+    fn baseline_tier_up_ready(
+        &self,
+        proto_id: u32,
+        has_loop: bool,
+        code_len: usize,
+        fast_execs: u32,
+    ) -> bool {
+        if has_loop {
+            if self.proto_backedge_work(proto_id) >= 256 {
+                return true;
+            }
+            if u64::from(fast_execs).saturating_mul((code_len as u64).max(1)) >= 2_048 {
+                return true;
+            }
+            if fast_execs >= 1 {
+                let has_osr_entry = self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
+                    || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id);
+                if has_osr_entry {
+                    return true;
+                }
+            }
+            false
+        } else if self.sync_jit {
+            fast_execs >= self.jit_loop_free_threshold.max(64)
+        } else {
+            fast_execs >= self.loop_free_work_call_threshold(code_len)
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -3865,13 +3892,17 @@ impl Vm {
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
         }
-        let Some((proto_ic_epoch, is_large_fn, has_loop)) = self.protos.get(idx).map(|p| {
-            (
-                p.ic_epoch,
-                p.code.len() > 512 || p.reg_count > 64,
-                p.has_loop,
-            )
-        }) else {
+        let Some((proto_ic_epoch, is_large_fn, has_loop, code_len, proto_hotness)) =
+            self.protos.get(idx).map(|p| {
+                (
+                    p.ic_epoch,
+                    p.code.len() > 512 || p.reg_count > 64,
+                    p.has_loop,
+                    p.code.len(),
+                    p.hotness,
+                )
+            })
+        else {
             return;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
@@ -3884,12 +3915,8 @@ impl Vm {
                 && entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles;
             let tier_up = if is_baseline {
-                let tier_up_threshold = if has_loop {
-                    1
-                } else {
-                    self.baseline_tier_up_threshold()
-                };
-                !entry.optimized && fast_execs >= tier_up_threshold
+                !entry.optimized
+                    && self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs)
             } else {
                 !entry.optimized && fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
             };
@@ -3993,6 +4020,13 @@ impl Vm {
             }
             self.update_direct_call_target(proto_id);
             return;
+        }
+        if !self.sync_jit && !has_loop {
+            let work = u64::from(proto_hotness).saturating_mul((code_len as u64).max(1));
+            let work_target = u64::from(self.jit_loop_free_threshold.max(64)).saturating_mul(64);
+            if work < work_target {
+                return;
+            }
         }
         let extra_boxed = self.collect_captured_local_regs(proto_id);
         if !self.sync_jit {
@@ -4141,13 +4175,15 @@ impl Vm {
                     return false;
                 }
                 let has_loop = proto.is_some_and(|p| p.has_loop);
+                let code_len = proto.map_or(0, |p| p.code.len());
                 if entry.tier == JitCodeTier::Baseline {
-                    let tier_up_threshold = if has_loop {
-                        1
-                    } else {
-                        self.baseline_tier_up_threshold()
-                    };
-                    !entry.optimized && entry.fast_execs >= tier_up_threshold
+                    !entry.optimized
+                        && self.baseline_tier_up_ready(
+                            proto_id,
+                            has_loop,
+                            code_len,
+                            entry.fast_execs,
+                        )
                 } else {
                     (entry.compiled_ic_epoch != proto_ic_epoch
                         && entry.recompile_count < max_recompiles)
@@ -7510,6 +7546,44 @@ mod jit_deopt_tests {
         assert!(proto.has_loop);
         assert!(realm.stats().tier1_compilations >= 1);
         assert!(realm.stats().jit_baseline_compiles >= 1);
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_work_based_tier2_gate_skips_tiny_callback_and_promotes_loopy_fn() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            ..crate::vm::VmConfig::default()
+        })?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let cb_res = realm.eval(
+            "function cb(x) { return x + 1; } \
+             let s = 0; for (let i = 0; i < 300; i++) { s = s + cb(i); } s;",
+        )?;
+        assert_eq!(cb_res.as_number(), Some(45_150.0));
+        realm.vm_mut().poll_bg_compilations();
+        assert_eq!(realm.stats().jit_tier2_compiles, 0);
+
+        let scene_res = realm.eval(
+            "function projectScene(n) { \
+                let acc = 0; \
+                for (let i = 0; i < n; i++) { acc = acc + i; } \
+                return acc; \
+             } \
+             let total = 0; \
+             for (let k = 0; k < 64; k++) { total = total + projectScene(200); } \
+             total;",
+        )?;
+        assert_eq!(scene_res.as_number(), Some(64.0 * 19_900.0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while realm.stats().jit_tier2_compiles == 0 && std::time::Instant::now() < deadline {
+            realm.vm_mut().poll_bg_compilations();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(realm.stats().jit_tier2_compiles >= 1);
         Ok(())
     }
 }
