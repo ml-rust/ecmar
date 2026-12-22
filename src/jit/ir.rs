@@ -6,7 +6,10 @@
 
 use std::collections::HashSet;
 
-use crate::bytecode::{Constant, FunctionProto, OpCode};
+use crate::bytecode::{
+    Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I32, OpCode,
+};
+use crate::heap::{FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32};
 
 /// Kind of wrapping `i32` binary operation fused with `| 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,21 @@ pub struct WrappingFusion {
     pub end_pc: usize,
 }
 
+/// Maximum number of loop-invariant TypedArrays hoisted per `TypedLoop`.
+pub const MAX_HOISTED_TAS: usize = 6;
+
+/// A loop-invariant `TypedArray` register whose backing pointer and length
+/// are hoisted into the loop preheader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoistedTypedArray {
+    /// Register holding the loop-invariant `TypedArray` handle.
+    pub reg: u16,
+    /// Expected `FastSlotMeta::shape_or_tag` (`FAST_META_TA_F32` / `F64` / `I32`).
+    pub ta_tag: u32,
+    /// Whether the loop performs any `SetIndex` into this register (requires `proto_index != 0` dirty guard in preheader).
+    pub has_store: bool,
+}
+
 /// Unboxed register classification for a single call-free natural loop `[header..=back_pc]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedLoop {
@@ -55,6 +73,8 @@ pub struct TypedLoop {
     pub guard_f64_mask: u64,
     /// Subset of `modified_i32_mask` induction registers proven `< i32::MAX` before their sole `IncLocal`.
     pub no_overflow_inc_mask: u64,
+    /// Loop-invariant `TypedArray` handles hoisted into the loop preheader.
+    pub hoisted_tas: Vec<HoistedTypedArray>,
 }
 
 /// Maximum number of scalarized property/element slots per virtual allocation.
@@ -1170,6 +1190,152 @@ pub fn analyze(
             continue;
         }
 
+        let live_header = live_at.get(header).copied().unwrap_or(0);
+
+        // Pass 1: collect candidate loop-invariant TypedArray registers with monomorphic
+        // IDX_FB_TA_{F32,F64,I32} feedback.
+        let mut ta_candidates: Vec<HoistedTypedArray> = Vec::new();
+        let mut ta_rejected: u64 = 0;
+        let mut ta_written: u64 = 0;
+        let mut ta_other_use: u64 = 0;
+        let mut p1 = header;
+        while p1 <= back_pc {
+            let op1 = code[p1];
+            match op1 {
+                OpCode::GetIndex { dst, obj, key } => {
+                    ta_written |= reg_bit(dst);
+                    ta_other_use |= reg_bit(dst) | reg_bit(key);
+                    let fb = proto.index_feedback.get(p1).copied().unwrap_or(0);
+                    let tag = match fb {
+                        IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
+                        IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
+                        IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
+                        _ => None,
+                    };
+                    if let Some(ta_tag) = tag {
+                        if let Some(existing) = ta_candidates.iter_mut().find(|c| c.reg == obj) {
+                            if existing.ta_tag != ta_tag {
+                                ta_rejected |= reg_bit(obj);
+                            }
+                        } else if obj < 64 && (non_boxed_64 & reg_bit(obj)) != 0 {
+                            ta_candidates.push(HoistedTypedArray {
+                                reg: obj,
+                                ta_tag,
+                                has_store: false,
+                            });
+                        }
+                    } else {
+                        ta_other_use |= reg_bit(obj);
+                    }
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    ta_other_use |= reg_bit(key) | reg_bit(val);
+                    let fb = proto.index_feedback.get(p1).copied().unwrap_or(0);
+                    let tag = match fb {
+                        IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
+                        IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
+                        IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
+                        _ => None,
+                    };
+                    if let Some(ta_tag) = tag {
+                        if let Some(existing) = ta_candidates.iter_mut().find(|c| c.reg == obj) {
+                            if existing.ta_tag != ta_tag {
+                                ta_rejected |= reg_bit(obj);
+                            } else {
+                                existing.has_store = true;
+                            }
+                        } else if obj < 64 && (non_boxed_64 & reg_bit(obj)) != 0 {
+                            ta_candidates.push(HoistedTypedArray {
+                                reg: obj,
+                                ta_tag,
+                                has_store: true,
+                            });
+                        }
+                    } else {
+                        ta_other_use |= reg_bit(obj);
+                    }
+                }
+                OpCode::Nop | OpCode::Jump { .. } | OpCode::LoopBack { .. } => {}
+                other => {
+                    if let Some(dst) = op_simple_def(other) {
+                        ta_written |= reg_bit(dst);
+                    }
+                    // Conservatively mark any non-GetIndex/SetIndex operands as other uses.
+                    match other {
+                        OpCode::IncLocal { dst } => ta_other_use |= reg_bit(dst),
+                        OpCode::LoadSmi { dst, .. } | OpCode::LoadConst { dst, .. } => {
+                            ta_other_use |= reg_bit(dst);
+                        }
+                        OpCode::BitAnd { dst, a, b }
+                        | OpCode::BitOr { dst, a, b }
+                        | OpCode::BitXor { dst, a, b }
+                        | OpCode::Shl { dst, a, b }
+                        | OpCode::Shr { dst, a, b }
+                        | OpCode::UShr { dst, a, b }
+                        | OpCode::Add { dst, a, b }
+                        | OpCode::AddInt { dst, a, b }
+                        | OpCode::Sub { dst, a, b }
+                        | OpCode::Mul { dst, a, b }
+                        | OpCode::Div { dst, a, b }
+                        | OpCode::Mod { dst, a, b }
+                        | OpCode::LessInt { dst, a, b }
+                        | OpCode::Lt { dst, a, b }
+                        | OpCode::LtEq { dst, a, b }
+                        | OpCode::Gt { dst, a, b }
+                        | OpCode::GtEq { dst, a, b }
+                        | OpCode::StrictEq { dst, a, b }
+                        | OpCode::StrictNe { dst, a, b }
+                        | OpCode::EqEq { dst, a, b }
+                        | OpCode::BangEq { dst, a, b } => {
+                            ta_other_use |= reg_bit(dst) | reg_bit(a) | reg_bit(b);
+                        }
+                        OpCode::BitNot { dst, src }
+                        | OpCode::Neg { dst, src }
+                        | OpCode::Pos { dst, src }
+                        | OpCode::Move { dst, src }
+                        | OpCode::Not { dst, src }
+                        | OpCode::Typeof { dst, src }
+                        | OpCode::GetPropIc { dst, obj: src, .. } => {
+                            ta_other_use |= reg_bit(dst) | reg_bit(src);
+                        }
+                        OpCode::SetPropIc { obj, val, .. } => {
+                            ta_other_use |= reg_bit(obj) | reg_bit(val);
+                        }
+                        OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => {
+                            ta_other_use |= reg_bit(cond);
+                        }
+                        OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => {
+                            ta_other_use |= reg_bit(val);
+                        }
+                        OpCode::Return { src }
+                        | OpCode::SetGlobal { src, .. }
+                        | OpCode::SetUpvalue { src, .. } => {
+                            ta_other_use |= reg_bit(src);
+                        }
+                        _ => {
+                            ta_rejected = u64::MAX;
+                        }
+                    }
+                }
+            }
+            p1 += 1;
+        }
+        let mut hoisted_tas: Vec<HoistedTypedArray> = Vec::new();
+        for c in ta_candidates {
+            let bit = reg_bit(c.reg);
+            if (ta_rejected & bit) != 0
+                || (ta_written & bit) != 0
+                || (ta_other_use & bit) != 0
+                || (live_header & bit) == 0
+            {
+                continue;
+            }
+            if hoisted_tas.len() >= MAX_HOISTED_TAS {
+                break;
+            }
+            hoisted_tas.push(c);
+        }
+
         let mut writes_i32: u64 = 0;
         let mut writes_f64: u64 = 0;
         let mut writes_other: u64 = 0;
@@ -1261,14 +1427,46 @@ pub fn analyze(
                     reads_other_ctx |= reg_bit(src);
                 }
                 OpCode::GetIndex { dst, obj, key } => {
-                    writes_other |= reg_bit(dst);
-                    reads_other_ctx |= reg_bit(obj) | reg_bit(key);
+                    if let Some(hta) = hoisted_tas.iter().find(|h| h.reg == obj) {
+                        match hta.ta_tag {
+                            FAST_META_TA_F32 | FAST_META_TA_F64 => {
+                                writes_f64 |= reg_bit(dst);
+                                reads_i32_ctx |= reg_bit(key);
+                            }
+                            FAST_META_TA_I32 => {
+                                writes_i32 |= reg_bit(dst);
+                                reads_i32_ctx |= reg_bit(key);
+                            }
+                            _ => {
+                                writes_other |= reg_bit(dst);
+                                reads_other_ctx |= reg_bit(obj) | reg_bit(key);
+                            }
+                        }
+                    } else {
+                        writes_other |= reg_bit(dst);
+                        reads_other_ctx |= reg_bit(obj) | reg_bit(key);
+                    }
                 }
                 OpCode::SetPropIc { obj, val, .. } => {
                     reads_other_ctx |= reg_bit(obj) | reg_bit(val);
                 }
                 OpCode::SetIndex { obj, key, val } => {
-                    reads_other_ctx |= reg_bit(obj) | reg_bit(key) | reg_bit(val);
+                    if let Some(hta) = hoisted_tas.iter().find(|h| h.reg == obj) {
+                        match hta.ta_tag {
+                            FAST_META_TA_F32 | FAST_META_TA_F64 => {
+                                reads_i32_ctx |= reg_bit(key);
+                                reads_f64_ctx |= reg_bit(val);
+                            }
+                            FAST_META_TA_I32 => {
+                                reads_i32_ctx |= reg_bit(key) | reg_bit(val);
+                            }
+                            _ => {
+                                reads_other_ctx |= reg_bit(obj) | reg_bit(key) | reg_bit(val);
+                            }
+                        }
+                    } else {
+                        reads_other_ctx |= reg_bit(obj) | reg_bit(key) | reg_bit(val);
+                    }
                 }
                 OpCode::Return { src }
                 | OpCode::SetGlobal { src, .. }
@@ -1287,7 +1485,6 @@ pub fn analyze(
         }
 
         let writes_all = writes_i32 | writes_f64 | writes_other;
-        let live_header = live_at.get(header).copied().unwrap_or(0);
 
         let modified_i32_mask = writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
         let modified_f64_mask = writes_f64 & !writes_i32 & !writes_other & non_boxed_64;
@@ -1340,6 +1537,7 @@ pub fn analyze(
             guard_i32_mask,
             guard_f64_mask,
             no_overflow_inc_mask,
+            hoisted_tas,
         });
     }
 

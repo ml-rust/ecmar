@@ -3866,4 +3866,55 @@ mod jit_deopt_tests {
         assert_eq!(deopt.as_number(), Some(0.0));
         Ok(())
     }
+
+    #[test]
+    fn jit_hoisted_typed_array_f32_i32_loop_and_oob_fallback() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let ok = realm.eval(
+            r#"
+            function saxpy(a, outF, outI, n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const v = a[i];
+                    outF[i] = v * 2;
+                    outI[i] = i + 1;
+                    sum = sum + v;
+                }
+                return sum;
+            }
+            const a = new Float32Array(64);
+            const outF = new Float32Array(64);
+            const outI = new Int32Array(64);
+            for (let i = 0; i < 64; i++) a[i] = i + 0.5;
+            let last = 0;
+            for (let iter = 0; iter < 500; iter++) {
+                last = saxpy(a, outF, outI, 64);
+            }
+            last === 2048 && outF[0] === 1 && outF[63] === 127 && outI[0] === 1 && outI[63] === 64
+            "#,
+        )?;
+        assert_eq!(ok.as_bool(), Some(true));
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts in hot TA loop");
+
+        let fallback = realm.eval(
+            r#"
+            const oob = saxpy(a, outF, outI, 66);
+            const nonTa = saxpy([1, 2, 3], [0, 0, 0], [0, 0, 0], 3);
+            Number.isNaN(oob) && nonTa === 6
+            "#,
+        )?;
+        assert_eq!(fallback.as_bool(), Some(true));
+        Ok(())
+    }
 }
