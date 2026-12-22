@@ -2140,7 +2140,7 @@ impl Vm {
                         .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
                 });
                 let tier_up_threshold = if has_loop {
-                    if is_large_fn { 16 } else { 1 }
+                    if is_large_fn { 16 } else { 2 }
                 } else {
                     512
                 };
@@ -2151,7 +2151,7 @@ impl Vm {
             if !needs_recompile {
                 return;
             }
-            let optimize = entry.optimized || tier_up || (ic_stale && entry.fast_execs >= 2);
+            let optimize = !is_large_fn;
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
@@ -2195,6 +2195,7 @@ impl Vm {
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
+        let optimize = !is_large_fn;
         let compiled = compiler
             .compile_with_boxed(
                 proto,
@@ -2203,7 +2204,7 @@ impl Vm {
                 proto_epoch,
                 virtual_alloc_clean,
                 self.fuel != u64::MAX,
-                true,
+                optimize,
             )
             .map(std::sync::Arc::new);
         if compiled.is_some() {
@@ -2220,7 +2221,7 @@ impl Vm {
                 disabled: false,
                 compiled_ic_epoch: proto_ic_epoch,
                 recompile_count: 0,
-                optimized: true,
+                optimized: optimize,
                 fast_execs: 0,
             });
         }
@@ -2300,7 +2301,7 @@ impl Vm {
                                 })
                             });
                             let tier_up_threshold = if has_loop {
-                                if is_large_fn { 16 } else { 1 }
+                                if is_large_fn { 16 } else { 2 }
                             } else {
                                 512
                             };

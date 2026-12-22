@@ -349,6 +349,7 @@ impl JitCompiler {
                 cur_proto_epoch,
                 object_proto_clean,
                 has_fuel_limit,
+                optimize,
             )
             .is_some();
             if built {
@@ -1961,6 +1962,7 @@ fn build_ir<'a>(
     cur_proto_epoch: u64,
     object_proto_clean: bool,
     has_fuel_limit: bool,
+    optimize: bool,
 ) -> Option<()> {
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -1986,7 +1988,8 @@ fn build_ir<'a>(
     }
 
     let is_large_fn = reg_count > 64 || proto.code.len() > 512;
-    let ssa_reg_count = if is_large_fn { 0 } else { reg_count };
+    let use_mem_regs = is_large_fn || !optimize;
+    let ssa_reg_count = if use_mem_regs { 0 } else { reg_count };
     let mut val_vars = Vec::with_capacity(ssa_reg_count);
     for _ in 0..ssa_reg_count {
         val_vars.push(builder.declare_var(types::I64));
@@ -2005,7 +2008,7 @@ fn build_ir<'a>(
     }
     let mut i32_vars: Vec<Option<Variable>> = vec![None; reg_count];
     let mut f64_vars: Vec<Option<Variable>> = vec![None; reg_count];
-    if !is_large_fn {
+    if !use_mem_regs {
         for r in 0..reg_count.min(64) {
             if (ir_analysis.any_i32_mask & (1u64 << r)) != 0 {
                 i32_vars[r] = Some(builder.declare_var(types::I32));
@@ -2016,12 +2019,12 @@ fn build_ir<'a>(
         }
     }
     let mut preheader_by_header: Vec<Option<Block>> = vec![None; proto.code.len()];
-    let mut hoisted_ta_vars: Vec<Vec<HoistedTaSlot>> = Vec::with_capacity(if is_large_fn {
+    let mut hoisted_ta_vars: Vec<Vec<HoistedTaSlot>> = Vec::with_capacity(if use_mem_regs {
         0
     } else {
         ir_analysis.typed_loops.len()
     });
-    for tloop in if is_large_fn {
+    for tloop in if use_mem_regs {
         &[][..]
     } else {
         ir_analysis.typed_loops.as_slice()
@@ -2330,7 +2333,7 @@ fn build_ir<'a>(
     };
 
     // Emit single pre-header type guard block per typed loop.
-    for (lidx, tloop) in (if is_large_fn {
+    for (lidx, tloop) in (if use_mem_regs {
         &[][..]
     } else {
         ir_analysis.typed_loops.as_slice()
@@ -2554,7 +2557,7 @@ fn build_ir<'a>(
     let mut active_loop_idx: Option<usize> = None;
     let mut idx = 0usize;
     while idx < proto.code.len() {
-        let next_loop_idx = if is_large_fn {
+        let next_loop_idx = if use_mem_regs {
             None
         } else {
             ir_analysis
