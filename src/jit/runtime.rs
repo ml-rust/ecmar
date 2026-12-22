@@ -164,6 +164,8 @@ pub struct JitHelpers {
     pub set_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
     /// Invokes a JS or native callable via `Vm::call_value`.
     pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32, u32) -> u64,
+    /// Invokes a monomorphic `NativeCallable::HostMethod` directly without `CallFrame` overhead.
+    pub call_host_method: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
     /// Reads a local register (dereferencing any boxed upvalue cell).
     pub get_boxed: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Writes a local register (updating any boxed upvalue cell and frame slot).
@@ -233,6 +235,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     get_index: jit_get_index,
     set_index: jit_set_index,
     call: jit_call,
+    call_host_method: jit_call_host_method,
     get_boxed: jit_get_boxed,
     set_boxed: jit_set_boxed,
     get_upvalue: jit_get_upvalue,
@@ -638,6 +641,110 @@ pub extern "C" fn jit_set_index(
             Ok(0)
         })
     })
+}
+
+/// Invokes a monomorphic `NativeCallable::HostMethod` directly, syncing fuel and refreshing
+/// `JitContext` raw pointers only when heap metadata or the register stack moved.
+pub(crate) extern "C" fn jit_call_host_method(
+    ctx: *mut JitContext,
+    native_id: u32,
+    this_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    let count = argc as usize;
+    let args: &[JsValue] = if count > 0 && !args_ptr.is_null() {
+        // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values,
+        // and `JsValue` is `#[repr(transparent)]` over `u64`.
+        unsafe { slice::from_raw_parts(args_ptr.cast::<JsValue>(), count) }
+    } else {
+        &[]
+    };
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            return JsValue::undefined().to_bits();
+        }
+        let vm = &mut *vm_ptr;
+        vm.fuel = (*ctx).fuel;
+        if let Err(err) = vm.consume_fuel() {
+            (*ctx).fuel = vm.fuel;
+            record_error(ctx, err);
+            return JsValue::undefined().to_bits();
+        }
+        let proto_id = (*ctx).proto_id;
+        let this_val = JsValue::from_bits(this_bits);
+        let saved_roots = vm.save_roots();
+        vm.push_root(this_val);
+        for &arg in args {
+            vm.push_root(arg);
+        }
+
+        let id = native_id as usize;
+        let res = if let Some(slot) = vm.natives.get_mut(id) {
+            let dummy = crate::vm::NativeCallable::Builtin(
+                |_, _, _| {
+                    Err(crate::EcmaError::TypeError(
+                        "Re-entrant call to native host function".into(),
+                    ))
+                },
+                None,
+            );
+            let mut callable = std::mem::replace(slot, dummy);
+            let r = match &mut callable {
+                crate::vm::NativeCallable::HostMethod(f) => f(vm, this_val, args),
+                _ => Err(crate::EcmaError::TypeError(
+                    "Invalid host method target".into(),
+                )),
+            };
+            if let Some(slot_back) = vm.natives.get_mut(id) {
+                *slot_back = callable;
+            }
+            r
+        } else {
+            Err(crate::EcmaError::TypeError(
+                "Unknown native function".into(),
+            ))
+        };
+        vm.restore_roots(saved_roots);
+
+        (*ctx).fuel = vm.fuel;
+        let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+        let inline_slots_ptr = vm.heap.inline_slots_raw();
+        let slot_gen_ptr = vm.heap.slot_gen_raw();
+        let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
+        let dt_ptr = vm.jit_direct_targets.as_ptr();
+        let dt_len = vm.jit_direct_targets.len();
+        let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+        let rs_cap = vm.reg_stack.len();
+        (*ctx).fast_meta_ptr = fm_ptr;
+        (*ctx).fast_meta_len = fm_len;
+        (*ctx).inline_slots_ptr = inline_slots_ptr;
+        (*ctx).slot_gen_ptr = slot_gen_ptr;
+        (*ctx).global_ics_ptr = gic_ptr;
+        (*ctx).global_ics_len = gic_len;
+        (*ctx).direct_targets_ptr = dt_ptr;
+        (*ctx).direct_targets_len = dt_len;
+        (*ctx).reg_stack_base_ptr = rs_base;
+        (*ctx).reg_stack_cap = rs_cap;
+        (*ctx).vm_frames_depth = vm.frames.len() as u32;
+        let reg_base = (*ctx).reg_base;
+        if reg_base <= rs_cap {
+            (*ctx).regs_ptr = rs_base.add(reg_base);
+        }
+
+        match res {
+            Ok(val) => val.to_bits(),
+            Err(err) => {
+                record_error(ctx, err);
+                JsValue::undefined().to_bits()
+            }
+        }
+    }
 }
 
 /// Invokes a JS or native callable, syncing cooperative fuel with `ctx.fuel`.

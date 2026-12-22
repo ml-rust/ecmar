@@ -397,7 +397,11 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
         }
     }
     let trampoline_ops = call_ops + single_op_count;
-    has_loop_back || (trampoline_ops * 2 < code_len && !(call_ops > 0 && code_len < 8))
+    if reg_count > 64 || code_len > 512 {
+        has_loop_back && trampoline_ops * 10 < code_len
+    } else {
+        has_loop_back || (trampoline_ops * 2 < code_len && !(call_ops > 0 && code_len < 8))
+    }
 }
 
 fn is_single_op_fallback(op: OpCode) -> bool {
@@ -649,6 +653,7 @@ struct HelperSigs {
     get_index: SigRef,
     set_index: SigRef,
     call: SigRef,
+    call_host_method: SigRef,
     get_boxed: SigRef,
     set_boxed: SigRef,
     get_upvalue: SigRef,
@@ -728,6 +733,10 @@ impl HelperSigs {
                     types::I32,
                     types::I32,
                 ],
+                types::I64,
+            )),
+            call_host_method: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I64, ptr_ty, types::I32],
                 types::I64,
             )),
             get_boxed: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
@@ -7674,6 +7683,100 @@ fn emit_call(
         builder.ins().jump(done_blk, &[]);
 
         // Slow path: existing `jit_call` trampoline.
+        builder.switch_to_block(slow_blk);
+        let args_ptr = if argc > 0 {
+            let slot = state.args_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &arg_v) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+            }
+            ptr
+        } else {
+            builder.ins().iconst(state.ptr_ty, 0)
+        };
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+        let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+        let inst = builder.ins().call_indirect(
+            state.sigs.call,
+            fn_ptr,
+            &[
+                state.ctx_ptr,
+                callee_v,
+                this_v,
+                args_ptr,
+                argc_v,
+                call_ic_idx_v,
+            ],
+        );
+        let slow_ret = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, slow_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let final_ret = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, final_ret, pc + 1)?;
+        return Some(false);
+    }
+
+    let expected_host_method =
+        state
+            .proto
+            .call_ics
+            .get(call_ic_idx as usize)
+            .and_then(|ic| match ic.target {
+                crate::ic::CallTarget::HostMethod {
+                    native_id,
+                    callee_bits,
+                } => Some((native_id, callee_bits)),
+                _ => None,
+            });
+    if let Some((native_id, callee_bits)) = expected_host_method {
+        let fast_blk = builder.create_block();
+        let slow_blk = builder.create_block();
+        let done_blk = builder.create_block();
+
+        let expected_v = builder.ins().iconst(types::I64, callee_bits as i64);
+        let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_v);
+        builder.ins().brif(eq, fast_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let args_ptr = if argc > 0 {
+            let slot = state.args_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &arg_v) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+            }
+            ptr
+        } else {
+            builder.ins().iconst(state.ptr_ty, 0)
+        };
+        let native_id_v = builder.ins().iconst(types::I32, i64::from(native_id));
+        let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call_host_method));
+        let inst = builder.ins().call_indirect(
+            state.sigs.call_host_method,
+            fn_ptr,
+            &[state.ctx_ptr, native_id_v, this_v, args_ptr, argc_v],
+        );
+        let fast_ret = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, fast_ret);
+        builder.ins().jump(done_blk, &[]);
+
         builder.switch_to_block(slow_blk);
         let args_ptr = if argc > 0 {
             let slot = state.args_slot?;

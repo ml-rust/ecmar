@@ -886,6 +886,9 @@ impl Vm {
                 };
                 match self.natives.get(id.0 as usize) {
                     Some(NativeCallable::Builtin(_, Some(bid))) => ic.record_builtin(*bid),
+                    Some(NativeCallable::HostMethod(_)) => {
+                        ic.record_host_method(id.0, callee.to_bits())
+                    }
                     _ => ic.record_other(),
                 }
             }

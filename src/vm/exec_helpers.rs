@@ -1650,17 +1650,17 @@ impl Vm {
             return OsrOutcome::Skip;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
-        let tier_up_execs = if is_large_fn { 16 } else { 1 };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
-            let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && entry.compiled.is_some()
-                    && !entry.optimized
-                    && entry.fast_execs >= tier_up_execs
-            });
+            let needs_tier_up = !is_large_fn
+                && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.fast_execs >= 1
+                });
             let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -1787,12 +1787,13 @@ impl Vm {
             compiled
         } else {
             let key = (proto_id, target);
-            let needs_tier_up = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && entry.compiled.is_some()
-                    && !entry.optimized
-                    && entry.fast_execs >= tier_up_execs
-            });
+            let needs_tier_up = !is_large_fn
+                && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.fast_execs >= 1
+                });
             let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -4489,6 +4490,79 @@ mod jit_deopt_tests {
              good;",
         )?;
         assert_eq!(gc_ok.as_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_host_method_direct_ic_fast_path_and_polymorphic_fallback() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let acc = std::rc::Rc::new(std::cell::Cell::new(0.0_f64));
+        let acc_clone = std::rc::Rc::clone(&acc);
+        let obj = realm.vm_mut().heap.alloc_object(None)?;
+        let method = realm
+            .vm_mut()
+            .alloc_host_method(Box::new(move |_vm, _this, args| {
+                let x = args
+                    .first()
+                    .copied()
+                    .and_then(JsValue::as_number)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(1)
+                    .copied()
+                    .and_then(JsValue::as_number)
+                    .unwrap_or(0.0);
+                acc_clone.set(acc_clone.get() + x + y);
+                Ok(JsValue::undefined())
+            }))?;
+        realm
+            .vm_mut()
+            .set_property(JsValue::from_handle(obj), "moveTo", method)?;
+        realm.vm_mut().set_global("ctx", JsValue::from_handle(obj));
+
+        realm.eval(
+            "function draw(n) { for (let i = 0; i < n; i++) { ctx.moveTo(i, i * 2); } } \
+             draw(1000);",
+        )?;
+        let expected: f64 = (0..1000).map(|i| (i + i * 2) as f64).sum();
+        assert_eq!(acc.get(), expected);
+
+        let has_host_method_ic = realm.vm().protos.iter().any(|p| {
+            p.call_ics
+                .iter()
+                .any(|ic| matches!(ic.target, crate::ic::CallTarget::HostMethod { .. }))
+        });
+        assert!(
+            has_host_method_ic,
+            "expected CallTarget::HostMethod to be recorded"
+        );
+
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts on monomorphic HostMethod loop"
+        );
+
+        // Swap `ctx.moveTo` to a JS function and verify polymorphic fallback.
+        let poly_sum = realm.eval(
+            "let jsSum = 0; \
+             ctx.moveTo = function(x, y) { jsSum += x + y; }; \
+             draw(10); \
+             jsSum;",
+        )?;
+        assert_eq!(
+            poly_sum.as_number(),
+            Some((0..10).map(|i| (i + i * 2) as f64).sum())
+        );
+        assert_eq!(acc.get(), expected);
         Ok(())
     }
 }

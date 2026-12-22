@@ -295,6 +295,13 @@ pub enum CallTarget {
         /// Observed intrinsic identifier.
         id: BuiltinId,
     },
+    /// Exactly one `this`-receiving host method callable has been observed.
+    HostMethod {
+        /// Index into `Vm::natives`.
+        native_id: u32,
+        /// NaN-boxed handle bits of the observed callee.
+        callee_bits: u64,
+    },
     /// Multiple distinct targets or an untagged callable were observed.
     Polymorphic,
 }
@@ -339,6 +346,31 @@ impl CallIc {
                 true
             }
             CallTarget::NativeBuiltin { id: prev } if prev == id => false,
+            CallTarget::Polymorphic => false,
+            _ => {
+                self.target = CallTarget::Polymorphic;
+                true
+            }
+        }
+    }
+
+    /// Records a call to a `this`-receiving host method callable.
+    ///
+    /// Returns `true` when `target` transitioned (caller should bump `ic_epoch`).
+    pub fn record_host_method(&mut self, native_id: u32, callee_bits: u64) -> bool {
+        self.call_count = self.call_count.saturating_add(1);
+        match self.target {
+            CallTarget::Uninitialized => {
+                self.target = CallTarget::HostMethod {
+                    native_id,
+                    callee_bits,
+                };
+                true
+            }
+            CallTarget::HostMethod {
+                native_id: prev_id,
+                callee_bits: prev_bits,
+            } if prev_id == native_id && prev_bits == callee_bits => false,
             CallTarget::Polymorphic => false,
             _ => {
                 self.target = CallTarget::Polymorphic;
