@@ -2021,6 +2021,9 @@ pub const SINGLE_OP_BAILOUT: i32 = 1;
 /// Single-op trampoline status: uncaught error recorded in `ctx.pending_error`.
 pub const SINGLE_OP_ERROR: i32 = 2;
 
+/// Single-op trampoline status: instruction returned a value, written to `ctx.out_bits`.
+pub const SINGLE_OP_RETURN: i32 = 3;
+
 /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
 ///
 /// `ctx.regs_ptr` aliases `vm.reg_stack[reg_base..reg_base+reg_count]`, so no register copying is needed.
@@ -2103,9 +2106,17 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
                     Ok(SINGLE_OP_OK)
                 }
             }
+            Ok(Some(crate::vm::FrameExit::Return(val))) => {
+                // SAFETY: `ctx` remains valid; write return value directly so side-effecting
+                // return ops (e.g. `EndFinally`) are never re-executed in the interpreter.
+                unsafe {
+                    (*ctx).out_bits = val.to_bits();
+                }
+                Ok(SINGLE_OP_RETURN)
+            }
             Ok(Some(_)) => {
                 // SAFETY: `ctx` remains valid; re-execute at `pc` in the interpreter frame loop
-                // so `Return`/`Yield`/`Await` exits propagate cleanly.
+                // so `Yield`/`Await` exits propagate cleanly.
                 unsafe {
                     (*ctx).resume_pc = pc;
                 }

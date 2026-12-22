@@ -4361,3 +4361,61 @@ fn jit_deopt_table_preserves_inlined_frames_and_error_recovery() -> ecmar::EcmaR
     assert_eq!(site.frames[1].proto_id, 2);
     Ok(())
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn baseline_jit_rest_params_foreach() -> ecmar::EcmaResult<()> {
+    for threshold in [8, 1] {
+        let mut realm = Realm::with_config(VmConfig {
+            baseline_threshold: threshold,
+            ..VmConfig::default()
+        })?;
+        let out = realm.eval(
+            r#"
+            function sumRest(first, ...rest) {
+                let total = first;
+                rest.forEach((v) => {
+                    total += v;
+                });
+                return total;
+            }
+            let acc = 0;
+            for (let i = 0; i < 30; i++) {
+                acc += sumRest(1, 2, 3, 4);
+            }
+            acc;
+            "#,
+        )?;
+        assert_eq!(out.as_number(), Some(300.0));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn baseline_jit_try_finally_return_no_double_exec() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        baseline_threshold: 1,
+        ..VmConfig::default()
+    })?;
+    let out = realm.eval(
+        r#"
+        let count = 0;
+        function f(x) {
+            try {
+                return x;
+            } finally {
+                count++;
+            }
+        }
+        let sum = 0;
+        for (let i = 0; i < 20; i++) {
+            sum += f(i);
+        }
+        count * 1000 + sum;
+        "#,
+    )?;
+    // count must be exactly 20 (incremented once per call), sum = 0+1+...+19 = 190
+    assert_eq!(out.as_int(), Some(20190));
+    Ok(())
+}

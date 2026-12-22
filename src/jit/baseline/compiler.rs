@@ -119,7 +119,9 @@ mod x86_64_impl {
         CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
         JIT_STATUS_OK_INT, collect_boxed_regs,
     };
-    use crate::jit::runtime::{JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK};
+    use crate::jit::runtime::{
+        JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+    };
     use crate::value::JsValue;
     use crate::vm::GlobalIcEntry;
 
@@ -295,6 +297,8 @@ mod x86_64_impl {
             let ok_ret = self.a.jcc_rel32(Cond::E);
             self.a.cmp_ri32(Reg::Rax, SINGLE_OP_BAILOUT);
             let bail_exit = self.a.jcc_rel32(Cond::E);
+            self.a.cmp_ri32(Reg::Rax, SINGLE_OP_RETURN);
+            let ret_exit = self.a.jcc_rel32(Cond::E);
             // Discard alignment slot (8) + return address (8) to restore frame RSP.
             self.a.add_ri64(Reg::Rsp, 16);
             let j_err = self.a.jmp_rel32();
@@ -304,6 +308,12 @@ mod x86_64_impl {
             self.a.add_ri64(Reg::Rsp, 16);
             let j_bail = self.a.jmp_rel32();
             self.a.patch_rel32(j_bail, bail_pos);
+            let ret_exit_pos = self.a.pos();
+            self.a.patch_rel32(ret_exit, ret_exit_pos);
+            self.a.add_ri64(Reg::Rsp, 16);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
+            let j_ret = self.a.jmp_rel32();
+            self.a.patch_rel32(j_ret, ok_pos);
             let ok_ret_pos = self.a.pos();
             self.a.patch_rel32(ok_ret, ok_ret_pos);
             self.a.add_ri64(Reg::Rsp, 8);
@@ -1223,6 +1233,8 @@ mod x86_64_impl {
     ) -> Option<CompiledNativeFn> {
         if proto.is_async
             || proto.is_generator
+            || proto.has_rest
+            || proto.arguments_reg.is_some()
             || proto.code.is_empty()
             || proto.reg_count == 0
             || proto.code.len() > MAX_BASELINE_CODE_LEN
@@ -1391,7 +1403,7 @@ mod x86_64_impl {
         e.exit_ok_patches.push(j_fall);
 
         // Resolve all bytecode PC jump targets in O(jumps).
-        let end_fallback = pc_offsets[proto.code.len()];
+        let end_fallback = *pc_offsets.get(proto.code.len())?;
         for (patch_off, target_pc) in e.pc_patches.drain(..) {
             let target_off = pc_offsets
                 .get(target_pc as usize)

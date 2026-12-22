@@ -2637,7 +2637,9 @@ impl Vm {
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
-        if proto.has_loop
+        if proto.has_rest
+            || proto.arguments_reg.is_some()
+            || proto.has_loop
             || proto
                 .code
                 .iter()
@@ -2953,7 +2955,7 @@ impl Vm {
                 Some((f, entry.tier))
             })?;
         let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
-            if p.arguments_reg.is_some() {
+            if p.arguments_reg.is_some() || p.has_rest {
                 None
             } else {
                 Some((p.reg_count, p.param_count as usize))

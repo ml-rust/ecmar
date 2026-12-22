@@ -15,7 +15,9 @@ use crate::jit::cranelift::{
     JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
     collect_boxed_regs,
 };
-use crate::jit::runtime::{JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK};
+use crate::jit::runtime::{
+    JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+};
 use crate::value::JsValue;
 
 const MAX_BASELINE_ARM64_CODE_LEN: usize = 16_384;
@@ -647,6 +649,9 @@ impl Arm64BaselineEmitter {
         self.a.mov_imm64(Reg::X9, SINGLE_OP_BAILOUT as u64);
         self.a.cmp_w(Reg::X0, Reg::X9);
         let bail_exit = self.a.b_cond_rel19(Cond::Eq);
+        self.a.mov_imm64(Reg::X9, SINGLE_OP_RETURN as u64);
+        self.a.cmp_w(Reg::X0, Reg::X9);
+        let ret_exit = self.a.b_cond_rel19(Cond::Eq);
         // Error path: pop saved stub LR pair, then branch to `exit_error`.
         self.a.ldp_post(Reg::X30, Reg::X24, Reg::Sp, 16);
         let b_err = self.a.b_rel26();
@@ -656,6 +661,12 @@ impl Arm64BaselineEmitter {
         self.a.ldp_post(Reg::X30, Reg::X24, Reg::Sp, 16);
         let b_bail = self.a.b_rel26();
         self.patch_b26(b_bail, bail_pos);
+        let ret_exit_pos = self.a.pos();
+        self.patch_b19(ret_exit, ret_exit_pos);
+        self.a.ldp_post(Reg::X30, Reg::X24, Reg::Sp, 16);
+        self.a.ldr_u64(Reg::X0, CTX, OFF_OUT_BITS);
+        let b_ret = self.a.b_rel26();
+        self.patch_b26(b_ret, ok_pos);
         let ok_ret_pos = self.a.pos();
         self.patch_b19(ok_ret, ok_ret_pos);
         self.a.ldp_post(Reg::X30, Reg::X24, Reg::Sp, 16);
@@ -978,6 +989,8 @@ pub(crate) fn compile_baseline_arm64_bytes(
 ) -> Option<Vec<u8>> {
     if proto.is_async
         || proto.is_generator
+        || proto.has_rest
+        || proto.arguments_reg.is_some()
         || proto.code.is_empty()
         || proto.reg_count == 0
         || proto.code.len() > MAX_BASELINE_ARM64_CODE_LEN
@@ -1113,7 +1126,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
     let j_fall = e.a.b_rel26();
     e.exit_ok_patches.push(j_fall);
 
-    let end_fallback = pc_offsets[proto.code.len()];
+    let end_fallback = *pc_offsets.get(proto.code.len())?;
     let pc_patches = std::mem::take(&mut e.pc_patches);
     for (patch_off, target_pc) in pc_patches {
         let target_off = pc_offsets
