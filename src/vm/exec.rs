@@ -1305,31 +1305,39 @@ impl Vm {
                             .get(dst as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        let res = if let Some(i) = v.as_int() {
-                            match i.checked_add(1) {
+                        if let Some(i) = v.as_int() {
+                            let res = match i.checked_add(1) {
                                 Some(n) => JsValue::from_int(n),
                                 None => JsValue::from_f64(f64::from(i) + 1.0),
+                            };
+                            if let Some(slot) =
+                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                            {
+                                *slot = res;
                             }
+                            Ok(None)
                         } else {
-                            Self::number_to_value(self.to_number(v) + 1.0)
-                        };
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = res;
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_inc_local(frame_idx, dst).map(|()| None);
+                            ip = self.frames[frame_idx].ip;
+                            r
                         }
                     } else {
                         let v = self.read_reg(frame_idx, dst);
-                        let res = if let Some(i) = v.as_int() {
-                            match i.checked_add(1) {
+                        if let Some(i) = v.as_int() {
+                            let res = match i.checked_add(1) {
                                 Some(n) => JsValue::from_int(n),
                                 None => JsValue::from_f64(f64::from(i) + 1.0),
-                            }
+                            };
+                            self.write_reg(frame_idx, dst, res);
+                            Ok(None)
                         } else {
-                            Self::number_to_value(self.to_number(v) + 1.0)
-                        };
-                        self.write_reg(frame_idx, dst, res);
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_inc_local(frame_idx, dst).map(|()| None);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
                     }
-                    Ok(None)
                 }
                 OpCode::Sub { dst, a, b } => {
                     if !self.frames[frame_idx].has_boxed {
@@ -2833,16 +2841,7 @@ impl Vm {
                 self.exec_add_prim(frame_idx, dst, a, b)?;
             }
             OpCode::IncLocal { dst } => {
-                let v = self.read_reg(frame_idx, dst);
-                let res = if let Some(i) = v.as_int() {
-                    match i.checked_add(1) {
-                        Some(n) => JsValue::from_int(n),
-                        None => JsValue::from_f64(f64::from(i) + 1.0),
-                    }
-                } else {
-                    Self::number_to_value(self.to_number(v) + 1.0)
-                };
-                self.write_reg(frame_idx, dst, res);
+                self.exec_inc_local(frame_idx, dst)?;
             }
             OpCode::Sub { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
@@ -3617,12 +3616,40 @@ impl Vm {
         if let (Some(sa), Some(sb)) = (self.heap.as_str(lprim), self.heap.as_str(rprim)) {
             return Ok(Some(sa.encode_utf16().cmp(sb.encode_utf16())));
         }
-        if let (Some(ba), Some(bb)) = (self.heap.as_bigint(lprim), self.heap.as_bigint(rprim)) {
-            return Ok(Some(ba.cmp(&bb)));
+        if let (Some(ba), Some(sb)) = (self.heap.as_bigint(lprim), self.heap.as_str(rprim)) {
+            return Ok(string_to_bigint(&sb).map(|bb| ba.cmp(&bb)));
         }
-        let na = self.to_number_checked(lprim)?;
-        let nb = self.to_number_checked(rprim)?;
-        Ok(na.partial_cmp(&nb))
+        if let (Some(sa), Some(bb)) = (self.heap.as_str(lprim), self.heap.as_bigint(rprim)) {
+            return Ok(string_to_bigint(&sa).map(|ba| ba.cmp(&bb)));
+        }
+        let nx = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;
+        let ny = self.with_temp_roots(&[nx], |vm| vm.to_numeric_checked(rprim))?;
+        match (self.heap.as_bigint(nx), self.heap.as_bigint(ny)) {
+            (Some(ba), Some(bb)) => Ok(Some(ba.cmp(&bb))),
+            (Some(ba), None) => Ok(cmp_bigint_f64(ba, self.to_number(ny))),
+            (None, Some(bb)) => Ok(cmp_bigint_f64(bb, self.to_number(nx)).map(|o| o.reverse())),
+            (None, None) => Ok(self.to_number(nx).partial_cmp(&self.to_number(ny))),
+        }
+    }
+
+    /// Executes `OpCode::IncLocal` with ES2024 `ToNumeric` semantics.
+    fn exec_inc_local(&mut self, frame_idx: usize, dst: u16) -> EcmaResult<()> {
+        let v = self.read_reg(frame_idx, dst);
+        let res = if let Some(i) = v.as_int() {
+            match i.checked_add(1) {
+                Some(n) => JsValue::from_int(n),
+                None => JsValue::from_f64(f64::from(i) + 1.0),
+            }
+        } else {
+            let num = self.to_numeric_checked(v)?;
+            if let Some(bi) = self.heap.as_bigint(num) {
+                self.heap.alloc_bigint(bi.wrapping_add(1))?
+            } else {
+                Self::number_to_value(self.to_number(num) + 1.0)
+            }
+        };
+        self.write_reg(frame_idx, dst, res);
+        Ok(())
     }
 
     /// Implements ES2024 `IsLooselyEqual` with `ToPrimitive(obj, "default")` coercion.
@@ -3646,6 +3673,97 @@ impl Vm {
             }
         }
     }
+}
+
+/// Compares a `BigInt` (`i128`) against an `f64` by exact mathematical value.
+/// Returns `None` if `n` is `NaN`.
+fn cmp_bigint_f64(bi: i128, n: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if n.is_nan() {
+        return None;
+    }
+    if n == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if n == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    if n == 0.0 {
+        return Some(bi.cmp(&0));
+    }
+    if bi >= 0 && n < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    if bi <= 0 && n > 0.0 {
+        return Some(Ordering::Less);
+    }
+    let trunc = n.trunc();
+    // 2^127 is exactly representable in f64; i128 covers [-2^127, 2^127).
+    let max_excl = 170_141_183_460_469_231_731_687_303_715_884_105_728.0_f64;
+    if trunc >= max_excl {
+        return Some(Ordering::Less);
+    }
+    if trunc < -max_excl {
+        return Some(Ordering::Greater);
+    }
+    let ti = trunc as i128;
+    match bi.cmp(&ti) {
+        Ordering::Equal => {
+            if n > trunc {
+                Some(Ordering::Less)
+            } else if n < trunc {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        ord => Some(ord),
+    }
+}
+
+/// Parses an ECMAScript `StringToBigInt` string into an `i128`, returning `None` if invalid.
+fn string_to_bigint(s: &str) -> Option<i128> {
+    let trimmed = s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{00A0}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
+    });
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return i128::from_str_radix(hex, 16).ok();
+    }
+    if let Some(bin) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        if bin.is_empty() || !bin.bytes().all(|b| matches!(b, b'0' | b'1')) {
+            return None;
+        }
+        return i128::from_str_radix(bin, 2).ok();
+    }
+    if let Some(oct) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        if oct.is_empty() || !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return i128::from_str_radix(oct, 8).ok();
+    }
+    let digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<i128>().ok()
 }
 
 /// Returns `true` if `val` is an ECMAScript primitive (not an Object).

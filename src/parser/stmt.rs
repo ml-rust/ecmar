@@ -523,7 +523,13 @@ impl Parser {
             }
             _ => {}
         }
-        self.parse_stmt()
+        let stmt = self.parse_stmt()?;
+        if !allow_sloppy_func && is_labelled_function(&stmt) {
+            return Err(EcmaError::SyntaxError(
+                "Function declaration cannot appear in a single-statement context".into(),
+            ));
+        }
+        Ok(stmt)
     }
 
     fn parse_stmt_inner(&mut self) -> EcmaResult<Stmt> {
@@ -1205,8 +1211,19 @@ impl Parser {
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::RParen)?;
         let then_branch = Box::new(self.parse_substatement(true)?);
+        if is_labelled_function(&then_branch) {
+            return Err(EcmaError::SyntaxError(
+                "Function declaration cannot appear in a single-statement context".into(),
+            ));
+        }
         let else_branch = if self.eat(&TokenKind::Else) {
-            Some(Box::new(self.parse_substatement(true)?))
+            let b = Box::new(self.parse_substatement(true)?);
+            if is_labelled_function(&b) {
+                return Err(EcmaError::SyntaxError(
+                    "Function declaration cannot appear in a single-statement context".into(),
+                ));
+            }
+            Some(b)
         } else {
             None
         };
@@ -1258,6 +1275,7 @@ impl Parser {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
+                check_for_head_lex_bindings(var_kind, &pattern, &body)?;
                 return Ok(Stmt::ForOf {
                     kind: Some(var_kind),
                     pattern,
@@ -1270,6 +1288,7 @@ impl Parser {
                 let object = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
+                check_for_head_lex_bindings(var_kind, &pattern, &body)?;
                 return Ok(Stmt::ForIn {
                     kind: Some(var_kind),
                     pattern,
@@ -1332,9 +1351,17 @@ impl Parser {
                 body,
             });
         }
+        let lhs_start = self.pos;
         let init_expr = self.parse_expr()?;
+        let lhs_end = self.pos;
         if self.eat(&TokenKind::Of) {
+            if !is_await && matches!(&init_expr, Expr::Ident(name) if name == "async") {
+                return Err(EcmaError::SyntaxError(
+                    "The left-hand side of a for-of loop may not start with 'async'".into(),
+                ));
+            }
             self.validate_assign_target(&init_expr)?;
+            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
             let iterable = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
@@ -1342,6 +1369,7 @@ impl Parser {
         }
         if self.eat(&TokenKind::In) {
             self.validate_assign_target(&init_expr)?;
+            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
@@ -1355,6 +1383,7 @@ impl Parser {
             } = init_expr
         {
             self.validate_assign_target(&left)?;
+            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
             self.advance();
             let body = *self.parse_loop_body()?;
             return Ok(Self::finish_for_in_lhs(*left, *right, body));
@@ -1427,6 +1456,15 @@ impl Parser {
             Some(e)
         };
         let body = self.parse_loop_body()?;
+        if let Some(ForInit::Vars(var_kind, decls)) = &init
+            && matches!(var_kind, VarKind::Let | VarKind::Const)
+        {
+            let mut head_names = Vec::new();
+            for (pat, _) in decls {
+                collect_pattern_bound_names(pat, &mut head_names);
+            }
+            check_lex_head_names_vs_body(&head_names, &body)?;
+        }
         Ok(Stmt::For {
             init,
             cond,
@@ -1806,6 +1844,49 @@ fn validate_binding_name(
         )));
     }
     Ok(())
+}
+
+fn is_labelled_function(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Labeled { body, .. } => {
+            matches!(body.as_ref(), Stmt::Function(_)) || is_labelled_function(body)
+        }
+        _ => false,
+    }
+}
+
+fn check_lex_head_names_vs_body(head_names: &[String], body: &Stmt) -> EcmaResult<()> {
+    let mut seen = HashSet::new();
+    for name in head_names {
+        if !seen.insert(name.as_str()) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    let mut var_names = Vec::new();
+    collect_var_declared_names(body, &mut var_names);
+    for name in head_names {
+        if var_names.iter().any(|v| v == name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_for_head_lex_bindings(
+    var_kind: VarKind,
+    pattern: &Pattern,
+    body: &Stmt,
+) -> EcmaResult<()> {
+    if !matches!(var_kind, VarKind::Let | VarKind::Const) {
+        return Ok(());
+    }
+    let mut head_names = Vec::new();
+    collect_pattern_bound_names(pattern, &mut head_names);
+    check_lex_head_names_vs_body(&head_names, body)
 }
 
 fn collect_pattern_bound_names(pat: &Pattern, out: &mut Vec<String>) {

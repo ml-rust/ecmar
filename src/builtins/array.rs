@@ -68,6 +68,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("entries", arr_entries, 0),
         ("keys", arr_keys, 0),
     ];
+    let method_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
         set_fn_meta(vm, val, name, len)?;
@@ -76,13 +79,15 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "pop" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPop),
             _ => {}
         }
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, method_desc, &mut vm.shapes)?;
     }
     let values_fn = vm.alloc_builtin(arr_values)?;
     set_fn_meta(vm, values_fn, "values", 0)?;
     let _ = vm
         .heap
-        .set_property(proto, "values", values_fn, &mut vm.shapes)?;
+        .define_property(proto, "values", values_fn, method_desc, &mut vm.shapes)?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
@@ -259,7 +264,27 @@ fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     Ok(JsValue::from_bool(is_array_value(vm, arg)?))
 }
 
-fn array_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn array_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let default_ctor = vm
+        .globals
+        .get("Array")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    if Vm::is_callable_value(this)
+        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle())
+    {
+        let len = args.len();
+        let len_val = Vm::number_to_value(len as f64);
+        let out = vm.exec_new_with_target(this, &[len_val], None)?;
+        let mark = vm.save_roots();
+        vm.push_root(out);
+        for (i, &val) in args.iter().enumerate() {
+            create_data_property_or_throw(vm, out, i, val)?;
+        }
+        vm.set_property(out, "length", len_val)?;
+        vm.restore_roots(mark);
+        return Ok(out);
+    }
     let h = vm.heap.alloc_array(args.to_vec())?;
     Ok(JsValue::from_handle(h))
 }
@@ -377,7 +402,7 @@ fn array_from_iterable(
     Ok(JsValue::from_handle(out_h))
 }
 
-fn array_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
     if src.is_null() || src.is_undefined() {
         return Err(EcmaError::TypeError(
@@ -401,6 +426,48 @@ fn array_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             let len = to_length(vm, src)?;
             if len > u32::MAX as usize {
                 return Err(EcmaError::RangeError("Invalid array length".into()));
+            }
+            let default_ctor = vm
+                .globals
+                .get("Array")
+                .copied()
+                .unwrap_or_else(JsValue::undefined);
+            if Vm::is_callable_value(this)
+                && !(default_ctor.as_handle().is_some()
+                    && this.as_handle() == default_ctor.as_handle())
+            {
+                let len_val = Vm::number_to_value(len as f64);
+                let out = vm.exec_new_with_target(this, &[len_val], None)?;
+                let outer_mark = vm.save_roots();
+                vm.push_root(src);
+                vm.push_root(out);
+                vm.push_root(this_arg);
+                if let Some(mf) = map_fn {
+                    vm.push_root(mf);
+                }
+                let res = (|| -> EcmaResult<()> {
+                    for i in 0..len {
+                        if i & 0x3FF == 0 {
+                            vm.consume_fuel()?;
+                            vm.check_watchdog()?;
+                        }
+                        let v = vm.get_property(src, &i.to_string())?;
+                        let inner_mark = vm.save_roots();
+                        vm.push_root(v);
+                        let mapped = if let Some(mf) = map_fn {
+                            vm.call_value(mf, this_arg, &[v, Vm::number_to_value(i as f64)])?
+                        } else {
+                            v
+                        };
+                        create_data_property_or_throw(vm, out, i, mapped)?;
+                        vm.restore_roots(inner_mark);
+                    }
+                    vm.set_property(out, "length", len_val)?;
+                    Ok(())
+                })();
+                vm.restore_roots(outer_mark);
+                res?;
+                return Ok(out);
             }
             let out_h = vm.heap.alloc_array(Vec::with_capacity(len.min(1024)))?;
             let outer_mark = vm.save_roots();

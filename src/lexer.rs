@@ -347,6 +347,12 @@ impl<'a> Lexer<'a> {
         let ch = self.chars.get(self.pos).copied()?;
         self.pos += 1;
         if ch == '\n' {
+            if self.pos < 2 || self.chars[self.pos - 2] != '\r' {
+                self.line += 1;
+            }
+            self.col = 1;
+            self.line_start = true;
+        } else if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
             self.line += 1;
             self.col = 1;
             self.line_start = true;
@@ -378,7 +384,7 @@ impl<'a> Lexer<'a> {
             }
             if ch == '/' && self.peek_at(1) == Some('/') {
                 while let Some(c) = self.advance() {
-                    if c == '\n' {
+                    if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                         break;
                     }
                 }
@@ -391,7 +397,7 @@ impl<'a> Lexer<'a> {
                 && self.peek_at(3) == Some('-')
             {
                 while let Some(c) = self.advance() {
-                    if c == '\n' {
+                    if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                         break;
                     }
                 }
@@ -404,7 +410,7 @@ impl<'a> Lexer<'a> {
                 && self.peek_at(2) == Some('>')
             {
                 while let Some(c) = self.advance() {
-                    if c == '\n' {
+                    if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                         break;
                     }
                 }

@@ -6,10 +6,121 @@ use crate::ast::{
     ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ObjectProp, Param, Pattern, Stmt, UnaryOp,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::lexer::TokenKind;
+use crate::lexer::{Token, TokenKind};
 use crate::parser::Parser;
 
 static NEXT_TEMPLATE_SITE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn skip_expr_until(tokens: &[Token], i: &mut usize, stop_at_comma: bool, close: &TokenKind) {
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_brace = 0usize;
+    while *i < tokens.len() {
+        let kind = &tokens[*i].kind;
+        if depth_paren == 0
+            && depth_brack == 0
+            && depth_brace == 0
+            && (kind == close || (stop_at_comma && matches!(kind, TokenKind::Comma)))
+        {
+            break;
+        }
+        match kind {
+            TokenKind::LParen => depth_paren += 1,
+            TokenKind::RParen => depth_paren = depth_paren.saturating_sub(1),
+            TokenKind::LBracket => depth_brack += 1,
+            TokenKind::RBracket => depth_brack = depth_brack.saturating_sub(1),
+            TokenKind::LBrace => depth_brace += 1,
+            TokenKind::RBrace => depth_brace = depth_brace.saturating_sub(1),
+            _ => {}
+        }
+        *i += 1;
+    }
+}
+
+fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
+    let Some(tok) = tokens.get(*i) else {
+        return Ok(());
+    };
+    match &tok.kind {
+        TokenKind::LBracket => {
+            *i += 1;
+            while *i < tokens.len() && !matches!(tokens[*i].kind, TokenKind::RBracket) {
+                if matches!(tokens[*i].kind, TokenKind::Comma) {
+                    *i += 1;
+                    continue;
+                }
+                if matches!(tokens[*i].kind, TokenKind::Ellipsis) {
+                    *i += 1;
+                    scan_pattern_tokens(tokens, i)?;
+                    skip_expr_until(tokens, i, true, &TokenKind::RBracket);
+                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                        return Err(EcmaError::SyntaxError(
+                            "Rest element must not have a trailing comma".into(),
+                        ));
+                    }
+                    break;
+                }
+                scan_pattern_tokens(tokens, i)?;
+                skip_expr_until(tokens, i, true, &TokenKind::RBracket);
+                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                    *i += 1;
+                }
+            }
+            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBracket) {
+                *i += 1;
+            }
+        }
+        TokenKind::LBrace => {
+            *i += 1;
+            while *i < tokens.len() && !matches!(tokens[*i].kind, TokenKind::RBrace) {
+                if matches!(tokens[*i].kind, TokenKind::Comma) {
+                    *i += 1;
+                    continue;
+                }
+                if matches!(tokens[*i].kind, TokenKind::Ellipsis) {
+                    *i += 1;
+                    skip_expr_until(tokens, i, true, &TokenKind::RBrace);
+                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                        return Err(EcmaError::SyntaxError(
+                            "Rest element must not have a trailing comma".into(),
+                        ));
+                    }
+                    break;
+                }
+                if matches!(tokens[*i].kind, TokenKind::LBracket) {
+                    *i += 1;
+                    skip_expr_until(tokens, i, false, &TokenKind::RBracket);
+                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBracket) {
+                        *i += 1;
+                    }
+                } else {
+                    *i += 1;
+                }
+                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Colon) {
+                    *i += 1;
+                    scan_pattern_tokens(tokens, i)?;
+                }
+                skip_expr_until(tokens, i, true, &TokenKind::RBrace);
+                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                    *i += 1;
+                }
+            }
+            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBrace) {
+                *i += 1;
+            }
+        }
+        TokenKind::LParen => {
+            *i += 1;
+            scan_pattern_tokens(tokens, i)?;
+            skip_expr_until(tokens, i, false, &TokenKind::RParen);
+            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RParen) {
+                *i += 1;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> EcmaResult<Expr> {
@@ -38,7 +149,9 @@ impl Parser {
         if self.in_generator && matches!(self.peek(), TokenKind::Yield) {
             return self.parse_yield_expr();
         }
+        let lhs_start = self.pos;
         let left = self.parse_conditional()?;
+        let lhs_end = self.pos;
         let op = match self.peek() {
             TokenKind::Eq => Some(AssignOp::Assign),
             TokenKind::PlusEq => Some(AssignOp::Add),
@@ -60,6 +173,7 @@ impl Parser {
         };
         if let Some(assign_op) = op {
             self.validate_assign_target(&left)?;
+            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
             self.advance();
             let value = self.parse_assign_expr()?;
             return Ok(Expr::Assign {
@@ -82,6 +196,14 @@ impl Parser {
             Expr::Call { callee, .. } => Self::is_optional_chain(callee),
             _ => false,
         }
+    }
+
+    /// Reject trailing commas immediately after rest elements (`[...x,]`, `{...x,}`)
+    /// in destructuring assignment target token slices while ignoring default
+    /// value initializers and computed property keys.
+    pub(super) fn check_lhs_rest_trailing_comma(tokens: &[Token]) -> EcmaResult<()> {
+        let mut i = 0;
+        scan_pattern_tokens(tokens, &mut i)
     }
 
     pub(super) fn validate_assign_target(&self, expr: &Expr) -> EcmaResult<()> {
@@ -299,6 +421,8 @@ impl Parser {
         } else {
             self.parse_unary()?
         };
+        let mut saw_logical = false;
+        let mut saw_nullish = false;
         while let Some((l_bp, r_bp, op)) = Self::binary_bp(self.peek()) {
             if l_bp < min_bp {
                 break;
@@ -308,8 +432,33 @@ impl Parser {
                     "Unary operator used immediately before exponentiation expression".into(),
                 ));
             }
-            self.advance();
-            let right = self.parse_binary(r_bp)?;
+            let right = if op == BinOp::Nullish {
+                if saw_logical {
+                    return Err(EcmaError::SyntaxError(
+                        "Cannot mix '??' with '&&' or '||' without parentheses".into(),
+                    ));
+                }
+                self.advance();
+                let r = self.parse_binary(6)?;
+                if matches!(self.peek(), TokenKind::AndAnd | TokenKind::OrOr) {
+                    return Err(EcmaError::SyntaxError(
+                        "Cannot mix '??' with '&&' or '||' without parentheses".into(),
+                    ));
+                }
+                saw_nullish = true;
+                r
+            } else {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    if saw_nullish {
+                        return Err(EcmaError::SyntaxError(
+                            "Cannot mix '??' with '&&' or '||' without parentheses".into(),
+                        ));
+                    }
+                    saw_logical = true;
+                }
+                self.advance();
+                self.parse_binary(r_bp)?
+            };
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -1039,6 +1188,11 @@ impl Parser {
             self.active_labels.clear();
             let m_res = (|| {
                 let params = self.parse_params()?;
+                if !is_setter && !params.is_empty() {
+                    return Err(EcmaError::SyntaxError(
+                        "Getter must not have any formal parameters".into(),
+                    ));
+                }
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
                 Self::check_params_body_lex_duplicates(&params, &body)?;

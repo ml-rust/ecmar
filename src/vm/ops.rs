@@ -31,7 +31,120 @@ fn parse_array_index(name: &str) -> Option<u32> {
     (idx != u32::MAX).then_some(idx)
 }
 
+/// Formats an IEEE-754 `f64` using ECMAScript `Number::toString(10)` rules.
+fn format_js_number(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if f == 0.0 {
+        return "0".into();
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp_str)) = s.split_once('e')
+            && let Ok(exp) = exp_str.parse::<i32>()
+        {
+            return if exp >= 0 {
+                format!("{mant}e+{exp}")
+            } else {
+                format!("{mant}e{exp}")
+            };
+        }
+        return s;
+    }
+    format!("{f}")
+}
+
+/// ES2024 §7.1.21 `CanonicalNumericIndexString`.
+fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+    if s == "-0" {
+        return Some(-0.0);
+    }
+    let first = s.as_bytes().first().copied()?;
+    if !first.is_ascii_digit() && first != b'-' && first != b'N' && first != b'I' {
+        return None;
+    }
+    if s == "NaN" {
+        return Some(f64::NAN);
+    }
+    if s == "Infinity" {
+        return Some(f64::INFINITY);
+    }
+    if s == "-Infinity" {
+        return Some(f64::NEG_INFINITY);
+    }
+    let n = s.parse::<f64>().ok()?;
+    if n.is_nan() || n.is_infinite() {
+        return None;
+    }
+    (format_js_number(n) == s).then_some(n)
+}
+
+/// ES2024 §10.4.5.9 `IsValidIntegerIndex` for a `TypedArray`.
+/// Returns `Some(idx)` iff `n` is a non-negative integer (not `-0.0`) strictly less than
+/// the typed array's current valid length (returns `None` for detached or out-of-bounds views).
+fn typed_array_valid_index(heap: &crate::heap::Heap, handle: Handle, n: f64) -> Option<usize> {
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n.is_sign_negative() {
+        return None;
+    }
+    let ta = match heap.get(handle)? {
+        HeapObject::TypedArray(ta) => *ta,
+        _ => return None,
+    };
+    if matches!(
+        heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.detached
+    ) {
+        return None;
+    }
+    let buf_len = heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
+    let width = ta.kind.byte_width();
+    let cur_len = if ta.auto_length {
+        if ta.byte_offset > buf_len {
+            return None;
+        }
+        (buf_len - ta.byte_offset) / width
+    } else {
+        let byte_len = ta.length.checked_mul(width)?;
+        let end = ta.byte_offset.checked_add(byte_len)?;
+        if end > buf_len {
+            return None;
+        }
+        ta.length
+    };
+    if n >= cur_len as f64 {
+        return None;
+    }
+    Some(n as usize)
+}
+
 impl Vm {
+    /// ES2024 §10.4.5.10 `IntegerIndexedElementSet(O, index, value)`.
+    fn typed_array_element_set(&mut self, handle: Handle, n: f64, val: JsValue) -> EcmaResult<()> {
+        let is_bi = matches!(
+            self.heap.get(handle),
+            Some(HeapObject::TypedArray(ta)) if ta.kind.is_bigint()
+        );
+        if is_bi {
+            if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
+                return crate::builtins::write_element_value(self, handle, idx, val);
+            }
+            return Ok(());
+        }
+        let num = self.to_number_checked(val)?;
+        if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
+            crate::builtins::typed_array_set_num(&mut self.heap, handle, idx, num);
+        }
+        Ok(())
+    }
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
     pub(crate) fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
         if let (Some(sa), Some(sb)) = (self.heap.as_str(a), self.heap.as_str(b)) {
@@ -814,11 +927,16 @@ impl Vm {
                         return Ok(JsValue::from_handle(ta.buffer));
                     }
                 }
-                if let Ok(idx) = name.parse::<usize>() {
-                    return Ok(
-                        crate::builtins::typed_array_get_mut(&mut self.heap, handle, idx)
-                            .unwrap_or_else(JsValue::undefined),
-                    );
+                if let Some(n) = canonical_numeric_index_string(name) {
+                    if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
+                        return Ok(crate::builtins::typed_array_get_mut(
+                            &mut self.heap,
+                            handle,
+                            idx,
+                        )
+                        .unwrap_or_else(JsValue::undefined));
+                    }
+                    return Ok(JsValue::undefined());
                 }
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
@@ -1441,18 +1559,41 @@ impl Vm {
                 Ok(())
             }
             HeapKind::TypedArray => {
-                if let Ok(idx) = name.parse::<usize>() {
-                    let num = self.to_number(val);
-                    crate::builtins::typed_array_set_num(&mut self.heap, handle, idx, num);
-                } else {
-                    let bag = self.ensure_promise_prop_bag(handle)?;
-                    let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                if let Some(n) = canonical_numeric_index_string(name) {
+                    return self.typed_array_element_set(handle, n, val);
                 }
+                let bag = self.ensure_promise_prop_bag(handle)?;
+                let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 Ok(())
             }
             HeapKind::RegExp => {
+                let mut own_data_bag = None;
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                {
+                    if let Some(setter_opt) = self.find_own_accessor_setter(bag, name) {
+                        if let Some(setter) = setter_opt.flatten() {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some((_, desc)) =
+                        self.heap.get_property_descriptor(bag, name, &self.shapes)
+                    {
+                        if !desc.attrs.writable {
+                            if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        own_data_bag = Some(bag);
+                    }
+                }
                 if name == "lastIndex" {
-                    let n = self.to_number(val);
+                    let n = self.to_number_checked(val)?;
                     let next = if n.is_finite() && n >= 0.0 {
                         n as usize
                     } else {
@@ -1460,6 +1601,9 @@ impl Vm {
                     };
                     if let Some(HeapObject::RegExp(re)) = self.heap.get_mut(handle) {
                         re.last_index = next;
+                    }
+                    if let Some(bag) = own_data_bag {
+                        let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                     }
                 } else {
                     let bag = self.ensure_promise_prop_bag(handle)?;
@@ -1661,20 +1805,30 @@ impl Vm {
             }
             HeapKind::Proxy => crate::builtins::proxy_get(self, handle, key, obj),
             HeapKind::TypedArray => {
-                if let Some(num) = key.as_number()
-                    && num.is_finite()
-                    && num >= 0.0
-                    && num.fract() == 0.0
-                    && num <= usize::MAX as f64
-                {
-                    return Ok(crate::builtins::typed_array_get_mut(
-                        &mut self.heap,
-                        handle,
-                        num as usize,
-                    )
-                    .unwrap_or_else(JsValue::undefined));
+                if let Some(num) = key.as_number() {
+                    let num = if num == 0.0 { 0.0 } else { num };
+                    if let Some(idx) = typed_array_valid_index(&self.heap, handle, num) {
+                        return Ok(crate::builtins::typed_array_get_mut(
+                            &mut self.heap,
+                            handle,
+                            idx,
+                        )
+                        .unwrap_or_else(JsValue::undefined));
+                    }
+                    return Ok(JsValue::undefined());
                 }
                 let name = self.to_property_key(key).into_owned();
+                if let Some(n) = canonical_numeric_index_string(&name) {
+                    if let Some(idx) = typed_array_valid_index(&self.heap, handle, n) {
+                        return Ok(crate::builtins::typed_array_get_mut(
+                            &mut self.heap,
+                            handle,
+                            idx,
+                        )
+                        .unwrap_or_else(JsValue::undefined));
+                    }
+                    return Ok(JsValue::undefined());
+                }
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
                     let ta = *ta;
                     if name == "length" || name == "byteLength" {
@@ -1854,41 +2008,16 @@ impl Vm {
                 Ok(())
             }
             HeapKind::TypedArray => {
-                let idx = self.to_number(key);
-                if idx.is_finite() && idx >= 0.0 && idx <= usize::MAX as f64 {
-                    let is_bi = matches!(
-                        self.heap.get(handle),
-                        Some(HeapObject::TypedArray(ta)) if ta.kind.is_bigint()
-                    );
-                    if is_bi {
-                        let bi = self.heap.as_bigint(val).unwrap_or(0);
-                        if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
-                            let width = ta.kind.byte_width();
-                            let byte_offset = ta.byte_offset;
-                            let buffer = ta.buffer;
-                            if let Some(start) = (idx as usize)
-                                .checked_mul(width)
-                                .and_then(|o| byte_offset.checked_add(o))
-                                && let Some(bytes) = self.heap.buffer_bytes_mut(buffer)
-                                && let Some(slice) = bytes.get_mut(start..start + width)
-                            {
-                                slice.copy_from_slice(&(bi as u64).to_le_bytes());
-                            }
-                        }
-                    } else {
-                        let num = self.to_number(val);
-                        crate::builtins::typed_array_set_num(
-                            &mut self.heap,
-                            handle,
-                            idx as usize,
-                            num,
-                        );
-                    }
-                } else {
-                    let name = self.to_property_key(key).into_owned();
-                    let bag = self.ensure_promise_prop_bag(handle)?;
-                    let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
+                if let Some(num) = key.as_number() {
+                    let num = if num == 0.0 { 0.0 } else { num };
+                    return self.typed_array_element_set(handle, num, val);
                 }
+                let name = self.to_property_key(key).into_owned();
+                if let Some(n) = canonical_numeric_index_string(&name) {
+                    return self.typed_array_element_set(handle, n, val);
+                }
+                let bag = self.ensure_promise_prop_bag(handle)?;
+                let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
                 Ok(())
             }
             HeapKind::Object => {
@@ -2341,6 +2470,9 @@ impl Vm {
                 self.promise_proto
             }
             Some(HeapObject::TypedArray(ta)) => {
+                if let Some(n) = canonical_numeric_index_string(&key_str) {
+                    return typed_array_valid_index(&self.heap, handle, n).is_some();
+                }
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                     && self
@@ -2511,7 +2643,20 @@ impl Vm {
                 }
                 Ok(true)
             }
-            HeapKind::Promise | HeapKind::TypedArray => {
+            HeapKind::TypedArray => {
+                let name = self.to_property_key(key).into_owned();
+                if let Some(n) = canonical_numeric_index_string(&name) {
+                    return Ok(typed_array_valid_index(&self.heap, h, n).is_none());
+                }
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                {
+                    let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
+                    return Ok(deleted);
+                }
+                Ok(true)
+            }
+            HeapKind::Promise => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
                 {

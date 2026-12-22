@@ -254,7 +254,23 @@ fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let obj = vm.heap.alloc_object(vm.object_proto)?;
         return Ok(JsValue::from_handle(obj));
     }
-    Ok(val)
+    if val.is_number()
+        && let Some(proto) = vm.number_proto
+        && let Some(num_ctor) = vm.globals.get("Number").copied()
+    {
+        let obj = vm.heap.alloc_object(Some(proto))?;
+        return vm.call_value(num_ctor, JsValue::from_handle(obj), &[val]);
+    }
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String)
+        && let Some(proto) = vm.string_proto
+        && let Some(str_ctor) = vm.globals.get("String").copied()
+    {
+        let obj = vm.heap.alloc_object(Some(proto))?;
+        return vm.call_value(str_ctor, JsValue::from_handle(obj), &[val]);
+    }
+    to_object_for_assign(vm, val)
 }
 
 fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> Option<String> {
@@ -931,9 +947,216 @@ fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     Ok(JsValue::undefined())
 }
 
+/// Fixed-point signed two's-complement Kulisch super-accumulator for exact
+/// IEEE 754 `f64` summation (exponents `-1074` .. `1229`).
+struct ExactSumAccumulator {
+    limbs: [u64; Self::N],
+}
+
+impl ExactSumAccumulator {
+    const N: usize = 36;
+
+    fn new() -> Self {
+        Self {
+            limbs: [0; Self::N],
+        }
+    }
+
+    fn add(&mut self, x: f64) {
+        let bits = x.to_bits();
+        let exp_bits = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mant, shift) = if exp_bits == 0 {
+            (frac, 0usize)
+        } else {
+            (frac | (1u64 << 52), exp_bits - 1)
+        };
+        let limb = shift / 64;
+        let bit = shift % 64;
+        let lo = mant << bit;
+        let hi = if bit == 0 { 0 } else { mant >> (64 - bit) };
+        if (bits >> 63) == 0 {
+            let (v, carry1) = self.limbs[limb].overflowing_add(lo);
+            self.limbs[limb] = v;
+            let (v, c2) = self.limbs[limb + 1].overflowing_add(hi);
+            let (v, c3) = v.overflowing_add(u64::from(carry1));
+            self.limbs[limb + 1] = v;
+            let mut carry = c2 || c3;
+            let mut idx = limb + 2;
+            while carry && idx < Self::N {
+                let (v, c) = self.limbs[idx].overflowing_add(1);
+                self.limbs[idx] = v;
+                carry = c;
+                idx += 1;
+            }
+        } else {
+            let (v, borrow1) = self.limbs[limb].overflowing_sub(lo);
+            self.limbs[limb] = v;
+            let (v, b2) = self.limbs[limb + 1].overflowing_sub(hi);
+            let (v, b3) = v.overflowing_sub(u64::from(borrow1));
+            self.limbs[limb + 1] = v;
+            let mut borrow = b2 || b3;
+            let mut idx = limb + 2;
+            while borrow && idx < Self::N {
+                let (v, b) = self.limbs[idx].overflowing_sub(1);
+                self.limbs[idx] = v;
+                borrow = b;
+                idx += 1;
+            }
+        }
+    }
+
+    fn get_bit(&self, bit_idx: usize) -> bool {
+        ((self.limbs[bit_idx / 64] >> (bit_idx % 64)) & 1) != 0
+    }
+
+    fn any_bit_below(&self, bit_idx: usize) -> bool {
+        let limb = bit_idx / 64;
+        let rem = bit_idx % 64;
+        if rem != 0 && (self.limbs[limb] & ((1u64 << rem) - 1)) != 0 {
+            return true;
+        }
+        self.limbs[..limb].iter().any(|&w| w != 0)
+    }
+
+    fn read_53_bits(&self, start: usize) -> u64 {
+        let limb = start / 64;
+        let bit = start % 64;
+        let mut val = self.limbs[limb] >> bit;
+        if bit > 11 && limb + 1 < Self::N {
+            val |= self.limbs[limb + 1] << (64 - bit);
+        }
+        val & ((1u64 << 53) - 1)
+    }
+
+    fn into_f64(mut self) -> f64 {
+        let neg = (self.limbs[Self::N - 1] >> 63) != 0;
+        if neg {
+            let mut carry = true;
+            for w in &mut self.limbs {
+                let inv = !*w;
+                let (v, c) = inv.overflowing_add(u64::from(carry));
+                *w = v;
+                carry = c;
+            }
+        }
+        let mut msb_opt = None;
+        for i in (0..Self::N).rev() {
+            if self.limbs[i] != 0 {
+                msb_opt = Some(i * 64 + (63 - self.limbs[i].leading_zeros() as usize));
+                break;
+            }
+        }
+        let Some(msb) = msb_opt else {
+            return 0.0;
+        };
+        let sign_bit = u64::from(neg) << 63;
+        if msb <= 51 {
+            return f64::from_bits(sign_bit | self.limbs[0]);
+        }
+        let mut biased_exp = msb - 51;
+        if biased_exp >= 2047 {
+            return if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let p = msb - 52;
+        let mut sig = self.read_53_bits(p);
+        if p > 0 {
+            let half = self.get_bit(p - 1);
+            let sticky = self.any_bit_below(p - 1);
+            if half && (sticky || (sig & 1) != 0) {
+                sig += 1;
+                if sig == (1u64 << 53) {
+                    sig >>= 1;
+                    biased_exp += 1;
+                }
+            }
+        }
+        if biased_exp >= 2047 {
+            return if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let frac = sig & ((1u64 << 52) - 1);
+        f64::from_bits(sign_bit | ((biased_exp as u64) << 52) | frac)
+    }
+}
+
+fn math_sum_precise(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SumState {
+        MinusZero,
+        Finite,
+        PlusInf,
+        MinusInf,
+        NotANumber,
+    }
+
+    let items = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if items.is_nullish() {
+        return Err(EcmaError::TypeError(
+            "Math.sumPrecise requires an iterable".into(),
+        ));
+    }
+    let iter_h = crate::builtins::iterator::make_iterator_handle(vm, items)?;
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(iter_h));
+
+    let mut state = SumState::MinusZero;
+    let mut acc = ExactSumAccumulator::new();
+    let res: EcmaResult<f64> = (|| {
+        while let Some(val) = crate::builtins::iterator::next_iterator_value(vm, iter_h)? {
+            let Some(n) = val.as_number() else {
+                close_iterator(vm, iter_h);
+                return Err(EcmaError::TypeError(
+                    "Math.sumPrecise values must be numbers".into(),
+                ));
+            };
+            if n.is_nan() {
+                state = SumState::NotANumber;
+            } else if n == f64::INFINITY {
+                state = match state {
+                    SumState::MinusInf | SumState::NotANumber => SumState::NotANumber,
+                    _ => SumState::PlusInf,
+                };
+            } else if n == f64::NEG_INFINITY {
+                state = match state {
+                    SumState::PlusInf | SumState::NotANumber => SumState::NotANumber,
+                    _ => SumState::MinusInf,
+                };
+            } else if n == 0.0 {
+                if !n.is_sign_negative() && state == SumState::MinusZero {
+                    state = SumState::Finite;
+                }
+            } else {
+                if state == SumState::MinusZero {
+                    state = SumState::Finite;
+                }
+                if state == SumState::Finite {
+                    acc.add(n);
+                }
+            }
+        }
+        Ok(match state {
+            SumState::NotANumber => f64::NAN,
+            SumState::PlusInf => f64::INFINITY,
+            SumState::MinusInf => f64::NEG_INFINITY,
+            SumState::MinusZero => -0.0,
+            SumState::Finite => acc.into_f64(),
+        })
+    })();
+    vm.restore_roots(root_mark);
+    Ok(Vm::number_to_value(res?))
+}
+
 pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let math = vm.heap.alloc_object(Some(proto))?;
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 34] = [
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 35] = [
         ("floor", math_floor, 1),
         ("ceil", math_ceil, 1),
         ("round", math_round, 1),
@@ -967,6 +1190,7 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("f16round", math_f16round, 1),
         ("hypot", math_hypot, 2),
         ("random", math_random, 0),
+        ("sumPrecise", math_sum_precise, 1),
         (
             "acosh",
             |vm, _, a| {
@@ -1236,6 +1460,11 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
     {
         vm.symbol_proto.or(vm.object_proto)
+    } else if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::BigInt)
+    {
+        vm.bigint_proto.or(vm.object_proto)
     } else {
         vm.object_proto
     };
@@ -1536,6 +1765,68 @@ fn apply_define_property(
     let req_enumerable = own_enumerable.map(|v| vm.is_truthy(v));
     let req_configurable = own_configurable.map(|v| vm.is_truthy(v));
     let req_writable = own_writable.map(|v| vm.is_truthy(v));
+    if target.kind() == HeapKind::TypedArray
+        && let Some(num_idx) = canonical_numeric_index_string(vm, key)
+    {
+        if !num_idx.is_finite()
+            || num_idx.fract() != 0.0
+            || num_idx < 0.0
+            || (num_idx == 0.0 && num_idx.is_sign_negative())
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        }
+        let cur_len = match vm.heap.get(target) {
+            Some(HeapObject::TypedArray(ta)) => {
+                let ta = *ta;
+                let detached = matches!(
+                    vm.heap.get(ta.buffer),
+                    Some(HeapObject::ArrayBuffer(b)) if b.detached
+                );
+                if detached {
+                    None
+                } else if let Some(buf_len) = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len) {
+                    let width = ta.kind.byte_width();
+                    if ta.auto_length {
+                        (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
+                    } else {
+                        ta.length
+                            .checked_mul(width)
+                            .and_then(|n| ta.byte_offset.checked_add(n))
+                            .filter(|&end| end <= buf_len)
+                            .map(|_| ta.length)
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(cur_len) = cur_len else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        };
+        if num_idx >= cur_len as f64 {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        }
+        if is_accessor
+            || req_configurable == Some(false)
+            || req_enumerable == Some(false)
+            || req_writable == Some(false)
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        }
+        if let Some(val) = own_value {
+            crate::builtins::typed_array::write_element_value(vm, target, num_idx as usize, val)?;
+        }
+        return Ok(());
+    }
 
     let existing_accessor = matches!(
         existing,
@@ -1696,6 +1987,7 @@ fn resolve_define_target(
             vm.resolve_prop_target(h).map(Some)
         }
         HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),
+        HeapKind::TypedArray => Ok(Some(h)),
         HeapKind::Proxy => {
             let inner = match vm.heap.get(h) {
                 Some(HeapObject::Proxy(p)) => p.target,
@@ -1715,6 +2007,37 @@ fn f64_to_uint32(n: f64) -> u32 {
         return 0;
     }
     n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+fn canonical_numeric_index_string(vm: &Vm, key: &str) -> Option<f64> {
+    if key.is_empty() {
+        return None;
+    }
+    if key == "-0" {
+        return Some(-0.0);
+    }
+    if key == "NaN" {
+        return Some(f64::NAN);
+    }
+    if key == "Infinity" {
+        return Some(f64::INFINITY);
+    }
+    if key == "-Infinity" {
+        return Some(f64::NEG_INFINITY);
+    }
+    let bytes = key.as_bytes();
+    if bytes
+        .first()
+        .is_some_and(|b| !b.is_ascii_digit() && *b != b'-')
+    {
+        return None;
+    }
+    let n = key.parse::<f64>().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let formatted = vm.format_value(Vm::number_to_value(n));
+    (formatted == key).then_some(n)
 }
 
 fn parse_array_index_str(name: &str) -> Option<u32> {

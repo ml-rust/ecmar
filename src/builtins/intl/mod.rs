@@ -192,6 +192,11 @@ fn intl_supported_locales_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
     }
     let mut vals = Vec::with_capacity(requested.len());
     for tag in requested {
+        if let Ok(parsed) = parse_bcp47(&tag)
+            && parsed.language == "zxx"
+        {
+            continue;
+        }
         vals.push(vm.heap.alloc_string(tag)?);
     }
     let arr = vm.heap.alloc_array(vals)?;
@@ -393,9 +398,35 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             return Ok(out);
         }
     }
-    Err(EcmaError::TypeError(
-        "Locale argument must be a string, Intl.Locale, or array of tags".into(),
-    ))
+    // ECMA-402 §9.2.1 CanonicalizeLocaleList: ToObject(locales) for primitives
+    // (Boolean, Number, Symbol, BigInt).
+    let len_val = vm.get_prop_ic(arg, "length", u32::MAX, 0)?;
+    let len = if len_val.is_undefined() {
+        0usize
+    } else {
+        let n = vm.to_number_checked(len_val)?;
+        if !n.is_finite() || n <= 0.0 {
+            0usize
+        } else {
+            n.trunc().min(1024.0) as usize
+        }
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let key = i.to_string();
+        if !vm.has_property_str(arg, &key) {
+            continue;
+        }
+        let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;
+        if elem.is_undefined() {
+            continue;
+        }
+        let tag = coerce_locale_tag(vm, elem)?;
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    Ok(out)
 }
 
 fn coerce_locale_tag(vm: &mut Vm, elem: JsValue) -> EcmaResult<String> {

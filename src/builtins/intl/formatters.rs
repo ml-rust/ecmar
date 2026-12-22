@@ -206,7 +206,16 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
                 currency_suffix = Some(label.to_owned());
             }
             _ => {
-                let label = if sym.is_empty() { code.as_str() } else { sym };
+                let label = if code == "USD"
+                    && (cfg.lang == "ko"
+                        || (cfg.lang == "zh" && cfg.region.as_deref() == Some("TW")))
+                {
+                    "US$"
+                } else if sym.is_empty() {
+                    code.as_str()
+                } else {
+                    sym
+                };
                 if matches!(cfg.lang.as_str(), "de" | "fr" | "es") {
                     currency_suffix = Some(label.to_owned());
                 } else {
@@ -720,6 +729,7 @@ struct DateTimeFormatData {
     numbering_system: String,
     time_zone: String,
     tz_offset_min: i64,
+    time_zone_name: Option<String>,
     date_style: Option<String>,
     time_style: Option<String>,
     era: Option<String>,
@@ -750,6 +760,47 @@ fn canonicalize_tz_offset(tz: &str, offset_min: i64) -> String {
         format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
     } else {
         tz.to_owned()
+    }
+}
+
+fn format_time_zone_name(tz: &str, offset_min: i64, style: &str) -> String {
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let abs = offset_min.unsigned_abs();
+    let hh = abs / 60;
+    let mm = abs % 60;
+    match style {
+        "longOffset" => {
+            if offset_min == 0 {
+                "GMT".to_owned()
+            } else {
+                format!("GMT{sign}{hh:02}:{mm:02}")
+            }
+        }
+        "shortOffset" => {
+            if offset_min == 0 {
+                "GMT".to_owned()
+            } else if mm == 0 {
+                format!("GMT{sign}{hh}")
+            } else {
+                format!("GMT{sign}{hh}:{mm:02}")
+            }
+        }
+        "long" | "longGeneric" => {
+            if tz == "UTC" || tz == "Etc/UTC" || offset_min == 0 {
+                "Coordinated Universal Time".to_owned()
+            } else {
+                format!("GMT{sign}{hh:02}:{mm:02}")
+            }
+        }
+        _ => {
+            if tz == "UTC" || tz == "Etc/UTC" || offset_min == 0 {
+                "UTC".to_owned()
+            } else if mm == 0 {
+                format!("GMT{sign}{hh}")
+            } else {
+                format!("GMT{sign}{hh}:{mm:02}")
+            }
+        }
     }
 }
 
@@ -853,7 +904,7 @@ const WEEKDAYS_LONG: [&str; 7] = [
 ];
 const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DateTimeInputKind {
     Instant,
     PlainDateTime,
@@ -1234,6 +1285,19 @@ fn format_datetime_parts(
         }
     }
 
+    if input.kind == DateTimeInputKind::Instant
+        && let Some(tzn) = cfg.time_zone_name.as_deref()
+    {
+        if !parts.is_empty() {
+            let sep = if has_time { " " } else { ", " };
+            parts.push(("literal", sep.to_owned()));
+        }
+        parts.push((
+            "timeZoneName",
+            format_time_zone_name(&cfg.time_zone, cfg.tz_offset_min, tzn),
+        ));
+    }
+
     Ok(parts)
 }
 
@@ -1360,6 +1424,17 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         let raw_time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
         let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
         let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
+        let time_zone_name = get_opt_str(vm, opts, "timeZoneName")?;
+        if let Some(tzn) = &time_zone_name
+            && !matches!(
+                tzn.as_str(),
+                "long" | "short" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric"
+            )
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid timeZoneName value '{tzn}'"
+            )));
+        }
         let opt_hour12 = get_opt_bool(vm, opts, "hour12")?;
         let era = get_opt_str(vm, opts, "era")?;
         if let Some(e) = &era
@@ -1413,6 +1488,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             numbering_system,
             time_zone,
             tz_offset_min,
+            time_zone_name,
             date_style,
             time_style,
             era,
@@ -1577,6 +1653,7 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         calendar,
         numbering_system,
         time_zone,
+        time_zone_name,
         hour_cycle,
         hour12,
         date_style,
@@ -1591,6 +1668,7 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         d.calendar.clone(),
         d.numbering_system.clone(),
         d.time_zone.clone(),
+        d.time_zone_name.clone(),
         d.hour_cycle.clone(),
         d.hour12,
         d.date_style.clone(),
@@ -1650,6 +1728,12 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     if let Some(sec) = second {
         let s = vm.heap.alloc_string(sec)?;
         let _ = vm.heap.set_property(obj, "second", s, &mut vm.shapes)?;
+    }
+    if let Some(tzn) = time_zone_name {
+        let s = vm.heap.alloc_string(tzn)?;
+        let _ = vm
+            .heap
+            .set_property(obj, "timeZoneName", s, &mut vm.shapes)?;
     }
     Ok(JsValue::from_handle(obj))
 }
