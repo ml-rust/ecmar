@@ -1675,7 +1675,7 @@ pub(crate) fn str_replace_plain(
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     if let Some(handle) = search
         .as_handle()
-        .filter(|h| h.kind() == HeapKind::Object)
+        .filter(|h| h.kind() == HeapKind::RegExp)
         && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
     {
         let global = re.global;

@@ -6506,8 +6506,10 @@ mod tests {
                     && /a|{1}/.test("{1}")
                     && /a{1,2}/.exec("aaa")[0] === "aa"
                     && /a{1,2}?/.exec("aaa")[0] === "a"
-                    && !/a{1,2}{3}/.test("aaaa")
-                    && /a{1,2}{3}/.test("a{3}")
+                    && (() => {
+                        try { new RegExp("a{1,2}{3}"); return false; }
+                        catch (e) { return e instanceof SyntaxError; }
+                    })()
                     && /[a-\d]/.test("-")
                     && /[a-\d]/.test("a")
                     && /[a-\d]/.test("5")
