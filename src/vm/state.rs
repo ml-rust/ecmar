@@ -69,6 +69,14 @@ pub struct VmStats {
     pub gc_runs: u64,
     /// Total bytecode instructions executed.
     pub instructions_executed: u64,
+    /// Total nanoseconds spent inside Cranelift JIT compilation.
+    pub jit_compile_ns: u64,
+    /// Number of successful Tier-1 (non-optimized) JIT compilations.
+    pub jit_tier1_compiles: u64,
+    /// Number of successful Tier-2 (optimized) JIT compilations.
+    pub jit_tier2_compiles: u64,
+    /// Number of failed JIT compilation attempts.
+    pub jit_compile_failures: u64,
 }
 
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).

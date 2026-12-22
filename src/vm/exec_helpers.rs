@@ -1699,6 +1699,7 @@ impl Vm {
                 let Some(proto) = self.protos.get(proto_id as usize) else {
                     return OsrOutcome::Skip;
                 };
+                let t0 = std::time::Instant::now();
                 let compiled = compiler
                     .compile_osr(
                         proto,
@@ -1711,8 +1712,15 @@ impl Vm {
                         false,
                     )
                     .map(std::sync::Arc::new);
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    self.stats.jit_tier1_compiles += 1;
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 self.osr_boxed_cache.insert(
                     key.clone(),
@@ -1729,6 +1737,7 @@ impl Vm {
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let t0 = std::time::Instant::now();
                 let recompiled = match (
                     self.jit_compiler.as_mut(),
                     self.protos.get(proto_id as usize),
@@ -1747,8 +1756,15 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    self.stats.jit_tier2_compiles += 1;
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                     if let Some(new_fn) = recompiled {
@@ -1761,6 +1777,7 @@ impl Vm {
                 let optimize = self.osr_boxed_cache.get(&key).is_some_and(|e| e.optimized);
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                let t0 = std::time::Instant::now();
                 let recompiled = match (
                     self.jit_compiler.as_mut(),
                     self.protos.get(proto_id as usize),
@@ -1779,8 +1796,19 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    if optimize {
+                        self.stats.jit_tier2_compiles += 1;
+                    } else {
+                        self.stats.jit_tier1_compiles += 1;
+                    }
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                     if let Some(new_fn) = recompiled {
@@ -1830,6 +1858,7 @@ impl Vm {
                 let Some(proto) = self.protos.get(proto_id as usize) else {
                     return OsrOutcome::Skip;
                 };
+                let t0 = std::time::Instant::now();
                 let compiled = compiler
                     .compile_osr(
                         proto,
@@ -1842,8 +1871,15 @@ impl Vm {
                         false,
                     )
                     .map(std::sync::Arc::new);
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if compiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    self.stats.jit_tier1_compiles += 1;
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 self.osr_unboxed_cache.insert(
                     key,
@@ -1859,6 +1895,7 @@ impl Vm {
                 );
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let t0 = std::time::Instant::now();
                 let recompiled = match (
                     self.jit_compiler.as_mut(),
                     self.protos.get(proto_id as usize),
@@ -1877,8 +1914,15 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    self.stats.jit_tier2_compiles += 1;
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                     if let Some(new_fn) = recompiled {
@@ -1893,6 +1937,7 @@ impl Vm {
                     .get(&key)
                     .is_some_and(|e| e.optimized);
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
+                let t0 = std::time::Instant::now();
                 let recompiled = match (
                     self.jit_compiler.as_mut(),
                     self.protos.get(proto_id as usize),
@@ -1911,8 +1956,19 @@ impl Vm {
                         .map(std::sync::Arc::new),
                     _ => None,
                 };
+                self.stats.jit_compile_ns = self
+                    .stats
+                    .jit_compile_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 if recompiled.is_some() {
                     self.stats.native_jit_compilations += 1;
+                    if optimize {
+                        self.stats.jit_tier2_compiles += 1;
+                    } else {
+                        self.stats.jit_tier1_compiles += 1;
+                    }
+                } else {
+                    self.stats.jit_compile_failures += 1;
                 }
                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                     if let Some(new_fn) = recompiled {
@@ -2155,6 +2211,7 @@ impl Vm {
                 true
             };
             let extra_boxed = self.collect_captured_local_regs(proto_id);
+            let t0 = std::time::Instant::now();
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
                     .compile_with_boxed(
@@ -2169,9 +2226,20 @@ impl Vm {
                     .map(std::sync::Arc::new),
                 _ => None,
             };
+            self.stats.jit_compile_ns = self
+                .stats
+                .jit_compile_ns
+                .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
             if recompiled.is_some() {
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
+                if optimize {
+                    self.stats.jit_tier2_compiles += 1;
+                } else {
+                    self.stats.jit_tier1_compiles += 1;
+                }
+            } else {
+                self.stats.jit_compile_failures += 1;
             }
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled
@@ -2197,6 +2265,7 @@ impl Vm {
             return;
         };
         let optimize = !is_large_fn;
+        let t0 = std::time::Instant::now();
         let compiled = compiler
             .compile_with_boxed(
                 proto,
@@ -2208,9 +2277,20 @@ impl Vm {
                 optimize,
             )
             .map(std::sync::Arc::new);
+        self.stats.jit_compile_ns = self
+            .stats
+            .jit_compile_ns
+            .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         if compiled.is_some() {
             self.heap.enable_fast_meta();
             self.stats.native_jit_compilations += 1;
+            if optimize {
+                self.stats.jit_tier2_compiles += 1;
+            } else {
+                self.stats.jit_tier1_compiles += 1;
+            }
+        } else {
+            self.stats.jit_compile_failures += 1;
         }
         if self.jit_table.len() <= idx {
             self.jit_table.resize_with(idx + 1, || None);

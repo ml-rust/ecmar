@@ -949,10 +949,11 @@ fn format_checksum(val: ecmar::JsValue) -> String {
     }
 }
 
-fn parse_args() -> Result<(bool, BenchMode, Option<String>), String> {
+fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool), String> {
     let mut jit_enabled = cfg!(feature = "jit");
     let mut mode = BenchMode::Fresh;
     let mut filter: Option<String> = None;
+    let mut profile = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -968,6 +969,7 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>), String> {
             "--no-jit" => jit_enabled = false,
             "--fresh" => mode = BenchMode::Fresh,
             "--warm" => mode = BenchMode::Warm,
+            "--profile" => profile = true,
             "--filter" => {
                 let value = args
                     .next()
@@ -980,34 +982,57 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>), String> {
         }
     }
 
-    Ok((jit_enabled, mode, filter))
+    Ok((jit_enabled, mode, filter, profile))
 }
 
 fn main() -> Result<(), String> {
-    let (jit_enabled, mode, filter) = parse_args()?;
+    let (jit_enabled, mode, filter, profile) = parse_args()?;
     let benchmarks = build_benchmarks();
 
     println!(
         "ecmar perf_bench (mode={}, jit_enabled={jit_enabled}, warmup={WARMUP_RUNS}, runs={MEASURED_RUNS})",
         mode.as_str()
     );
-    println!(
-        "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
-        "id",
-        "name",
-        "median_ms",
-        "min_ms",
-        "max_ms",
-        "jit_comp",
-        "jit_exec",
-        "ic_hits",
-        "ic_miss",
-        "gc",
-        "live_kb",
-        "checksum"
-    );
+    if profile {
+        println!(
+            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12} {:>8} {:>4} {:>4} {:>4}",
+            "id",
+            "name",
+            "median_ms",
+            "min_ms",
+            "max_ms",
+            "jit_comp",
+            "jit_exec",
+            "ic_hits",
+            "ic_miss",
+            "gc",
+            "live_kb",
+            "checksum",
+            "jit_ms",
+            "t1",
+            "t2",
+            "fail"
+        );
+    } else {
+        println!(
+            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
+            "id",
+            "name",
+            "median_ms",
+            "min_ms",
+            "max_ms",
+            "jit_comp",
+            "jit_exec",
+            "ic_hits",
+            "ic_miss",
+            "gc",
+            "live_kb",
+            "checksum"
+        );
+    }
 
     let mut sum_median_ms = 0.0_f64;
+    let mut sum_jit_ms = 0.0_f64;
 
     for spec in &benchmarks {
         if let Some(f) = &filter
@@ -1124,23 +1149,50 @@ fn main() -> Result<(), String> {
         let stats = last_stats.unwrap_or_default();
         let live_kb = last_live_bytes as f64 / 1024.0;
 
-        println!(
-            "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
-            spec.id,
-            spec.name,
-            median_ms,
-            min_ms,
-            max_ms,
-            stats.native_jit_compilations,
-            stats.native_jit_executions,
-            stats.ic_hits,
-            stats.ic_misses,
-            stats.gc_runs,
-            live_kb,
-            checksum
-        );
+        if profile {
+            let jit_ms = stats.jit_compile_ns as f64 / 1e6;
+            sum_jit_ms += jit_ms;
+            println!(
+                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12} {:>8.3} {:>4} {:>4} {:>4}",
+                spec.id,
+                spec.name,
+                median_ms,
+                min_ms,
+                max_ms,
+                stats.native_jit_compilations,
+                stats.native_jit_executions,
+                stats.ic_hits,
+                stats.ic_misses,
+                stats.gc_runs,
+                live_kb,
+                checksum,
+                jit_ms,
+                stats.jit_tier1_compiles,
+                stats.jit_tier2_compiles,
+                stats.jit_compile_failures
+            );
+        } else {
+            println!(
+                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
+                spec.id,
+                spec.name,
+                median_ms,
+                min_ms,
+                max_ms,
+                stats.native_jit_compilations,
+                stats.native_jit_executions,
+                stats.ic_hits,
+                stats.ic_misses,
+                stats.gc_runs,
+                live_kb,
+                checksum
+            );
+        }
     }
 
     println!("SUM_MEDIAN_MS={sum_median_ms:.3}");
+    if profile {
+        println!("SUM_JIT_MS={sum_jit_ms:.3}");
+    }
     Ok(())
 }
