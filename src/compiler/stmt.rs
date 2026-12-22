@@ -1572,7 +1572,19 @@ impl Compiler {
         if let Some(u) = update {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
-                c.compile_expr(u, tmp)
+                // A `for` update's completion value is always discarded (ECMA-262 §14.7.4.3),
+                // so postfix `x++` is observably identical to prefix `++x` (single `IncLocal`
+                // with full `ToNumeric` semantics, avoiding double-`Neg` f64 widening).
+                if let Expr::Update {
+                    target,
+                    increment: true,
+                    prefix: false,
+                } = u
+                {
+                    c.compile_update(target, true, true, tmp)
+                } else {
+                    c.compile_expr(u, tmp)
+                }
             })?;
         }
         self.cur_mut()?
