@@ -1083,15 +1083,11 @@ fn set_last_index_strict(vm: &mut Vm, rx: JsValue, val: JsValue) -> EcmaResult<(
     if let Some(h) = rx.as_handle() {
         let desc_target = match h.kind() {
             crate::value::HeapKind::Object => Some(h),
-            crate::value::HeapKind::RegExp if vm.array_props_len > 0 => {
-                vm.array_props.get(&h).copied().and_then(|bag| {
-                    if let crate::vm::ArrayPropBag::Obj(b) = bag {
-                        Some(b)
-                    } else {
-                        None
-                    }
-                })
-            }
+            crate::value::HeapKind::RegExp if vm.array_props_len > 0 => vm
+                .array_props
+                .get(&h)
+                .copied()
+                .map(|crate::vm::ArrayPropBag::Obj(b)| b),
             _ => None,
         };
         if let Some(target) = desc_target
