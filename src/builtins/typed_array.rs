@@ -493,43 +493,43 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         .define_property(proto, "constructor", ta_ctor, non_enum, &mut vm.shapes)?;
 
     let ctors: [(&str, TypedArrayKind, crate::vm::BuiltinFn); 12] = [
-        ("Int8Array", TypedArrayKind::Int8, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Int8, a)
+        ("Int8Array", TypedArrayKind::Int8, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Int8, t, a)
         }),
-        ("Uint8Array", TypedArrayKind::Uint8, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Uint8, a)
+        ("Uint8Array", TypedArrayKind::Uint8, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Uint8, t, a)
         }),
         (
             "Uint8ClampedArray",
             TypedArrayKind::Uint8Clamped,
-            |vm, _, a| construct_typed_array(vm, TypedArrayKind::Uint8Clamped, a),
+            |vm, t, a| construct_typed_array(vm, TypedArrayKind::Uint8Clamped, t, a),
         ),
-        ("Int16Array", TypedArrayKind::Int16, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Int16, a)
+        ("Int16Array", TypedArrayKind::Int16, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Int16, t, a)
         }),
-        ("Uint16Array", TypedArrayKind::Uint16, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Uint16, a)
+        ("Uint16Array", TypedArrayKind::Uint16, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Uint16, t, a)
         }),
-        ("Int32Array", TypedArrayKind::Int32, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Int32, a)
+        ("Int32Array", TypedArrayKind::Int32, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Int32, t, a)
         }),
-        ("Uint32Array", TypedArrayKind::Uint32, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Uint32, a)
+        ("Uint32Array", TypedArrayKind::Uint32, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Uint32, t, a)
         }),
-        ("Float16Array", TypedArrayKind::Float16, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Float16, a)
+        ("Float16Array", TypedArrayKind::Float16, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Float16, t, a)
         }),
-        ("Float32Array", TypedArrayKind::Float32, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Float32, a)
+        ("Float32Array", TypedArrayKind::Float32, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Float32, t, a)
         }),
-        ("Float64Array", TypedArrayKind::Float64, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::Float64, a)
+        ("Float64Array", TypedArrayKind::Float64, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::Float64, t, a)
         }),
-        ("BigInt64Array", TypedArrayKind::BigInt64, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::BigInt64, a)
+        ("BigInt64Array", TypedArrayKind::BigInt64, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::BigInt64, t, a)
         }),
-        ("BigUint64Array", TypedArrayKind::BigUint64, |vm, _, a| {
-            construct_typed_array(vm, TypedArrayKind::BigUint64, a)
+        ("BigUint64Array", TypedArrayKind::BigUint64, |vm, t, a| {
+            construct_typed_array(vm, TypedArrayKind::BigUint64, t, a)
         }),
     ];
     for (name, kind, f) in ctors {
@@ -541,7 +541,13 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         if let Some(slot) = vm.typed_array_protos.get_mut(kind as usize) {
             *slot = Some(ctor_proto);
         }
-        let ctor = vm.alloc_builtin(f)?;
+        let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+            ctor: f,
+            prototype: ctor_proto,
+        });
+        let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+        let ctor = JsValue::from_handle(ctor_h);
         set_fn_meta(vm, ctor, name, 3)?;
         let _ =
             vm.heap
@@ -1026,8 +1032,17 @@ fn alloc_backed_typed_array(
 fn construct_typed_array(
     vm: &mut Vm,
     kind: TypedArrayKind,
+    this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_none_or(|h| h.kind() != HeapKind::Object)
+    {
+        return Err(EcmaError::TypeError(
+            "Constructor TypedArray requires 'new'".into(),
+        ));
+    }
     let width = kind.byte_width();
     let Some(first) = args.first().copied() else {
         let ta = alloc_backed_typed_array(vm, kind, 0)?;

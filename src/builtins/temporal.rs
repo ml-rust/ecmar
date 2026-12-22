@@ -508,19 +508,66 @@ fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
             Some((a, b)) => (a, Some(b)),
             None => (rest, None),
         };
-        let clean: String = hms_part.chars().filter(|c| *c != ':').collect();
-        let (h, m, s) = match clean.len() {
-            2 => (parse_digits(&clean)?, 0u64, 0u64),
-            4 => (
-                parse_digits(&clean[0..2])?,
-                parse_digits(&clean[2..4])?,
-                0u64,
-            ),
-            6 => (
-                parse_digits(&clean[0..2])?,
-                parse_digits(&clean[2..4])?,
-                parse_digits(&clean[4..6])?,
-            ),
+        let (h, m, s, has_seconds) = match hms_part.as_bytes() {
+            [h1, h2] if h1.is_ascii_digit() && h2.is_ascii_digit() => {
+                (parse_digits(hms_part)?, 0u64, 0u64, false)
+            }
+            [h1, h2, m1, m2]
+                if h1.is_ascii_digit()
+                    && h2.is_ascii_digit()
+                    && m1.is_ascii_digit()
+                    && m2.is_ascii_digit() =>
+            {
+                (
+                    parse_digits(&hms_part[0..2])?,
+                    parse_digits(&hms_part[2..4])?,
+                    0u64,
+                    false,
+                )
+            }
+            [h1, h2, b':', m1, m2]
+                if h1.is_ascii_digit()
+                    && h2.is_ascii_digit()
+                    && m1.is_ascii_digit()
+                    && m2.is_ascii_digit() =>
+            {
+                (
+                    parse_digits(&hms_part[0..2])?,
+                    parse_digits(&hms_part[3..5])?,
+                    0u64,
+                    false,
+                )
+            }
+            [h1, h2, m1, m2, s1, s2]
+                if h1.is_ascii_digit()
+                    && h2.is_ascii_digit()
+                    && m1.is_ascii_digit()
+                    && m2.is_ascii_digit()
+                    && s1.is_ascii_digit()
+                    && s2.is_ascii_digit() =>
+            {
+                (
+                    parse_digits(&hms_part[0..2])?,
+                    parse_digits(&hms_part[2..4])?,
+                    parse_digits(&hms_part[4..6])?,
+                    true,
+                )
+            }
+            [h1, h2, b':', m1, m2, b':', s1, s2]
+                if h1.is_ascii_digit()
+                    && h2.is_ascii_digit()
+                    && m1.is_ascii_digit()
+                    && m2.is_ascii_digit()
+                    && s1.is_ascii_digit()
+                    && s2.is_ascii_digit() =>
+            {
+                (
+                    parse_digits(&hms_part[0..2])?,
+                    parse_digits(&hms_part[3..5])?,
+                    parse_digits(&hms_part[6..8])?,
+                    true,
+                )
+            }
             _ => {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid time zone offset: {tz}"
@@ -533,10 +580,7 @@ fn parse_tz_offset_ns(tz: &str) -> EcmaResult<i128> {
             )));
         }
         let sub_ns: i128 = if let Some(f) = frac_part {
-            if clean.len() != 6
-                || f.is_empty()
-                || f.len() > 9
-                || !f.bytes().all(|b| b.is_ascii_digit())
+            if !has_seconds || f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit())
             {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid time zone offset fraction: {tz}"
@@ -602,6 +646,8 @@ fn is_arithmetic_calendar(calendar: &str) -> bool {
             | "indian"
             | "hebrew"
             | "persian"
+            | "chinese"
+            | "dangi"
     )
 }
 
@@ -940,6 +986,231 @@ fn epoch_days_to_hebrew(days: i64) -> (i32, u8, u8) {
     (cy, cm, (doy + 1) as u8)
 }
 
+// --- Chinese / Dangi lunisolar calendars (Meeus Ch. 25 & Ch. 49) ---
+
+fn lunisolar_tz_hours(calendar: &str) -> Option<f64> {
+    match calendar {
+        "chinese" => Some(8.0),
+        "dangi" => Some(9.0),
+        _ => None,
+    }
+}
+
+fn new_moon_jde(k: i64) -> f64 {
+    let kf = k as f64;
+    let t = kf / 1236.85;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let t4 = t3 * t;
+    let jde = 2_451_550.097_66 + 29.530_588_861 * kf + 0.000_154_37 * t2 - 0.000_000_150 * t3
+        + 0.000_000_000_73 * t4;
+    let m = (2.5534 + 29.105_356_70 * kf - 0.000_001_4 * t2 - 0.000_000_11 * t3)
+        .rem_euclid(360.0)
+        .to_radians();
+    let mp = (201.5643 + 385.816_935_28 * kf + 0.010_758_2 * t2 + 0.000_012_38 * t3
+        - 0.000_000_058 * t4)
+        .rem_euclid(360.0)
+        .to_radians();
+    let f = (160.7108 + 390.670_502_84 * kf - 0.001_611_8 * t2 - 0.000_002_27 * t3
+        + 0.000_000_011 * t4)
+        .rem_euclid(360.0)
+        .to_radians();
+    let om = (125.044_52 - 1_934.136_261 * t + 0.002_070_8 * t2 + t3 / 450_000.0)
+        .rem_euclid(360.0)
+        .to_radians();
+    let e = 1.0 - 0.002_516 * t - 0.000_007_4 * t2;
+    let corr = -0.407_20 * mp.sin()
+        + 0.172_41 * e * m.sin()
+        + 0.016_08 * (2.0 * mp).sin()
+        + 0.010_39 * (2.0 * f).sin()
+        + 0.007_39 * e * (mp - m).sin()
+        - 0.005_14 * e * (mp + m).sin()
+        + 0.002_08 * e * e * (2.0 * m).sin()
+        - 0.001_11 * (mp - 2.0 * f).sin()
+        - 0.000_57 * (mp + 2.0 * f).sin()
+        + 0.000_56 * e * (2.0 * mp + m).sin()
+        - 0.000_42 * (3.0 * mp).sin()
+        + 0.000_42 * e * (m + 2.0 * f).sin()
+        + 0.000_38 * e * (m - 2.0 * f).sin()
+        - 0.000_24 * e * (2.0 * mp - m).sin()
+        - 0.000_17 * om.sin()
+        - 0.000_07 * (mp + 2.0 * m).sin()
+        + 0.000_04 * (2.0 * mp - 2.0 * f).sin()
+        + 0.000_04 * (3.0 * m).sin()
+        + 0.000_03 * (mp + m - 2.0 * f).sin()
+        + 0.000_03 * (2.0 * mp + 2.0 * f).sin()
+        - 0.000_03 * (mp + m + 2.0 * f).sin()
+        + 0.000_03 * (mp - m + 2.0 * f).sin()
+        - 0.000_02 * (mp - m - 2.0 * f).sin()
+        - 0.000_02 * (3.0 * mp + m).sin()
+        + 0.000_02 * (4.0 * mp).sin();
+    jde + corr
+}
+
+fn sun_apparent_lon(jde: f64) -> f64 {
+    let t = (jde - 2_451_545.0) / 36_525.0;
+    let t2 = t * t;
+    let l0 = (280.466_46 + 36_000.769_83 * t + 0.000_303_2 * t2).rem_euclid(360.0);
+    let m = (357.529_11 + 35_999.050_29 * t - 0.000_153_7 * t2)
+        .rem_euclid(360.0)
+        .to_radians();
+    let c = (1.914_602 - 0.004_817 * t - 0.000_014 * t2) * m.sin()
+        + (0.019_993 - 0.000_101 * t) * (2.0 * m).sin()
+        + 0.000_289 * (3.0 * m).sin();
+    let om = (125.04 - 1934.136 * t).to_radians();
+    (l0 + c - 0.005_69 - 0.004_78 * om.sin()).rem_euclid(360.0)
+}
+
+fn major_solar_term_index(jde: f64) -> u8 {
+    ((sun_apparent_lon(jde) / 30.0).floor() as i32).rem_euclid(12) as u8
+}
+
+fn jde_to_local_day(jde: f64, tz_hours: f64) -> i64 {
+    let year = 2000.0 + (jde - 2_451_545.0) / 365.25;
+    let dt_sec = if (1900.0..=2100.0).contains(&year) {
+        let t = year - 2000.0;
+        62.92 + 0.322_17 * t + 0.005_589 * t * t
+    } else {
+        65.0
+    };
+    let jd_local = jde - dt_sec / 86_400.0 + tz_hours / 24.0;
+    (jd_local + 0.5).floor() as i64 - 2_440_588
+}
+
+fn jde_local_midnight(epoch_day: i64, tz_hours: f64) -> f64 {
+    epoch_day as f64 + 2_440_588.0 - 0.5 - tz_hours / 24.0 + 65.0 / 86_400.0
+}
+
+fn new_moon_k_at_or_before(epoch_day: i64, tz_hours: f64) -> i64 {
+    let jd_est = epoch_day as f64 + 2_440_588.0 - 0.5 - tz_hours / 24.0;
+    let mut k = ((jd_est - 2_451_550.097_66) / 29.530_588_861).floor() as i64;
+    while jde_to_local_day(new_moon_jde(k), tz_hours) > epoch_day {
+        k -= 1;
+    }
+    while jde_to_local_day(new_moon_jde(k + 1), tz_hours) <= epoch_day {
+        k += 1;
+    }
+    k
+}
+
+fn winter_solstice_day(iso_year: i32, tz_hours: f64) -> i64 {
+    let mut jde = 2_451_545.0 + 365.242_19 * f64::from(iso_year - 2000) + 355.0;
+    for _ in 0..5 {
+        let lon = sun_apparent_lon(jde);
+        let diff = (270.0 - lon + 180.0).rem_euclid(360.0) - 180.0;
+        jde += diff / 0.985_647_36;
+    }
+    jde_to_local_day(jde, tz_hours)
+}
+
+fn lunisolar_month_has_major_term(k: i64, tz_hours: f64) -> bool {
+    let d0 = jde_to_local_day(new_moon_jde(k), tz_hours);
+    let d1 = jde_to_local_day(new_moon_jde(k + 1), tz_hours);
+    major_solar_term_index(jde_local_midnight(d0, tz_hours))
+        != major_solar_term_index(jde_local_midnight(d1, tz_hours))
+}
+
+fn lunisolar_year_start_k(cal_y: i32, tz_hours: f64) -> i64 {
+    let ws_prev = winter_solstice_day(cal_y - 1, tz_hours);
+    let ws_curr = winter_solstice_day(cal_y, tz_hours);
+    let k_m11_prev = new_moon_k_at_or_before(ws_prev, tz_hours);
+    let k_m11_curr = new_moon_k_at_or_before(ws_curr, tz_hours);
+    let mut leap_pos = 0u8;
+    if k_m11_curr - k_m11_prev == 13 {
+        for i in 1..=12u8 {
+            if !lunisolar_month_has_major_term(k_m11_prev + i64::from(i), tz_hours) {
+                leap_pos = i;
+                break;
+            }
+        }
+    }
+    if leap_pos == 1 || leap_pos == 2 {
+        k_m11_prev + 3
+    } else {
+        k_m11_prev + 2
+    }
+}
+
+/// Returns `(start_epoch_day, n_months, leap_month, month_lens)`.
+/// `leap_month` is 0 if non-leap, or the 1-based ordinal number of the repeated regular month.
+fn lunisolar_year_info(cal_y: i32, tz_hours: f64) -> (i64, u8, u8, [u8; 13]) {
+    let k0 = lunisolar_year_start_k(cal_y, tz_hours);
+    let k1 = lunisolar_year_start_k(cal_y + 1, tz_hours);
+    let n_months = (k1 - k0).clamp(12, 13) as u8;
+    let mut starts = [0i64; 14];
+    for (i, slot) in starts
+        .iter_mut()
+        .take(usize::from(n_months) + 1)
+        .enumerate()
+    {
+        *slot = jde_to_local_day(new_moon_jde(k0 + i as i64), tz_hours);
+    }
+    let mut lens = [0u8; 13];
+    for i in 0..usize::from(n_months) {
+        lens[i] = (starts[i + 1] - starts[i]) as u8;
+    }
+    let mut leap_month = 0u8;
+    if n_months == 13 {
+        for i in 0..13usize {
+            let t0 = major_solar_term_index(jde_local_midnight(starts[i], tz_hours));
+            let t1 = major_solar_term_index(jde_local_midnight(starts[i + 1], tz_hours));
+            if t0 == t1 {
+                leap_month = i as u8;
+                break;
+            }
+        }
+    }
+    (starts[0], n_months, leap_month, lens)
+}
+
+fn lunisolar_month_code(cal_y: i32, cal_m: u8, tz_hours: f64) -> String {
+    let (_, _, leap, _) = lunisolar_year_info(cal_y, tz_hours);
+    if leap == 0 || cal_m <= leap {
+        format!("M{cal_m:02}")
+    } else if cal_m == leap + 1 {
+        format!("M{leap:02}L")
+    } else {
+        format!("M{:02}", cal_m - 1)
+    }
+}
+
+fn lunisolar_to_epoch_days(cal_y: i32, cal_m: u8, cal_d: u8, tz_hours: f64) -> i64 {
+    let (start, n_months, _, lens) = lunisolar_year_info(cal_y, tz_hours);
+    let m_idx = usize::from(cal_m.saturating_sub(1)).min(usize::from(n_months) - 1);
+    let mut doy = i64::from(cal_d) - 1;
+    for &l in lens.iter().take(m_idx) {
+        doy += i64::from(l);
+    }
+    start + doy
+}
+
+fn epoch_days_to_lunisolar(days: i64, tz_hours: f64) -> (i32, u8, u8) {
+    let (approx_y, _, _) = ymd_from_epoch_days(days);
+    for cy in (approx_y - 1)..=(approx_y + 1) {
+        let (start, n_months, _, lens) = lunisolar_year_info(cy, tz_hours);
+        let mut doy = days - start;
+        if doy < 0 {
+            continue;
+        }
+        let total: i64 = lens
+            .iter()
+            .take(usize::from(n_months))
+            .map(|&l| i64::from(l))
+            .sum();
+        if doy >= total {
+            continue;
+        }
+        for (i, &l) in lens.iter().take(usize::from(n_months)).enumerate() {
+            let li = i64::from(l);
+            if doy < li {
+                return (cy, (i + 1) as u8, (doy + 1) as u8);
+            }
+            doy -= li;
+        }
+    }
+    (approx_y, 1, 1)
+}
+
 fn cal_month_code(calendar: &str, cal_y: i32, cal_m: u8) -> String {
     if calendar == "hebrew" && hebrew_is_leap_year(cal_y) {
         if cal_m <= 5 {
@@ -949,6 +1220,8 @@ fn cal_month_code(calendar: &str, cal_y: i32, cal_m: u8) -> String {
         } else {
             format!("M{:02}", cal_m - 1)
         }
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        lunisolar_month_code(cal_y, cal_m, tz)
     } else {
         format!("M{cal_m:02}")
     }
@@ -965,6 +1238,8 @@ fn cal_is_leap_year(calendar: &str, cal_y: i32) -> bool {
         persian_is_leap_year(cal_y)
     } else if calendar == "hebrew" {
         hebrew_is_leap_year(cal_y)
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        lunisolar_year_info(cal_y, tz).1 == 13
     } else {
         is_leap_year(cal_y)
     }
@@ -975,6 +1250,8 @@ fn cal_months_in_year(calendar: &str, cal_y: i32) -> u8 {
         13
     } else if calendar == "hebrew" {
         hebrew_months_in_year(cal_y)
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        lunisolar_year_info(cal_y, tz).1
     } else {
         12
     }
@@ -1001,6 +1278,13 @@ fn cal_days_in_month(calendar: &str, cal_y: i32, cal_m: u8) -> u8 {
         persian_days_in_month(cal_y, cal_m)
     } else if calendar == "hebrew" {
         hebrew_month_len(cal_y, cal_m)
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        let (_, n_months, _, lens) = lunisolar_year_info(cal_y, tz);
+        if cal_m >= 1 && cal_m <= n_months {
+            lens[usize::from(cal_m - 1)]
+        } else {
+            29
+        }
     } else {
         days_in_month(cal_y, cal_m)
     }
@@ -1021,6 +1305,12 @@ fn cal_days_in_year(calendar: &str, cal_y: i32) -> u16 {
         }
     } else if calendar == "hebrew" {
         hebrew_days_in_year(cal_y)
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        let (_, n_months, _, lens) = lunisolar_year_info(cal_y, tz);
+        lens.iter()
+            .take(usize::from(n_months))
+            .map(|&l| u16::from(l))
+            .sum()
     } else {
         days_in_year(cal_y)
     }
@@ -1049,6 +1339,16 @@ fn cal_day_of_year(calendar: &str, cal_y: i32, cal_m: u8, cal_d: u8) -> u16 {
             doy += u16::from(hebrew_month_len(cal_y, m));
         }
         doy
+    } else if let Some(tz) = lunisolar_tz_hours(calendar) {
+        let (_, n_months, _, lens) = lunisolar_year_info(cal_y, tz);
+        let mut doy = u16::from(cal_d);
+        for &l in lens
+            .iter()
+            .take(usize::from(cal_m.saturating_sub(1)).min(usize::from(n_months)))
+        {
+            doy += u16::from(l);
+        }
+        doy
     } else {
         let iso_y = iso_year_from_calendar_year(calendar, cal_y);
         day_of_year(iso_y, cal_m, cal_d)
@@ -1070,6 +1370,9 @@ fn iso_to_cal_ymd(calendar: &str, iso_year: i32, iso_month: u8, iso_day: u8) -> 
     }
     if calendar == "hebrew" {
         return epoch_days_to_hebrew(epoch_days_from_ymd(iso_year, iso_month, iso_day));
+    }
+    if let Some(tz) = lunisolar_tz_hours(calendar) {
+        return epoch_days_to_lunisolar(epoch_days_from_ymd(iso_year, iso_month, iso_day), tz);
     }
     (
         calendar_display_year(calendar, iso_year),
@@ -1094,6 +1397,9 @@ fn cal_to_iso_ymd(calendar: &str, cal_y: i32, cal_m: u8, cal_d: u8) -> (i32, u8,
     if calendar == "hebrew" {
         return ymd_from_epoch_days(hebrew_to_epoch_days(cal_y, cal_m, cal_d));
     }
+    if let Some(tz) = lunisolar_tz_hours(calendar) {
+        return ymd_from_epoch_days(lunisolar_to_epoch_days(cal_y, cal_m, cal_d, tz));
+    }
     (iso_year_from_calendar_year(calendar, cal_y), cal_m, cal_d)
 }
 
@@ -1115,6 +1421,8 @@ fn normalize_calendar(raw: Option<&str>) -> EcmaResult<String> {
         Some(s) if s.eq_ignore_ascii_case("indian") => Ok("indian".to_string()),
         Some(s) if s.eq_ignore_ascii_case("hebrew") => Ok("hebrew".to_string()),
         Some(s) if s.eq_ignore_ascii_case("persian") => Ok("persian".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("chinese") => Ok("chinese".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("dangi") => Ok("dangi".to_string()),
         Some(s) => Err(EcmaError::RangeError(format!(
             "Unsupported calendar identifier: {s}"
         ))),
@@ -1263,7 +1571,7 @@ fn iso_year_from_era(calendar: &str, era: &str, era_year: i32) -> EcmaResult<i32
 /// from a property bag supporting `year` and/or `era` + `eraYear`.
 fn resolve_year_from_bag(vm: &mut Vm, val: JsValue, calendar: &str) -> EcmaResult<i32> {
     let yv = vm.get_property(val, "year")?;
-    if calendar == ISO_CALENDAR {
+    if calendar == ISO_CALENDAR || lunisolar_tz_hours(calendar).is_some() {
         if yv.is_undefined() {
             return Err(EcmaError::TypeError("Missing year property".into()));
         }
@@ -2144,12 +2452,70 @@ fn format_iso_duration(d: &TemporalDurationData) -> String {
     out
 }
 
-/// Adds years, months, weeks, and days to an ISO date.
+/// Adds years, months, weeks, and days to a date (calendar-aware for lunisolar calendars).
 fn add_date_duration(
     date: &TemporalPlainDateData,
     d: &TemporalDurationData,
     overflow: &str,
 ) -> EcmaResult<TemporalPlainDateData> {
+    if let Some(tz) = lunisolar_tz_hours(&date.calendar) {
+        let (mut cy, mut cm, cd) = iso_to_cal_ymd(&date.calendar, date.year, date.month, date.day);
+        if d.years != 0.0 {
+            let mc = lunisolar_month_code(cy, cm, tz);
+            cy += d.years as i32;
+            cm = parse_month_code_for_calendar(&mc, &date.calendar, Some(cy), overflow)?;
+        }
+        let mut m_delta = d.months as i64;
+        if m_delta > 0 {
+            while m_delta > 0 {
+                let n = i64::from(lunisolar_year_info(cy, tz).1);
+                let rem = n - i64::from(cm);
+                if m_delta <= rem {
+                    cm = (i64::from(cm) + m_delta) as u8;
+                    m_delta = 0;
+                } else {
+                    m_delta -= rem + 1;
+                    cy += 1;
+                    cm = 1;
+                }
+            }
+        } else if m_delta < 0 {
+            let mut back = -m_delta;
+            while back > 0 {
+                if back < i64::from(cm) {
+                    cm = (i64::from(cm) - back) as u8;
+                    back = 0;
+                } else {
+                    back -= i64::from(cm);
+                    cy -= 1;
+                    cm = lunisolar_year_info(cy, tz).1;
+                }
+            }
+        }
+        let max_d = cal_days_in_month(&date.calendar, cy, cm);
+        let day = if cd > max_d {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!(
+                    "Day {cd} out of range for {cy}-{cm:02} (max {max_d})"
+                )));
+            }
+            max_d
+        } else {
+            cd
+        };
+        let days =
+            lunisolar_to_epoch_days(cy, cm, day, tz) + (d.weeks as i64) * 7 + (d.days as i64);
+        if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&days) {
+            return Err(EcmaError::RangeError("Resulting date out of range".into()));
+        }
+        let (year, month, day) = ymd_from_epoch_days(days);
+        return Ok(TemporalPlainDateData {
+            year,
+            month,
+            day,
+            calendar: date.calendar.clone(),
+        });
+    }
     let total_months = i64::from(date.year) * 12
         + i64::from(date.month - 1)
         + (d.years as i64) * 12
@@ -2333,13 +2699,49 @@ fn parse_overflow(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
     }
 }
 
-/// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, or `"M05L"` for Hebrew leap years).
+/// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, `"M05L"` for Hebrew, or `"M01L"`..`"M12L"` for lunisolar calendars).
 fn parse_month_code_for_calendar(
     mc: &str,
     calendar: &str,
     cal_y: Option<i32>,
     overflow: &str,
 ) -> EcmaResult<u8> {
+    if let Some(tz) = lunisolar_tz_hours(calendar) {
+        let bytes = mc.as_bytes();
+        let (month, is_leap_code) = match bytes {
+            [b'M', d1, d2] if d1.is_ascii_digit() && d2.is_ascii_digit() => {
+                ((d1 - b'0') * 10 + (d2 - b'0'), false)
+            }
+            [b'M', d1, d2, b'L'] if d1.is_ascii_digit() && d2.is_ascii_digit() => {
+                ((d1 - b'0') * 10 + (d2 - b'0'), true)
+            }
+            _ => {
+                return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+            }
+        };
+        if !(1..=12).contains(&month) {
+            return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+        }
+        let leap = cal_y.map_or(0, |y| lunisolar_year_info(y, tz).2);
+        if is_leap_code {
+            if leap == month {
+                return Ok(month + 1);
+            }
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+            }
+            return Ok(if leap != 0 && month > leap {
+                month + 1
+            } else {
+                month
+            });
+        }
+        return Ok(if leap != 0 && month > leap {
+            month + 1
+        } else {
+            month
+        });
+    }
     if calendar == "hebrew" {
         let is_leap = cal_y.is_some_and(hebrew_is_leap_year);
         if mc == "M05L" {
@@ -2999,6 +3401,16 @@ fn to_plain_date_data_with_overflow(
         }
     }
     if let Some(s) = vm.heap.as_str(val) {
+        let (core, tz_ann, _) = strip_annotations(s.trim())?;
+        if tz_ann.is_none()
+            && core
+                .find(['T', 't', ' '])
+                .is_some_and(|i| core[i + 1..].ends_with(['Z', 'z']))
+        {
+            return Err(EcmaError::RangeError(format!(
+                "UTC designator Z without time zone annotation is invalid for PlainDate: {s}"
+            )));
+        }
         let (d, _, _, _) = parse_iso_datetime_full(&s)?;
         return Ok(d);
     }

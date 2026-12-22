@@ -1469,11 +1469,9 @@ impl Vm {
                     if let Some(i) = key.as_int()
                         && i >= 0
                         && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                        && let Some(v) = a.get(i as usize).copied().filter(|v| !v.is_empty())
                     {
-                        if let Some(v) = a.get(i as usize).copied().filter(|v| !v.is_empty()) {
-                            return Ok(v);
-                        }
-                        return Ok(JsValue::undefined());
+                        return Ok(v);
                     }
                     if let Some(num) = key.as_number()
                         && num.is_finite()
@@ -1481,11 +1479,9 @@ impl Vm {
                         && num.fract() == 0.0
                         && num < u32::MAX as f64
                         && let Some(HeapObject::Array(a)) = self.heap.get(handle)
+                        && let Some(v) = a.get(num as usize).copied().filter(|v| !v.is_empty())
                     {
-                        if let Some(v) = a.get(num as usize).copied().filter(|v| !v.is_empty()) {
-                            return Ok(v);
-                        }
-                        return Ok(JsValue::undefined());
+                        return Ok(v);
                     }
                 }
                 let name = self.to_property_key(key).into_owned();
@@ -1873,6 +1869,26 @@ impl Vm {
         if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > u32::MAX as f64 {
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
+        if self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+        {
+            let frozen = matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen);
+            let non_writable_len = self
+                .heap
+                .get_property_descriptor(bag, "length", &self.shapes)
+                .is_some_and(|(_, desc)| {
+                    matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable
+                });
+            if frozen || non_writable_len {
+                if self.is_current_frame_strict() {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property 'length' of object{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                return Ok(());
+            }
+        }
         let new_len = num as usize;
         if new_len <= MAX_DENSE_ARRAY_LEN {
             if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle) {
@@ -1957,10 +1973,23 @@ impl Vm {
                 }
             }
         }
-        let cur_len = match self.heap.get(handle) {
-            Some(HeapObject::Array(a)) => a.len(),
+        let (cur_len, is_new_or_hole) = match self.heap.get(handle) {
+            Some(HeapObject::Array(a)) => (a.len(), a.get(idx).is_none_or(|v| v.is_empty())),
             _ => return Ok(()),
         };
+        if is_new_or_hole
+            && self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if !o.extensible)
+        {
+            if self.is_current_frame_strict() {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot add property {idx}, object is not extensible{}",
+                    self.format_stack_suffix()
+                )));
+            }
+            return Ok(());
+        }
         if idx >= MAX_DENSE_ARRAY_LEN
             || (idx >= cur_len.saturating_add(4096) && idx > cur_len.saturating_mul(2))
         {

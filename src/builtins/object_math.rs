@@ -383,8 +383,34 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
     let _ =
         vm.heap
             .define_property(fn_proto, "toString", to_string_fn, non_enum, &mut vm.shapes)?;
+    let throw_type_err = vm.alloc_builtin(throw_type_error)?;
+    let restricted_desc = PropertyDescriptor::accessor(
+        Some(throw_type_err),
+        Some(throw_type_err),
+        PropertyAttributes::new(false, false, true),
+    );
+    let _ = vm.heap.define_property(
+        fn_proto,
+        "caller",
+        JsValue::undefined(),
+        restricted_desc,
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.define_property(
+        fn_proto,
+        "arguments",
+        JsValue::undefined(),
+        restricted_desc,
+        &mut vm.shapes,
+    )?;
     vm.function_proto = Some(fn_proto);
     Ok(())
+}
+
+fn throw_type_error(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(EcmaError::TypeError(
+        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
+    ))
 }
 
 fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -873,6 +899,27 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         ));
     }
     let Some(target_h) = target.as_handle().filter(|h| is_object_like_handle(*h)) else {
+        if let Some(s) = vm.heap.as_str(target) {
+            let str_len = s.encode_utf16().count();
+            for src in args.iter().skip(1) {
+                let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
+                    continue;
+                };
+                let keys = if src_h.kind() == HeapKind::Proxy {
+                    crate::builtins::proxy_enumerable_own_keys(vm, src_h)?
+                } else {
+                    vm.own_keys(*src)
+                };
+                for k in keys {
+                    let _ = vm.get_property(*src, &k)?;
+                    if k == "length" || k.parse::<usize>().is_ok_and(|idx| idx < str_len) {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{k}' of object '[object String]'"
+                        )));
+                    }
+                }
+            }
+        }
         return Ok(target);
     };
     for src in args.iter().skip(1) {
@@ -2329,6 +2376,21 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
     }
 }
 
+fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
+    if let Some(id_str) = key.strip_prefix("\u{0001}__sym_")
+        && let Ok(id) = id_str.parse::<u64>()
+    {
+        return vm
+            .heap
+            .alloc(HeapObject::Symbol(crate::heap::JsSymbol {
+                id,
+                description: None,
+            }))
+            .map(JsValue::from_handle);
+    }
+    vm.heap.alloc_string(key.to_string())
+}
+
 fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some(th) = target.as_handle() {
@@ -2337,6 +2399,27 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 let ok = crate::builtins::proxy_prevent_extensions(vm, th)?;
                 if !ok {
                     return Err(EcmaError::TypeError("Cannot seal proxy".into()));
+                }
+                let keys = crate::builtins::proxy_own_keys(vm, th)?;
+                for k in keys {
+                    let key_val = key_string_to_js_value(vm, &k)?;
+                    let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+                    let _ = vm.heap.define_property(
+                        desc_obj,
+                        "configurable",
+                        JsValue::from_bool(false),
+                        PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT),
+                        &mut vm.shapes,
+                    )?;
+                    let def_ok = crate::builtins::proxy::proxy_define_property(
+                        vm,
+                        th,
+                        key_val,
+                        JsValue::from_handle(desc_obj),
+                    )?;
+                    if !def_ok {
+                        return Err(EcmaError::TypeError("Cannot seal proxy".into()));
+                    }
                 }
             }
             HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
@@ -2634,6 +2717,45 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 let ok = crate::builtins::proxy_prevent_extensions(vm, th)?;
                 if !ok {
                     return Err(EcmaError::TypeError("Cannot freeze proxy".into()));
+                }
+                let keys = crate::builtins::proxy_own_keys(vm, th)?;
+                for k in keys {
+                    let key_val = key_string_to_js_value(vm, &k)?;
+                    let current_desc = crate::builtins::proxy_get_own_descriptor(vm, th, key_val)?;
+                    if !current_desc.is_undefined() {
+                        let is_accessor = if let Some(dh) = current_desc.as_handle() {
+                            vm.heap.get_own_property(dh, "get", &vm.shapes).is_some()
+                                || vm.heap.get_own_property(dh, "set", &vm.shapes).is_some()
+                        } else {
+                            false
+                        };
+                        let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+                        let _ = vm.heap.define_property(
+                            desc_obj,
+                            "configurable",
+                            JsValue::from_bool(false),
+                            PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT),
+                            &mut vm.shapes,
+                        )?;
+                        if !is_accessor {
+                            let _ = vm.heap.define_property(
+                                desc_obj,
+                                "writable",
+                                JsValue::from_bool(false),
+                                PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT),
+                                &mut vm.shapes,
+                            )?;
+                        }
+                        let def_ok = crate::builtins::proxy::proxy_define_property(
+                            vm,
+                            th,
+                            key_val,
+                            JsValue::from_handle(desc_obj),
+                        )?;
+                        if !def_ok {
+                            return Err(EcmaError::TypeError("Cannot freeze proxy".into()));
+                        }
+                    }
                 }
             }
             HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {

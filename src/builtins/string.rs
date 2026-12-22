@@ -555,14 +555,14 @@ pub(crate) fn non_ascii_char_at_utf16(s: &str, idx: usize) -> Option<char> {
 
 fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let a0 = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
-    let a1 = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
+    let a0 = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
+    let a1 = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
     let range = {
         if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
             let _ = vm.heap.flatten_string_info(h);
@@ -2282,7 +2282,10 @@ fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = match args.first().copied() {
+        Some(v) => vm.to_number_checked(v)?,
+        None => 0.0,
+    };
     let idx = if n.is_nan() {
         0usize
     } else if n.is_infinite() || n < 0.0 {
@@ -2337,7 +2340,10 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     const MAX_PAD_CHARS: usize = 16 * 1024 * 1024;
     let this = require_string_this(vm, this)?;
     let s = receiver_str(vm, this)?;
-    let target_f = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let target_f = match args.first().copied() {
+        Some(v) => vm.to_number_checked(v)?,
+        None => 0.0,
+    };
     let target_len = if target_f.is_nan() || target_f <= 0.0 {
         0usize
     } else if target_f.is_infinite() || target_f > MAX_PAD_CHARS as f64 {
@@ -2387,7 +2393,10 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     const MAX_REPEAT_BYTES: usize = 64 * 1024 * 1024;
     let this = require_string_this(vm, this)?;
     let s = receiver_str(vm, this)?;
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = match args.first().copied() {
+        Some(v) => vm.to_number_checked(v)?,
+        None => 0.0,
+    };
     let n = if n.is_nan() { 0.0 } else { n };
     if n < 0.0 || n.is_infinite() {
         return Err(EcmaError::RangeError("Invalid count value".into()));
@@ -2407,14 +2416,14 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 
 fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let a0 = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
-    let a1 = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
+    let a0 = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
+    let a1 = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
     let range = {
         if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
             let _ = vm.heap.flatten_string_info(h);
@@ -2469,14 +2478,14 @@ fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let a0 = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
-    let a1 = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.to_number(*v));
+    let a0 = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
+    let a1 = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
+        _ => None,
+    };
     let out = {
         let (s, is_ascii) = receiver_str_info(vm, this)?;
         let len = utf16_len(&s, is_ascii);
@@ -2534,7 +2543,10 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 
 fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = match args.first().copied() {
+        Some(v) => vm.to_number_checked(v)?,
+        None => 0.0,
+    };
     let idx = if n.is_nan() {
         0usize
     } else if n.is_infinite() || n < 0.0 {
@@ -2557,7 +2569,10 @@ fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = match args.first().copied() {
+        Some(v) => vm.to_number_checked(v)?,
+        None => 0.0,
+    };
     let idx = if n.is_nan() {
         0usize
     } else if n.is_infinite() || n < 0.0 {

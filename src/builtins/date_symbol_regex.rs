@@ -483,7 +483,11 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
 
 fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
-    let preprocessed = preprocess_unicode_property_escapes(source, has_u_or_v)?;
+    if has_u_or_v {
+        validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
+    }
+    let preprocessed =
+        preprocess_unicode_property_escapes(source, has_u_or_v, parsed.unicode_sets)?;
     let effective = build_effective_pattern(
         &preprocessed,
         parsed.ignore_case,
@@ -2232,9 +2236,133 @@ fn format_unicode_property_escape(
     }
 }
 
+fn is_unicode_property_of_strings(expr: &str) -> bool {
+    matches!(
+        expr,
+        "Basic_Emoji"
+            | "Emoji_Keycap_Sequence"
+            | "RGI_Emoji_Modifier_Sequence"
+            | "RGI_Emoji_Flag_Sequence"
+            | "RGI_Emoji_Tag_Sequence"
+            | "RGI_Emoji_ZWJ_Sequence"
+            | "RGI_Emoji"
+    )
+}
+
+fn consume_class_atom(chars: &[char], i: usize) -> Option<(usize, bool)> {
+    if i >= chars.len() || chars[i] == ']' {
+        return None;
+    }
+    if chars[i] != '\\' {
+        return Some((i + 1, false));
+    }
+    if i + 1 >= chars.len() {
+        return Some((i + 1, false));
+    }
+    match chars[i + 1] {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => Some((i + 2, true)),
+        'p' | 'P' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j] != '}' {
+                j += 1;
+            }
+            let next = if j < chars.len() { j + 1 } else { chars.len() };
+            Some((next, true))
+        }
+        'q' | 'u' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j] != '}' {
+                j += 1;
+            }
+            let next = if j < chars.len() { j + 1 } else { chars.len() };
+            Some((next, false))
+        }
+        'u' => Some(((i + 6).min(chars.len()), false)),
+        'x' => Some(((i + 4).min(chars.len()), false)),
+        'c' => Some(((i + 3).min(chars.len()), false)),
+        _ => Some((i + 2, false)),
+    }
+}
+
+/// Validates that no character class range in Unicode (`u`/`v`) mode uses a
+/// character class escape (`\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\p{...}`, `\P{...}`)
+/// as either endpoint.
+fn validate_unicode_char_class_ranges(pattern: &str, unicode_sets: bool) -> EcmaResult<()> {
+    if !pattern.contains('[') || !pattern.contains('-') {
+        return Ok(());
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+            }
+            '[' => {
+                i += 1;
+                let mut depth = 1usize;
+                if i < chars.len() && chars[i] == '^' {
+                    i += 1;
+                }
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    if unicode_sets && chars[i] == '[' {
+                        depth += 1;
+                        i += 1;
+                        if i < chars.len() && chars[i] == '^' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if unicode_sets && chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-'
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    let Some((after_first, first_is_cc)) = consume_class_atom(&chars, i) else {
+                        break;
+                    };
+                    if after_first < chars.len() && chars[after_first] == '-' {
+                        if unicode_sets
+                            && after_first + 1 < chars.len()
+                            && chars[after_first + 1] == '-'
+                        {
+                            i = after_first + 2;
+                            continue;
+                        }
+                        let after_dash = after_first + 1;
+                        if let Some((after_second, second_is_cc)) =
+                            consume_class_atom(&chars, after_dash)
+                        {
+                            if first_is_cc || second_is_cc {
+                                return Err(EcmaError::SyntaxError(
+                                    "Invalid RegExp: invalid character class range".into(),
+                                ));
+                            }
+                            i = after_second;
+                            continue;
+                        }
+                    }
+                    i = after_first;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 fn preprocess_unicode_property_escapes(
     pattern: &str,
     has_u_or_v: bool,
+    unicode_sets: bool,
 ) -> EcmaResult<Cow<'_, str>> {
     if !has_u_or_v || (!pattern.contains("\\p{") && !pattern.contains("\\P{")) {
         return Ok(Cow::Borrowed(pattern));
@@ -2243,6 +2371,7 @@ fn preprocess_unicode_property_escapes(
     let mut out = String::with_capacity(pattern.len());
     let mut i = 0;
     let mut in_class = false;
+    let mut class_negated = false;
     while i < chars.len() {
         let ch = chars[i];
         if ch == '\\' {
@@ -2264,6 +2393,31 @@ fn preprocess_unicode_property_escapes(
                     ));
                 }
                 let expr: String = chars[i + 3..j].iter().collect();
+                if is_unicode_property_of_strings(&expr) {
+                    if !unicode_sets {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: Unicode property of strings '{expr}' requires the 'v' flag"
+                        )));
+                    }
+                    if negated {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: cannot negate Unicode property of strings '{expr}' with \\P"
+                        )));
+                    }
+                    if in_class && class_negated {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: cannot negate Unicode property of strings '{expr}' in negated character class"
+                        )));
+                    }
+                    if expr == "Emoji_Keycap_Sequence" && !in_class {
+                        out.push_str(r"(?:[#*0-9]\u{FE0F}\u{20E3})");
+                        i = j + 1;
+                        continue;
+                    }
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: unsupported Unicode property of strings '{expr}'"
+                    )));
+                }
                 format_unicode_property_escape(&expr, negated, in_class, &mut out)?;
                 i = j + 1;
             } else {
@@ -2273,10 +2427,12 @@ fn preprocess_unicode_property_escapes(
             }
         } else if in_class && ch == ']' {
             in_class = false;
+            class_negated = false;
             out.push(']');
             i += 1;
         } else if !in_class && ch == '[' {
             in_class = true;
+            class_negated = chars.get(i + 1) == Some(&'^');
             out.push('[');
             i += 1;
         } else {
