@@ -3264,4 +3264,77 @@ mod jit_deopt_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn jit_fused_cmp_branch_handles_smi_f64_and_nan() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        realm.eval(
+            r#"
+            function sumSmi(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = s + i;
+                }
+                return s;
+            }
+            function sumFloatAndNan(n, x) {
+                let s = 0.0;
+                let taken = 0;
+                for (let i = 0; i < n; i++) {
+                    let v = x + i * 0.5;
+                    if (v < 10.0) {
+                        taken = taken + 1;
+                    }
+                    if (!(v >= 10.0)) {
+                        s = s + 1.0;
+                    }
+                }
+                return taken * 100000 + s;
+            }
+            function jumpIfTrueCheck(n) {
+                let c = 0;
+                let i = 0;
+                while (i < n) {
+                    if (!(i < 5)) {
+                        c = c + 1;
+                    }
+                    i = i + 1;
+                }
+                return c;
+            }
+            "#,
+        )?;
+        let smi_res = realm.eval("sumSmi(10000)")?;
+        assert_eq!(smi_res.as_number(), Some(49_995_000.0));
+
+        let float_res = realm.eval("sumFloatAndNan(200, 0.0)")?;
+        assert_eq!(float_res.as_number(), Some(20.0 * 100_000.0 + 20.0));
+
+        let nan_res = realm.eval("sumFloatAndNan(200, NaN)")?;
+        // NaN < 10.0 is false (taken == 0); !(NaN >= 10.0) is !(false) == true (s == 200).
+        assert_eq!(nan_res.as_number(), Some(200.0));
+
+        let jit_true_res = realm.eval("jumpIfTrueCheck(200)")?;
+        assert_eq!(jit_true_res.as_number(), Some(195.0));
+
+        let vm = realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts for fused numeric cmp+branch loops"
+        );
+        Ok(())
+    }
 }

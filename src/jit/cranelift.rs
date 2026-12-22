@@ -2188,6 +2188,40 @@ fn build_ir<'a>(
             idx += 1;
             continue;
         }
+        if state
+            .virtual_allocs
+            .deopt_rewind_pc
+            .get(idx)
+            .copied()
+            .flatten()
+            .is_none()
+            && idx + 1 < proto.code.len()
+            && blocks.get(idx + 1).copied().flatten().is_none()
+            && let Some((dst, a, b, icc, fcc)) = num_cmp_parts(proto.code[idx])
+            && let Some((cond, target, jump_on_true)) = branch_parts(proto.code[idx + 1])
+            && cond == dst
+            && dst < 64
+            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
+            && (state.live_mask((idx + 2) as u32) & (1u64 << dst)) == 0
+            && (state.live_mask(target) & (1u64 << dst)) == 0
+        {
+            let next_block = blocks.get(idx + 2).copied().flatten();
+            block_terminated = emit_fused_num_cmp_branch(
+                builder,
+                &state,
+                idx as u32,
+                &blocks,
+                next_block,
+                a,
+                b,
+                icc,
+                fcc,
+                target,
+                jump_on_true,
+            )?;
+            idx += 2;
+            continue;
+        }
         let op = proto.code[idx];
         let next_block = blocks.get(idx + 1).copied().flatten();
         block_terminated = emit_op(builder, &state, idx as u32, op, &blocks, next_block)?;
@@ -6582,24 +6616,54 @@ fn emit_not(
     Some(false)
 }
 
+fn num_cmp_parts(op: OpCode) -> Option<(u16, u16, u16, IntCC, FloatCC)> {
+    match op {
+        OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
+            Some((dst, a, b, IntCC::SignedLessThan, FloatCC::LessThan))
+        }
+        OpCode::LtEq { dst, a, b } => Some((
+            dst,
+            a,
+            b,
+            IntCC::SignedLessThanOrEqual,
+            FloatCC::LessThanOrEqual,
+        )),
+        OpCode::Gt { dst, a, b } => {
+            Some((dst, a, b, IntCC::SignedGreaterThan, FloatCC::GreaterThan))
+        }
+        OpCode::GtEq { dst, a, b } => Some((
+            dst,
+            a,
+            b,
+            IntCC::SignedGreaterThanOrEqual,
+            FloatCC::GreaterThanOrEqual,
+        )),
+        _ => None,
+    }
+}
+
+fn branch_parts(op: OpCode) -> Option<(u16, u32, bool)> {
+    match op {
+        OpCode::JumpIfFalse { cond, target } => Some((cond, target, false)),
+        OpCode::JumpIfTrue { cond, target } => Some((cond, target, true)),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn emit_num_cmp(
+fn emit_num_cmp_flag(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     pc: u32,
-    dst: u16,
     a_reg: u16,
     b_reg: u16,
     icc: IntCC,
     fcc: FloatCC,
-) -> Option<bool> {
+) -> Option<Value> {
     if let (Some(av), Some(bv)) = (state.active_i32_var(a_reg), state.active_i32_var(b_reg)) {
         let ai = builder.use_var(av);
         let bi = builder.use_var(bv);
-        let flag = builder.ins().icmp(icc, ai, bi);
-        let boxed = state.box_bool(builder, flag);
-        state.write_reg(builder, dst, boxed, pc + 1)?;
-        return Some(false);
+        return Some(builder.ins().icmp(icc, ai, bi));
     }
     let a_f64 = state.active_f64_var(a_reg);
     let b_f64 = state.active_f64_var(b_reg);
@@ -6623,10 +6687,7 @@ fn emit_num_cmp(
             let iv = builder.use_var(v);
             builder.ins().fcvt_from_sint(types::F64, iv)
         };
-        let flag = builder.ins().fcmp(fcc, fa, fb);
-        let boxed = state.box_bool(builder, flag);
-        state.write_reg(builder, dst, boxed, pc + 1)?;
-        return Some(false);
+        return Some(builder.ins().fcmp(fcc, fa, fb));
     }
 
     let a = state.read_reg(builder, a_reg, pc)?;
@@ -6658,10 +6719,47 @@ fn emit_num_cmp(
     builder.ins().jump(done_blk, &[]);
 
     builder.switch_to_block(done_blk);
-    let flag = builder.use_var(state.tmp_bool);
+    Some(builder.use_var(state.tmp_bool))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_num_cmp(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    a_reg: u16,
+    b_reg: u16,
+    icc: IntCC,
+    fcc: FloatCC,
+) -> Option<bool> {
+    let flag = emit_num_cmp_flag(builder, state, pc, a_reg, b_reg, icc, fcc)?;
     let boxed = state.box_bool(builder, flag);
     state.write_reg(builder, dst, boxed, pc + 1)?;
     Some(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fused_num_cmp_branch(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    next_block: Option<Block>,
+    a_reg: u16,
+    b_reg: u16,
+    icc: IntCC,
+    fcc: FloatCC,
+    target: u32,
+    jump_on_true: bool,
+) -> Option<bool> {
+    let flag = emit_num_cmp_flag(builder, state, pc, a_reg, b_reg, icc, fcc)?;
+    let take = if jump_on_true {
+        flag
+    } else {
+        builder.ins().bxor_imm_u(flag, 1)
+    };
+    emit_cond_branch_with_loop_edges(builder, state, pc + 1, blocks, next_block, take, target)
 }
 
 #[allow(clippy::too_many_arguments)]
