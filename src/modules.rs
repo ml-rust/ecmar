@@ -6,8 +6,10 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{ExportDecl, Program, Stmt};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
+use crate::heap::{HeapObject, JsProxy};
 use crate::parser::Parser;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
+use crate::value::HeapKind;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
@@ -187,6 +189,7 @@ impl Vm {
         MODULE_EXPORT_META.with(|map| {
             map.borrow_mut().remove(&(vm_id, url.to_owned()));
         });
+        self.modules.remove(&format!("{url}\0defer"));
         self.modules.remove(url).is_some()
     }
 
@@ -273,6 +276,294 @@ impl Vm {
             .map_err(|e| (EvalPhase::Resolution, e))?;
         let handle = self.load_and_eval_module(&resolved, &source, import_type)?;
         Ok((resolved, handle))
+    }
+
+    fn resolve_and_defer_module(
+        &mut self,
+        specifier: &str,
+        referrer: &str,
+        import_type: Option<&str>,
+    ) -> Result<(String, Handle), (EvalPhase, EcmaError)> {
+        let Some(loader) = self.module_loader.as_ref() else {
+            return Err((
+                EvalPhase::Resolution,
+                EcmaError::TypeError(format!(
+                    "No ModuleLoader registered to resolve '{specifier}'"
+                )),
+            ));
+        };
+        let resolved = loader
+            .resolve(specifier, referrer)
+            .map_err(|e| (EvalPhase::Resolution, e))?;
+        let defer_key = format!("{resolved}\0defer");
+        if let Some(existing) = self.modules.get(&defer_key).copied() {
+            return Ok((resolved, existing));
+        }
+        let source = loader
+            .load(&resolved, import_type)
+            .map_err(|e| (EvalPhase::Resolution, e))?;
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if import_type == Some("json") {
+            let _ = crate::builtins::parse_json_str(self, &source)
+                .map_err(|e| (EvalPhase::Parse, e))?;
+            let mut meta = ModuleExportMeta::default();
+            meta.local_exports
+                .insert("default".into(), "default".into());
+            MODULE_EXPORT_META.with(|map| {
+                map.borrow_mut().insert((vm_id, resolved.clone()), meta);
+            });
+        } else {
+            let program =
+                Parser::parse_module_source(&source).map_err(|e| (EvalPhase::Parse, e))?;
+            self.register_module_meta(vm_id, &resolved, &program);
+        }
+        let proxy_h = self
+            .alloc_deferred_namespace(resolved.clone(), source, import_type.map(str::to_owned))
+            .map_err(|e| (EvalPhase::Runtime, e))?;
+        self.modules.insert(defer_key, proxy_h);
+        Ok((resolved, proxy_h))
+    }
+
+    fn alloc_deferred_namespace(
+        &mut self,
+        resolved: String,
+        source: String,
+        import_type: Option<String>,
+    ) -> EcmaResult<Handle> {
+        let target_h = self.heap.alloc_object(None)?;
+        let tag_sym = symbol_to_string_tag(self);
+        let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
+        if let Some(tk) = &tag_key {
+            let tag_val = self.heap.alloc_string("Deferred Module")?;
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = self
+                .heap
+                .define_property(target_h, tk, tag_val, desc, &mut self.shapes)?;
+        }
+
+        let handler_h = self.heap.alloc_object(self.object_proto)?;
+        let target_root = [JsValue::from_handle(target_h)];
+
+        // get trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    if is_symbol_like_namespace_key(vm, key) {
+                        return Ok(vm
+                            .heap
+                            .get_own_property(target_h, &key_str, &vm.shapes)
+                            .unwrap_or_else(JsValue::undefined));
+                    }
+                    let real_ns = vm
+                        .load_and_eval_module(&r, &s, it.as_deref())
+                        .map_err(|(_, e)| e)?;
+                    vm.get_property(JsValue::from_handle(real_ns), &key_str)
+                }),
+                &target_root,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "get", f, &mut self.shapes)?;
+        }
+
+        // has trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    if is_symbol_like_namespace_key(vm, key) {
+                        return Ok(JsValue::from_bool(
+                            vm.heap
+                                .get_own_property(target_h, &key_str, &vm.shapes)
+                                .is_some(),
+                        ));
+                    }
+                    let real_ns = vm
+                        .load_and_eval_module(&r, &s, it.as_deref())
+                        .map_err(|(_, e)| e)?;
+                    Ok(JsValue::from_bool(
+                        vm.heap
+                            .get_own_property(real_ns, &key_str, &vm.shapes)
+                            .is_some(),
+                    ))
+                }),
+                &target_root,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "has", f, &mut self.shapes)?;
+        }
+
+        // getOwnPropertyDescriptor trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let tk = tag_key.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    if is_symbol_like_namespace_key(vm, key) {
+                        if tk.as_deref() == Some(key_str.as_str()) {
+                            let val = vm.heap.alloc_string("Deferred Module")?;
+                            return make_data_desc_obj(vm, val, false, false, false);
+                        }
+                        return Ok(JsValue::undefined());
+                    }
+                    let real_ns = vm
+                        .load_and_eval_module(&r, &s, it.as_deref())
+                        .map_err(|(_, e)| e)?;
+                    if vm
+                        .heap
+                        .get_own_property(real_ns, &key_str, &vm.shapes)
+                        .is_none()
+                    {
+                        return Ok(JsValue::undefined());
+                    }
+                    let val = vm.get_property(JsValue::from_handle(real_ns), &key_str)?;
+                    make_data_desc_obj(vm, val, true, true, true)
+                }),
+                &target_root,
+            )?;
+            let _ = self.heap.set_property(
+                handler_h,
+                "getOwnPropertyDescriptor",
+                f,
+                &mut self.shapes,
+            )?;
+        }
+
+        // ownKeys trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let tk = tag_key.clone();
+            let roots: Vec<JsValue> = tag_sym.into_iter().collect();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, _args| {
+                    let real_ns = vm
+                        .load_and_eval_module(&r, &s, it.as_deref())
+                        .map_err(|(_, e)| e)?;
+                    let keys = vm.own_keys(JsValue::from_handle(real_ns));
+                    let mut vals = Vec::with_capacity(keys.len() + 1);
+                    for k in keys {
+                        if !Vm::is_symbol_key(&k) && tk.as_deref() != Some(k.as_str()) {
+                            vals.push(vm.heap.alloc_string(k)?);
+                        }
+                    }
+                    if let Some(sym) = tag_sym {
+                        vals.push(sym);
+                    }
+                    let arr = vm.heap.alloc_array(vals)?;
+                    Ok(JsValue::from_handle(arr))
+                }),
+                &roots,
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "ownKeys", f, &mut self.shapes)?;
+        }
+
+        // set trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    if !is_symbol_like_namespace_key(vm, key) {
+                        let _ = vm
+                            .load_and_eval_module(&r, &s, it.as_deref())
+                            .map_err(|(_, e)| e)?;
+                    }
+                    Ok(JsValue::from_bool(false))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "set", f, &mut self.shapes)?;
+        }
+
+        // defineProperty trap
+        {
+            let r = resolved.clone();
+            let s = source.clone();
+            let it = import_type.clone();
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    if !is_symbol_like_namespace_key(vm, key) {
+                        let _ = vm
+                            .load_and_eval_module(&r, &s, it.as_deref())
+                            .map_err(|(_, e)| e)?;
+                    }
+                    Ok(JsValue::from_bool(false))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "defineProperty", f, &mut self.shapes)?;
+        }
+
+        // deleteProperty trap
+        {
+            let tk = tag_key;
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    let key_str = vm.to_property_key(key).into_owned();
+                    if is_symbol_like_namespace_key(vm, key) {
+                        return Ok(JsValue::from_bool(tk.as_deref() != Some(key_str.as_str())));
+                    }
+                    let real_ns = vm
+                        .load_and_eval_module(&resolved, &source, import_type.as_deref())
+                        .map_err(|(_, e)| e)?;
+                    Ok(JsValue::from_bool(
+                        vm.heap
+                            .get_own_property(real_ns, &key_str, &vm.shapes)
+                            .is_none(),
+                    ))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "deleteProperty", f, &mut self.shapes)?;
+        }
+
+        // setPrototypeOf trap
+        {
+            let f = self.alloc_host_method_rooted(
+                Box::new(move |_vm, _this, args| {
+                    let proto = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+                    Ok(JsValue::from_bool(proto.is_null()))
+                }),
+                &[],
+            )?;
+            let _ = self
+                .heap
+                .set_property(handler_h, "setPrototypeOf", f, &mut self.shapes)?;
+        }
+
+        self.heap.alloc(HeapObject::Proxy(JsProxy {
+            target: JsValue::from_handle(target_h),
+            handler: JsValue::from_handle(handler_h),
+            revoked: false,
+        }))
     }
 
     fn load_and_eval_module(
@@ -445,6 +736,19 @@ impl Vm {
         for stmt in &program.body {
             match stmt {
                 Stmt::Import(imp) => {
+                    if imp.deferred {
+                        let (_, dep_ns) = self.resolve_and_defer_module(
+                            &imp.source,
+                            referrer,
+                            imp.import_type.as_deref(),
+                        )?;
+                        if let Some(ns_name) = &imp.namespace_binding {
+                            self.globals
+                                .insert(ns_name.clone(), JsValue::from_handle(dep_ns));
+                            self.bump_global_epoch();
+                        }
+                        continue;
+                    }
                     let (dep_resolved, dep_ns) = self.resolve_and_eval_module(
                         &imp.source,
                         referrer,
@@ -589,6 +893,59 @@ fn collect_decl_exports(stmt: &Stmt, out: &mut HashMap<String, String>) {
         }
         _ => {}
     }
+}
+
+fn is_symbol_like_namespace_key(vm: &Vm, key: JsValue) -> bool {
+    if key
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return true;
+    }
+    vm.heap.as_str(key).is_some_and(|s| s == "then")
+}
+
+fn symbol_to_string_tag(vm: &mut Vm) -> Option<JsValue> {
+    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let tag_sym = vm.get_property(sym_ctor, "toStringTag").ok()?;
+    if tag_sym
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        Some(tag_sym)
+    } else {
+        None
+    }
+}
+
+fn make_data_desc_obj(
+    vm: &mut Vm,
+    value: JsValue,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> EcmaResult<JsValue> {
+    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let _ = vm.heap.set_property(obj, "value", value, &mut vm.shapes)?;
+    let _ = vm.heap.set_property(
+        obj,
+        "writable",
+        JsValue::from_bool(writable),
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.set_property(
+        obj,
+        "enumerable",
+        JsValue::from_bool(enumerable),
+        &mut vm.shapes,
+    )?;
+    let _ = vm.heap.set_property(
+        obj,
+        "configurable",
+        JsValue::from_bool(configurable),
+        &mut vm.shapes,
+    )?;
+    Ok(JsValue::from_handle(obj))
 }
 
 fn collect_pattern_names(pattern: &crate::ast::Pattern, out: &mut HashMap<String, String>) {

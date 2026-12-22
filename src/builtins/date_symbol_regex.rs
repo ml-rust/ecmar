@@ -1051,12 +1051,17 @@ fn get_regexp_last_index(
 ) -> EcmaResult<usize> {
     if vm.array_props_len > 0
         && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&handle).copied()
-        && vm
+        && let Some((val, desc)) = vm
             .heap
             .get_property_descriptor(bag, "lastIndex", &vm.shapes)
-            .is_some()
     {
-        let li_val = vm.get_property(this, "lastIndex")?;
+        let li_val = match desc.kind {
+            crate::property::PropertyKind::Data => val,
+            crate::property::PropertyKind::Accessor { getter, .. } => match getter {
+                Some(getter_fn) => vm.call_value(getter_fn, this, &[])?,
+                None => JsValue::undefined(),
+            },
+        };
         return to_length_checked(vm, li_val);
     }
     Ok(raw)

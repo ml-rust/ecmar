@@ -344,7 +344,7 @@ pub(crate) fn get_opt_usize(vm: &mut Vm, options: JsValue, key: &str) -> EcmaRes
     if val.is_undefined() {
         return Ok(None);
     }
-    let n = vm.to_number(val);
+    let n = vm.to_number_checked(val)?;
     if !n.is_finite() || n < 0.0 {
         return Err(EcmaError::RangeError(format!(
             "Invalid value for option '{key}'"

@@ -248,6 +248,24 @@ fn parse_radix_prefix_number(s: &str) -> Option<f64> {
     Some(acc)
 }
 
+fn parse_special_string_number(s: &str) -> Option<f64> {
+    if let Some(v) = parse_radix_prefix_number(s) {
+        return Some(v);
+    }
+    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let unsigned = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if unsigned.eq_ignore_ascii_case("infinity") && unsigned != "Infinity" {
+        return Some(f64::NAN);
+    }
+    if unsigned.eq_ignore_ascii_case("inf") {
+        return Some(f64::NAN);
+    }
+    None
+}
+
 fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let n = match args.first() {
         Some(&val) => {
@@ -255,9 +273,9 @@ fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             if let Some(bi) = vm.heap.as_bigint(prim) {
                 bi as f64
             } else if let Some(s) = vm.heap.as_str(prim) {
-                parse_radix_prefix_number(&s).unwrap_or_else(|| vm.to_number(prim))
+                parse_special_string_number(&s).unwrap_or_else(|| vm.to_number(prim))
             } else {
-                vm.to_number(prim)
+                vm.to_number_checked(prim)?
             }
         }
         None => 0.0,

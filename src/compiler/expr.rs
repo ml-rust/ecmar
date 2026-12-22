@@ -1240,6 +1240,37 @@ impl Compiler {
         // before evaluating AssignmentExpression (RHS).
         match target {
             Expr::Ident(name) => {
+                if self.cur()?.with_depth > 0 {
+                    let saved_regs = self.cur()?.next_reg;
+                    let hit_reg = self.alloc_temp()?;
+                    let obj_reg = self.alloc_temp()?;
+                    let name_idx = self.cur_mut()?.add_string_const(name)?;
+                    self.cur_mut()?.emit(OpCode::HasWithProp {
+                        dst: hit_reg,
+                        name_idx,
+                        out_obj: obj_reg,
+                    });
+                    self.compile_expr_named(value, dst, name)?;
+                    let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                        cond: hit_reg,
+                        target: 0,
+                    });
+                    let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: obj_reg,
+                        name_idx,
+                        val: dst,
+                        ic_idx,
+                    });
+                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                    let miss_pc = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_miss, miss_pc);
+                    self.emit_assign_ident_lexical(name, dst)?;
+                    let end_pc = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_end, end_pc);
+                    self.cur_mut()?.restore_regs(saved_regs);
+                    return Ok(());
+                }
                 self.compile_expr_named(value, dst, name)?;
                 self.emit_assign_ident(name, dst)
             }
@@ -2002,6 +2033,86 @@ impl Compiler {
         // ECMA-262 13.15.2: evaluate reference base (and key + ToPropertyKey)
         // exactly once before reading, evaluating RHS, and writing back.
         match target {
+            Expr::Ident(name) if self.cur()?.with_depth > 0 => {
+                let saved_regs = self.cur()?.next_reg;
+                let hit_reg = self.alloc_temp()?;
+                let obj_reg = self.alloc_temp()?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
+                self.cur_mut()?.emit(OpCode::HasWithProp {
+                    dst: hit_reg,
+                    name_idx,
+                    out_obj: obj_reg,
+                });
+                let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                    cond: hit_reg,
+                    target: 0,
+                });
+                if is_logical {
+                    let get_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst,
+                        obj: obj_reg,
+                        name_idx,
+                        ic_idx: get_ic,
+                    });
+                    if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
+                        self.compile_expr(value, dst)?;
+                        let set_ic = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::SetPropIc {
+                            obj: obj_reg,
+                            name_idx,
+                            val: dst,
+                            ic_idx: set_ic,
+                        });
+                        let end_hit = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_skip, end_hit);
+                    }
+                } else {
+                    let old = self.alloc_temp()?;
+                    let get_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: old,
+                        obj: obj_reg,
+                        name_idx,
+                        ic_idx: get_ic,
+                    });
+                    let rhs = self.alloc_temp()?;
+                    self.compile_expr(value, rhs)?;
+                    let inst = Self::compound_assign_op(op, dst, old, rhs);
+                    self.cur_mut()?.emit(inst);
+                    let set_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: obj_reg,
+                        name_idx,
+                        val: dst,
+                        ic_idx: set_ic,
+                    });
+                }
+                let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let miss_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_miss, miss_pc);
+                if is_logical {
+                    self.emit_read_ident_lexical(name, dst)?;
+                    if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
+                        self.compile_expr(value, dst)?;
+                        self.emit_assign_ident_lexical(name, dst)?;
+                        let end_miss = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_skip, end_miss);
+                    }
+                } else {
+                    let old = self.alloc_temp()?;
+                    self.emit_read_ident_lexical(name, old)?;
+                    let rhs = self.alloc_temp()?;
+                    self.compile_expr(value, rhs)?;
+                    let inst = Self::compound_assign_op(op, dst, old, rhs);
+                    self.cur_mut()?.emit(inst);
+                    self.emit_assign_ident_lexical(name, dst)?;
+                }
+                let end_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_end, end_pc);
+                self.cur_mut()?.restore_regs(saved_regs);
+                return Ok(());
+            }
             Expr::Member {
                 object, property, ..
             } => {

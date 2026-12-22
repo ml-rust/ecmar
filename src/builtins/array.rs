@@ -954,9 +954,16 @@ fn from_async_array_like_step(
             let item = vm.get_property(src, &index.to_string())?;
             let inner_mark = vm.save_roots();
             vm.push_root(item);
-            let awaited = if let Some(ph) = item.as_handle()
-                && ph.kind() == HeapKind::Promise
-            {
+            let awaited_prom = match coerce_thenable_to_promise(vm, item) {
+                Ok(p) => p,
+                Err(err) => {
+                    let reason = take_error_value(vm, &err);
+                    vm.reject_promise(promise, reason);
+                    vm.restore_roots(inner_mark);
+                    return Ok(());
+                }
+            };
+            let awaited = if let Some(ph) = awaited_prom {
                 let state = match vm.heap.get(ph) {
                     Some(HeapObject::Promise(p)) => p.state.clone(),
                     _ => PromiseState::Fulfilled(JsValue::undefined()),
@@ -1033,9 +1040,16 @@ fn from_async_array_like_step(
             } else {
                 awaited
             };
-            if let Some(ph) = mapped.as_handle()
-                && ph.kind() == HeapKind::Promise
-            {
+            let mapped_prom = match coerce_thenable_to_promise(vm, mapped) {
+                Ok(p) => p,
+                Err(err) => {
+                    let reason = take_error_value(vm, &err);
+                    vm.reject_promise(promise, reason);
+                    vm.restore_roots(inner_mark);
+                    return Ok(());
+                }
+            };
+            if let Some(ph) = mapped_prom {
                 let state = match vm.heap.get(ph) {
                     Some(HeapObject::Promise(p)) => p.state.clone(),
                     _ => PromiseState::Fulfilled(JsValue::undefined()),
@@ -1691,7 +1705,7 @@ fn is_array_frozen_or_length_non_writable(vm: &Vm, h: Handle) -> bool {
 }
 
 fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
+    if let Some(h) = dense_array_handle(vm, this) {
         if is_array_frozen_or_length_non_writable(vm, h)
             || (!args.is_empty() && is_array_non_extensible_or_frozen(vm, h))
         {
@@ -2462,17 +2476,22 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, elems) = read_array_like(vm, this)?;
+    let (arr_h, elems) = read_array_like(vm, this)?;
     let sep = match args.first().filter(|v| !v.is_undefined()) {
         Some(v) => vm.to_js_string(*v)?,
         None => ",".into(),
     };
     let mut parts = Vec::with_capacity(elems.len());
-    for e in &elems {
-        if e.is_nullish() || e.is_empty() {
+    for (i, e) in elems.iter().enumerate() {
+        let val = if e.is_empty() && arr_h.is_some() {
+            read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined)
+        } else {
+            *e
+        };
+        if val.is_nullish() || val.is_empty() {
             parts.push(String::new());
         } else {
-            parts.push(vm.to_js_string(*e)?);
+            parts.push(vm.to_js_string(val)?);
         }
     }
     vm.heap.alloc_string(parts.join(&sep))

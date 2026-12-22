@@ -38,8 +38,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("trimEnd", str_trim_end, 0),
         ("toLowerCase", str_to_lower, 0),
         ("toUpperCase", str_to_upper, 0),
-        ("toLocaleLowerCase", str_to_lower, 0),
-        ("toLocaleUpperCase", str_to_upper, 0),
+        ("toLocaleLowerCase", str_to_locale_lower, 0),
+        ("toLocaleUpperCase", str_to_locale_upper, 0),
         ("localeCompare", str_locale_compare, 1),
         ("includes", str_includes, 1),
         ("replace", str_replace, 2),
@@ -1020,6 +1020,251 @@ fn str_to_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     vm.heap.alloc_string(out)
 }
 
+/// Buckets a character's Unicode `Canonical_Combining_Class` for SpecialCasing
+/// context checks: `230` for Above, `1` for any other non-zero combining class,
+/// and `0` for starters.
+fn combining_class_bucket(c: char) -> u8 {
+    match c {
+        '\u{0300}'..='\u{0314}'
+        | '\u{033D}'..='\u{0344}'
+        | '\u{0346}'
+        | '\u{034A}'..='\u{034C}'
+        | '\u{0350}'..='\u{0352}'
+        | '\u{0357}'
+        | '\u{035B}'
+        | '\u{0363}'..='\u{036F}'
+        | '\u{0483}'..='\u{0487}'
+        | '\u{1DC0}'..='\u{1DC9}'
+        | '\u{1DCB}'..='\u{1DCC}'
+        | '\u{1DD1}'..='\u{1DF5}'
+        | '\u{1DFC}'
+        | '\u{20D0}'..='\u{20DC}'
+        | '\u{20E1}'
+        | '\u{20E7}'
+        | '\u{20E9}'
+        | '\u{20F0}'
+        | '\u{FE20}'..='\u{FE26}'
+        | '\u{1D185}'..='\u{1D189}'
+        | '\u{1D1AA}'..='\u{1D1AD}' => 230,
+        '\u{0315}'..='\u{033C}'
+        | '\u{0345}'
+        | '\u{0347}'..='\u{0349}'
+        | '\u{034D}'..='\u{034F}'
+        | '\u{0353}'..='\u{0356}'
+        | '\u{0358}'..='\u{035A}'
+        | '\u{035C}'..='\u{0362}'
+        | '\u{101FD}'
+        | '\u{1D17B}'..='\u{1D182}'
+        | '\u{1D18A}'..='\u{1D18B}' => 1,
+        _ => 0,
+    }
+}
+
+fn is_soft_dotted(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0069}'
+            | '\u{006A}'
+            | '\u{012F}'
+            | '\u{0249}'
+            | '\u{0268}'
+            | '\u{029D}'
+            | '\u{02B2}'
+            | '\u{03F3}'
+            | '\u{0456}'
+            | '\u{0458}'
+            | '\u{1D62}'
+            | '\u{1D96}'
+            | '\u{1DA4}'
+            | '\u{1DA8}'
+            | '\u{1E2D}'
+            | '\u{1ECB}'
+            | '\u{2071}'
+            | '\u{2148}'
+            | '\u{2149}'
+            | '\u{2C7C}'
+            | '\u{1D422}'
+            | '\u{1D423}'
+            | '\u{1D456}'
+            | '\u{1D457}'
+            | '\u{1D48A}'
+            | '\u{1D48B}'
+            | '\u{1D4BE}'
+            | '\u{1D4BF}'
+            | '\u{1D4F2}'
+            | '\u{1D4F3}'
+            | '\u{1D526}'
+            | '\u{1D527}'
+            | '\u{1D55A}'
+            | '\u{1D55B}'
+            | '\u{1D58E}'
+            | '\u{1D58F}'
+            | '\u{1D5C2}'
+            | '\u{1D5C3}'
+            | '\u{1D5F6}'
+            | '\u{1D5F7}'
+            | '\u{1D62A}'
+            | '\u{1D62B}'
+            | '\u{1D65E}'
+            | '\u{1D65F}'
+            | '\u{1D692}'
+            | '\u{1D693}'
+    )
+}
+
+fn has_more_above(chars: &[char], idx: usize) -> bool {
+    for &c in &chars[idx + 1..] {
+        match combining_class_bucket(c) {
+            230 => return true,
+            0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_before_dot(chars: &[char], idx: usize) -> bool {
+    for &c in &chars[idx + 1..] {
+        if c == '\u{0307}' {
+            return true;
+        }
+        if matches!(combining_class_bucket(c), 0 | 230) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_after_i(chars: &[char], idx: usize) -> bool {
+    for &c in chars[..idx].iter().rev() {
+        if c == 'I' {
+            return true;
+        }
+        if matches!(combining_class_bucket(c), 0 | 230) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_after_soft_dotted(chars: &[char], idx: usize) -> bool {
+    for &c in chars[..idx].iter().rev() {
+        if is_soft_dotted(c) {
+            return true;
+        }
+        if matches!(combining_class_bucket(c), 0 | 230) {
+            return false;
+        }
+    }
+    false
+}
+
+fn to_locale_lower_str(s: &str, lang: &str) -> String {
+    match lang {
+        "tr" | "az" => {
+            let chars: Vec<char> = s.chars().collect();
+            let mut out = String::with_capacity(s.len());
+            for (idx, &c) in chars.iter().enumerate() {
+                match c {
+                    '\u{0130}' => out.push('i'),
+                    '\u{0307}' if is_after_i(&chars, idx) => {}
+                    'I' if is_before_dot(&chars, idx) => out.push('i'),
+                    'I' => out.push('\u{0131}'),
+                    _ => {
+                        for lc in c.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        "lt" => {
+            let chars: Vec<char> = s.chars().collect();
+            let mut out = String::with_capacity(s.len());
+            for (idx, &c) in chars.iter().enumerate() {
+                match c {
+                    '\u{00CC}' => out.push_str("i\u{0307}\u{0300}"),
+                    '\u{00CD}' => out.push_str("i\u{0307}\u{0301}"),
+                    '\u{0128}' => out.push_str("i\u{0307}\u{0303}"),
+                    'I' if has_more_above(&chars, idx) => out.push_str("i\u{0307}"),
+                    'J' if has_more_above(&chars, idx) => out.push_str("j\u{0307}"),
+                    '\u{012E}' if has_more_above(&chars, idx) => out.push_str("\u{012F}\u{0307}"),
+                    _ => {
+                        for lc in c.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => s.to_lowercase(),
+    }
+}
+
+fn to_locale_upper_str(s: &str, lang: &str) -> String {
+    match lang {
+        "tr" | "az" => {
+            let mut out = String::with_capacity(s.len());
+            for c in s.chars() {
+                if c == 'i' {
+                    out.push('\u{0130}');
+                } else {
+                    for uc in c.to_uppercase() {
+                        out.push(uc);
+                    }
+                }
+            }
+            out
+        }
+        "lt" => {
+            let chars: Vec<char> = s.chars().collect();
+            let mut out = String::with_capacity(s.len());
+            for (idx, &c) in chars.iter().enumerate() {
+                if c == '\u{0307}' && is_after_soft_dotted(&chars, idx) {
+                    continue;
+                }
+                for uc in c.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+            out
+        }
+        _ => s.to_uppercase(),
+    }
+}
+
+fn str_to_locale_lower(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
+    let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let requested = crate::builtins::intl::parse_requested_locales(vm, locales)?;
+    let lang = requested
+        .first()
+        .and_then(|tag| tag.split('-').next())
+        .unwrap_or("und");
+    let out = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        to_locale_lower_str(&s, lang)
+    };
+    vm.heap.alloc_string(out)
+}
+
+fn str_to_locale_upper(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let this = require_string_this(vm, this)?;
+    let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let requested = crate::builtins::intl::parse_requested_locales(vm, locales)?;
+    let lang = requested
+        .first()
+        .and_then(|tag| tag.split('-').next())
+        .unwrap_or("und");
+    let out = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        to_locale_upper_str(&s, lang)
+    };
+    vm.heap.alloc_string(out)
+}
+
 fn str_locale_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this_str = require_string_this(vm, this)?;
     let that = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -1673,9 +1918,7 @@ pub(crate) fn str_replace_plain(
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    if let Some(handle) = search
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::RegExp)
+    if let Some(handle) = search.as_handle().filter(|h| h.kind() == HeapKind::RegExp)
         && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
     {
         let global = re.global;
@@ -1706,22 +1949,12 @@ pub(crate) fn str_replace_plain(
                 } else {
                     None
                 };
-                let rep_str: &str = owned_rep
-                    .as_deref()
-                    .or(rep_cow.as_deref())
-                    .unwrap_or("");
+                let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
                 let cached_hit = vm
                     .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
                     .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
                 let (out, upd) = replace_with_regex_plain(
-                    &s,
-                    regex_arc,
-                    false,
-                    false,
-                    rep_str,
-                    cached_hit,
-                    true,
-                    max_len,
+                    &s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
                 )?;
                 let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
                 (out, upd)
@@ -1775,10 +2008,7 @@ pub(crate) fn str_replace_plain(
             } else {
                 None
             };
-            let rep_str: &str = owned_rep
-                .as_deref()
-                .or(rep_cow.as_deref())
-                .unwrap_or("");
+            let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
             replace_with_regex_plain(&s, &regex, global, sticky, rep_str, None, false, max_len)?
         };
         if let Some((matched, spans)) = cache_update {
@@ -1854,10 +2084,7 @@ pub(crate) fn str_replace_plain(
             .as_deref()
             .or(needle_cow.as_deref())
             .unwrap_or("");
-        let replacement: &str = owned_rep
-            .as_deref()
-            .or(rep_cow.as_deref())
-            .unwrap_or("");
+        let replacement: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
         match s.find(needle) {
             None => Ok(None),
             Some(pos) => {

@@ -324,6 +324,8 @@ pub struct ImportDecl {
     pub source: String,
     /// Optional import attribute `type` (e.g. `with { type: "json" }`).
     pub import_type: Option<String>,
+    /// Whether this is a deferred namespace import (`import defer * as ns from "..."`).
+    pub deferred: bool,
 }
 
 /// Named export specifier (`local` or `local as exported`).

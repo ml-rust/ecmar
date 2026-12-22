@@ -1169,7 +1169,7 @@ fn unit_short_label(unit: &str) -> &str {
 fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "NumberFormat", proto, move |vm, this, args| {
-        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let mut loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
@@ -1258,12 +1258,34 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
             )
         };
-        let numbering_system = match nu_opt.as_deref() {
-            Some(nu) if is_supported_nu(nu) => nu.to_owned(),
-            _ => match loc.numbering_system.as_deref() {
-                Some(nu) if is_supported_nu(nu) => nu.to_owned(),
-                _ => "latn".to_owned(),
-            },
+        loc.u_extra.clear();
+        loc.u_attributes.clear();
+        loc.calendar = None;
+        loc.collation = None;
+        loc.first_day_of_week = None;
+        loc.hour_cycle = None;
+        loc.numeric = None;
+        loc.case_first = None;
+        let loc_nu_valid = loc
+            .numbering_system
+            .as_deref()
+            .filter(|nu| is_supported_nu(nu))
+            .map(str::to_owned);
+        let opt_nu_valid = nu_opt
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .filter(|nu| is_supported_nu(nu));
+        let numbering_system = match (opt_nu_valid, loc_nu_valid) {
+            (Some(on), Some(ln)) if on == ln => on,
+            (Some(on), _) => {
+                loc.numbering_system = None;
+                on
+            }
+            (None, Some(ln)) => ln,
+            (None, None) => {
+                loc.numbering_system = None;
+                "latn".to_owned()
+            }
         };
         let compact_display = if notation == "compact" {
             let cd = get_opt_str(vm, opts, "compactDisplay")?.unwrap_or_else(|| "short".to_owned());
@@ -2555,13 +2577,38 @@ fn extract_datetime_input(vm: &mut Vm, val: JsValue) -> EcmaResult<DateTimeInput
 fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "DateTimeFormat", proto, move |vm, this, args| {
-        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let mut loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
         {
             return Err(EcmaError::RangeError(format!(
                 "Invalid localeMatcher value '{lm}'"
+            )));
+        }
+        let opt_cal = get_opt_str(vm, opts, "calendar")?;
+        if let Some(c) = &opt_cal
+            && !super::locale::is_valid_unicode_type(c)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid calendar value '{c}'"
+            )));
+        }
+        let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
+        if let Some(nu) = &opt_nu
+            && !super::locale::is_valid_unicode_type(nu)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid numberingSystem value '{nu}'"
+            )));
+        }
+        let opt_hour12 = get_opt_bool(vm, opts, "hour12")?;
+        let opt_hc = get_opt_str(vm, opts, "hourCycle")?;
+        if let Some(hc) = &opt_hc
+            && !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid hourCycle value '{hc}'"
             )));
         }
         if let Some(fm) = get_opt_str(vm, opts, "formatMatcher")?
@@ -2571,12 +2618,47 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid formatMatcher value '{fm}'"
             )));
         }
-        let opt_hc = get_opt_str(vm, opts, "hourCycle")?;
-        if let Some(hc) = &opt_hc
-            && !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24")
+        let raw_time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
+        let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
+        let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
+        let weekday = get_opt_str(vm, opts, "weekday")?;
+        let era = get_opt_str(vm, opts, "era")?;
+        if let Some(e) = &era
+            && !matches!(e.as_str(), "narrow" | "short" | "long")
+        {
+            return Err(EcmaError::RangeError(format!("Invalid era value '{e}'")));
+        }
+        let year = get_opt_str(vm, opts, "year")?;
+        let month = get_opt_str(vm, opts, "month")?;
+        let day = get_opt_str(vm, opts, "day")?;
+        let day_period = get_opt_str(vm, opts, "dayPeriod")?;
+        if let Some(dp) = &day_period
+            && !matches!(dp.as_str(), "narrow" | "short" | "long")
         {
             return Err(EcmaError::RangeError(format!(
-                "Invalid hourCycle value '{hc}'"
+                "Invalid dayPeriod value '{dp}'"
+            )));
+        }
+        let hour = get_opt_str(vm, opts, "hour")?;
+        let minute = get_opt_str(vm, opts, "minute")?;
+        let second = get_opt_str(vm, opts, "second")?;
+        let fractional_second_digits = get_opt_usize(vm, opts, "fractionalSecondDigits")?;
+        if let Some(fsd) = fractional_second_digits
+            && !(1..=3).contains(&fsd)
+        {
+            return Err(EcmaError::RangeError(
+                "fractionalSecondDigits must be between 1 and 3".into(),
+            ));
+        }
+        let time_zone_name = get_opt_str(vm, opts, "timeZoneName")?;
+        if let Some(tzn) = &time_zone_name
+            && !matches!(
+                tzn.as_str(),
+                "long" | "short" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric"
+            )
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid timeZoneName value '{tzn}'"
             )));
         }
         let date_style = get_opt_str(vm, opts, "dateStyle")?;
@@ -2595,58 +2677,12 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid timeStyle value '{ts}'"
             )));
         }
-        let fractional_second_digits = get_opt_usize(vm, opts, "fractionalSecondDigits")?;
-        if let Some(fsd) = fractional_second_digits
-            && !(1..=3).contains(&fsd)
-        {
-            return Err(EcmaError::RangeError(
-                "fractionalSecondDigits must be between 1 and 3".into(),
-            ));
-        }
-        let raw_time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
-        let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
-        let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
-        let time_zone_name = get_opt_str(vm, opts, "timeZoneName")?;
-        if let Some(tzn) = &time_zone_name
-            && !matches!(
-                tzn.as_str(),
-                "long" | "short" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric"
-            )
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid timeZoneName value '{tzn}'"
-            )));
-        }
-        let opt_hour12 = get_opt_bool(vm, opts, "hour12")?;
-        let era = get_opt_str(vm, opts, "era")?;
-        if let Some(e) = &era
-            && !matches!(e.as_str(), "narrow" | "short" | "long")
-        {
-            return Err(EcmaError::RangeError(format!("Invalid era value '{e}'")));
-        }
-        let day_period = get_opt_str(vm, opts, "dayPeriod")?;
-        if let Some(dp) = &day_period
-            && !matches!(dp.as_str(), "narrow" | "short" | "long")
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid dayPeriod value '{dp}'"
-            )));
-        }
-        let year = get_opt_str(vm, opts, "year")?;
-        let month = get_opt_str(vm, opts, "month")?;
-        let day = get_opt_str(vm, opts, "day")?;
-        let weekday = get_opt_str(vm, opts, "weekday")?;
-        let hour = get_opt_str(vm, opts, "hour")?;
-        let minute = get_opt_str(vm, opts, "minute")?;
-        let second = get_opt_str(vm, opts, "second")?;
-        let opt_cal = get_opt_str(vm, opts, "calendar")?;
-        if let Some(c) = &opt_cal
-            && !super::locale::is_valid_unicode_type(c)
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid calendar value '{c}'"
-            )));
-        }
+        loc.u_extra.clear();
+        loc.u_attributes.clear();
+        loc.collation = None;
+        loc.first_day_of_week = None;
+        loc.numeric = None;
+        loc.case_first = None;
         let is_supported_cal = |c: &str| {
             matches!(
                 c,
@@ -2669,73 +2705,112 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                     | "roc"
             )
         };
-        let calendar = match opt_cal.as_deref().map(|c| {
-            let low = c.to_ascii_lowercase();
-            canonicalize_calendar(&low).to_owned()
-        }) {
-            Some(c) if is_supported_cal(&c) => c,
-            _ => match loc
-                .calendar
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .map(canonicalize_calendar)
-            {
-                Some(c) if is_supported_cal(c) => c.to_owned(),
-                _ => "gregory".to_owned(),
-            },
+        let loc_cal_valid = loc
+            .calendar
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(canonicalize_calendar)
+            .filter(|c| is_supported_cal(c))
+            .map(str::to_owned);
+        let opt_cal_valid = opt_cal
+            .as_deref()
+            .map(|c| {
+                let low = c.to_ascii_lowercase();
+                canonicalize_calendar(&low).to_owned()
+            })
+            .filter(|c| is_supported_cal(c));
+        let calendar = match (opt_cal_valid, loc_cal_valid) {
+            (Some(oc), Some(lc)) if oc == lc => oc,
+            (Some(oc), _) => {
+                loc.calendar = None;
+                oc
+            }
+            (None, Some(lc)) => lc,
+            (None, None) => {
+                loc.calendar = None;
+                "gregory".to_owned()
+            }
         };
-        let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
-        if let Some(nu) = &opt_nu
-            && !super::locale::is_valid_unicode_type(nu)
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid numberingSystem value '{nu}'"
-            )));
-        }
         let is_supported_nu = |s: &str| {
             matches!(
                 s,
                 "arab" | "beng" | "deva" | "fullwide" | "hanidec" | "latn" | "thai"
             )
         };
-        let numbering_system = match opt_nu.as_deref() {
-            Some(nu) if is_supported_nu(&nu.to_ascii_lowercase()) => nu.to_ascii_lowercase(),
-            _ => match loc.numbering_system.as_deref() {
-                Some(nu) if is_supported_nu(nu) => nu.to_owned(),
-                _ => "latn".to_owned(),
-            },
+        let loc_nu_valid = loc
+            .numbering_system
+            .as_deref()
+            .filter(|nu| is_supported_nu(nu))
+            .map(str::to_owned);
+        let opt_nu_valid = opt_nu
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .filter(|nu| is_supported_nu(nu));
+        let numbering_system = match (opt_nu_valid, loc_nu_valid) {
+            (Some(on), Some(ln)) if on == ln => on,
+            (Some(on), _) => {
+                loc.numbering_system = None;
+                on
+            }
+            (None, Some(ln)) => ln,
+            (None, None) => {
+                loc.numbering_system = None;
+                "latn".to_owned()
+            }
         };
         let has_hour_component = time_style.is_some() || hour.is_some();
         let (hour_cycle, hour12) = if has_hour_component {
+            let loc_hc_valid = loc
+                .hour_cycle
+                .as_deref()
+                .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"))
+                .map(str::to_owned);
             let hc = match opt_hour12 {
-                Some(true) => "h12".to_owned(),
-                Some(false) => "h23".to_owned(),
-                None => opt_hc
-                    .or_else(|| {
-                        loc.hour_cycle
-                            .clone()
-                            .filter(|v| matches!(v.as_str(), "h11" | "h12" | "h23" | "h24"))
-                    })
-                    .unwrap_or_else(|| "h12".to_owned()),
+                Some(true) => {
+                    loc.hour_cycle = None;
+                    "h12".to_owned()
+                }
+                Some(false) => {
+                    loc.hour_cycle = None;
+                    "h23".to_owned()
+                }
+                None => match (opt_hc, loc_hc_valid) {
+                    (Some(ohc), Some(lhc)) if ohc == lhc => ohc,
+                    (Some(ohc), _) => {
+                        loc.hour_cycle = None;
+                        ohc
+                    }
+                    (None, Some(lhc)) => lhc,
+                    (None, None) => {
+                        loc.hour_cycle = None;
+                        "h12".to_owned()
+                    }
+                },
             };
             let h12 = matches!(hc.as_str(), "h11" | "h12");
             (Some(hc), h12)
         } else {
+            loc.hour_cycle = None;
             (None, opt_hour12.unwrap_or(true))
         };
-        let no_explicit_fields = date_style.is_none()
-            && time_style.is_none()
-            && weekday.is_none()
-            && era.is_none()
-            && year.is_none()
-            && month.is_none()
-            && day.is_none()
-            && day_period.is_none()
-            && hour.is_none()
-            && minute.is_none()
-            && second.is_none()
-            && fractional_second_digits.is_none()
-            && time_zone_name.is_none();
+        let has_explicit_components = weekday.is_some()
+            || era.is_some()
+            || year.is_some()
+            || month.is_some()
+            || day.is_some()
+            || day_period.is_some()
+            || hour.is_some()
+            || minute.is_some()
+            || second.is_some()
+            || fractional_second_digits.is_some()
+            || time_zone_name.is_some();
+        if (date_style.is_some() || time_style.is_some()) && has_explicit_components {
+            return Err(EcmaError::TypeError(
+                "dateStyle and timeStyle cannot be used with explicit format components".into(),
+            ));
+        }
+        let no_explicit_fields =
+            date_style.is_none() && time_style.is_none() && !has_explicit_components;
         let (year, month, day) = if no_explicit_fields {
             (
                 Some("numeric".to_owned()),
@@ -3236,7 +3311,7 @@ fn compare_strings(cfg: &CollatorData, a: &str, b: &str) -> i32 {
 fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
     create_intl_ctor(vm, intl, "Collator", proto, move |vm, this, args| {
-        let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+        let mut loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
         let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
         if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
             && !matches!(lm.as_str(), "lookup" | "best fit")
@@ -3251,15 +3326,34 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 "Invalid usage value '{usage}'"
             )));
         }
+        loc.u_extra.clear();
+        loc.calendar = None;
+        loc.first_day_of_week = None;
+        loc.hour_cycle = None;
+        loc.numbering_system = None;
         let col_opt = get_opt_str(vm, opts, "collation")?;
         let is_supported_col =
             |s: &str| matches!(s, "dict" | "emoji" | "eor" | "phonebk" | "pinyin");
-        let collation = match col_opt.as_deref() {
-            Some(c) if is_supported_col(c) => c.to_owned(),
-            _ => match loc.collation.as_deref() {
-                Some(c) if is_supported_col(c) => c.to_owned(),
-                _ => "default".to_owned(),
-            },
+        let loc_col_valid = loc
+            .collation
+            .as_deref()
+            .filter(|c| is_supported_col(c))
+            .map(str::to_owned);
+        let opt_col_valid = col_opt
+            .as_deref()
+            .filter(|c| is_supported_col(c))
+            .map(str::to_owned);
+        let collation = match (opt_col_valid, loc_col_valid) {
+            (Some(oc), Some(lc)) if oc == lc => oc,
+            (Some(oc), _) => {
+                loc.collation = None;
+                oc
+            }
+            (None, Some(lc)) => lc,
+            (None, None) => {
+                loc.collation = None;
+                "default".to_owned()
+            }
         };
         let sensitivity =
             get_opt_str(vm, opts, "sensitivity")?.unwrap_or_else(|| "variant".to_owned());
@@ -3268,20 +3362,44 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 "Invalid sensitivity value '{sensitivity}'"
             )));
         }
-        let numeric = get_opt_bool(vm, opts, "numeric")?
-            .or(loc.numeric)
-            .unwrap_or(false);
+        let opt_numeric = get_opt_bool(vm, opts, "numeric")?;
+        let numeric = match (opt_numeric, loc.numeric) {
+            (Some(on), Some(ln)) if on == ln => on,
+            (Some(on), _) => {
+                loc.numeric = None;
+                on
+            }
+            (None, Some(ln)) => ln,
+            (None, None) => false,
+        };
         let default_ignore_punct = loc.language == "th";
         let ignore_punctuation =
             get_opt_bool(vm, opts, "ignorePunctuation")?.unwrap_or(default_ignore_punct);
-        let case_first = get_opt_str(vm, opts, "caseFirst")?
-            .or_else(|| loc.case_first.clone())
-            .unwrap_or_else(|| "false".to_owned());
-        if !matches!(case_first.as_str(), "upper" | "lower" | "false") {
+        let opt_kf = get_opt_str(vm, opts, "caseFirst")?;
+        if let Some(kf) = &opt_kf
+            && !matches!(kf.as_str(), "upper" | "lower" | "false")
+        {
             return Err(EcmaError::RangeError(format!(
-                "Invalid caseFirst value '{case_first}'"
+                "Invalid caseFirst value '{kf}'"
             )));
         }
+        let loc_kf_valid = loc
+            .case_first
+            .as_deref()
+            .filter(|kf| matches!(*kf, "upper" | "lower" | "false"))
+            .map(str::to_owned);
+        let case_first = match (opt_kf, loc_kf_valid) {
+            (Some(okf), Some(lkf)) if okf == lkf => okf,
+            (Some(okf), _) => {
+                loc.case_first = None;
+                okf
+            }
+            (None, Some(lkf)) => lkf,
+            (None, None) => {
+                loc.case_first = None;
+                "false".to_owned()
+            }
+        };
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(
             obj,

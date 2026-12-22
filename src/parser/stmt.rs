@@ -1822,12 +1822,21 @@ impl Parser {
                 named: Vec::new(),
                 source,
                 import_type,
+                deferred: false,
             }));
         }
+        let mut deferred = false;
         let mut default_binding = None;
         let mut namespace_binding = None;
         let mut named = Vec::new();
-        if matches!(self.peek(), TokenKind::Ident(_)) {
+        if self.is_unescaped_ident(0, "defer")
+            && matches!(self.peek_at(1), TokenKind::Star)
+            && self.peek_line_at(1) == self.current_line()
+        {
+            deferred = true;
+            self.advance();
+            self.parse_import_clause_tail(&mut namespace_binding, &mut named)?;
+        } else if matches!(self.peek(), TokenKind::Ident(_)) {
             let name = self.expect_ident()?;
             self.validate_binding_name(&name)?;
             default_binding = Some(name);
@@ -1847,6 +1856,7 @@ impl Parser {
             named,
             source,
             import_type,
+            deferred,
         }))
     }
 

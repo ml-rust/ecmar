@@ -2814,6 +2814,7 @@ impl Vm {
                 is_static,
                 is_setter,
             } => {
+                self.coerce_property_key_reg(frame_idx, key)?;
                 self.exec_attach_accessor_key(frame_idx, ctor, key, func, is_static, is_setter)?;
             }
             OpCode::ObjectKeys { dst, obj } => {
@@ -2843,7 +2844,10 @@ impl Vm {
                 key,
                 func,
                 is_static,
-            } => self.exec_attach_method_key(frame_idx, ctor, key, func, is_static)?,
+            } => {
+                self.coerce_property_key_reg(frame_idx, key)?;
+                self.exec_attach_method_key(frame_idx, ctor, key, func, is_static)?;
+            }
             OpCode::InheritClass {
                 sub_ctor,
                 super_ctor,
@@ -3304,25 +3308,7 @@ impl Vm {
                         "Cannot read properties of null or undefined".into(),
                     ));
                 }
-                let key_val = self.read_reg(frame_idx, key);
-                if let Some(h) = key_val.as_handle()
-                    && !matches!(
-                        h.kind(),
-                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-                    )
-                {
-                    let prim = self.to_primitive_hint(key_val, "string")?;
-                    let coerced = if prim
-                        .as_handle()
-                        .is_some_and(|ph| ph.kind() == HeapKind::Symbol)
-                    {
-                        prim
-                    } else {
-                        let s = self.to_js_string(prim)?;
-                        self.heap.alloc_string(s)?
-                    };
-                    self.write_reg(frame_idx, key, coerced);
-                }
+                self.coerce_property_key_reg(frame_idx, key)?;
             }
             OpCode::PushTry {
                 catch_target,
@@ -3405,6 +3391,7 @@ impl Vm {
                 func,
                 is_setter,
             } => {
+                self.coerce_property_key_reg(frame_idx, key)?;
                 self.exec_define_object_accessor(frame_idx, obj, key, func, is_setter)?;
             }
             OpCode::DeleteProp { dst, obj, key } => {
@@ -3425,6 +3412,29 @@ impl Vm {
         Ok(None)
     }
 
+    /// Coerces register `key` via ECMA-262 `ToPropertyKey` when it holds an object.
+    fn coerce_property_key_reg(&mut self, frame_idx: usize, key: u16) -> EcmaResult<()> {
+        let key_val = self.read_reg(frame_idx, key);
+        if let Some(h) = key_val.as_handle()
+            && !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        {
+            let prim = self.to_primitive_hint(key_val, "string")?;
+            let coerced = if prim
+                .as_handle()
+                .is_some_and(|ph| ph.kind() == HeapKind::Symbol)
+            {
+                prim
+            } else {
+                let s = self.to_js_string(prim)?;
+                self.heap.alloc_string(s)?
+            };
+            self.write_reg(frame_idx, key, coerced);
+        }
+        Ok(())
+    }
     /// Converts `val` to a primitive value using ES2024 `ToPrimitive(val, hint)`.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_primitive_hint(&mut self, val: JsValue, hint: &str) -> EcmaResult<JsValue> {

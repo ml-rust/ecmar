@@ -924,6 +924,7 @@ impl Vm {
                     .flatten()
                     .or(self.typed_array_proto),
             ),
+            Some(HeapObject::Iterator(_)) => crate::builtins::iterator_instance_proto(self, ih),
             _ => None,
         };
         let mut guard = 0usize;

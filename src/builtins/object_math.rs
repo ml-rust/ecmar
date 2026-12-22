@@ -3002,7 +3002,53 @@ fn obj_get_own_property_symbols(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let out = vm.heap.alloc_array(Vec::new())?;
+    let sym_keys: Vec<String> = if let Some(h) = target.as_handle() {
+        if h.kind() == HeapKind::Proxy {
+            crate::builtins::proxy_own_keys(vm, h)?
+                .into_iter()
+                .filter(|k| {
+                    k.strip_prefix("\u{0001}__sym_")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_some()
+                })
+                .collect()
+        } else if let Some(bag) = existing_prop_bag(vm, h)
+            && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+        {
+            if let Some(dict) = o.dict.as_ref() {
+                dict.entries
+                    .iter()
+                    .map(|(k, _, _)| k)
+                    .filter(|k| {
+                        k.strip_prefix("\u{0001}__sym_")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some()
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                vm.shapes
+                    .keys(o.shape)
+                    .iter()
+                    .filter(|k| {
+                        k.strip_prefix("\u{0001}__sym_")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some()
+                    })
+                    .map(|k| k.to_string())
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let mut vals = Vec::with_capacity(sym_keys.len());
+    for k in sym_keys {
+        vals.push(key_string_to_js_value(vm, &k)?);
+    }
+    let out = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(out))
 }
 
@@ -3831,7 +3877,44 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     }
                 }
             }
-            HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn => {
+            HeapKind::Array => {
+                let elems: Vec<(usize, JsValue)> = match vm.heap.get(th) {
+                    Some(HeapObject::Array(a)) => a
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, v)| !v.is_empty())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let (len, _) = get_array_length_and_writable(vm, th);
+                let bag = vm.resolve_prop_target(th)?;
+                for (i, val) in elems {
+                    let key = i.to_string();
+                    if vm
+                        .heap
+                        .get_property_descriptor(bag, &key, &vm.shapes)
+                        .is_none()
+                    {
+                        let _ = vm.heap.define_property(
+                            bag,
+                            &key,
+                            val,
+                            PropertyDescriptor::data(PropertyAttributes::new(false, true, false)),
+                            &mut vm.shapes,
+                        )?;
+                    }
+                }
+                let _ = vm.heap.define_property(
+                    bag,
+                    "length",
+                    Vm::number_to_value(len as f64),
+                    PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+                    &mut vm.shapes,
+                )?;
+                vm.heap.freeze_object(bag, &vm.shapes)?;
+            }
+            HeapKind::Object | HeapKind::Function | HeapKind::NativeFn => {
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.freeze_object(bag, &vm.shapes)?;
             }

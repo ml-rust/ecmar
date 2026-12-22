@@ -33,7 +33,7 @@ pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};
 pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
-pub(crate) use iterator::collect_iterable;
+pub(crate) use iterator::{collect_iterable, iterator_instance_proto};
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::is_extensible_value;
 pub(crate) use proxy::{

@@ -1656,8 +1656,57 @@ impl Compiler {
         {
             ctor_decl.name = Some(name.to_owned());
         }
-        let inst_fields: Vec<ClassField> = class
-            .fields
+        // ECMA-262 ClassDefinitionEvaluation: evaluate computed field keys and
+        // coerce via ToPropertyKey once at class definition time, before field
+        // initializers run.
+        let mut hoisted_fields: Vec<ClassField> = class.fields.clone();
+        for field in &mut hoisted_fields {
+            if let Some(key_expr) = field.computed_key.take() {
+                let key_name = next_home_name();
+                if self.cur()?.is_script {
+                    self.with_saved_regs(|c| {
+                        let key_reg = c.alloc_temp()?;
+                        c.compile_expr(&key_expr, key_reg)?;
+                        let dummy = c.alloc_temp()?;
+                        c.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        c.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: key_reg,
+                        });
+                        let name_idx = c.cur_mut()?.add_string_const(&key_name)?;
+                        c.cur_mut()?.emit(OpCode::SetGlobal {
+                            name_idx,
+                            src: key_reg,
+                        });
+                        Ok(())
+                    })?;
+                } else {
+                    if !pushed_super_scope {
+                        self.push_scope()?;
+                        pushed_super_scope = true;
+                    }
+                    let kreg = self.declare_local(&key_name, true)?;
+                    self.with_saved_regs(|c| {
+                        c.compile_expr(&key_expr, kreg)?;
+                        let dummy = c.alloc_temp()?;
+                        c.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        c.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: kreg,
+                        });
+                        Ok(())
+                    })?;
+                }
+                field.computed_key = Some(Expr::Ident(key_name));
+            }
+        }
+        let inst_fields: Vec<ClassField> = hoisted_fields
             .iter()
             .filter(|f| !f.is_static)
             .cloned()
@@ -1841,8 +1890,7 @@ impl Compiler {
             });
         }
 
-        let static_fields: Vec<ClassField> = class
-            .fields
+        let static_fields: Vec<ClassField> = hoisted_fields
             .iter()
             .filter(|f| f.is_static)
             .cloned()

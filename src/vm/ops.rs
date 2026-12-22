@@ -1002,7 +1002,10 @@ impl Vm {
                 self.get_proto_property(self.finalization_registry_proto, obj, name)
             }
             HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
-            HeapKind::Iterator => self.get_proto_property(self.iterator_proto, obj, name),
+            HeapKind::Iterator => {
+                let proto = crate::builtins::iterator_instance_proto(self, handle);
+                self.get_proto_property(proto, obj, name)
+            }
             HeapKind::RegExp => {
                 let own_bag = (self.array_props_len > 0)
                     .then(|| self.array_props.get(&handle).copied())

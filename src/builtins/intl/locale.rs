@@ -941,7 +941,7 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
     })?;
 
     let getter_attrs = PropertyAttributes::new(false, false, true);
-    let getters: [(&str, crate::vm::BuiltinFn); 11] = [
+    let getters: [(&str, crate::vm::BuiltinFn); 12] = [
         ("baseName", locale_get_base_name),
         ("calendar", locale_get_calendar),
         ("caseFirst", locale_get_case_first),
@@ -953,6 +953,7 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
         ("numeric", locale_get_numeric),
         ("region", locale_get_region),
         ("script", locale_get_script),
+        ("variants", locale_get_variants),
     ];
     for (name, f) in getters {
         let getter = vm.alloc_builtin(f)?;
@@ -1078,6 +1079,15 @@ fn locale_get_region(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 fn locale_get_script(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let loc = extract_locale(vm, this)?;
     opt_str_to_js(vm, loc.script)
+}
+
+fn locale_get_variants(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let loc = extract_locale(vm, this)?;
+    if loc.variants.is_empty() {
+        Ok(JsValue::undefined())
+    } else {
+        vm.heap.alloc_string(loc.variants.join("-"))
+    }
 }
 
 fn string_array(vm: &mut Vm, items: &[&str]) -> EcmaResult<JsValue> {

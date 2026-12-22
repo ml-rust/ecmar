@@ -2372,6 +2372,9 @@ fn parse_iso_datetime_full_opts(
     Option<String>,
 )> {
     let (core, tz_ann, cal_ann) = strip_annotations(raw.trim())?;
+    if let Some(ann) = &tz_ann {
+        let _ = parse_tz_id_offset_ns(ann)?;
+    }
     let calendar = if validate_calendar {
         normalize_calendar(cal_ann.as_deref())?
     } else {
@@ -4206,7 +4209,11 @@ fn opt_num(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<f64>> {
     if val.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(vm.to_number_checked(val)?))
+    let n = vm.to_number_checked(val)?;
+    if !n.is_finite() {
+        return Err(EcmaError::RangeError("Expected finite integer".into()));
+    }
+    Ok(Some(n))
 }
 
 fn to_integer_with_truncation_i32(vm: &mut Vm, val: JsValue) -> EcmaResult<i32> {
@@ -4330,6 +4337,18 @@ fn reject_temporal_like_calendar_tz(vm: &mut Vm, like: JsValue) -> EcmaResult<()
         ));
     }
     Ok(())
+}
+
+fn to_calendar_id_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
+    if val.is_undefined() {
+        return Ok(ISO_CALENDAR.to_string());
+    }
+    let Some(s) = vm.heap.as_str(val) else {
+        return Err(EcmaError::TypeError(
+            "Calendar identifier must be a string".into(),
+        ));
+    };
+    normalize_calendar(Some(&s))
 }
 
 fn to_calendar_arg(vm: &Vm, val: JsValue) -> EcmaResult<String> {
@@ -4788,26 +4807,74 @@ fn to_plain_year_month_data_with_overflow(
             )));
         }
         let calendar = normalize_calendar(cal_ann.as_deref())?;
-        let parts: Vec<&str> = core.split('-').collect();
-        let (sign, y_str, m_str) = if core.starts_with('-') && parts.len() >= 3 {
-            (-1i32, parts[1], parts[2])
-        } else if core.starts_with('+') && parts.len() >= 2 {
-            (1i32, parts[0].trim_start_matches('+'), parts[1])
-        } else if parts.len() >= 2 {
-            (1i32, parts[0], parts[1])
+        let (year, month) = if core.contains(['T', 't', ' ']) {
+            let (date, _, _, _) = parse_iso_datetime_full_opts(s.trim(), true, false)?;
+            (date.year, date.month)
         } else {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid PlainYearMonth string: {s}"
-            )));
+            let (sign, y_str, m_str) =
+                if let Some(rest) = core.strip_prefix('+').or_else(|| core.strip_prefix('-')) {
+                    let sign = if core.starts_with('-') { -1i32 } else { 1i32 };
+                    if let Some((y_part, after_y)) = rest.split_once('-') {
+                        let m_part = after_y.split('-').next().unwrap_or(after_y);
+                        (sign, y_part, m_part)
+                    } else if rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        (sign, &rest[..6], &rest[6..8])
+                    } else if rest.len() == 10 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        let (_, m, _) = parse_iso_date_core_inner(core, false)?;
+                        let y_mag = parse_digits(&rest[..6])?;
+                        if sign < 0 && y_mag == 0 {
+                            return Err(EcmaError::RangeError(
+                                "Negative zero extended year is invalid".into(),
+                            ));
+                        }
+                        let y = sign * (y_mag as i32);
+                        if (y, m) < (-271821, 4) || (y, m) > (275760, 9) {
+                            return Err(EcmaError::RangeError(
+                                "PlainYearMonth out of representable range".into(),
+                            ));
+                        }
+                        return Ok(TemporalPlainYearMonthData {
+                            year: y,
+                            month: m,
+                            ref_day: 1,
+                            calendar,
+                        });
+                    } else {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid PlainYearMonth string: {s}"
+                        )));
+                    }
+                } else if let Some((y_part, after_y)) = core.split_once('-') {
+                    let m_part = after_y.split('-').next().unwrap_or(after_y);
+                    (1i32, y_part, m_part)
+                } else if core.len() == 6 && core.bytes().all(|b| b.is_ascii_digit()) {
+                    (1i32, &core[..4], &core[4..6])
+                } else if core.len() == 8 && core.bytes().all(|b| b.is_ascii_digit()) {
+                    let (y, m, _) = parse_iso_date_core_inner(core, false)?;
+                    if (y, m) < (-271821, 4) || (y, m) > (275760, 9) {
+                        return Err(EcmaError::RangeError(
+                            "PlainYearMonth out of representable range".into(),
+                        ));
+                    }
+                    return Ok(TemporalPlainYearMonthData {
+                        year: y,
+                        month: m,
+                        ref_day: 1,
+                        calendar,
+                    });
+                } else {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid PlainYearMonth string: {s}"
+                    )));
+                };
+            let y_mag = parse_digits(y_str)?;
+            if sign < 0 && y_mag == 0 {
+                return Err(EcmaError::RangeError(
+                    "Negative zero extended year is invalid".into(),
+                ));
+            }
+            (sign * (y_mag as i32), parse_digits(m_str)? as u8)
         };
-        let y_mag = parse_digits(y_str)?;
-        if sign < 0 && y_mag == 0 {
-            return Err(EcmaError::RangeError(
-                "Negative zero extended year is invalid".into(),
-            ));
-        }
-        let year = sign * (y_mag as i32);
-        let month = parse_digits(m_str)? as u8;
         if !(1..=12).contains(&month) {
             return Err(EcmaError::RangeError(format!("Invalid month: {month}")));
         }
@@ -5160,9 +5227,9 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
         let tz = if args.is_empty() || arg(args, 0).is_undefined() {
             UTC_TZ.to_string()
         } else {
-            to_tz_id_arg(vm, arg(args, 0))?
+            let raw_tz = to_tz_id_arg(vm, arg(args, 0))?;
+            canonicalize_tz_id(&raw_tz)?.0
         };
-        let _ = parse_tz_id_offset_ns(&tz)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
@@ -6037,7 +6104,7 @@ fn plain_date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let year = to_integer_with_truncation_i32(vm, arg(args, 0))?;
     let month = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
     let day = to_integer_with_truncation_i32(vm, arg(args, 2))? as u8;
-    let calendar = to_calendar_arg(vm, arg(args, 3))?;
+    let calendar = to_calendar_id_arg(vm, arg(args, 3))?;
     validate_iso_date(year, month, day)?;
     let h = ctor_target(vm, this, "PlainDate")?;
     vm.set_host_data(
@@ -6463,7 +6530,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     define_method(vm, proto, "toZonedDateTime", 1, |vm, this, args| {
         let date = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let a = arg(args, 0);
-        let (tz, time) = if let Some(s) = vm.heap.as_str(a) {
+        let (raw_tz, time) = if let Some(s) = vm.heap.as_str(a) {
             (s.into_owned(), TemporalPlainTimeData::default())
         } else {
             let tz = opt_prop_tz_str(vm, a, "timeZone")?
@@ -6476,7 +6543,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             };
             (tz, time)
         };
-        let off = parse_tz_offset_ns(&tz)?;
+        let (tz, off) = canonicalize_tz_id(&raw_tz)?;
         let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
         alloc_with_data(
             vm,
@@ -6717,7 +6784,7 @@ fn plain_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         microsecond: opt_i32(vm, arg(args, 7), 0)? as u16,
         nanosecond: opt_i32(vm, arg(args, 8), 0)? as u16,
     };
-    let calendar = to_calendar_arg(vm, arg(args, 9))?;
+    let calendar = to_calendar_id_arg(vm, arg(args, 9))?;
     validate_iso_date(year, month, day)?;
     validate_iso_time(&time)?;
     let h = ctor_target(vm, this, "PlainDateTime")?;
@@ -7330,13 +7397,13 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toZonedDateTime", 1, |vm, this, args| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
-        let tz = if args.is_empty() || arg(args, 0).is_undefined() {
+        let raw_tz = if args.is_empty() || arg(args, 0).is_undefined() {
             return Err(EcmaError::TypeError("timeZone is required".into()));
         } else {
             to_tz_id_arg(vm, arg(args, 0))?
         };
         let _ = parse_disambiguation(vm, arg(args, 1))?;
-        let off = parse_tz_offset_ns(&tz)?;
+        let (tz, off) = canonicalize_tz_id(&raw_tz)?;
         let epoch_ns = ymd_time_to_epoch_ns(&dt.date, &dt.time, off)?;
         alloc_with_data(
             vm,
@@ -7400,7 +7467,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
 fn plain_year_month_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let year = to_integer_with_truncation_i32(vm, arg(args, 0))?;
     let month = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
-    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
     let ref_day = opt_i32(vm, arg(args, 3), 1)? as u8;
     validate_iso_year_month(year, month, ref_day)?;
     let h = ctor_target(vm, this, "PlainYearMonth")?;
@@ -7805,7 +7872,7 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
 fn plain_month_day_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let month = to_integer_with_truncation_i32(vm, arg(args, 0))? as u8;
     let day = to_integer_with_truncation_i32(vm, arg(args, 1))? as u8;
-    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
     let ref_year = opt_i32(vm, arg(args, 3), 1972)?;
     validate_iso_date(ref_year, month, day)?;
     let h = ctor_target(vm, this, "PlainMonthDay")?;
@@ -7952,7 +8019,7 @@ fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     let raw_tz = to_tz_id_arg(vm, tz_val)?;
     let (time_zone, _) = canonicalize_tz_id(&raw_tz)?;
-    let calendar = to_calendar_arg(vm, arg(args, 2))?;
+    let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
     let h = ctor_target(vm, this, "ZonedDateTime")?;
     vm.set_host_data(
         h,
@@ -8375,8 +8442,8 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "withTimeZone", 1, |vm, this, args| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
-        let tz = to_tz_id_arg(vm, arg(args, 0))?;
-        let _ = parse_tz_offset_ns(&tz)?;
+        let raw_tz = to_tz_id_arg(vm, arg(args, 0))?;
+        let (tz, _) = canonicalize_tz_id(&raw_tz)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",
