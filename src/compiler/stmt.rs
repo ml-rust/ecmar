@@ -535,6 +535,9 @@ impl Compiler {
     ) -> EcmaResult<()> {
         if let Pattern::Ident(name) = pattern {
             if self.cur()?.is_script {
+                if kind == VarKind::Var && init.is_none() {
+                    return Ok(());
+                }
                 return self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
                     if let Some(e) = init {

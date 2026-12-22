@@ -1160,8 +1160,137 @@ impl Vm {
         let (mut new_protos, entry_id) =
             Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
+        if !program.is_module {
+            self.predeclare_script_vars(&program);
+        }
         self.run_script(base_id + entry_id)
             .map_err(|e| (EvalPhase::Runtime, e))
+    }
+
+    /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
+    /// classic script `var` bindings: ensures each hoisted `var` name exists in
+    /// the global environment (initialized to `undefined`) without overwriting
+    /// existing globals or `globalThis` properties.
+    fn predeclare_script_vars(&mut self, program: &crate::ast::Program) {
+        let mut added = false;
+        self.predeclare_script_vars_stmts(&program.body, &mut added);
+        if added {
+            self.bump_global_epoch();
+        }
+    }
+
+    fn predeclare_script_vars_stmts(&mut self, stmts: &[crate::ast::Stmt], added: &mut bool) {
+        for stmt in stmts {
+            self.predeclare_script_vars_stmt(stmt, added);
+        }
+    }
+
+    fn predeclare_script_vars_stmt(&mut self, stmt: &crate::ast::Stmt, added: &mut bool) {
+        use crate::ast::{ForInit, Stmt, VarKind};
+        match stmt {
+            Stmt::VarDecl {
+                kind: VarKind::Var,
+                pattern,
+                ..
+            } => self.predeclare_script_var_pattern(pattern, added),
+            Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
+                self.predeclare_script_vars_stmts(decls, added);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.predeclare_script_vars_stmt(then_branch, added);
+                if let Some(els) = else_branch {
+                    self.predeclare_script_vars_stmt(els, added);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => self.predeclare_script_vars_stmt(body, added),
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+                    for (pattern, _) in decls {
+                        self.predeclare_script_var_pattern(pattern, added);
+                    }
+                }
+                self.predeclare_script_vars_stmt(body, added);
+            }
+            Stmt::ForIn {
+                kind,
+                pattern,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                kind,
+                pattern,
+                body,
+                ..
+            } => {
+                if *kind == Some(VarKind::Var) {
+                    self.predeclare_script_var_pattern(pattern, added);
+                }
+                self.predeclare_script_vars_stmt(body, added);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    self.predeclare_script_vars_stmts(&case.body, added);
+                }
+            }
+            Stmt::Try(try_stmt) => {
+                self.predeclare_script_vars_stmts(&try_stmt.block, added);
+                if let Some(catch_body) = &try_stmt.catch_body {
+                    self.predeclare_script_vars_stmts(catch_body, added);
+                }
+                if let Some(finally_body) = &try_stmt.finally_body {
+                    self.predeclare_script_vars_stmts(finally_body, added);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn predeclare_script_var_pattern(&mut self, pattern: &crate::ast::Pattern, added: &mut bool) {
+        use crate::ast::{ObjectPatProp, Pattern};
+        match pattern {
+            Pattern::Ident(name) => {
+                if !self.globals.contains_key(name.as_str())
+                    && (self.global_this.is_undefined()
+                        || !self.has_property_str(self.global_this, name))
+                {
+                    self.globals.insert(name.clone(), JsValue::undefined());
+                    *added = true;
+                }
+            }
+            Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.predeclare_script_var_pattern(pat, added);
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        ObjectPatProp::Key { pattern, .. } => {
+                            self.predeclare_script_var_pattern(pattern, added);
+                        }
+                        ObjectPatProp::Rest(name) => {
+                            if !self.globals.contains_key(name.as_str())
+                                && (self.global_this.is_undefined()
+                                    || !self.has_property_str(self.global_this, name))
+                            {
+                                self.globals.insert(name.clone(), JsValue::undefined());
+                                *added = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Takes and clears the pending thrown exception value, if any.
@@ -3560,6 +3689,38 @@ mod tests {
             realm.eval("globalThis.__s === 'ok'")?,
             JsValue::from_bool(true)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn classic_script_hoists_global_vars_without_clobbering() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new(VmConfig::default())?;
+        // 1. Strict classic script self-referencing var initializer (BMark THREE / Backbone app).
+        let r1 = realm.eval("\"use strict\"; var X = X || 42; X")?;
+        assert_eq!(r1, JsValue::from_int(42));
+
+        // 2. Subsequent script preserves existing global binding.
+        let r2 = realm.eval("\"use strict\"; var X = X || 99; X")?;
+        assert_eq!(r2, JsValue::from_int(42));
+
+        // 3. Bare `var X;` without initializer must not clobber existing value.
+        let r3 = realm.eval("\"use strict\"; var X; X")?;
+        assert_eq!(r3, JsValue::from_int(42));
+
+        // 4. Existing property on globalThis is preserved and not shadowed with undefined.
+        realm.eval("globalThis.THREE = { rev: 7 };")?;
+        let r4 = realm.eval("\"use strict\"; var THREE = THREE || {}; THREE.rev")?;
+        assert_eq!(r4, JsValue::from_int(7));
+
+        // 5. Hoisted var inside untaken branch is defined as undefined.
+        let r5 = realm.eval("\"use strict\"; if (false) { var Y = 1; } Y === undefined")?;
+        assert_eq!(r5, JsValue::from_bool(true));
+
+        // 6. Destructured var bindings are hoisted before evaluating RHS.
+        let r6 = realm.eval(
+            "\"use strict\"; var { p, q } = (p === undefined && q === undefined) ? { p: 3, q: 4 } : { p: 0, q: 0 }; p + q",
+        )?;
+        assert_eq!(r6, JsValue::from_int(7));
         Ok(())
     }
 }
