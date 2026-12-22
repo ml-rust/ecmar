@@ -451,6 +451,11 @@ impl Vm {
                         self.stats.ic_hits += 1;
                         return self.read_object_slot(handle, slot, obj);
                     }
+                    // Fast path: check inline cache for prototype getter hit.
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
                     self.stats.ic_misses += 1;
 
                     // Slow path: shape-table lookup, then populate IC on own-property hit.
@@ -473,10 +478,6 @@ impl Vm {
                     _ => None,
                 };
                 if !is_dict {
-                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
-                    {
-                        return res;
-                    }
                     self.record_proto_ic(
                         handle,
                         (shape, proto),
