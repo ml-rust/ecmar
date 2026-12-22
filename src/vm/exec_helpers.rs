@@ -3307,7 +3307,12 @@ impl Vm {
                 }
             }
             let extra_boxed = self.collect_captured_local_regs(proto_id);
-            let use_sync_tier2 = self.sync_jit;
+            let use_sync_tier2 = self.sync_jit
+                || (is_baseline
+                    && optimize
+                    && has_loop
+                    && !is_large_fn
+                    && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {
