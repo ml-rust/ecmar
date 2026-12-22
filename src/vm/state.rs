@@ -3545,7 +3545,7 @@ mod tests {
                 new Promise((r2) => r2(22)).then(r1);
             }).then((v) => { globalThis.__p2 = v; });
             globalThis.__d = new Date({ valueOf() { return new Date(1000).getTime(); } }).getTime();
-            globalThis.__n = new Number({ valueOf() { return Number(new Number(42)); } }).valueOf();
+            globalThis.__n = new Number({ valueOf() { return new Number(42).valueOf(); } }).valueOf();
             globalThis.__s = new String({ toString() { return String(new String("ok")); } }).toString();
             "#,
         )?;
