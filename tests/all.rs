@@ -3987,6 +3987,11 @@ fn baseline_jit_compile_speed_under_50us() {
         index_feedback: Vec::new(),
         has_loop: true,
         lazy_body: None,
+        eval_allow_super_property: false,
+        eval_allow_super_call: false,
+        eval_allow_new_target: false,
+        eval_in_class_field_init: false,
+        eval_param_names: Vec::new(),
     };
 
     // Compile latency is benchmarked in single-process `perf_bench --profile`;
