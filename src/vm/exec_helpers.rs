@@ -1642,9 +1642,15 @@ impl Vm {
         } else {
             None
         };
-        let Some(proto_ic_epoch) = self.protos.get(proto_id as usize).map(|p| p.ic_epoch) else {
+        let Some((proto_ic_epoch, is_large_fn)) = self
+            .protos
+            .get(proto_id as usize)
+            .map(|p| (p.ic_epoch, p.code.len() > 512 || p.reg_count > 64))
+        else {
             return OsrOutcome::Skip;
         };
+        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
+        let tier_up_execs = if is_large_fn { 16 } else { 1 };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         let compiled = if let Some(boxed) = &boxed_key {
@@ -1653,13 +1659,13 @@ impl Vm {
                 !entry.disabled
                     && entry.compiled.is_some()
                     && !entry.optimized
-                    && entry.fast_execs >= 1
+                    && entry.fast_execs >= tier_up_execs
             });
             let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
                     && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < MAX_JIT_RECOMPILES
+                    && entry.recompile_count < max_recompiles
             });
             if !self.osr_boxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
@@ -1785,13 +1791,13 @@ impl Vm {
                 !entry.disabled
                     && entry.compiled.is_some()
                     && !entry.optimized
-                    && entry.fast_execs >= 1
+                    && entry.fast_execs >= tier_up_execs
             });
             let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
                     && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < MAX_JIT_RECOMPILES
+                    && entry.recompile_count < max_recompiles
             });
             if !self.osr_unboxed_cache.contains_key(&key) {
                 if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
@@ -2093,21 +2099,32 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
-        let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
+        let Some((proto_ic_epoch, is_large_fn)) = self
+            .protos
+            .get(idx)
+            .map(|p| (p.ic_epoch, p.code.len() > 512 || p.reg_count > 64))
+        else {
             return;
         };
+        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
-            let ic_stale = entry.compiled_ic_epoch != proto_ic_epoch
-                && entry.recompile_count < MAX_JIT_RECOMPILES;
+            let ic_stale =
+                entry.compiled_ic_epoch != proto_ic_epoch && entry.recompile_count < max_recompiles;
             let tier_up = !entry.optimized && {
-                let has_loop = self.protos.get(idx).is_some_and(|p| {
+                let proto = self.protos.get(idx);
+                let is_large_fn = proto.is_some_and(|p| p.reg_count > 64 || p.code.len() > 512);
+                let has_loop = proto.is_some_and(|p| {
                     p.code
                         .iter()
                         .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
                 });
-                let tier_up_threshold = if has_loop { 1 } else { 512 };
+                let tier_up_threshold = if has_loop {
+                    if is_large_fn { 16 } else { 1 }
+                } else {
+                    512
+                };
                 entry.fast_execs >= tier_up_threshold
             };
             let needs_recompile =
@@ -2244,7 +2261,10 @@ impl Vm {
         this_val: JsValue,
         upvalues: Option<&std::rc::Rc<[crate::heap::UpvalueId]>>,
     ) -> Option<EcmaResult<JsValue>> {
-        let proto_ic_epoch = self.protos.get(proto_id as usize).map(|p| p.ic_epoch)?;
+        let proto = self.protos.get(proto_id as usize);
+        let proto_ic_epoch = proto.map(|p| p.ic_epoch)?;
+        let is_large_fn = proto.is_some_and(|p| p.reg_count > 64 || p.code.len() > 512);
+        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let needs_recompile = self
             .jit_table
             .get(proto_id as usize)
@@ -2253,14 +2273,18 @@ impl Vm {
                 !entry.disabled
                     && entry.compiled.is_some()
                     && ((entry.compiled_ic_epoch != proto_ic_epoch
-                        && entry.recompile_count < MAX_JIT_RECOMPILES)
+                        && entry.recompile_count < max_recompiles)
                         || (!entry.optimized && {
-                            let has_loop = self.protos.get(proto_id as usize).is_some_and(|p| {
+                            let has_loop = proto.is_some_and(|p| {
                                 p.code.iter().any(|op| {
                                     matches!(op, crate::bytecode::OpCode::LoopBack { .. })
                                 })
                             });
-                            let tier_up_threshold = if has_loop { 1 } else { 512 };
+                            let tier_up_threshold = if has_loop {
+                                if is_large_fn { 16 } else { 1 }
+                            } else {
+                                512
+                            };
                             entry.fast_execs >= tier_up_threshold
                         }))
             });
@@ -4106,6 +4130,64 @@ mod jit_deopt_tests {
                 .filter_map(Option::as_ref)
                 .any(|e| e.deopt_count > 0);
         assert!(!any_deopt, "expected zero deopts in hot regexp loop");
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_compiles_large_function_over_64_regs_and_512_ops() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let mut src = String::from("function largeFn(n) {\n");
+        let mut expected_obj_sum: i64 = 0;
+        for i in 0..80_i64 {
+            src.push_str(&format!("  var v{i} = {{ x: {i} }};\n"));
+            expected_obj_sum += i;
+        }
+        src.push_str(
+            "  var acc = 0;\n\
+             for (var i = 0; i < n; i++) {\n\
+               var tmp = { a: i, b: i + 1 };\n\
+               acc = acc + tmp.a + v70.x + v75.x + v79.x;\n\
+             }\n\
+             return acc",
+        );
+        for i in 0..80_i64 {
+            src.push_str(&format!(" + v{i}.x"));
+        }
+        src.push_str(";\n}\nlargeFn(1500);\n");
+
+        let res = realm.eval(&src)?;
+        let n: i64 = 1500;
+        let expected = n * (n - 1) / 2 + n * (70 + 75 + 79) + expected_obj_sum;
+        assert_eq!(res.as_number(), Some(expected as f64));
+
+        let vm = realm.vm();
+        let has_large_proto = vm
+            .protos
+            .iter()
+            .any(|p| p.reg_count > 64 && p.code.len() > 512 && p.code.len() <= 2048);
+        assert!(
+            has_large_proto,
+            "expected proto with reg_count > 64 and code_len > 512"
+        );
+
+        let compiled = vm.jit_table.iter().any(Option::is_some) || !vm.osr_unboxed_cache.is_empty();
+        assert!(
+            compiled,
+            "expected large function to be compiled by JIT or OSR"
+        );
+
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts in large function");
         Ok(())
     }
 }

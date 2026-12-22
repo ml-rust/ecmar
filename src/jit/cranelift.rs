@@ -375,8 +375,8 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     let code_len = proto.code.len();
     if reg_count == 0
         || usize::from(proto.param_count) > reg_count
-        || reg_count > 64
-        || code_len > 512
+        || reg_count > 256
+        || code_len > 2048
     {
         return false;
     }
@@ -1038,8 +1038,21 @@ impl<'a> IrState<'a> {
         } else if let Some(f64_var) = self.active_f64_var(reg) {
             let fv = builder.use_var(f64_var);
             Some(self.box_f64_or_smi(builder, fv))
+        } else if let Some(&var) = self.val_vars.get(idx) {
+            Some(builder.use_var(var))
         } else {
-            Some(builder.use_var(*self.val_vars.get(idx)?))
+            let regs_ptr = builder.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, regs_ptr) as i32,
+            );
+            Some(builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                regs_ptr,
+                (idx * 8) as i32,
+            ))
         }
     }
 
@@ -1072,8 +1085,18 @@ impl<'a> IrState<'a> {
             builder.def_var(i32_var, iv);
         } else if let Some(f64_var) = self.active_f64_var(reg) {
             self.unbox_number_to_var(builder, val, f64_var, pc);
+        } else if let Some(&var) = self.val_vars.get(idx) {
+            builder.def_var(var, val);
         } else {
-            builder.def_var(*self.val_vars.get(idx)?, val);
+            let regs_ptr = builder.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, regs_ptr) as i32,
+            );
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val, regs_ptr, (idx * 8) as i32);
         }
         Some(())
     }
@@ -1091,10 +1114,7 @@ impl<'a> IrState<'a> {
         let active_i32 = self.active_i32_mask.get();
         let active_f64 = self.active_f64_mask.get();
         for (r, &var) in self.val_vars.iter().enumerate() {
-            if r < 64
-                && (mask & (1u64 << r)) != 0
-                && !self.boxed_mask.get(r).copied().unwrap_or(false)
-            {
+            if (mask & (1u64 << r)) != 0 && !self.boxed_mask.get(r).copied().unwrap_or(false) {
                 let val = if (active_i32 & (1u64 << r)) != 0
                     && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
                 {
@@ -1825,8 +1845,10 @@ fn build_ir<'a>(
         }
     }
 
-    let mut val_vars = Vec::with_capacity(reg_count);
-    for _ in 0..reg_count {
+    let is_large_fn = reg_count > 64 || proto.code.len() > 512;
+    let ssa_reg_count = if is_large_fn { 0 } else { reg_count };
+    let mut val_vars = Vec::with_capacity(ssa_reg_count);
+    for _ in 0..ssa_reg_count {
         val_vars.push(builder.declare_var(types::I64));
     }
     let live_at = compute_liveness(&proto.code, reg_count);
@@ -1837,18 +1859,28 @@ fn build_ir<'a>(
     }
     let mut i32_vars: Vec<Option<Variable>> = vec![None; reg_count];
     let mut f64_vars: Vec<Option<Variable>> = vec![None; reg_count];
-    for r in 0..reg_count.min(64) {
-        if (ir_analysis.any_i32_mask & (1u64 << r)) != 0 {
-            i32_vars[r] = Some(builder.declare_var(types::I32));
-        }
-        if (ir_analysis.any_f64_mask & (1u64 << r)) != 0 {
-            f64_vars[r] = Some(builder.declare_var(types::F64));
+    if !is_large_fn {
+        for r in 0..reg_count.min(64) {
+            if (ir_analysis.any_i32_mask & (1u64 << r)) != 0 {
+                i32_vars[r] = Some(builder.declare_var(types::I32));
+            }
+            if (ir_analysis.any_f64_mask & (1u64 << r)) != 0 {
+                f64_vars[r] = Some(builder.declare_var(types::F64));
+            }
         }
     }
     let mut preheader_by_header: Vec<Option<Block>> = vec![None; proto.code.len()];
     let mut hoisted_ta_vars: Vec<Vec<(u16, u32, Variable, Variable)>> =
-        Vec::with_capacity(ir_analysis.typed_loops.len());
-    for tloop in &ir_analysis.typed_loops {
+        Vec::with_capacity(if is_large_fn {
+            0
+        } else {
+            ir_analysis.typed_loops.len()
+        });
+    for tloop in if is_large_fn {
+        &[][..]
+    } else {
+        ir_analysis.typed_loops.as_slice()
+    } {
         if let Some(slot) = preheader_by_header.get_mut(tloop.header) {
             *slot = Some(builder.create_block());
         }
@@ -2134,7 +2166,14 @@ fn build_ir<'a>(
     };
 
     // Emit single pre-header type guard block per typed loop.
-    for (lidx, tloop) in ir_analysis.typed_loops.iter().enumerate() {
+    for (lidx, tloop) in (if is_large_fn {
+        &[][..]
+    } else {
+        ir_analysis.typed_loops.as_slice()
+    })
+    .iter()
+    .enumerate()
+    {
         let Some(pre_blk) = state
             .preheader_by_header
             .get(tloop.header)
@@ -2304,10 +2343,14 @@ fn build_ir<'a>(
     let mut active_loop_idx: Option<usize> = None;
     let mut idx = 0usize;
     while idx < proto.code.len() {
-        let next_loop_idx = ir_analysis
-            .typed_loops
-            .iter()
-            .position(|tl| idx >= tl.header && idx <= tl.back_pc);
+        let next_loop_idx = if is_large_fn {
+            None
+        } else {
+            ir_analysis
+                .typed_loops
+                .iter()
+                .position(|tl| idx >= tl.header && idx <= tl.back_pc)
+        };
         if let Some(blk) = blocks.get(idx).copied().flatten() {
             if !block_terminated {
                 if active_loop_idx.is_some() && active_loop_idx != next_loop_idx {
