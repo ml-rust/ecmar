@@ -6266,33 +6266,140 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         && let Some(ih) = arg0
             .as_handle()
             .filter(|ah| ah.kind() == crate::value::HeapKind::String)
-        && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
-        && !re.global
-        && !re.sticky
-        && !re.flags.contains('d')
     {
-        let regex = &re.regex;
-        let cached_no_match = vm
-            .lookup_last_regexp_hit(regex, ih, 0)
-            .is_some_and(|(matched, _)| !matched)
-            || vm
-                .lookup_regex_exec_cache_entry(regex, ih)
-                .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
-            || vm
-                .heap
-                .as_str(arg0)
-                .filter(|s| s.len() <= MAX_INPUT_BYTES)
-                .is_some_and(|s| {
-                    crate::vm::lookup_regexp_results_cache_slice(
-                        &vm.regexp_results_cache,
-                        regex,
-                        &s,
-                        0,
-                    )
-                    .is_some_and(|(matched, _)| !matched)
-                });
-        if cached_no_match {
-            return Ok(JsValue::null());
+        let fast_hit = if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+            && !re.global
+            && !re.sticky
+            && !re.flags.contains('d')
+        {
+            let regex = &re.regex;
+            if let Some(hit) = vm.last_regexp_hit
+                && hit.regex_ptr == std::ptr::from_ref(regex.as_ref()) as usize
+                && hit.input == ih
+                && hit.start_byte == 0
+            {
+                if !hit.matched {
+                    return Ok(JsValue::null());
+                }
+                if hit.has_spans
+                    && hit.spans_len > 0
+                    && regex.capture_names().next().is_none()
+                    && let Some(HeapObject::String(js_s)) = vm.heap.get(ih)
+                    && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
+                    && let Some((m0_start, _m0_end)) = hit.spans[0]
+                {
+                    let input_byte_len = s.len();
+                    let spans_len = hit.spans_len as usize;
+                    let spans = hit.spans;
+                    let mut bufs = [[0u8; crate::heap::INLINE_STR_MAX_BYTES]; 8];
+                    let mut all_valid = true;
+                    for i in 0..spans_len {
+                        if let Some((start, end)) = spans[i] {
+                            if end > input_byte_len || start > end {
+                                all_valid = false;
+                                break;
+                            }
+                            if !(start == 0 && end == input_byte_len) {
+                                let len = end - start;
+                                if len <= crate::heap::INLINE_STR_MAX_BYTES {
+                                    bufs[i][..len].copy_from_slice(&s.as_bytes()[start..end]);
+                                }
+                            }
+                        }
+                    }
+                    if all_valid {
+                        let regex_ptr = hit.regex_ptr;
+                        let needs_lazy_match = !vm.last_regexp_match.as_ref().is_some_and(|m| {
+                            m.input == ih
+                                && m.pending_regex.as_ref().is_some_and(|(r, sb)| {
+                                    *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
+                                })
+                        });
+                        let regex_arc = if needs_lazy_match {
+                            Some(Arc::clone(regex))
+                        } else {
+                            None
+                        };
+                        Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc)) = fast_hit {
+            let mut items = Vec::with_capacity(spans_len);
+            for i in 0..spans_len {
+                let val = match spans[i] {
+                    None => JsValue::undefined(),
+                    Some((start, end)) => {
+                        if start == 0 && end == input_byte_len {
+                            arg0
+                        } else {
+                            let len = end - start;
+                            if len == 1 {
+                                vm.get_or_alloc_ascii_char(bufs[i][0])?
+                            } else if len <= crate::heap::INLINE_STR_MAX_BYTES
+                                && let Ok(slice_str) = std::str::from_utf8(&bufs[i][..len])
+                            {
+                                JsValue::from_handle(vm.heap.alloc_str(slice_str)?)
+                            } else {
+                                JsValue::from_handle(vm.heap.alloc_sliced_string(ih, start, end)?)
+                            }
+                        }
+                    }
+                };
+                items.push(val);
+            }
+            let arr_h = vm.heap.alloc_array(items)?;
+            vm.array_props.insert(
+                arr_h,
+                crate::vm::ArrayPropBag::RegExpMatch {
+                    index: u32::try_from(m0_start).unwrap_or(u32::MAX),
+                    input: arg0,
+                    groups: JsValue::undefined(),
+                },
+            );
+            vm.array_props_len = vm.array_props.len() as u64;
+            if let Some(re_arc) = regex_arc {
+                vm.record_regexp_match_lazy(ih, re_arc, 0);
+            }
+            return Ok(JsValue::from_handle(arr_h));
+        }
+        if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+            && !re.global
+            && !re.sticky
+            && !re.flags.contains('d')
+        {
+            let regex = &re.regex;
+            let cached_no_match = vm
+                .lookup_last_regexp_hit(regex, ih, 0)
+                .is_some_and(|(matched, _)| !matched)
+                || vm
+                    .lookup_regex_exec_cache_entry(regex, ih)
+                    .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
+                || vm
+                    .heap
+                    .as_str(arg0)
+                    .filter(|s| s.len() <= MAX_INPUT_BYTES)
+                    .is_some_and(|s| {
+                        crate::vm::lookup_regexp_results_cache_slice(
+                            &vm.regexp_results_cache,
+                            regex,
+                            &s,
+                            0,
+                        )
+                        .is_some_and(|(matched, _)| !matched)
+                    });
+            if cached_no_match {
+                return Ok(JsValue::null());
+            }
         }
     }
     let (regex, global, sticky, has_indices, full_unicode, last_index, flags) = match vm.heap.get(h)
