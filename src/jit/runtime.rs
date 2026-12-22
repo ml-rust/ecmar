@@ -1286,10 +1286,9 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if !vm.heap.should_collect() {
-                let flat_str = |h: Handle| -> Option<&str> {
+                let flat_str = |h: crate::value::Handle| -> Option<&str> {
                     match vm.heap.get(h) {
-                        Some(HeapObject::InlineStr(s)) => Some(s.as_str()),
-                        Some(HeapObject::String(s)) => Some(s.as_str()),
+                        Some(HeapObject::String(s)) => s.as_flat_str(),
                         _ => None,
                     }
                 };
