@@ -1673,11 +1673,79 @@ pub(crate) fn str_replace_plain(
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
-        let sticky = matches!(
-            vm.heap.get(handle),
-            Some(crate::heap::HeapObject::RegExp(re)) if re.sticky
-        );
+    if let Some(handle) = search
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Object)
+        && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
+    {
+        let global = re.global;
+        let sticky = re.sticky;
+        if !global && !sticky && !is_callable(rep_arg) {
+            let rep_is_str = rep_arg
+                .as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::String);
+            let owned_rep = if rep_is_str {
+                None
+            } else {
+                Some(to_string_checked(vm, rep_arg)?)
+            };
+            let max_len = vm.heap.max_heap_bytes();
+            let (out, cache_update) = {
+                let regex_arc = match vm.heap.get(handle) {
+                    Some(crate::heap::HeapObject::RegExp(re)) => &re.regex,
+                    _ => {
+                        return Err(EcmaError::TypeError("Expected RegExp search value".into()));
+                    }
+                };
+                let s = vm
+                    .heap
+                    .as_str(this)
+                    .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+                let rep_cow = if owned_rep.is_none() {
+                    vm.heap.as_str(rep_arg)
+                } else {
+                    None
+                };
+                let rep_str: &str = owned_rep
+                    .as_deref()
+                    .or(rep_cow.as_deref())
+                    .unwrap_or("");
+                let cached_hit = vm
+                    .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
+                    .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
+                let (out, upd) = replace_with_regex_plain(
+                    &s,
+                    regex_arc,
+                    false,
+                    false,
+                    rep_str,
+                    cached_hit,
+                    true,
+                    max_len,
+                )?;
+                let upd = upd.map(|u| (u, Arc::clone(regex_arc)));
+                (out, upd)
+            };
+            if let Some(((matched, spans), regex_arc)) = cache_update {
+                if let Some(s) = vm
+                    .heap
+                    .flatten_string(receiver_handle)
+                    .filter(|s| s.len() <= 128)
+                    .map(str::to_owned)
+                {
+                    vm.store_regexp_results_cache(&regex_arc, &s, 0, matched, spans.clone());
+                }
+                vm.store_regex_exec_cache(regex_arc, receiver_handle, 0, matched, spans);
+            }
+            return match out {
+                Some(s) => s.alloc_in(&mut vm.heap),
+                None => Ok(this),
+            };
+        }
+        let regex = match vm.heap.get(handle) {
+            Some(crate::heap::HeapObject::RegExp(re)) => Arc::clone(&re.regex),
+            _ => return Err(EcmaError::TypeError("Expected RegExp search value".into())),
+        };
         if global {
             set_regexp_last_index(vm, handle, 0);
         }
@@ -1688,10 +1756,13 @@ pub(crate) fn str_replace_plain(
             };
             return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
         }
-        let rep_str = if let Some(s) = vm.heap.as_str(rep_arg) {
-            s.into_owned()
+        let rep_is_str = rep_arg
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String);
+        let owned_rep = if rep_is_str {
+            None
         } else {
-            to_string_checked(vm, rep_arg)?
+            Some(to_string_checked(vm, rep_arg)?)
         };
         let max_len = vm.heap.max_heap_bytes();
         let (out, cache_update) = {
@@ -1699,34 +1770,18 @@ pub(crate) fn str_replace_plain(
                 .heap
                 .as_str(this)
                 .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-            let cached_hit = if !global && !sticky {
-                vm.lookup_regex_exec_cache(&regex, receiver_handle, 0)
-                    .or_else(|| vm.lookup_regexp_results_cache(&regex, &s, 0))
+            let rep_cow = if owned_rep.is_none() {
+                vm.heap.as_str(rep_arg)
             } else {
                 None
             };
-            replace_with_regex_plain(
-                &s,
-                &regex,
-                global,
-                sticky,
-                &rep_str,
-                cached_hit,
-                !global && !sticky,
-                max_len,
-            )?
+            let rep_str: &str = owned_rep
+                .as_deref()
+                .or(rep_cow.as_deref())
+                .unwrap_or("");
+            replace_with_regex_plain(&s, &regex, global, sticky, rep_str, None, false, max_len)?
         };
         if let Some((matched, spans)) = cache_update {
-            if !global
-                && !sticky
-                && let Some(s) = vm
-                    .heap
-                    .flatten_string(receiver_handle)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-            {
-                vm.store_regexp_results_cache(&regex, &s, 0, matched, spans.clone());
-            }
             vm.store_regex_exec_cache(regex, receiver_handle, 0, matched, spans);
         }
         return match out {
@@ -1734,12 +1789,12 @@ pub(crate) fn str_replace_plain(
             None => Ok(this),
         };
     }
-    let needle = if let Some(s) = vm.heap.as_str(search) {
-        s.into_owned()
-    } else {
-        to_string_checked(vm, search)?
-    };
     if is_callable(rep_arg) {
+        let needle = if let Some(s) = vm.heap.as_str(search) {
+            s.into_owned()
+        } else {
+            to_string_checked(vm, search)?
+        };
         let (s, is_ascii) = {
             let (s, a) = receiver_str_info(vm, this)?;
             (s.into_owned(), a)
@@ -1766,22 +1821,51 @@ pub(crate) fn str_replace_plain(
         }
         return Ok(this);
     }
-    let replacement = if let Some(s) = vm.heap.as_str(rep_arg) {
-        s.into_owned()
+    let search_is_str = search
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String);
+    let rep_is_str = rep_arg
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String);
+    let owned_needle = if search_is_str {
+        None
     } else {
-        to_string_checked(vm, rep_arg)?
+        Some(to_string_checked(vm, search)?)
+    };
+    let owned_rep = if rep_is_str {
+        None
+    } else {
+        Some(to_string_checked(vm, rep_arg)?)
     };
     let max_len = vm.heap.max_heap_bytes();
     let out: EcmaResult<Option<SmallStrBuf>> = (|| {
         let (s, _) = receiver_str_info(vm, this)?;
-        match s.find(&needle) {
+        let needle_cow = if owned_needle.is_none() {
+            vm.heap.as_str(search)
+        } else {
+            None
+        };
+        let rep_cow = if owned_rep.is_none() {
+            vm.heap.as_str(rep_arg)
+        } else {
+            None
+        };
+        let needle: &str = owned_needle
+            .as_deref()
+            .or(needle_cow.as_deref())
+            .unwrap_or("");
+        let replacement: &str = owned_rep
+            .as_deref()
+            .or(rep_cow.as_deref())
+            .unwrap_or("");
+        match s.find(needle) {
             None => Ok(None),
             Some(pos) => {
                 let new_len = s.len() - needle.len() + replacement.len();
                 if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$') {
                     let mut buf = SmallStrBuf::new();
                     buf.push_str(&s[..pos]);
-                    buf.push_str(&replacement);
+                    buf.push_str(replacement);
                     buf.push_str(&s[pos + needle.len()..]);
                     Ok(Some(buf))
                 } else {
@@ -1789,8 +1873,8 @@ pub(crate) fn str_replace_plain(
                     buf.push_str(&s[..pos]);
                     expand_replacement_into(
                         &mut buf,
-                        &replacement,
-                        &needle,
+                        replacement,
+                        needle,
                         &s,
                         pos,
                         pos + needle.len(),

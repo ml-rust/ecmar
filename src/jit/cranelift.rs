@@ -988,6 +988,7 @@ struct LocalTaEntry {
     ptr_var: Variable,
     len_var: Variable,
     writable: bool,
+    checked_min_len: u32,
 }
 
 struct IrState<'a> {
@@ -1007,6 +1008,7 @@ struct IrState<'a> {
     active_f64_mask: Cell<u64>,
     local_f64: [Cell<Option<Value>>; 64],
     local_f64_dirty: Cell<u64>,
+    local_const_smi: [Cell<Option<i32>>; 64],
     active_mod_i32_mask: Cell<u64>,
     active_mod_f64_mask: Cell<u64>,
     active_no_overflow_inc_mask: Cell<u64>,
@@ -1014,6 +1016,7 @@ struct IrState<'a> {
     active_loop_idx: Cell<Option<usize>>,
     hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
     local_ta_cache: std::cell::RefCell<Vec<LocalTaEntry>>,
+    block_starts: Vec<bool>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
     virtual_allocs: VirtualAllocPlan,
@@ -1136,17 +1139,20 @@ impl<'a> IrState<'a> {
                 builder.def_var(ptr_var, zero_ptr);
             }
         }
-        let local_cache = self.local_ta_cache.borrow();
+        let mut local_cache = self.local_ta_cache.borrow_mut();
         if !local_cache.is_empty() {
             let zero_ptr = builder.ins().iconst(self.ptr_ty, 0);
-            for e in local_cache.iter() {
+            for e in local_cache.iter_mut() {
                 builder.def_var(e.ptr_var, zero_ptr);
+                e.checked_min_len = 0;
             }
         }
+        self.clear_all_local_const_smis();
     }
 
     fn clear_local_ta_cache(&self) {
         self.local_ta_cache.borrow_mut().clear();
+        self.clear_all_local_const_smis();
     }
 
     fn invalidate_local_ta_reg(&self, reg: u16) {
@@ -1162,6 +1168,17 @@ impl<'a> IrState<'a> {
             .iter()
             .copied()
             .find(|e| e.reg == reg && (!need_writable || e.writable))
+    }
+
+    fn set_local_ta_checked_min_len(&self, reg: u16, need_writable: bool, min_len: u32) {
+        let mut cache = self.local_ta_cache.borrow_mut();
+        if let Some(e) = cache
+            .iter_mut()
+            .find(|e| e.reg == reg && (!need_writable || e.writable))
+            && min_len > e.checked_min_len
+        {
+            e.checked_min_len = min_len;
+        }
     }
 
     fn find_active_hoisted_ta(&self, reg: u16) -> Option<(u32, Variable, Variable, Option<u16>)> {
@@ -1282,7 +1299,36 @@ impl<'a> IrState<'a> {
         self.local_f64[reg as usize].get()
     }
 
+    fn get_local_const_smi(&self, reg: u16) -> Option<i32> {
+        let idx = reg as usize;
+        if idx >= 64 || self.boxed_mask.get(idx).copied().unwrap_or(true) {
+            return None;
+        }
+        self.local_const_smi[idx].get()
+    }
+
+    fn set_local_const_smi(&self, reg: u16, val: i32) {
+        let idx = reg as usize;
+        if idx < 64 && !self.boxed_mask.get(idx).copied().unwrap_or(true) {
+            self.local_const_smi[idx].set(Some(val));
+        }
+    }
+
+    fn clear_local_const_smi(&self, reg: u16) {
+        let idx = reg as usize;
+        if idx < 64 {
+            self.local_const_smi[idx].set(None);
+        }
+    }
+
+    fn clear_all_local_const_smis(&self) {
+        for slot in &self.local_const_smi {
+            slot.set(None);
+        }
+    }
+
     fn set_local_f64(&self, reg: u16, fv: Value) {
+        self.clear_local_const_smi(reg);
         self.invalidate_local_ta_reg(reg);
         if self.val_var(reg as usize).is_some()
             && (reg as usize) < 64
@@ -1297,6 +1343,7 @@ impl<'a> IrState<'a> {
     }
 
     fn set_local_f64_clean(&self, reg: u16, fv: Value) {
+        self.clear_local_const_smi(reg);
         if self.val_var(reg as usize).is_some()
             && (reg as usize) < 64
             && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
@@ -1308,6 +1355,7 @@ impl<'a> IrState<'a> {
     }
 
     fn clear_local_f64_reg(&self, reg: u16) {
+        self.clear_local_const_smi(reg);
         if (reg as usize) < 64 {
             self.local_f64[reg as usize].set(None);
             self.local_f64_dirty
@@ -1341,6 +1389,7 @@ impl<'a> IrState<'a> {
             }
         }
         self.clear_all_local_f64();
+        self.clear_all_local_const_smis();
     }
 
     fn read_reg(&self, builder: &mut FunctionBuilder<'_>, reg: u16, pc: u32) -> Option<Value> {
@@ -1392,6 +1441,7 @@ impl<'a> IrState<'a> {
         pc: u32,
     ) -> Option<()> {
         self.clear_local_f64_reg(reg);
+        self.clear_local_const_smi(reg);
         self.invalidate_local_ta_reg(reg);
         let idx = reg as usize;
         if *self.boxed_mask.get(idx)? {
@@ -2174,8 +2224,12 @@ fn build_ir<'a>(
     let error_block = builder.create_block();
 
     let starts = collect_block_starts(&proto.code, osr_entry);
+    let mut block_starts = vec![false; proto.code.len()];
     let mut blocks: Vec<Option<Block>> = vec![None; proto.code.len()];
     for &idx in &starts {
+        if let Some(slot) = block_starts.get_mut(idx) {
+            *slot = true;
+        }
         if let Some(slot) = blocks.get_mut(idx) {
             *slot = Some(builder.create_block());
         }
@@ -2548,6 +2602,7 @@ fn build_ir<'a>(
         active_f64_mask: Cell::new(0),
         local_f64: [const { Cell::new(None) }; 64],
         local_f64_dirty: Cell::new(0),
+        local_const_smi: [const { Cell::new(None) }; 64],
         active_mod_i32_mask: Cell::new(0),
         active_mod_f64_mask: Cell::new(0),
         active_no_overflow_inc_mask: Cell::new(0),
@@ -2555,6 +2610,7 @@ fn build_ir<'a>(
         active_loop_idx: Cell::new(None),
         hoisted_ta_vars,
         local_ta_cache: std::cell::RefCell::new(Vec::new()),
+        block_starts,
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
         virtual_allocs: ir_analysis.virtual_allocs,
@@ -3164,7 +3220,7 @@ fn emit_op(
     ) {
         state.flush_and_clear_local_f64(builder);
     }
-    match op {
+    let result = match op {
         OpCode::Nop => Some(false),
         OpCode::LoadConst { dst, idx } => emit_load_const(builder, state, pc, dst, idx),
         OpCode::LoadSmi { dst, val } => {
@@ -3177,7 +3233,8 @@ fn emit_op(
                     .iconst(types::I64, JsValue::from_int(val).to_bits() as i64);
                 state.write_reg(builder, dst, bits, pc)?;
             }
-            Some(false)
+            state.set_local_const_smi(dst, val);
+            return Some(false);
         }
         OpCode::LoadBool { dst, val } => {
             let bits = builder
@@ -3494,7 +3551,14 @@ fn emit_op(
             Some(false)
         }
         _ => None,
+    };
+    let mut def_mask = op_use_def(op, 0).1;
+    while def_mask != 0 {
+        let r = def_mask.trailing_zeros() as u16;
+        def_mask &= def_mask - 1;
+        state.clear_local_const_smi(r);
     }
+    result
 }
 
 fn emit_single_op_fallback(
@@ -6457,6 +6521,139 @@ fn emit_set_prop(
     Some(false)
 }
 
+fn scan_block_max_const_ta_idx(
+    proto: &FunctionProto,
+    start_pc: usize,
+    obj_reg: u16,
+    block_starts: &[bool],
+    initial_const_smis: &[Cell<Option<i32>>; 64],
+) -> Option<u32> {
+    let mut const_smis = [None; 64];
+    for (i, slot) in initial_const_smis.iter().enumerate() {
+        const_smis[i] = slot.get();
+    }
+    let mut count = 0u32;
+    let mut max_k = 0u32;
+    let mut pc = start_pc;
+    while pc < proto.code.len() {
+        if pc != start_pc && block_starts.get(pc).copied().unwrap_or(true) {
+            break;
+        }
+        let op = proto.code[pc];
+        match op {
+            OpCode::LoadSmi { dst, val } => {
+                if dst == obj_reg {
+                    break;
+                }
+                if (dst as usize) < 64 {
+                    const_smis[dst as usize] = Some(val);
+                }
+            }
+            OpCode::GetIndex { dst, obj, key } => {
+                if obj == obj_reg
+                    && (key as usize) < 64
+                    && let Some(k) = const_smis[key as usize]
+                    && (0..=64).contains(&k)
+                {
+                    let ku = k as u32;
+                    if count == 0 || ku > max_k {
+                        max_k = ku;
+                    }
+                    count += 1;
+                }
+                if dst == obj_reg {
+                    break;
+                }
+                if (dst as usize) < 64 {
+                    const_smis[dst as usize] = None;
+                }
+            }
+            OpCode::SetIndex { obj, key, .. } => {
+                if obj == obj_reg
+                    && (key as usize) < 64
+                    && let Some(k) = const_smis[key as usize]
+                    && (0..=64).contains(&k)
+                {
+                    let ku = k as u32;
+                    if count == 0 || ku > max_k {
+                        max_k = ku;
+                    }
+                    count += 1;
+                }
+            }
+            OpCode::Jump { .. }
+            | OpCode::JumpIfFalse { .. }
+            | OpCode::JumpIfTrue { .. }
+            | OpCode::JumpIfNullish { .. }
+            | OpCode::JumpIfUndef { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::Return { .. }
+            | OpCode::Throw { .. }
+            | OpCode::ThrowTypeError { .. }
+            | OpCode::Call { .. }
+            | OpCode::CallMethod { .. }
+            | OpCode::New { .. }
+            | OpCode::SuperCall { .. }
+            | OpCode::Await { .. }
+            | OpCode::Yield { .. }
+            | OpCode::DynamicImport { .. } => break,
+            _ => {
+                let (_, def_mask) = op_use_def(op, u64::MAX);
+                if (obj_reg as usize) < 64 && (def_mask & (1u64 << obj_reg)) != 0 {
+                    break;
+                }
+                let is_pure_local = matches!(
+                    op,
+                    OpCode::Nop
+                        | OpCode::LoadConst { .. }
+                        | OpCode::LoadBool { .. }
+                        | OpCode::LoadUndef { .. }
+                        | OpCode::LoadNull { .. }
+                        | OpCode::LoadThis { .. }
+                        | OpCode::Move { .. }
+                        | OpCode::Add { .. }
+                        | OpCode::AddInt { .. }
+                        | OpCode::Sub { .. }
+                        | OpCode::Mul { .. }
+                        | OpCode::Div { .. }
+                        | OpCode::Mod { .. }
+                        | OpCode::Neg { .. }
+                        | OpCode::Pos { .. }
+                        | OpCode::Not { .. }
+                        | OpCode::BitNot { .. }
+                        | OpCode::BitAnd { .. }
+                        | OpCode::BitOr { .. }
+                        | OpCode::BitXor { .. }
+                        | OpCode::Shl { .. }
+                        | OpCode::Shr { .. }
+                        | OpCode::UShr { .. }
+                        | OpCode::IncLocal { .. }
+                        | OpCode::Lt { .. }
+                        | OpCode::LessInt { .. }
+                        | OpCode::LtEq { .. }
+                        | OpCode::Gt { .. }
+                        | OpCode::GtEq { .. }
+                        | OpCode::StrictEq { .. }
+                        | OpCode::EqEq { .. }
+                        | OpCode::StrictNe { .. }
+                        | OpCode::BangEq { .. }
+                );
+                if !is_pure_local {
+                    break;
+                }
+                let mut m = def_mask;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    const_smis[r] = None;
+                }
+            }
+        }
+        pc += 1;
+    }
+    if count >= 2 { Some(max_k) } else { None }
+}
+
 fn emit_get_index(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -6465,15 +6662,92 @@ fn emit_get_index(
     obj: u16,
     key: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
-        state.find_active_hoisted_ta(obj).or_else(|| {
-            state
-                .find_local_ta(obj, false)
-                .map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
-        })
-    {
+    let hoisted_ta = state.find_active_hoisted_ta(obj);
+    let local_ta = if hoisted_ta.is_none() {
+        state.find_local_ta(obj, false)
+    } else {
+        None
+    };
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = hoisted_ta.or_else(|| {
+        local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
+    }) {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
+        let use_local_f64 = (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
+            && state.active_f64_var(dst).is_none()
+            && state.active_i32_var(dst).is_none()
+            && state.val_var(dst as usize).is_some()
+            && (dst as usize) < 64
+            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
+        if let Some(entry) = local_ta
+            && (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
+            && let Some(k) = state.get_local_const_smi(key)
+            && k >= 0
+            && let Some(byte_off) =
+                k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
+        {
+            let ku = k as u32;
+            let emit_const_load = |builder: &mut FunctionBuilder<'_>| -> Option<()> {
+                let val_f64 = if ta_tag == FAST_META_TA_F32 {
+                    let vf = builder.ins().load(
+                        types::F32,
+                        MemFlagsData::trusted(),
+                        data_ptr,
+                        byte_off,
+                    );
+                    builder.ins().fpromote(types::F64, vf)
+                } else {
+                    builder.ins().load(
+                        types::F64,
+                        MemFlagsData::trusted(),
+                        data_ptr,
+                        byte_off,
+                    )
+                };
+                if let Some(dst_f64_var) = state.active_f64_var(dst) {
+                    builder.def_var(dst_f64_var, val_f64);
+                } else if use_local_f64 {
+                    state.set_local_f64(dst, val_f64);
+                } else {
+                    let boxed = state.box_f64(builder, val_f64);
+                    state.write_reg(builder, dst, boxed, pc + 1)?;
+                }
+                Some(())
+            };
+            if ku < entry.checked_min_len {
+                emit_const_load(builder)?;
+                return Some(false);
+            }
+            if entry.checked_min_len == 0
+                && let Some(max_k) = scan_block_max_const_ta_idx(
+                    state.proto,
+                    pc as usize,
+                    obj,
+                    &state.block_starts,
+                    &state.local_const_smi,
+                )
+                && ku <= max_k
+            {
+                let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
+                let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
+                let max_k_val = builder.ins().iconst(types::I32, i64::from(max_k));
+                let len_ok = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, len, max_k_val);
+                let ok = builder.ins().band(ptr_ok, len_ok);
+                let hit_block = builder.create_block();
+                let deopt_block = builder.create_block();
+                builder.ins().brif(ok, hit_block, &[], deopt_block, &[]);
+
+                builder.switch_to_block(deopt_block);
+                state.jump_deopt(builder, pc);
+
+                builder.switch_to_block(hit_block);
+                emit_const_load(builder)?;
+                state.set_local_ta_checked_min_len(obj, false, max_k + 1);
+                return Some(false);
+            }
+        }
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
         let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
         let (key_i32, fast_ok) = if let Some(key_i32_var) = state.active_i32_var(key) {
@@ -6492,12 +6766,6 @@ fn emit_get_index(
             let key_ok = builder.ins().band(is_int, in_bounds);
             (k, builder.ins().band(ptr_ok, key_ok))
         };
-        let use_local_f64 = (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
-            && state.active_f64_var(dst).is_none()
-            && state.active_i32_var(dst).is_none()
-            && state.val_var(dst as usize).is_some()
-            && (dst as usize) < 64
-            && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
         let hit_block = builder.create_block();
         let slow_block = builder.create_block();
         let done_block = builder.create_block();
@@ -6995,6 +7263,7 @@ fn emit_get_index(
             ptr_var,
             len_var,
             writable: false,
+            checked_min_len: 0,
         });
     }
     if use_local_f64 {
@@ -7015,15 +7284,83 @@ fn emit_set_index(
     key: u16,
     val: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) =
-        state.find_active_hoisted_ta(obj).or_else(|| {
-            state
-                .find_local_ta(obj, true)
-                .map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
-        })
-    {
+    let hoisted_ta = state.find_active_hoisted_ta(obj);
+    let local_ta = if hoisted_ta.is_none() {
+        state.find_local_ta(obj, true)
+    } else {
+        None
+    };
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = hoisted_ta.or_else(|| {
+        local_ta.map(|e| (e.ta_tag, e.ptr_var, e.len_var, None))
+    }) {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
+        if let Some(entry) = local_ta
+            && (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
+            && let Some(k) = state.get_local_const_smi(key)
+            && k >= 0
+            && let Some(byte_off) =
+                k.checked_mul(if ta_tag == FAST_META_TA_F32 { 4 } else { 8 })
+            && let Some(v_f64) = if let Some(val_f64_var) = state.active_f64_var(val) {
+                Some(builder.use_var(val_f64_var))
+            } else if let Some(fv) = state.get_local_f64(val) {
+                Some(fv)
+            } else if let Some(val_i32_var) = state.active_i32_var(val) {
+                let vi = builder.use_var(val_i32_var);
+                Some(builder.ins().fcvt_from_sint(types::F64, vi))
+            } else {
+                state
+                    .get_local_const_smi(val)
+                    .map(|sv| builder.ins().f64const(sv as f64))
+            }
+        {
+            let ku = k as u32;
+            let emit_const_store = |builder: &mut FunctionBuilder<'_>| {
+                if ta_tag == FAST_META_TA_F32 {
+                    let v_f32 = builder.ins().fdemote(types::F32, v_f64);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), v_f32, data_ptr, byte_off);
+                } else {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), v_f64, data_ptr, byte_off);
+                }
+            };
+            if ku < entry.checked_min_len {
+                emit_const_store(builder);
+                return Some(false);
+            }
+            if entry.checked_min_len == 0
+                && let Some(max_k) = scan_block_max_const_ta_idx(
+                    state.proto,
+                    pc as usize,
+                    obj,
+                    &state.block_starts,
+                    &state.local_const_smi,
+                )
+                && ku <= max_k
+            {
+                let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
+                let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
+                let max_k_val = builder.ins().iconst(types::I32, i64::from(max_k));
+                let len_ok = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, len, max_k_val);
+                let ok = builder.ins().band(ptr_ok, len_ok);
+                let hit_block = builder.create_block();
+                let deopt_block = builder.create_block();
+                builder.ins().brif(ok, hit_block, &[], deopt_block, &[]);
+
+                builder.switch_to_block(deopt_block);
+                state.jump_deopt(builder, pc);
+
+                builder.switch_to_block(hit_block);
+                emit_const_store(builder);
+                state.set_local_ta_checked_min_len(obj, true, max_k + 1);
+                return Some(false);
+            }
+        }
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
         let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
         let (key_i32, fast_ok) = if let Some(key_i32_var) = state.active_i32_var(key) {
@@ -7533,6 +7870,7 @@ fn emit_set_index(
             ptr_var,
             len_var,
             writable: true,
+            checked_min_len: 0,
         });
     }
     Some(false)
@@ -11851,5 +12189,131 @@ mod tests {
         assert_eq!(live[9], 1 << 0);
         // r3 is never live anywhere.
         assert!(live.iter().all(|&m| (m & (1 << 3)) == 0));
+    }
+
+    #[test]
+    fn jit_typed_array_const_smi_fast_path_and_oob_deopt() {
+        fn alloc_f32(vm: &mut Vm, values: &[f32]) -> JsValue {
+            let mut bytes = Vec::with_capacity(values.len() * 4);
+            for &v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let buf_h = vm
+                .heap
+                .alloc(crate::heap::HeapObject::ArrayBuffer(Box::new(
+                    crate::heap::JsArrayBuffer {
+                        data: bytes,
+                        max_byte_length: None,
+                        dirty: false,
+                        on_before_read: None,
+                        detached: false,
+                        immutable: false,
+                    },
+                )))
+                .expect("alloc buffer");
+            let ta_h = vm
+                .heap
+                .alloc(crate::heap::HeapObject::TypedArray(
+                    crate::heap::JsTypedArray {
+                        kind: crate::heap::TypedArrayKind::Float32,
+                        buffer: buf_h,
+                        byte_offset: 0,
+                        length: values.len(),
+                        auto_length: false,
+                    },
+                ))
+                .expect("alloc Float32Array");
+            vm.heap.refresh_fast_meta(ta_h);
+            JsValue::from_handle(ta_h)
+        }
+
+        let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
+        vm.heap.enable_fast_meta();
+
+        let mat_vals: [f32; 16] = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+        ];
+        let mat16 = alloc_f32(&mut vm, &mat_vals);
+        let short4 = alloc_f32(&mut vm, &[1.0, 2.0, 3.0, 4.0]);
+
+        // r0: Float32Array input/output
+        // Straight-line mat4-style loads at constant Smi indices 0, 4, 8, 12
+        // and stores at constant Smi indices 0, 12.
+        let code = vec![
+            OpCode::LoadSmi { dst: 1, val: 0 },   // 0: k = 0
+            OpCode::GetIndex {
+                dst: 2,
+                obj: 0,
+                key: 1,
+            }, // 1: cache push (checked_min_len=0)
+            OpCode::LoadSmi { dst: 1, val: 4 },   // 2: k = 4
+            OpCode::GetIndex {
+                dst: 3,
+                obj: 0,
+                key: 1,
+            }, // 3: Case B check len > 12, deopt on fail
+            OpCode::LoadSmi { dst: 1, val: 8 },   // 4: k = 8
+            OpCode::GetIndex {
+                dst: 4,
+                obj: 0,
+                key: 1,
+            }, // 5: Case A (unchecked)
+            OpCode::LoadSmi { dst: 1, val: 12 },  // 6: k = 12
+            OpCode::GetIndex {
+                dst: 5,
+                obj: 0,
+                key: 1,
+            }, // 7: Case A (unchecked)
+            OpCode::Add { dst: 6, a: 2, b: 3 },   // 8: 1 + 5 = 6
+            OpCode::Add { dst: 6, a: 6, b: 4 },   // 9: 6 + 9 = 15
+            OpCode::Add { dst: 6, a: 6, b: 5 },   // 10: 15 + 13 = 28
+            OpCode::LoadSmi { dst: 1, val: 0 },   // 11: k = 0
+            OpCode::SetIndex {
+                obj: 0,
+                key: 1,
+                val: 6,
+            }, // 12: store 28 into r0[0]
+            OpCode::LoadSmi { dst: 1, val: 12 },  // 13: k = 12
+            OpCode::SetIndex {
+                obj: 0,
+                key: 1,
+                val: 6,
+            }, // 14: store 28 into r0[12]
+            OpCode::GetIndex {
+                dst: 7,
+                obj: 0,
+                key: 1,
+            }, // 15: reload r0[12] = 28
+            OpCode::Return { src: 7 },            // 16: return 28
+        ];
+        let mut proto = make_proto(1, 8, code, Vec::new());
+        proto.index_feedback = vec![crate::bytecode::IDX_FB_TA_F32; proto.code.len()];
+
+        // Unit check for scan_block_max_const_ta_idx.
+        let block_starts = vec![false; proto.code.len()];
+        let initial_smis: [Cell<Option<i32>>; 64] = [const { Cell::new(None) }; 64];
+        initial_smis[1].set(Some(4));
+        assert_eq!(
+            scan_block_max_const_ta_idx(&proto, 3, 0, &block_starts, &initial_smis),
+            Some(12)
+        );
+        assert_eq!(
+            scan_block_max_const_ta_idx(&proto, 15, 0, &block_starts, &initial_smis),
+            None
+        );
+
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
+        let jit_fn = compiler.compile(&proto).expect("compile mat4 const ta");
+        let proto_id = vm.protos.len() as u32;
+        vm.protos.push(proto);
+
+        // Fast path: Float32Array(16) executes straight-line and returns 28.0.
+        let ok_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[mat16]);
+        assert_eq!(ok_out, JitOutcome::Value(JsValue::from_number(28.0).to_bits()));
+
+        // OOB path: Float32Array(4) bails out cleanly at pc 3 (len <= 12).
+        let oob_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[short4]);
+        assert_eq!(oob_out, JitOutcome::Bailout { resume_pc: 3 });
     }
 }

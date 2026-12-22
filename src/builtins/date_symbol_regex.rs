@@ -5001,6 +5001,42 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
+    if let Some(arg0) = args.first().copied()
+        && let Some(ih) = arg0
+            .as_handle()
+            .filter(|ah| ah.kind() == crate::value::HeapKind::String)
+        && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        && !re.global
+        && !re.sticky
+    {
+        let regex = &re.regex;
+        let cached = vm
+            .lookup_regex_exec_cache_entry(regex, ih)
+            .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
+            .or_else(|| {
+                vm.heap
+                    .flatten_string(ih)
+                    .filter(|s| s.len() <= MAX_INPUT_BYTES)
+                    .and_then(|s| {
+                        crate::vm::lookup_regexp_results_cache_slice(
+                            &vm.regexp_results_cache,
+                            regex,
+                            s,
+                            0,
+                        )
+                        .map(|(matched, _)| matched)
+                    })
+            });
+        match cached {
+            Some(false) => return Ok(JsValue::from_bool(false)),
+            Some(true) => {
+                let regex_arc = Arc::clone(regex);
+                vm.record_regexp_match_lazy(ih, regex_arc, 0);
+                return Ok(JsValue::from_bool(true));
+            }
+            None => {}
+        }
+    }
     let (regex, global, sticky, full_unicode, last_index, flags) = match vm.heap.get(h) {
         Some(HeapObject::RegExp(re)) => (
             Arc::clone(&re.regex),
@@ -5271,6 +5307,36 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
+    if let Some(arg0) = args.first().copied()
+        && let Some(ih) = arg0
+            .as_handle()
+            .filter(|ah| ah.kind() == crate::value::HeapKind::String)
+        && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        && !re.global
+        && !re.sticky
+        && !re.flags.contains('d')
+    {
+        let regex = &re.regex;
+        let cached_no_match = vm
+            .lookup_regex_exec_cache_entry(regex, ih)
+            .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
+            || vm
+                .heap
+                .flatten_string(ih)
+                .filter(|s| s.len() <= MAX_INPUT_BYTES)
+                .is_some_and(|s| {
+                    crate::vm::lookup_regexp_results_cache_slice(
+                        &vm.regexp_results_cache,
+                        regex,
+                        s,
+                        0,
+                    )
+                    .is_some_and(|(matched, _)| !matched)
+                });
+        if cached_no_match {
+            return Ok(JsValue::null());
+        }
+    }
     let (regex, global, sticky, has_indices, full_unicode, last_index, flags) = match vm.heap.get(h)
     {
         Some(HeapObject::RegExp(re)) => (
