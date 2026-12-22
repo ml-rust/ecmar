@@ -1,4 +1,4 @@
-//! High-level ECMAScript execution [`Realm`] facade.
+//! Run JavaScript, expose Rust functions and manage queued callbacks with [`Realm`].
 
 use crate::builtins::install_builtins;
 use crate::error::EcmaResult;
@@ -9,7 +9,11 @@ use crate::value::{Handle, JsValue};
 use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, Vm, VmConfig, VmStats};
 pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
-/// Isolated ECMAScript realm owning a heap, shape table, bytecode prototypes, and VM.
+/// A JavaScript environment with its own global variables and heap.
+///
+/// Reuse a realm to share definitions between scripts. Create another one
+/// for independent state. Realms share the host process and provide no
+/// security boundary for untrusted code.
 pub struct Realm {
     vm: Vm,
 }
@@ -37,7 +41,10 @@ impl Realm {
         Ok(Self { vm })
     }
 
-    /// Lexes, parses, compiles, and evaluates an ECMAScript source string.
+    /// Runs a script and returns its completion value, often the last expression.
+    ///
+    /// Evaluate modules with [`Self::eval_module`]. Call [`Self::drain_microtasks`]
+    /// separately to run pending Promise callbacks.
     pub fn eval(&mut self, source: &str) -> EcmaResult<JsValue> {
         self.vm.eval_source(source)
     }
@@ -54,7 +61,10 @@ impl Realm {
         self.vm.eval_module(url, source)
     }
 
-    /// Runs all queued Promise microtask jobs in FIFO order.
+    /// Runs queued jobs, including Promise callbacks, in the order they were added.
+    ///
+    /// A callback may queue additional jobs. This call does not drive network
+    /// requests or timers supplied by your application.
     pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
         self.vm.drain_microtasks()
     }
@@ -223,7 +233,8 @@ impl Realm {
         self.vm.heap.live_bytes()
     }
 
-    /// Returns the strict maximum heap limit in bytes.
+    /// Returns the tracked heap limit including the cost of built-in objects.
+    /// This limit covers only part of the memory used by the host process.
     #[inline]
     pub fn max_heap_bytes(&self) -> usize {
         self.vm.heap.max_heap_bytes()
@@ -235,7 +246,9 @@ impl Realm {
         self.vm.set_fuel(fuel);
     }
 
-    /// Enables or disables native JIT compilation and execution for this realm.
+    /// Requests native JavaScript compilation or switches back to bytecode.
+    /// Enabling compilation requires the `jit` feature and permission to
+    /// allocate executable memory. See [`Vm::set_jit_enabled`].
     #[inline]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.vm.set_jit_enabled(enabled);
@@ -258,7 +271,8 @@ impl Realm {
         self.vm.format_value(val)
     }
 
-    /// Returns all console entries emitted via `console.{log,warn,error}`.
+    /// Returns captured console messages in order, including earlier evaluations.
+    /// The host decides whether to print them or forward them to another log.
     #[inline]
     pub fn console_output(&self) -> &[ConsoleEntry] {
         &self.vm.console

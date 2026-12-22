@@ -1,4 +1,7 @@
-//! An embeddable JavaScript engine written in Rust.
+//! Run JavaScript in a Rust application.
+//!
+//! ecmar implements JavaScript, the language defined by ECMAScript.
+//! The application provides services such as file access and page layout.
 //!
 //! Start with a [`Realm`]. Each realm owns its globals and heap. Use
 //! [`Realm::register_host_fn`] to expose Rust callbacks and [`Realm::drain_microtasks`]
@@ -16,7 +19,10 @@
 //! }
 //! ```
 //!
-//! [`VmConfig`] controls cooperative fuel and tracked heap limits. These limits
+//! Use [`JsValue::as_number`] for calculations and [`Realm::format_value`] for display.
+//! Install a [`ModuleLoader`] when your scripts need to import other files.
+//!
+//! [`VmConfig`] lets you budget work and limit tracked heap allocations. These limits
 //! do not isolate untrusted code. The optional `jit` feature adds Cranelift
 //! native compilation to the bytecode runtime.
 

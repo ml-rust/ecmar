@@ -40,4 +40,11 @@ jobs:
           cargo doc --locked --no-deps ${{ matrix.flags }}
       - run: cargo test --locked ${{ matrix.flags }}
       - if: matrix.rust == 'stable' && matrix.flags == ''
+        name: Check the public walkthroughs
+        run: |
+          test "$(cargo run --quiet --locked --example run_file -- examples/gallery.js)" = "$(printf 'Columns 4\nResult: 4')"
+          test "$(cargo run --quiet --locked --example gallery)" = "$(printf '1024px needs 4 rows\n640px needs 7 rows')"
+          cargo run --locked --example browser_turn
+          cargo run --locked --example fuel
+      - if: matrix.rust == 'stable' && matrix.flags == ''
         run: cargo package --locked
