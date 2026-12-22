@@ -212,9 +212,20 @@ pub(crate) fn make_part(vm: &mut Vm, kind: &str, value: &str) -> EcmaResult<JsVa
     Ok(JsValue::from_handle(obj))
 }
 
-/// Reads an optional string property from `options` (undefined/null yields `None`).
+/// Checks an ECMA-402 options argument (`undefined` -> `false`, `null` -> `TypeError`).
+fn check_options_arg(options: JsValue) -> EcmaResult<bool> {
+    if options.is_undefined() {
+        return Ok(false);
+    }
+    if options.is_null() {
+        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    }
+    Ok(true)
+}
+
+/// Reads an optional string property from `options` (`undefined` yields `None`, `null` throws `TypeError`).
 pub(crate) fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<String>> {
-    if options.is_undefined() || options.is_null() {
+    if !check_options_arg(options)? {
         return Ok(None);
     }
     let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
@@ -224,9 +235,9 @@ pub(crate) fn get_opt_str(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResul
     Ok(Some(vm.format_value(val)))
 }
 
-/// Reads an optional boolean property from `options`.
+/// Reads an optional boolean property from `options` (`undefined` yields `None`, `null` throws `TypeError`).
 pub(crate) fn get_opt_bool(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<bool>> {
-    if options.is_undefined() || options.is_null() {
+    if !check_options_arg(options)? {
         return Ok(None);
     }
     let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;
@@ -236,9 +247,9 @@ pub(crate) fn get_opt_bool(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResu
     Ok(Some(vm.is_truthy(val)))
 }
 
-/// Reads an optional non-negative integer property from `options`.
+/// Reads an optional non-negative integer property from `options` (`undefined` yields `None`, `null` throws `TypeError`).
 pub(crate) fn get_opt_usize(vm: &mut Vm, options: JsValue, key: &str) -> EcmaResult<Option<usize>> {
-    if options.is_undefined() || options.is_null() {
+    if !check_options_arg(options)? {
         return Ok(None);
     }
     let val = vm.get_prop_ic(options, key, u32::MAX, 0)?;

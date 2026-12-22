@@ -2623,9 +2623,8 @@ impl Vm {
                             if excluded.contains(&k) {
                                 continue;
                             }
-                            if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
-                                let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
-                            }
+                            let v = self.get_property(s, &k)?;
+                            let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
                         }
                     }
                 }
@@ -3225,6 +3224,14 @@ impl Vm {
                 let o = self.read_reg(frame_idx, obj);
                 let k = self.read_reg(frame_idx, key);
                 let ok = self.delete_property(o, k)?;
+                if !ok
+                    && self
+                        .protos
+                        .get(proto_id as usize)
+                        .is_some_and(|p| p.is_strict)
+                {
+                    return Err(EcmaError::TypeError("Cannot delete property".into()));
+                }
                 self.write_reg(frame_idx, dst, JsValue::from_bool(ok));
             }
         }

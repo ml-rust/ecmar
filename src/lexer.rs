@@ -555,17 +555,30 @@ impl<'a> Lexer<'a> {
         {
             self.advance();
             let mut s = String::from("#");
+            let mut first = true;
             while let Some(c) = self.peek() {
                 if c == '\\' && self.peek_at(1) == Some('u') {
                     self.advance();
                     self.advance();
-                    s.push(self.read_unicode_escape()?);
+                    let decoded = self.read_unicode_escape()?;
+                    let valid = if first {
+                        is_ident_start(decoded)
+                    } else {
+                        is_ident_part(decoded)
+                    };
+                    if !valid {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid Unicode escape sequence in private identifier".into(),
+                        ));
+                    }
+                    s.push(decoded);
                 } else if is_ident_part(c) {
                     s.push(c);
                     self.advance();
                 } else {
                     break;
                 }
+                first = false;
             }
             let kind = TokenKind::PrivateIdent(s);
             self.regex_allowed = token_allows_regex(&kind);

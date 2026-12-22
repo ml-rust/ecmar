@@ -11,13 +11,14 @@ use crate::builtins::temporal::{
     TemporalZonedDateTimeData,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::property::HostData;
+use crate::heap::{HeapObject, NativeFnId};
+use crate::property::{HostData, PropertyAttributes};
 use crate::value::{Handle, JsValue};
-use crate::vm::Vm;
+use crate::vm::{NativeCallable, Vm};
 
 use super::{
     attach_methods_meta, create_intl_ctor, ctor_instance, get_opt_bool, get_opt_str, get_opt_usize,
-    make_part, resolve_locale,
+    make_part, resolve_locale, set_fn_meta,
 };
 
 /// Installs `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, and `RelativeTimeFormat`.
@@ -569,6 +570,7 @@ fn nf_data(vm: &Vm, this: JsValue) -> EcmaResult<&NumberFormatData> {
 }
 
 fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = nf_data(vm, this)?;
     let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let parts = format_number_parts(nf_data(vm, this)?, n);
     let mut out = String::new();
@@ -579,6 +581,7 @@ fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn nf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = nf_data(vm, this)?;
     let n = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let parts = format_number_parts(nf_data(vm, this)?, n);
     let mut arr = Vec::with_capacity(parts.len());
@@ -1251,11 +1254,15 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         Ok(JsValue::from_handle(obj))
     })?;
 
+    let format_getter = vm.alloc_builtin(dtf_format_getter)?;
+    set_fn_meta(vm, format_getter, "get format", 0)?;
+    let getter_attrs = PropertyAttributes::new(false, false, true);
+    vm.define_accessor(proto, "format", Some(format_getter), None, getter_attrs)?;
+
     attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", dtf_format, 1),
             ("formatToParts", dtf_format_to_parts, 1),
             ("formatRange", dtf_format_range, 2),
             ("formatRangeToParts", dtf_format_range_to_parts, 2),
@@ -1265,7 +1272,22 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
     Ok(())
 }
 
+fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = dtf_data(vm, this)?;
+    let target = vm.alloc_builtin(dtf_format)?;
+    let id = NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::Bound {
+        target,
+        this_arg: this,
+        bound_args: Vec::new(),
+    });
+    let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    set_fn_meta(vm, JsValue::from_handle(h), "", 1)?;
+    Ok(JsValue::from_handle(h))
+}
+
 fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = dtf_data(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -1294,6 +1316,7 @@ fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = dtf_data(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -1345,6 +1368,7 @@ fn dtf_data(vm: &Vm, this: JsValue) -> EcmaResult<&DateTimeFormatData> {
 }
 
 fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = dtf_data(vm, this)?;
     let input =
         extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
@@ -1356,6 +1380,7 @@ fn dtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn dtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = dtf_data(vm, this)?;
     let input =
         extract_datetime_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let parts = format_datetime_parts(dtf_data(vm, this)?, &input)?;
@@ -1632,6 +1657,11 @@ fn collator_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             "Expected Intl.Collator receiver".into(),
         ));
     };
+    if vm.heap.host_data::<CollatorData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.Collator receiver".into(),
+        ));
+    }
     let a = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
     let b = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let Some(cfg) = vm.heap.host_data::<CollatorData>(h) else {
@@ -1813,6 +1843,11 @@ fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
+    if vm.heap.host_data::<PluralRulesData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    }
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -2063,6 +2098,11 @@ fn rtf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     };
+    if vm.heap.host_data::<RelativeTimeFormatData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    }
     let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {
@@ -2084,6 +2124,11 @@ fn rtf_format_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     };
+    if vm.heap.host_data::<RelativeTimeFormatData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.RelativeTimeFormat receiver".into(),
+        ));
+    }
     let val = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
     let unit = vm.format_value(args.get(1).copied().unwrap_or_else(JsValue::undefined));
     let Some(d) = vm.heap.host_data::<RelativeTimeFormatData>(h) else {

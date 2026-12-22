@@ -3140,6 +3140,11 @@ fn dv_set(
     };
     let offset = parse_byte_length(vm, args.first().copied())?;
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let (num, bi) = if kind.is_bigint() {
+        (0.0, to_bigint_strict(vm, val)?)
+    } else {
+        (to_number_checked(vm, val)?, 0)
+    };
     let le = args.get(2).is_some_and(|v| vm.is_truthy(*v));
     let width = kind.byte_width();
     if matches!(
@@ -3167,11 +3172,6 @@ fn dv_set(
             "Offset is outside DataView bounds".into(),
         ));
     }
-    let (num, bi) = if kind.is_bigint() {
-        (0.0, to_bigint_strict(vm, val)?)
-    } else {
-        (to_number_checked(vm, val)?, 0)
-    };
     let start = dv.byte_offset + offset;
     if let Some(bytes) = vm.heap.buffer_bytes_mut(dv.buffer)
         && let Some(slice) = bytes.get_mut(start..start + width)

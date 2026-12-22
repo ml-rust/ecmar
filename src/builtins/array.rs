@@ -1367,13 +1367,25 @@ fn resolve_idx(n: f64, len: usize) -> usize {
     r.clamp(0, ilen) as usize
 }
 
+fn is_array_frozen(vm: &Vm, h: Handle) -> bool {
+    matches!(
+        vm.array_props.get(&h),
+        Some(&crate::vm::ArrayPropBag::Obj(bag))
+            if matches!(vm.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
+    )
+}
+
+fn is_array_non_extensible_or_frozen(vm: &Vm, h: Handle) -> bool {
+    matches!(
+        vm.array_props.get(&h),
+        Some(&crate::vm::ArrayPropBag::Obj(bag))
+            if matches!(vm.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
+    )
+}
+
 fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
-        if !args.is_empty()
-            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-            && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
-            && (o.frozen || !o.extensible)
-        {
+        if !args.is_empty() && is_array_non_extensible_or_frozen(vm, h) {
             return Err(EcmaError::TypeError(
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
@@ -1399,30 +1411,31 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 
 fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
-        let non_empty = matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Array(elems)) if !elems.is_empty()
-        );
-        if non_empty
-            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-            && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
-            && o.frozen
-        {
-            return Err(EcmaError::TypeError(
-                "Cannot modify a non-extensible or frozen array".into(),
-            ));
+        let (non_empty, last_is_hole) = match vm.heap.get(h) {
+            Some(HeapObject::Array(elems)) => (
+                !elems.is_empty(),
+                elems.last().is_some_and(|v| v.is_empty()),
+            ),
+            _ => (false, false),
+        };
+        if !last_is_hole {
+            if non_empty && is_array_frozen(vm, h) {
+                return Err(EcmaError::TypeError(
+                    "Cannot modify a non-extensible or frozen array".into(),
+                ));
+            }
+            let popped = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+                elems.pop()
+            } else {
+                None
+            };
+            return if let Some(val) = popped {
+                vm.heap.shrink_accounting(8);
+                Ok(val.or_undefined())
+            } else {
+                Ok(JsValue::undefined())
+            };
         }
-        let popped = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-            elems.pop()
-        } else {
-            None
-        };
-        return if let Some(val) = popped {
-            vm.heap.shrink_accounting(8);
-            Ok(val.or_undefined())
-        } else {
-            Ok(JsValue::undefined())
-        };
     }
     require_object_like(this)?;
     let len = to_length(vm, this)?;
@@ -1433,7 +1446,18 @@ fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
     let new_len = len - 1;
     let key = JsValue::from_int(new_len as i32);
     let val = vm.get_index(this, key)?;
-    let _ = vm.delete_property(this, key)?;
+    if !vm.delete_property(this, key)? {
+        return Err(EcmaError::TypeError(
+            "Cannot delete non-configurable property".into(),
+        ));
+    }
+    if let Some(h) = array_handle(vm, this)
+        && is_array_frozen(vm, h)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot modify a non-extensible or frozen array".into(),
+        ));
+    }
     vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
     Ok(val.or_undefined())
 }
@@ -1448,6 +1472,11 @@ fn has_property_mop(vm: &mut Vm, this: JsValue, key: JsValue) -> EcmaResult<bool
 
 fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
+        if !args.is_empty() && is_array_non_extensible_or_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         vm.heap.grow_accounting(args.len().saturating_mul(8))?;
         let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
             if !args.is_empty() {
@@ -1491,6 +1520,15 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
+        let non_empty = matches!(
+            vm.heap.get(h),
+            Some(HeapObject::Array(elems)) if !elems.is_empty()
+        );
+        if non_empty && is_array_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         let shifted = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
             if elems.is_empty() {
                 None
@@ -2196,14 +2234,17 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         }
         let len = len_usize as isize;
         let start = if let Some(from) = args.get(1).copied() {
-            let n = vm.to_number(from);
-            if n.is_nan() || n == 0.0 {
-                0
+            let n = to_integer_or_infinity(vm, from)?;
+            if n >= 0.0 {
+                if n.is_infinite() {
+                    len - 1
+                } else {
+                    (n as isize).min(len - 1)
+                }
             } else if n.is_infinite() {
-                if n > 0.0 { len - 1 } else { -1 }
+                -1
             } else {
-                let i = n.trunc() as isize;
-                if i >= 0 { i.min(len - 1) } else { len + i }
+                len + n as isize
             }
         } else {
             len - 1
@@ -2554,6 +2595,16 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         };
         let species = array_species_create(vm, this, del_count)?;
         let items = if args.len() > 2 { &args[2..] } else { &[] };
+        if (del_count > 0 || !items.is_empty()) && is_array_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
+        if items.len() > del_count && is_array_non_extensible_or_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         let removed: Vec<JsValue> = if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             a.splice(start..start + del_count, items.iter().copied())
                 .collect()
@@ -2864,6 +2915,15 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
+        let len = match vm.heap.get(h) {
+            Some(HeapObject::Array(a)) => a.len(),
+            _ => 0,
+        };
+        if len > 1 && is_array_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             a.reverse();
         }
@@ -3151,6 +3211,11 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
             _ => len,
         };
+        if start < end && is_array_frozen(vm, h) {
+            return Err(EcmaError::TypeError(
+                "Cannot modify a non-extensible or frozen array".into(),
+            ));
+        }
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             for slot in a.iter_mut().take(end).skip(start) {
                 *slot = val;
@@ -3195,6 +3260,7 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(this);
     }
     if let Some(h) = dense_array_handle(vm, this)
+        && !is_array_frozen(vm, h)
         && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
         && start + count <= a.len()
         && target + count <= a.len()

@@ -725,6 +725,18 @@ impl Parser {
             let body = self.parse_function_body()?;
             Self::check_use_strict_params(&params, &body)?;
             let strict = self.is_strict || Self::body_has_use_strict(&body);
+            if strict
+                && !self.is_strict
+                && let Some(n) = &name
+            {
+                validate_binding_name(
+                    n,
+                    is_async || self.is_module,
+                    is_generator,
+                    self.is_module,
+                    true,
+                )?;
+            }
             self.validate_params(&params, is_async, is_generator, false, false, strict)?;
             Ok(FuncDecl {
                 name,

@@ -598,6 +598,7 @@ fn is_arithmetic_calendar(calendar: &str) -> bool {
             | "ethioaa"
             | "islamic-civil"
             | "islamic-tbla"
+            | "islamic-umalqura"
             | "indian"
             | "hebrew"
             | "persian"
@@ -615,7 +616,7 @@ fn eth_epoch_day(calendar: &str) -> Option<i64> {
 
 fn isl_epoch_day(calendar: &str) -> Option<i64> {
     match calendar {
-        "islamic-civil" => Some(ISLAMIC_CIVIL_EPOCH_DAY),
+        "islamic-civil" | "islamic-umalqura" => Some(ISLAMIC_CIVIL_EPOCH_DAY),
         "islamic-tbla" => Some(ISLAMIC_TBLA_EPOCH_DAY),
         _ => None,
     }
@@ -1110,6 +1111,7 @@ fn normalize_calendar(raw: Option<&str>) -> EcmaResult<String> {
         Some(s) if s.eq_ignore_ascii_case("ethioaa") => Ok("ethioaa".to_string()),
         Some(s) if s.eq_ignore_ascii_case("islamic-civil") => Ok("islamic-civil".to_string()),
         Some(s) if s.eq_ignore_ascii_case("islamic-tbla") => Ok("islamic-tbla".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("islamic-umalqura") => Ok("islamic-umalqura".to_string()),
         Some(s) if s.eq_ignore_ascii_case("indian") => Ok("indian".to_string()),
         Some(s) if s.eq_ignore_ascii_case("hebrew") => Ok("hebrew".to_string()),
         Some(s) if s.eq_ignore_ascii_case("persian") => Ok("persian".to_string()),
@@ -1194,7 +1196,7 @@ fn calendar_era_and_year(
             let (cy, _, _) = iso_to_cal_ymd(calendar, year, month, day);
             Some(("aa", cy))
         }
-        "islamic-civil" | "islamic-tbla" => {
+        "islamic-civil" | "islamic-tbla" | "islamic-umalqura" => {
             let (cy, _, _) = iso_to_cal_ymd(calendar, year, month, day);
             if cy >= 1 {
                 Some(("ah", cy))
@@ -1225,8 +1227,8 @@ fn cal_year_from_era(calendar: &str, era: &str, era_year: i32) -> EcmaResult<i32
         ("ethiopic", "am") => Ok(era_year),
         ("ethiopic", "aa") => Ok(era_year - 5500),
         ("ethioaa", "aa") => Ok(era_year),
-        ("islamic-civil" | "islamic-tbla", "ah") => Ok(era_year),
-        ("islamic-civil" | "islamic-tbla", "bh") => Ok(1 - era_year),
+        ("islamic-civil" | "islamic-tbla" | "islamic-umalqura", "ah") => Ok(era_year),
+        ("islamic-civil" | "islamic-tbla" | "islamic-umalqura", "bh") => Ok(1 - era_year),
         ("indian", "shaka") => Ok(era_year),
         ("hebrew", "am") => Ok(era_year),
         ("persian", "ap") => Ok(era_year),
@@ -1365,7 +1367,7 @@ fn normalize_calendar_or_iso(raw: Option<&str>) -> EcmaResult<String> {
             }
             let trimmed = s.trim();
             if trimmed.contains('[') {
-                let (core, _, cal_ann) = strip_annotations(trimmed);
+                let (core, _, cal_ann) = strip_annotations(trimmed)?;
                 if parse_iso_datetime_full_inner(core, true).is_ok()
                     || parse_iso_date_core_inner(core, true).is_ok()
                     || is_iso_year_month_or_month_day(core)
@@ -1398,8 +1400,20 @@ fn parse_digits(s: &str) -> EcmaResult<u64> {
         .map_err(|_| EcmaError::RangeError(format!("Numeric field overflow: {s}")))
 }
 
+/// Returns `true` if `key` matches the RFC 9557 / Temporal annotation key grammar `^[a-z_][a-z0-9_-]*$`.
+fn is_valid_annotation_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 /// Strips trailing `[...]` bracket annotations, returning `(core, tz_annotation, calendar_annotation)`.
-fn strip_annotations(input: &str) -> (&str, Option<String>, Option<String>) {
+fn strip_annotations(input: &str) -> EcmaResult<(&str, Option<String>, Option<String>)> {
     let mut rest = input;
     let mut tz = None;
     let mut cal = None;
@@ -1409,15 +1423,22 @@ fn strip_annotations(input: &str) -> (&str, Option<String>, Option<String>) {
         };
         let inner = &rest[open + 1..rest.len() - 1];
         let inner = inner.strip_prefix('!').unwrap_or(inner);
-        if let Some(ca) = inner.strip_prefix("u-ca=") {
-            // Scanning right-to-left: overwrite so the leftmost calendar annotation wins.
-            cal = Some(ca.to_string());
+        if let Some((key, val)) = inner.split_once('=') {
+            if !is_valid_annotation_key(key) {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid annotation key: {key}"
+                )));
+            }
+            if key == "u-ca" {
+                // Scanning right-to-left: overwrite so the leftmost calendar annotation wins.
+                cal = Some(val.to_string());
+            }
         } else if tz.is_none() {
             tz = Some(inner.to_string());
         }
         rest = &rest[..open];
     }
-    (rest, tz, cal)
+    Ok((rest, tz, cal))
 }
 
 /// Formats an ISO year with 4 digits for `0..=9999`, or `±YYYYYY` outside that range.
@@ -1695,7 +1716,7 @@ fn parse_iso_datetime_full_inner(
     Option<i128>,
     Option<String>,
 )> {
-    let (core, tz_ann, cal_ann) = strip_annotations(raw.trim());
+    let (core, tz_ann, cal_ann) = strip_annotations(raw.trim())?;
     let calendar = normalize_calendar(cal_ann.as_deref())?;
     let (date_str, time_and_off) = match core.find(['T', 't', ' ']) {
         Some(idx) => (&core[..idx], Some(&core[idx + 1..])),
@@ -2127,6 +2148,7 @@ fn format_iso_duration(d: &TemporalDurationData) -> String {
 fn add_date_duration(
     date: &TemporalPlainDateData,
     d: &TemporalDurationData,
+    overflow: &str,
 ) -> EcmaResult<TemporalPlainDateData> {
     let total_months = i64::from(date.year) * 12
         + i64::from(date.month - 1)
@@ -2134,10 +2156,20 @@ fn add_date_duration(
         + (d.months as i64);
     let new_year = total_months.div_euclid(12) as i32;
     let new_month = (total_months.rem_euclid(12) + 1) as u8;
-    let clamped_day = date.day.min(days_in_month(new_year, new_month));
-    let days = epoch_days_from_ymd(new_year, new_month, clamped_day)
-        + (d.weeks as i64) * 7
-        + (d.days as i64);
+    let max_day = days_in_month(new_year, new_month);
+    let day = if date.day > max_day {
+        if overflow == "reject" {
+            return Err(EcmaError::RangeError(format!(
+                "Day {} out of range for {new_year}-{new_month:02} (max {max_day})",
+                date.day
+            )));
+        }
+        max_day
+    } else {
+        date.day
+    };
+    let days =
+        epoch_days_from_ymd(new_year, new_month, day) + (d.weeks as i64) * 7 + (d.days as i64);
     if !(MIN_EPOCH_DAY..=MAX_EPOCH_DAY).contains(&days) {
         return Err(EcmaError::RangeError("Resulting date out of range".into()));
     }
@@ -3030,7 +3062,7 @@ fn to_plain_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainTime
     }
     if let Some(s) = vm.heap.as_str(val) {
         let s = s.trim();
-        let (core, _, _) = strip_annotations(s);
+        let (core, _, _) = strip_annotations(s)?;
         let time_part = if let Some(rest) = core.strip_prefix(['T', 't']) {
             rest
         } else if let Some(idx) = core.find(['T', 't', ' ']) {
@@ -3126,7 +3158,7 @@ fn to_plain_year_month_data_with_overflow(
         return Ok(ym.clone());
     }
     if let Some(s) = vm.heap.as_str(val) {
-        let (core, _, cal_ann) = strip_annotations(s.trim());
+        let (core, _, cal_ann) = strip_annotations(s.trim())?;
         let calendar = normalize_calendar(cal_ann.as_deref())?;
         let parts: Vec<&str> = core.split('-').collect();
         let (sign, y_str, m_str) = if core.starts_with('-') && parts.len() >= 3 {
@@ -3194,7 +3226,7 @@ fn to_plain_month_day_data_with_overflow(
         return Ok(md.clone());
     }
     if let Some(s) = vm.heap.as_str(val) {
-        let (core, _, cal_ann) = strip_annotations(s.trim());
+        let (core, _, cal_ann) = strip_annotations(s.trim())?;
         let calendar = normalize_calendar(cal_ann.as_deref())?;
         let trimmed = core.strip_prefix("--").unwrap_or(core);
         let parts: Vec<&str> = trimmed.split('-').collect();
@@ -3706,8 +3738,8 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         }
         let base = to_plain_date_data(vm, rel_val)?;
         let base_days = epoch_days_from_ymd(base.year, base.month, base.day);
-        let end_a = add_date_duration(&base, &a)?;
-        let end_b = add_date_duration(&base, &b)?;
+        let end_a = add_date_duration(&base, &a, "constrain")?;
+        let end_b = add_date_duration(&base, &b, "constrain")?;
         let days_a = epoch_days_from_ymd(end_a.year, end_a.month, end_a.day) - base_days;
         let days_b = epoch_days_from_ymd(end_b.year, end_b.month, end_b.day) - base_days;
         let na = i128::from(days_a) * NS_PER_DAY + duration_time_ns(&a, false);
@@ -4169,14 +4201,14 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     define_method(vm, proto, "add", 1, |vm, this, args| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
-        let next = add_date_duration(&d, &dur)?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let next = add_date_duration(&d, &dur, overflow)?;
         alloc_with_data(vm, "PlainDate", next)
     })?;
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
         let neg = TemporalDurationData {
             years: -dur.years,
             months: -dur.months,
@@ -4184,7 +4216,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
             days: -dur.days,
             ..Default::default()
         };
-        let next = add_date_duration(&d, &neg)?;
+        let next = add_date_duration(&d, &neg, overflow)?;
         alloc_with_data(vm, "PlainDate", next)
     })?;
     define_method(vm, proto, "until", 1, |vm, this, args| {
@@ -4798,8 +4830,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "add", 1, |vm, this, args| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
-        let d_added = add_date_duration(&dt.date, &dur)?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let d_added = add_date_duration(&dt.date, &dur, overflow)?;
         let ns = ymd_time_to_epoch_ns(&d_added, &dt.time, 0)? + duration_time_ns(&dur, false);
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
@@ -4811,7 +4843,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
         let neg = TemporalDurationData {
             years: -dur.years,
             months: -dur.months,
@@ -4819,7 +4851,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             days: -dur.days,
             ..Default::default()
         };
-        let d_sub = add_date_duration(&dt.date, &neg)?;
+        let d_sub = add_date_duration(&dt.date, &neg, overflow)?;
         let ns = ymd_time_to_epoch_ns(&d_sub, &dt.time, 0)? - duration_time_ns(&dur, false);
         let (date, time) = epoch_ns_to_date_time(ns, 0, &dt.date.calendar);
         alloc_with_data(
@@ -5701,9 +5733,9 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "add", 1, |vm, this, args| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
         let (d, time, off) = zdt_parts(&z)?;
-        let d_next = add_date_duration(&d, &dur)?;
+        let d_next = add_date_duration(&d, &dur, overflow)?;
         let epoch_ns = ymd_time_to_epoch_ns(&d_next, &time, off)? + duration_time_ns(&dur, false);
         if epoch_ns.abs() > MAX_INSTANT_NS {
             return Err(EcmaError::RangeError("ZonedDateTime out of range".into()));
@@ -5721,7 +5753,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
-        let _ = parse_overflow(vm, arg(args, 1))?;
+        let overflow = parse_overflow(vm, arg(args, 1))?;
         let (d, time, off) = zdt_parts(&z)?;
         let neg = TemporalDurationData {
             years: -dur.years,
@@ -5730,7 +5762,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             days: -dur.days,
             ..Default::default()
         };
-        let d_next = add_date_duration(&d, &neg)?;
+        let d_next = add_date_duration(&d, &neg, overflow)?;
         let epoch_ns = ymd_time_to_epoch_ns(&d_next, &time, off)? - duration_time_ns(&dur, false);
         if epoch_ns.abs() > MAX_INSTANT_NS {
             return Err(EcmaError::RangeError("ZonedDateTime out of range".into()));

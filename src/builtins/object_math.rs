@@ -456,6 +456,34 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     } else {
         Vec::new()
     };
+    let bound_arg_count = bound_args.len() as f64;
+    let mut len = 0.0_f64;
+    let len_key = vm.heap.alloc_string("length")?;
+    let target_has_length = has_own_impl(vm, this, len_key)?.as_bool().unwrap_or(false);
+    if target_has_length {
+        let target_len = vm.get_property(this, "length")?;
+        if target_len.is_number() {
+            let n = target_len.as_f64().unwrap_or(0.0);
+            if n.is_infinite() && n.is_sign_positive() {
+                len = f64::INFINITY;
+            } else if n.is_infinite() && n.is_sign_negative() {
+                len = 0.0;
+            } else if !n.is_nan() {
+                let int_len = n.trunc();
+                len = (int_len - bound_arg_count).max(0.0);
+            }
+        }
+    }
+    let target_name_val = vm.get_property(this, "name")?;
+    let target_name = if target_name_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::String)
+    {
+        vm.to_js_string(target_name_val)?
+    } else {
+        String::new()
+    };
+    let bound_name = format!("bound {target_name}");
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::Bound {
         target: this,
@@ -463,6 +491,19 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         bound_args,
     });
     let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    let bag = vm.resolve_prop_target(h)?;
+    let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+    let _ = vm.heap.define_property(
+        bag,
+        "length",
+        JsValue::from_f64(len),
+        meta_desc,
+        &mut vm.shapes,
+    )?;
+    let name_val = vm.heap.alloc_string(bound_name)?;
+    let _ = vm
+        .heap
+        .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -502,7 +543,17 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => vm.iterator_proto,
         HeapKind::Function => match vm.heap.get(h) {
-            Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto).or(vm.object_proto),
+            Some(HeapObject::Function(f)) => f
+                .proto
+                .or(if f.is_async && f.is_generator {
+                    vm.async_generator_fn_proto
+                } else if f.is_generator {
+                    vm.generator_fn_proto
+                } else {
+                    None
+                })
+                .or(vm.function_proto)
+                .or(vm.object_proto),
             _ => vm.function_proto.or(vm.object_proto),
         },
         HeapKind::NativeFn => match vm.heap.get(h) {
