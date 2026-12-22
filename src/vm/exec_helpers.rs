@@ -4620,4 +4620,90 @@ mod jit_deopt_tests {
         assert!(oob.as_number().is_some_and(f64::is_nan));
         Ok(())
     }
+
+    #[test]
+    fn jit_inline_ascii_char_code_at_and_fused_char_at_char_code_at() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            "function sumCodes(s) { \
+               let acc = 0; \
+               for (let i = 0; i < s.length; i++) acc += s.charCodeAt(i); \
+               return acc; \
+             } \
+             function sumFused(s) { \
+               let acc = 0; \
+               for (let i = 0; i < s.length; i++) acc += s.charAt(i).charCodeAt(0); \
+               return acc; \
+             } \
+             const ascii = 'Hello, JIT!'; \
+             let a = 0, b = 0; \
+             for (let k = 0; k < 400; k++) { a = sumCodes(ascii); b = sumFused(ascii); } \
+             a === b ? a : -1;",
+        )?;
+        let expected: i32 = "Hello, JIT!".bytes().map(i32::from).sum();
+        assert_eq!(res.as_int(), Some(expected));
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.compiled.is_some()),
+            "expected charCodeAt / charAt().charCodeAt(0) functions to compile"
+        );
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts on ASCII fast path");
+
+        // OOB must return NaN.
+        let oob = realm.eval(
+            "function ccOob(s, i) { return s.charCodeAt(i); } \
+             function fusedOob(s, i) { return s.charAt(i).charCodeAt(0); } \
+             const s = 'abc'; \
+             for (let k = 0; k < 400; k++) { ccOob(s, 0); fusedOob(s, 0); } \
+             Number.isNaN(ccOob(s, 10)) && Number.isNaN(ccOob(s, -1)) && Number.isNaN(fusedOob(s, 10)) && Number.isNaN(fusedOob(s, -1));",
+        )?;
+        assert_eq!(oob.as_bool(), Some(true));
+
+        // Non-ASCII UTF-16 surrogate and Cons/rope strings.
+        let non_ascii = realm.eval(
+            "function getFused(s, i) { return s.charAt(i).charCodeAt(0); } \
+             const emoji = 'a😀b'; \
+             const rope = ('hello_' + 'world_') + ('foo_' + 'bar'); \
+             for (let k = 0; k < 400; k++) { getFused('xyz', 1); } \
+             getFused(emoji, 1) === 0xD83D && getFused(rope, 6) === 119;",
+        )?;
+        assert_eq!(non_ascii.as_bool(), Some(true));
+
+        // Slicing a flat ASCII string (>= 32 bytes, Flat -> Shared promotion) then reading in JIT.
+        let sliced = realm.eval(
+            "function readCode(s, i) { return s.charCodeAt(i); } \
+             function readFused(s, i) { return s.charAt(i).charCodeAt(0); } \
+             const big = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH'; \
+             const sub = big.slice(0, 32); \
+             let a = 0, b = 0; \
+             for (let k = 0; k < 400; k++) { a = readCode(big, 5); b = readFused(big, 5); } \
+             sub.length === 32 && a === 102 && b === 102;",
+        )?;
+        assert_eq!(sliced.as_bool(), Some(true));
+
+        // Monkey-patched String.prototype.charCodeAt fallback via warmed JIT SetPropIc.
+        let patched = realm.eval(
+            "function f(s, i) { return s.charAt(i).charCodeAt(0); } \
+             function patch(o, v) { o.charCodeAt = v; } \
+             const dummy = { charCodeAt: null }; \
+             for (let k = 0; k < 400; k++) { f('abc', 1); patch(dummy, k); } \
+             const orig = String.prototype.charCodeAt; \
+             patch(String.prototype, function() { return 777; }); \
+             const out = f('abc', 1); \
+             patch(String.prototype, orig); \
+             out;",
+        )?;
+        assert_eq!(patched.as_int(), Some(777));
+        Ok(())
+    }
 }

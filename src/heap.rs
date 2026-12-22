@@ -1410,7 +1410,9 @@ impl Heap {
     #[inline]
     pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
         match obj {
-            HeapObject::Object(o) if o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT => {
+            HeapObject::Object(o)
+                if !o.is_prototype && o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT =>
+            {
                 let has_accessor = o.descriptors.as_ref().is_some_and(|d| {
                     d.values()
                         .any(|desc| matches!(desc.kind, PropertyKind::Accessor { .. }))
@@ -1473,11 +1475,17 @@ impl Heap {
                 let Ok(len) = u32::try_from(s.utf16_len()) else {
                     return FastSlotMeta::default();
                 };
+                let (proto_index, data_ptr) = match s.as_flat_str() {
+                    Some(slice) if slice.is_ascii() => {
+                        (1u32, slice.as_ptr().cast_mut().cast::<u64>())
+                    }
+                    _ => (0u32, std::ptr::null_mut()),
+                };
                 FastSlotMeta {
                     shape_or_tag: FAST_META_STRING,
                     len,
-                    proto_index: u32::MAX,
-                    data_ptr: std::ptr::null_mut(),
+                    proto_index,
+                    data_ptr,
                 }
             }
             _ => FastSlotMeta::default(),
@@ -2012,44 +2020,53 @@ impl Heap {
             .flatten_string(handle)
             .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
         let idx = handle.index() as usize;
-        let (parent, abs_start, is_ascii) = match self.slots.get_mut(idx).and_then(Option::as_mut) {
-            Some(HeapObject::String(s)) => match s {
-                JsString::Flat {
-                    text,
-                    utf16_len,
-                    is_ascii,
-                } => {
-                    let shared: Arc<str> = Arc::from(text.as_str());
-                    let is_ascii = *is_ascii;
-                    let utf16_len = *utf16_len;
-                    *s = JsString::Shared {
-                        text: Arc::clone(&shared),
+        let (parent, abs_start, is_ascii, promoted) =
+            match self.slots.get_mut(idx).and_then(Option::as_mut) {
+                Some(HeapObject::String(s)) => match s {
+                    JsString::Flat {
+                        text,
                         utf16_len,
                         is_ascii,
-                    };
-                    (shared, byte_start, is_ascii)
-                }
-                JsString::Shared { text, is_ascii, .. } => {
-                    (Arc::clone(text), byte_start, *is_ascii)
-                }
-                JsString::Sliced {
-                    parent,
-                    byte_start: base,
-                    byte_len,
-                    is_ascii,
-                    ..
-                } => {
-                    if byte_end > *byte_len as usize {
-                        return Err(EcmaError::RangeError("slice end out of bounds".into()));
+                    } => {
+                        let shared: Arc<str> = Arc::from(text.as_str());
+                        let is_ascii = *is_ascii;
+                        let utf16_len = *utf16_len;
+                        *s = JsString::Shared {
+                            text: Arc::clone(&shared),
+                            utf16_len,
+                            is_ascii,
+                        };
+                        (shared, byte_start, is_ascii, true)
                     }
-                    (Arc::clone(parent), (*base as usize) + byte_start, *is_ascii)
-                }
-                JsString::Cons { .. } => {
-                    return Err(EcmaError::TypeError("Expected string receiver".into()));
-                }
-            },
-            _ => return Err(EcmaError::TypeError("Expected string receiver".into())),
-        };
+                    JsString::Shared { text, is_ascii, .. } => {
+                        (Arc::clone(text), byte_start, *is_ascii, false)
+                    }
+                    JsString::Sliced {
+                        parent,
+                        byte_start: base,
+                        byte_len,
+                        is_ascii,
+                        ..
+                    } => {
+                        if byte_end > *byte_len as usize {
+                            return Err(EcmaError::RangeError("slice end out of bounds".into()));
+                        }
+                        (
+                            Arc::clone(parent),
+                            (*base as usize) + byte_start,
+                            *is_ascii,
+                            false,
+                        )
+                    }
+                    JsString::Cons { .. } => {
+                        return Err(EcmaError::TypeError("Expected string receiver".into()));
+                    }
+                },
+                _ => return Err(EcmaError::TypeError("Expected string receiver".into())),
+            };
+        if promoted {
+            self.refresh_fast_meta(handle);
+        }
         let abs_end = abs_start.saturating_add(slice_len);
         let sub_str = parent
             .get(abs_start..abs_end)
@@ -2143,6 +2160,7 @@ impl Heap {
             if let Some(slot) = self.slots.get_mut(idx) {
                 *slot = Some(HeapObject::String(js_str));
             }
+            self.refresh_fast_meta(handle);
         }
         match self.slots.get(idx)?.as_ref()? {
             HeapObject::String(s) => {
@@ -2211,6 +2229,9 @@ impl Heap {
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
             o.is_prototype = true;
+        }
+        if self.fast_meta_enabled {
+            self.refresh_fast_meta(handle);
         }
     }
 
