@@ -2463,9 +2463,33 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             "Object.defineProperty called on non-object".into(),
         ));
     }
-    let key =
-        to_property_key_throwing(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
+    let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let key = to_property_key_throwing(vm, raw_key)?;
     let desc = args.get(2).copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = target.as_handle()
+        && h.kind() == HeapKind::Proxy
+    {
+        if !desc.as_handle().is_some_and(is_object_like_handle) {
+            return Err(EcmaError::TypeError(
+                "Property description must be an object".into(),
+            ));
+        }
+        let key_arg = if raw_key
+            .as_handle()
+            .is_some_and(|kh| kh.kind() == HeapKind::Symbol)
+        {
+            raw_key
+        } else {
+            vm.heap.alloc_string(key.clone())?
+        };
+        let ok = crate::builtins::proxy::proxy_define_property(vm, h, key_arg, desc)?;
+        if !ok {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property: {key}"
+            )));
+        }
+        return Ok(target);
+    }
     if let Some(orig_h) = unwrap_proxy_target(vm, target)
         && orig_h.kind() == HeapKind::Array
         && key == "length"
@@ -3038,6 +3062,9 @@ fn obj_get_own_property_names(
         && h.kind() == HeapKind::Proxy
     {
         crate::builtins::proxy_own_keys(vm, h)?
+            .into_iter()
+            .filter(|k| !Vm::is_symbol_key(k))
+            .collect()
     } else {
         all_own_string_keys(vm, target)
     };
@@ -3130,7 +3157,7 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
             ));
         }
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
-            let keys = vm.own_keys(props);
+            let keys = own_enumerable_keys_for(vm, props_h);
             for key in keys {
                 let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
                     continue;
@@ -3424,6 +3451,15 @@ fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     vm.restore_roots(root_mark);
     res?;
     Ok(JsValue::from_handle(out))
+}
+
+fn own_enumerable_keys_for(vm: &Vm, props_h: Handle) -> Vec<String> {
+    match props_h.kind() {
+        HeapKind::RegExp | HeapKind::Promise => existing_prop_bag(vm, props_h)
+            .map(|bag| vm.own_keys(JsValue::from_handle(bag)))
+            .unwrap_or_default(),
+        _ => vm.own_keys(JsValue::from_handle(props_h)),
+    }
 }
 
 fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
@@ -3747,7 +3783,7 @@ fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             ));
         }
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
-            let keys = vm.own_keys(props);
+            let keys = own_enumerable_keys_for(vm, props_h);
             for key in keys {
                 let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
                     continue;

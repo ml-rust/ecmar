@@ -845,7 +845,22 @@ fn install_display_names(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
 
 fn is_valid_dn_code(kind: &str, code: &str) -> bool {
     match kind {
-        "language" => !code.is_empty() && super::parse_bcp47(code).is_ok(),
+        "language" => {
+            !code.is_empty()
+                && super::parse_bcp47(code).is_ok_and(|loc| {
+                    loc.calendar.is_none()
+                        && loc.collation.is_none()
+                        && loc.first_day_of_week.is_none()
+                        && loc.hour_cycle.is_none()
+                        && loc.numbering_system.is_none()
+                        && loc.numeric.is_none()
+                        && loc.case_first.is_none()
+                        && loc.u_attributes.is_empty()
+                        && loc.u_extra.is_empty()
+                        && loc.other_extensions.is_empty()
+                        && loc.private_use.is_none()
+                })
+        }
         "region" => {
             (code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
                 || (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))

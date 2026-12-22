@@ -1172,7 +1172,11 @@ impl Parser {
                     let fn_name = if computed_key.is_some() {
                         None
                     } else {
-                        Some(member_name.clone())
+                        match kind {
+                            MethodKind::Getter => Some(format!("get {member_name}")),
+                            MethodKind::Setter => Some(format!("set {member_name}")),
+                            MethodKind::Normal => Some(member_name.clone()),
+                        }
                     };
                     methods.push(ClassMethod {
                         name: member_name,

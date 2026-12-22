@@ -234,7 +234,17 @@ impl ParsedLocale {
     /// Adds likely `script` and `region` subtags when omitted.
     pub(crate) fn maximized(&self) -> Self {
         let mut next = self.clone();
-        let (def_script, def_region) = likely_subtags(&next.language, next.region.as_deref());
+        if next.language == "und" && next.script.is_none() && next.region.is_none() {
+            next.language = "en".to_owned();
+            next.script = Some("Latn".to_owned());
+            next.region = Some("US".to_owned());
+            return next;
+        }
+        let (def_script, def_region) = likely_subtags(
+            &next.language,
+            next.script.as_deref(),
+            next.region.as_deref(),
+        );
         if next.script.is_none()
             && let Some(s) = def_script
         {
@@ -251,7 +261,7 @@ impl ParsedLocale {
     /// Removes redundant `script` and `region` subtags that match likely defaults.
     pub(crate) fn minimized(&self) -> Self {
         let max = self.maximized();
-        let (def_script, def_region) = likely_subtags(&max.language, None);
+        let (def_script, def_region) = likely_subtags(&max.language, None, None);
         let mut next = max.clone();
         if next.script.as_deref() == def_script {
             next.script = None;
@@ -279,10 +289,14 @@ impl HostData for LocaleData {
 /// Returns `(likely_script, likely_region)` for common languages.
 fn likely_subtags(
     lang: &str,
+    script: Option<&str>,
     region: Option<&str>,
 ) -> (Option<&'static str>, Option<&'static str>) {
     match lang {
-        "en" => (Some("Latn"), Some("US")),
+        "en" => match script {
+            Some("Shaw") => (Some("Shaw"), Some("GB")),
+            _ => (Some("Latn"), Some("US")),
+        },
         "zh" => match region {
             Some("TW" | "HK" | "MO") => (Some("Hant"), Some("TW")),
             _ => (Some("Hans"), Some("CN")),
@@ -299,6 +313,9 @@ fn likely_subtags(
         "it" => (Some("Latn"), Some("IT")),
         "nl" => (Some("Latn"), Some("NL")),
         "pl" => (Some("Latn"), Some("PL")),
+        "ro" => (Some("Latn"), Some("RO")),
+        "jbo" => (Some("Latn"), Some("001")),
+        "hak" | "hsn" => (Some("Hans"), Some("CN")),
         "uk" => (Some("Cyrl"), Some("UA")),
         "cs" => (Some("Latn"), Some("CZ")),
         "ms" => (Some("Latn"), Some("MY")),
@@ -356,30 +373,24 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
     if parts.iter().any(|p| !is_valid_subtag(p)) {
         return Err(EcmaError::RangeError(format!("Invalid locale tag '{raw}'")));
     }
+    // UTS 35 regular grandfathered tags valid in Unicode BCP 47 Locale Identifiers,
+    // optionally followed by variants, extensions, or private-use subtags.
     let raw_lower = raw.to_ascii_lowercase();
-    if let Some(mapped) = match raw_lower.as_str() {
-        "art-lojban" => Some("jbo"),
-        "cel-gaulish" => Some("xtg"),
-        "zh-guoyu" | "zh-cmn" => Some("zh"),
-        "zh-hakka" | "i-hak" => Some("hak"),
-        "zh-xiang" => Some("hsn"),
-        "zh-min-nan" => Some("nan"),
-        "zh-gan" => Some("gan"),
-        "zh-wuu" => Some("wuu"),
-        "zh-yue" => Some("yue"),
-        "zh-cmn-hans" => Some("zh-Hans"),
-        "zh-cmn-hant" => Some("zh-Hant"),
-        "i-lux" => Some("lb"),
-        "i-navajo" => Some("nv"),
-        "no-bok" => Some("nb"),
-        "no-nyn" => Some("nn"),
-        "sgn-be-fr" => Some("sfb"),
-        "sgn-be-nl" => Some("vgt"),
-        "sgn-ch-de" => Some("sgg"),
-        "sgn-gr" => Some("gss"),
-        _ => None,
-    } {
-        return parse_bcp47(mapped);
+    for (prefix, replacement) in [
+        ("art-lojban", "jbo"),
+        ("cel-gaulish", "xtg"),
+        ("zh-guoyu", "zh"),
+        ("zh-hakka", "hak"),
+        ("zh-xiang", "hsn"),
+    ] {
+        if raw_lower == prefix {
+            return parse_bcp47(replacement);
+        }
+        if let Some(rest) = raw_lower.strip_prefix(prefix)
+            && rest.starts_with('-')
+        {
+            return parse_bcp47(&format!("{replacement}{rest}"));
+        }
     }
 
     let raw_lang = parts[0].to_ascii_lowercase();
@@ -594,15 +605,22 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
             let mut in_t_lang_variants = false;
             if sb == b't'
                 && let Some(&first) = parts.get(idx)
-                && is_valid_language_subtag(first)
+                && first.len() != 2
             {
                 let t_lang = first.to_ascii_lowercase();
-                if t_lang == "root" {
+                if t_lang == "root" || !is_valid_language_subtag(&t_lang) {
                     return Err(EcmaError::RangeError(format!(
                         "Invalid transformed language subtag '{first}' in '{raw}'"
                     )));
                 }
-                t_lang_prefix.push(t_lang);
+                let canon_t_lang = match t_lang.as_str() {
+                    "in" => "id",
+                    "iw" => "he",
+                    "ji" => "yi",
+                    "mo" => "ro",
+                    other => other,
+                };
+                t_lang_prefix.push(canon_t_lang.to_owned());
                 idx += 1;
                 if let Some(&s) = parts.get(idx)
                     && is_valid_script_subtag(s)
@@ -629,29 +647,46 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
                 }
                 if sb == b't' {
                     if in_t_lang_variants && sub.len() != 2 {
-                        if is_valid_variant_subtag(sub) {
-                            let lower = sub.to_ascii_lowercase();
-                            if t_lang_variants.contains(&lower) {
-                                return Err(EcmaError::RangeError(format!(
-                                    "Duplicate variant subtag '{sub}' in tlang of '{raw}'"
-                                )));
-                            }
-                            t_lang_variants.push(lower);
+                        if !is_valid_variant_subtag(sub) {
+                            return Err(EcmaError::RangeError(format!(
+                                "Invalid variant subtag '{sub}' in tlang of '{raw}'"
+                            )));
                         }
+                        let lower = sub.to_ascii_lowercase();
+                        if t_lang_variants.contains(&lower) {
+                            return Err(EcmaError::RangeError(format!(
+                                "Duplicate variant subtag '{sub}' in tlang of '{raw}'"
+                            )));
+                        }
+                        t_lang_variants.push(lower);
                         idx += 1;
                         continue;
                     }
                     in_t_lang_variants = false;
                     if sub.len() == 2 {
+                        let kb = sub.as_bytes();
+                        if !kb[0].is_ascii_alphabetic() || !kb[1].is_ascii_digit() {
+                            return Err(EcmaError::RangeError(format!(
+                                "Invalid transformed extension key '{sub}' in '{raw}'"
+                            )));
+                        }
                         let key = sub.to_ascii_lowercase();
                         let mut vals = Vec::new();
                         idx += 1;
                         while idx < parts.len() && parts[idx].len() >= 3 {
                             let v = parts[idx].to_ascii_lowercase();
-                            if v != "true" {
-                                vals.push(v);
-                            }
+                            let canon_v = if key == "m0" && v == "names" {
+                                "prprname".to_owned()
+                            } else {
+                                v
+                            };
+                            vals.push(canon_v);
                             idx += 1;
+                        }
+                        if vals.is_empty() {
+                            return Err(EcmaError::RangeError(format!(
+                                "Missing value for transformed extension key '{sub}' in '{raw}'"
+                            )));
                         }
                         t_fields.push((key, vals));
                         continue;
@@ -936,6 +971,17 @@ pub(crate) fn install(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaRe
             parsed.first_day_of_week = Some(mapped);
         }
 
+        if let Some(canon_lang) = match (parsed.language.as_str(), parsed.variants.as_slice()) {
+            ("art", [v]) if v == "lojban" => Some("jbo"),
+            ("cel", [v]) if v == "gaulish" => Some("xtg"),
+            ("zh", [v]) if v == "guoyu" => Some("zh"),
+            ("zh", [v]) if v == "hakka" => Some("hak"),
+            ("zh", [v]) if v == "xiang" => Some("hsn"),
+            _ => None,
+        } {
+            parsed.language = canon_lang.to_owned();
+            parsed.variants.clear();
+        }
         populate_locale_props(vm, obj, &parsed)?;
         Ok(JsValue::from_handle(obj))
     })?;
@@ -1131,7 +1177,7 @@ fn locale_get_hour_cycles(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         .as_deref()
         .or(loc.region.as_deref())
         .or(loc.subdivision.as_deref())
-        .or_else(|| likely_subtags(&loc.language, None).1);
+        .or_else(|| likely_subtags(&loc.language, None, None).1);
     let hc = match (loc.language.as_str(), eff_region) {
         (_, Some("US" | "CA" | "AU" | "NZ" | "PH" | "IN" | "EG")) => "h12",
         _ => "h23",
@@ -1164,8 +1210,9 @@ fn script_text_direction(script: &str) -> Option<&'static str> {
         }
         "Latn" | "Cyrl" | "Grek" | "Hans" | "Hant" | "Jpan" | "Kore" | "Thai" | "Deva" | "Beng"
         | "Guru" | "Gujr" | "Orya" | "Taml" | "Telu" | "Knda" | "Mlym" | "Sinh" | "Mymr"
-        | "Khmr" | "Laoo" | "Tibt" | "Armn" | "Geor" | "Ethi" | "Copt" | "Cher" | "Cans"
-        | "Zxxx" => Some("ltr"),
+        | "Khmr" | "Laoo" | "Tibt" | "Armn" | "Geor" | "Ethi" | "Copt" | "Cher" | "Cans" => {
+            Some("ltr")
+        }
         _ => None,
     }
 }

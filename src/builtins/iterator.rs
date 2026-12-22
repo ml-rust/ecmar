@@ -795,7 +795,7 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
                     EcmaError::TypeError("Iterator.flatMap mapper must return an object".into()),
                 );
             }
-            let in_h = match make_iterator_handle(vm, mapped) {
+            let in_h = match require_iter_handle(vm, mapped) {
                 Ok(h) => h,
                 Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
             };
@@ -1234,6 +1234,13 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
     }
     let return_method = vm.get_prop_ic(target, "return", u32::MAX, 0)?;
     if !return_method.is_nullish() {
+        if let Some(HeapObject::NativeFn(id)) =
+            return_method.as_handle().and_then(|h| vm.heap.get(h))
+            && let Some(crate::vm::NativeCallable::Builtin(f, _)) = vm.natives.get(id.0 as usize)
+            && std::ptr::fn_addr_eq(*f, iter_return_method as crate::vm::BuiltinFn)
+        {
+            return Ok(());
+        }
         if !Vm::is_callable_value(return_method) {
             return Err(EcmaError::TypeError(
                 "Iterator return method is not a function".into(),

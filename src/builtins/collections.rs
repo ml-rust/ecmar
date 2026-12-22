@@ -1459,6 +1459,13 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         install_species_getter(vm, ctor_h)?;
     }
     vm.globals.insert("Map".into(), ctor);
+    if let Some(gt) = vm.global_this.as_handle() {
+        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        let desc = crate::property::PropertyDescriptor::data(attrs);
+        let _ = vm
+            .heap
+            .define_property(gt, "Map", ctor, desc, &mut vm.shapes)?;
+    }
     Ok(())
 }
 
@@ -2121,6 +2128,13 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         install_species_getter(vm, ctor_h)?;
     }
     vm.globals.insert("Set".into(), ctor);
+    if let Some(gt) = vm.global_this.as_handle() {
+        let attrs = crate::property::PropertyAttributes::new(true, false, true);
+        let desc = crate::property::PropertyDescriptor::data(attrs);
+        let _ = vm
+            .heap
+            .define_property(gt, "Set", ctor, desc, &mut vm.shapes)?;
+    }
     Ok(())
 }
 

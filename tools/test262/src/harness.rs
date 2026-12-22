@@ -162,6 +162,10 @@ pub fn install_test262_host(realm: &mut Realm) -> EcmaResult<()> {
             Ok(JsValue::undefined())
         }),
     )?;
+    realm.register_host_fn(
+        "__ecmar_is_html_dda",
+        Box::new(|vm, _args| vm.alloc_is_html_dda()),
+    )?;
 
     realm.register_host_fn(
         "__ecmar_detach_array_buffer",
@@ -260,6 +264,7 @@ function print(msg) {
 
 var $262 = {
   global: globalThis,
+  IsHTMLDDA: __ecmar_is_html_dda(),
   evalScript: function(src) {
     return __ecmar_eval_script(src);
   },

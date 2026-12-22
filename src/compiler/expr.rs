@@ -798,6 +798,28 @@ impl Compiler {
                     } else {
                         let key_reg = self.alloc_temp()?;
                         self.compile_expr(key, key_reg)?;
+                        let is_anon = match value {
+                            Expr::Function(func) => func.name.as_deref().is_none_or(str::is_empty),
+                            Expr::Class(class) => {
+                                class.name.as_deref().is_none_or(str::is_empty)
+                                    && !class.methods.iter().any(|m| {
+                                        m.is_static
+                                            && !m.is_private
+                                            && m.computed_key.is_none()
+                                            && m.name == "name"
+                                    })
+                                    && !class.fields.iter().any(|f| {
+                                        f.is_static
+                                            && !f.is_private
+                                            && f.computed_key.is_none()
+                                            && f.name == "name"
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if is_anon {
+                            self.emit_set_fn_name_from_key(val_reg, key_reg, "")?;
+                        }
                         self.cur_mut()?.emit(OpCode::SetIndex {
                             obj: dst,
                             key: key_reg,
@@ -807,7 +829,7 @@ impl Compiler {
                 }
                 ObjectProp::Accessor {
                     key,
-                    computed: _,
+                    computed,
                     func,
                     is_setter,
                 } => {
@@ -815,15 +837,19 @@ impl Compiler {
                     self.compile_expr(key, key_reg)?;
                     let fn_reg = self.alloc_temp()?;
                     let acc_super = home_super_ctx.clone();
-                    if let Expr::String(name) = key
+                    let prefix = if *is_setter { "set " } else { "get " };
+                    if !*computed
+                        && let Expr::String(name) = key
                         && func.name.as_deref().is_none_or(str::is_empty)
                     {
                         let mut named = func.clone();
-                        let prefix = if *is_setter { "set " } else { "get " };
                         named.name = Some(format!("{prefix}{name}"));
                         self.compile_func_value_with_super(&named, fn_reg, acc_super)?;
                     } else {
                         self.compile_func_value_with_super(func, fn_reg, acc_super)?;
+                    }
+                    if *computed {
+                        self.emit_set_fn_name_from_key(fn_reg, key_reg, prefix)?;
                     }
                     self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
                         obj: dst,
@@ -1588,7 +1614,12 @@ impl Compiler {
                     self.cur_mut()?.patch_jump(j_skip, step_end);
                     self.cur_mut()?.patch_jump(j_done, step_end);
                     if let Some(default) = default_opt {
-                        self.emit_default_if_undef(elem_reg, default)?;
+                        let inferred = if let Expr::Ident(name) = target_expr {
+                            Some(name.as_str())
+                        } else {
+                            None
+                        };
+                        self.emit_default_if_undef_named(elem_reg, default, inferred)?;
                     }
                     if let Some((obj_reg, property)) = pre_member {
                         let name_idx = self.cur_mut()?.add_string_const(property)?;
@@ -1882,7 +1913,12 @@ impl Compiler {
                         value: default,
                     } = value
                     {
-                        self.emit_default_if_undef(val_reg, default)?;
+                        let inferred = if let Expr::Ident(name) = target.as_ref() {
+                            Some(name.as_str())
+                        } else {
+                            None
+                        };
+                        self.emit_default_if_undef_named(val_reg, default, inferred)?;
                         self.emit_write_target(target, val_reg)?;
                     } else {
                         self.emit_write_target(value, val_reg)?;

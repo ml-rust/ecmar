@@ -549,6 +549,41 @@ pub(crate) fn proxy_construct(
     })
 }
 
+fn is_user_own_key(k: &str) -> bool {
+    if k.starts_with('\0') {
+        return false;
+    }
+    if let Some(rest) = k.strip_prefix("\u{0001}__sym_") {
+        return rest.parse::<u64>().is_ok();
+    }
+    true
+}
+
+fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
+    let Some(h) = target.as_handle() else {
+        return Vec::new();
+    };
+    if let Some(HeapObject::Object(o)) = vm.heap.get(h) {
+        if let Some(dict) = o.dict.as_ref() {
+            return dict
+                .entries
+                .iter()
+                .map(|(k, _, _)| k)
+                .filter(|k| is_user_own_key(k))
+                .cloned()
+                .collect();
+        }
+        return vm
+            .shapes
+            .keys(o.shape)
+            .iter()
+            .filter(|k| is_user_own_key(k))
+            .map(|k| k.to_string())
+            .collect();
+    }
+    vm.own_keys(target)
+}
+
 /// Dispatches `Proxy` `ownKeys` trap or forwards to `target`.
 pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
     with_proxy_guard(vm, |vm| {
@@ -604,7 +639,7 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
         {
             proxy_own_keys(vm, th)?
         } else {
-            vm.own_keys(target)
+            target_all_own_keys(vm, target)
         };
         let mut target_configurable_keys = Vec::new();
         let mut target_nonconfigurable_keys = Vec::new();

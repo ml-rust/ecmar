@@ -4,8 +4,8 @@ use crate::builtins::bigint::to_bigint_value;
 use crate::builtins::iterator::{collect_iterable, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
-    Heap, HeapObject, IteratorSource, JsArrayBuffer, JsDataView, JsIterator, JsTypedArray,
-    TypedArrayKind,
+    ArrayIterKind, Heap, HeapObject, IteratorSource, JsArrayBuffer, JsDataView, JsIterator,
+    JsTypedArray, TypedArrayKind,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -1419,8 +1419,15 @@ fn typed_array_species_create(
 
 fn typed_array_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_h, _ta) = require_ta(vm, this)?;
-    let iter = crate::builtins::iterator::make_iterator_handle(vm, this)?;
-    Ok(JsValue::from_handle(iter))
+    let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Values,
+            exhausted: false,
+        },
+    }))?;
+    Ok(JsValue::from_handle(it))
 }
 
 fn require_typed_array(vm: &Vm, this: JsValue, method: &str) -> EcmaResult<JsTypedArray> {
@@ -2319,49 +2326,26 @@ fn typed_array_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn typed_array_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, ta) = require_ta(vm, this)?;
-    let root_mark = vm.save_roots();
-    let mut pairs = Vec::with_capacity(ta.length);
-    for i in 0..ta.length {
-        let elem = typed_array_get_mut(&mut vm.heap, h, i).unwrap_or_else(JsValue::undefined);
-        let pair = match vm.heap.alloc_array(vec![JsValue::from_f64(i as f64), elem]) {
-            Ok(p) => p,
-            Err(e) => {
-                vm.restore_roots(root_mark);
-                return Err(e);
-            }
-        };
-        let pv = JsValue::from_handle(pair);
-        vm.push_root(pv);
-        pairs.push(pv);
-    }
-    let arr = match vm.heap.alloc_array(pairs) {
-        Ok(a) => a,
-        Err(e) => {
-            vm.restore_roots(root_mark);
-            return Err(e);
-        }
-    };
-    vm.restore_roots(root_mark);
+    let (_h, _ta) = require_ta(vm, this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array {
-            array: arr,
-            index: 0,
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Entries,
+            exhausted: false,
         },
     }))?;
     Ok(JsValue::from_handle(it))
 }
 
 fn typed_array_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_h, ta) = require_ta(vm, this)?;
-    let keys: Vec<JsValue> = (0..ta.length)
-        .map(|i| JsValue::from_f64(i as f64))
-        .collect();
-    let arr = vm.heap.alloc_array(keys)?;
+    let (_h, _ta) = require_ta(vm, this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
-        source: IteratorSource::Array {
-            array: arr,
-            index: 0,
+        source: IteratorSource::ArrayLike {
+            target: this,
+            next_index: 0,
+            kind: ArrayIterKind::Keys,
+            exhausted: false,
         },
     }))?;
     Ok(JsValue::from_handle(it))
@@ -2618,8 +2602,9 @@ fn typed_array_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
     ensure_ta_writable(vm, ta)?;
-    let mut vals = Vec::with_capacity(ta.length);
-    for i in 0..ta.length {
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    let mut vals = Vec::with_capacity(len);
+    for i in 0..len {
         if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
             vals.push(v);
         }
@@ -2651,7 +2636,8 @@ fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             }
         });
     }
-    for (i, v) in vals.into_iter().enumerate() {
+    let cur_len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    for (i, v) in vals.into_iter().take(cur_len).enumerate() {
         write_element_value(vm, h, i, v)?;
     }
     Ok(this)
@@ -2772,15 +2758,11 @@ fn typed_array_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         let i = rel as isize;
         if i < 0 { ilen + i } else { i }
     };
-    if idx < 0 || idx >= ilen {
+    let cur_len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    if idx < 0 || (idx as usize) >= cur_len {
         return Err(EcmaError::RangeError("Invalid typed array index".into()));
     }
     let target_idx = idx as usize;
-    let cur_len = typed_array_current_length(&vm.heap, ta)
-        .ok_or_else(|| EcmaError::TypeError("TypedArray is detached or out of bounds".into()))?;
-    if target_idx >= cur_len {
-        return Err(EcmaError::RangeError("Invalid typed array index".into()));
-    }
     let out = alloc_backed_typed_array(vm, ta.kind, len)?;
     for i in 0..len {
         if i == target_idx {
@@ -2795,16 +2777,17 @@ fn typed_array_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn typed_array_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = ta.length;
+    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let raw = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    let cur_len = typed_array_current_length(&vm.heap, ta)
-        .ok_or_else(|| EcmaError::TypeError("TypedArray is detached or out of bounds".into()))?;
     let ilen = len as isize;
     let idx = if raw.is_infinite() {
         if raw.is_sign_positive() { ilen } else { -1 }
     } else {
         let i = raw as isize;
         if i < 0 { ilen + i } else { i }
+    };
+    let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
+        return Ok(JsValue::undefined());
     };
     if idx < 0 || idx >= ilen || (idx as usize) >= cur_len {
         return Ok(JsValue::undefined());

@@ -14,6 +14,37 @@ const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
 /// or `arr.length = n`; larger lengths/indices spill into `array_props`.
 const MAX_DENSE_ARRAY_LEN: usize = 65_536;
 
+/// Call handler for Annex B `[[IsHTMLDDA]]` objects (always returns `null`).
+fn is_html_dda_call(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(JsValue::null())
+}
+
+impl Vm {
+    /// Allocates an Annex B `[[IsHTMLDDA]]` exotic object (such as `$262.IsHTMLDDA`).
+    pub fn alloc_is_html_dda(&mut self) -> EcmaResult<JsValue> {
+        self.alloc_builtin(is_html_dda_call)
+    }
+
+    /// Returns `true` if `val` is an Annex B `[[IsHTMLDDA]]` exotic object.
+    #[inline]
+    pub fn is_html_dda_value(&self, val: JsValue) -> bool {
+        let Some(h) = val.as_handle() else {
+            return false;
+        };
+        if h.kind() != HeapKind::NativeFn {
+            return false;
+        }
+        let Some(HeapObject::NativeFn(id)) = self.heap.get(h) else {
+            return false;
+        };
+        matches!(
+            self.natives.get(id.0 as usize),
+            Some(NativeCallable::Builtin(f, _))
+                if std::ptr::fn_addr_eq(*f, is_html_dda_call as crate::vm::state::BuiltinFn)
+        )
+    }
+}
+
 /// Parses a canonical ECMAScript array index (`0 <= idx < u32::MAX`, no leading zeros).
 #[inline]
 fn parse_array_index(name: &str) -> Option<u32> {
@@ -178,7 +209,7 @@ impl Vm {
             return true;
         }
         if a.is_nullish() || b.is_nullish() {
-            return false;
+            return self.is_html_dda_value(a) || self.is_html_dda_value(b);
         }
         if a.is_number() && b.is_number() {
             return a.strict_eq_non_string(b);
@@ -223,6 +254,7 @@ impl Vm {
                 HeapKind::String => (3, "string"),
                 HeapKind::Symbol => (4, "symbol"),
                 HeapKind::BigInt => (5, "bigint"),
+                HeapKind::NativeFn if self.is_html_dda_value(val) => (0, "undefined"),
                 HeapKind::Function | HeapKind::NativeFn => (6, "function"),
                 HeapKind::Proxy => match self.heap.get(h) {
                     Some(HeapObject::Proxy(px))

@@ -3720,6 +3720,302 @@ fn parse_show_offset(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
     }
 }
 
+/// Validates and returns the Temporal `toString` `timeZoneName` option (`"auto"`, `"never"`, or `"critical"`).
+fn parse_time_zone_name(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
+    if opt.is_undefined() {
+        return Ok("auto");
+    }
+    ensure_options_object(opt)?;
+    let v = vm.get_property(opt, "timeZoneName")?;
+    if v.is_undefined() {
+        return Ok("auto");
+    }
+    if v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol) {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let raw = vm.to_js_string(v)?;
+    match raw.as_str() {
+        "auto" => Ok("auto"),
+        "never" => Ok("never"),
+        "critical" => Ok("critical"),
+        _ => Err(EcmaError::RangeError(format!(
+            "Invalid timeZoneName option: {raw}"
+        ))),
+    }
+}
+
+/// Maps legacy/alias IANA time zone names (case-insensitively) to their canonical identifier.
+fn canonical_iana_tz(tz: &str) -> String {
+    let lower = tz.to_ascii_lowercase();
+    match lower.as_str() {
+        "utc" | "etc/utc" | "etc/uct" | "uct" | "z" | "gmt" | "etc/gmt" | "etc/gmt+0"
+        | "etc/gmt-0" | "etc/gmt0" | "gmt+0" | "gmt-0" | "gmt0" | "greenwich" | "universal"
+        | "zulu" => "UTC".to_string(),
+        "asia/calcutta" => "Asia/Kolkata".to_string(),
+        "asia/saigon" => "Asia/Ho_Chi_Minh".to_string(),
+        "asia/katmandu" => "Asia/Kathmandu".to_string(),
+        "asia/rangoon" => "Asia/Yangon".to_string(),
+        "asia/dacca" => "Asia/Dhaka".to_string(),
+        "asia/thimbu" => "Asia/Thimphu".to_string(),
+        "asia/ujung_pandang" => "Asia/Makassar".to_string(),
+        "asia/ashkhabad" => "Asia/Ashgabat".to_string(),
+        "asia/macao" => "Asia/Macau".to_string(),
+        "asia/chungking" => "Asia/Shanghai".to_string(),
+        "asia/chongqing" => "Asia/Shanghai".to_string(),
+        "asia/harbin" => "Asia/Shanghai".to_string(),
+        "asia/kashgar" => "Asia/Urumqi".to_string(),
+        "asia/tel_aviv" => "Asia/Jerusalem".to_string(),
+        "australia/canberra" | "australia/act" | "australia/nsw" => "Australia/Sydney".to_string(),
+        "australia/victoria" => "Australia/Melbourne".to_string(),
+        "australia/queensland" => "Australia/Brisbane".to_string(),
+        "australia/south" => "Australia/Adelaide".to_string(),
+        "australia/west" => "Australia/Perth".to_string(),
+        "australia/north" => "Australia/Darwin".to_string(),
+        "australia/tasmania" => "Australia/Hobart".to_string(),
+        "australia/lhi" => "Australia/Lord_Howe".to_string(),
+        "australia/yancowinna" => "Australia/Broken_Hill".to_string(),
+        "america/atka" => "America/Adak".to_string(),
+        "america/buenos_aires" => "America/Argentina/Buenos_Aires".to_string(),
+        "america/catamarca" | "america/comodrivadavia" => "America/Argentina/Catamarca".to_string(),
+        "america/cordoba" | "america/rosario" => "America/Argentina/Cordoba".to_string(),
+        "america/jujuy" => "America/Argentina/Jujuy".to_string(),
+        "america/mendoza" => "America/Argentina/Mendoza".to_string(),
+        "america/indianapolis" | "america/fort_wayne" | "us/east-indiana" => {
+            "America/Indiana/Indianapolis".to_string()
+        }
+        "america/knox_in" | "us/indiana-starke" => "America/Indiana/Knox".to_string(),
+        "america/louisville" => "America/Kentucky/Louisville".to_string(),
+        "america/porto_acre" => "America/Rio_Branco".to_string(),
+        "america/virgin" => "America/Puerto_Rico".to_string(),
+        "america/montreal" => "America/Toronto".to_string(),
+        "america/nipigon"
+        | "america/pangnirtung"
+        | "america/rainy_river"
+        | "america/thunder_bay" => "America/Toronto".to_string(),
+        "america/yellowknife" => "America/Edmonton".to_string(),
+        "america/santa_isabel" => "America/Tijuana".to_string(),
+        "america/godthab" => "America/Nuuk".to_string(),
+        "america/coral_harbour" => "America/Atikokan".to_string(),
+        "america/shiprock" | "us/mountain" => "America/Denver".to_string(),
+        "america/ensanada" => "America/Tijuana".to_string(),
+        "europe/kiev" | "europe/uzhgorod" | "europe/zaporozhye" => "Europe/Kyiv".to_string(),
+        "europe/belfast" => "Europe/London".to_string(),
+        "europe/tiraspol" => "Europe/Chisinau".to_string(),
+        "europe/nicosia" => "Asia/Nicosia".to_string(),
+        "africa/asmera" => "Africa/Nairobi".to_string(),
+        "africa/timbuktu" => "Africa/Abidjan".to_string(),
+        "pacific/samoa" => "Pacific/Pago_Pago".to_string(),
+        "pacific/ponape" => "Pacific/Pohnpei".to_string(),
+        "pacific/truk" | "pacific/yap" => "Pacific/Chuuk".to_string(),
+        "pacific/enderbury" => "Pacific/Kanton".to_string(),
+        "pacific/johnston" => "Pacific/Honolulu".to_string(),
+        "pacific/kwajalein" => "Pacific/Majuro".to_string(),
+        "us/eastern" => "America/New_York".to_string(),
+        "us/central" => "America/Chicago".to_string(),
+        "us/pacific" => "America/Los_Angeles".to_string(),
+        "us/alaska" => "America/Anchorage".to_string(),
+        "us/hawaii" => "Pacific/Honolulu".to_string(),
+        "us/arizona" => "America/Phoenix".to_string(),
+        "canada/eastern" => "America/Toronto".to_string(),
+        "canada/central" => "America/Winnipeg".to_string(),
+        "canada/mountain" => "America/Edmonton".to_string(),
+        "canada/pacific" => "America/Vancouver".to_string(),
+        "canada/atlantic" => "America/Halifax".to_string(),
+        "canada/newfoundland" => "America/St_Johns".to_string(),
+        "japan" => "Asia/Tokyo".to_string(),
+        "rok" => "Asia/Seoul".to_string(),
+        "prc" => "Asia/Shanghai".to_string(),
+        "roc" => "Asia/Taipei".to_string(),
+        "hongkong" => "Asia/Hong_Kong".to_string(),
+        "singapore" => "Asia/Singapore".to_string(),
+        "israel" => "Asia/Jerusalem".to_string(),
+        "turkey" => "Europe/Istanbul".to_string(),
+        "egypt" => "Africa/Cairo".to_string(),
+        "poland" => "Europe/Warsaw".to_string(),
+        "portugal" => "Europe/Lisbon".to_string(),
+        "eire" => "Europe/Dublin".to_string(),
+        "gb" | "gb-eire" => "Europe/London".to_string(),
+        "iceland" => "Atlantic/Reykjavik".to_string(),
+        "cuba" => "America/Havana".to_string(),
+        "jamaica" => "America/Jamaica".to_string(),
+        "nz" => "Pacific/Auckland".to_string(),
+        "nz-chat" => "Pacific/Chatham".to_string(),
+        _ => {
+            if tz.starts_with(['+', '-']) {
+                return tz.to_string();
+            }
+            // Title-case each '/'-delimited segment for case-insensitive IANA names (e.g. Africa/CAIRO -> Africa/Cairo)
+            tz.split('/')
+                .map(|seg| {
+                    let mut out = String::with_capacity(seg.len());
+                    let mut cap_next = true;
+                    for ch in seg.chars() {
+                        if ch == '_' || ch == '-' {
+                            out.push(ch);
+                            cap_next = true;
+                        } else if cap_next {
+                            out.extend(ch.to_uppercase());
+                            cap_next = false;
+                        } else {
+                            out.extend(ch.to_lowercase());
+                        }
+                    }
+                    out
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+    }
+}
+
+/// Checks `Temporal` calendar equality against an `Intl.DateTimeFormat` instance's resolved calendar.
+fn check_dtf_calendar(vm: &mut Vm, dtf: JsValue, cal: &str) -> EcmaResult<()> {
+    if cal == "iso8601" {
+        return Ok(());
+    }
+    let resolved_fn = vm.get_property(dtf, "resolvedOptions")?;
+    let resolved = vm.call_value(resolved_fn, dtf, &[])?;
+    let dtf_cal = vm.get_property(resolved, "calendar")?;
+    let dtf_cal_s = vm.to_js_string(dtf_cal)?;
+    if dtf_cal_s != cal {
+        return Err(EcmaError::RangeError(format!(
+            "Temporal calendar '{cal}' does not match Intl.DateTimeFormat calendar '{dtf_cal_s}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Delegates `toLocaleString(locales, options)` on non-ZonedDateTime Temporal types to `Intl.DateTimeFormat`.
+fn temporal_to_locale_string<F>(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    calendar: Option<&str>,
+    fallback: F,
+) -> EcmaResult<JsValue>
+where
+    F: FnOnce() -> EcmaResult<String>,
+{
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return vm.heap.alloc_string(fallback()?);
+    };
+    let locales = arg(args, 0);
+    let options = arg(args, 1);
+    let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
+    let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
+    if let Some(cal) = calendar {
+        check_dtf_calendar(vm, dtf, cal)?;
+    }
+    let format_fn = vm.get_property(dtf, "format")?;
+    vm.call_value(format_fn, dtf, &[this])
+}
+
+/// Delegates `Temporal.Duration.prototype.toLocaleString(locales, options)` to `Intl.DurationFormat`.
+fn duration_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return vm.heap.alloc_string(format_iso_duration(&d));
+    };
+    let locales = arg(args, 0);
+    let options = arg(args, 1);
+    let df_ctor = vm.get_property(intl, "DurationFormat")?;
+    let df = vm.exec_new_with_target(df_ctor, &[locales, options], None)?;
+    let format_fn = vm.get_property(df, "format")?;
+    vm.call_value(format_fn, df, &[this])
+}
+
+/// Delegates `Temporal.ZonedDateTime.prototype.toLocaleString(locales, options)` to `Intl.DateTimeFormat`.
+fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return vm.heap.alloc_string(format_zdt_iso(&z)?);
+    };
+    let locales = arg(args, 0);
+    let raw_opts = arg(args, 1);
+    let data_desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
+
+    let (opts_h, need_defaults, need_tz_name) = if raw_opts.is_undefined() {
+        (vm.heap.alloc_object(None)?, true, true)
+    } else {
+        if !is_js_object(raw_opts) {
+            return Err(EcmaError::TypeError(
+                "Options must be an object or undefined".into(),
+            ));
+        }
+        if !vm.get_property(raw_opts, "timeZone")?.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "timeZone option is not allowed for Temporal.ZonedDateTime.prototype.toLocaleString"
+                    .into(),
+            ));
+        }
+        let has_style = !vm.get_property(raw_opts, "dateStyle")?.is_undefined()
+            || !vm.get_property(raw_opts, "timeStyle")?.is_undefined();
+        let has_component = if has_style {
+            true
+        } else {
+            let mut found = false;
+            for key in [
+                "weekday",
+                "era",
+                "year",
+                "month",
+                "day",
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ] {
+                if !vm.get_property(raw_opts, key)?.is_undefined() {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        let has_tz_name = !vm.get_property(raw_opts, "timeZoneName")?.is_undefined();
+        let h = vm.heap.alloc_object(raw_opts.as_handle())?;
+        (h, !has_style && !has_component, !has_style && !has_tz_name)
+    };
+
+    if need_defaults {
+        for (k, v) in [
+            ("year", "numeric"),
+            ("month", "numeric"),
+            ("day", "numeric"),
+            ("hour", "numeric"),
+            ("minute", "2-digit"),
+            ("second", "2-digit"),
+        ] {
+            let val = vm.heap.alloc_string(v.to_string())?;
+            let _ = vm
+                .heap
+                .define_property(opts_h, k, val, data_desc, &mut vm.shapes)?;
+        }
+    }
+    if need_tz_name && need_defaults {
+        let val = vm.heap.alloc_string("short".to_string())?;
+        let _ = vm
+            .heap
+            .define_property(opts_h, "timeZoneName", val, data_desc, &mut vm.shapes)?;
+    }
+
+    let canon_tz = canonical_iana_tz(&z.time_zone);
+    let tz_val = vm.heap.alloc_string(canon_tz)?;
+    let _ = vm
+        .heap
+        .define_property(opts_h, "timeZone", tz_val, data_desc, &mut vm.shapes)?;
+
+    let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
+    let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, JsValue::from_handle(opts_h)], None)?;
+    check_dtf_calendar(vm, dtf, &z.calendar)?;
+    let format_fn = vm.get_property(dtf, "format")?;
+    let epoch_ms = z.epoch_ns.div_euclid(1_000_000) as f64;
+    vm.call_value(format_fn, dtf, &[JsValue::from_f64(epoch_ms)])
+}
+
 /// Parses a `monthCode` (`"M01"`..`"M12"`, `"M13"`, `"M05L"` for Hebrew, or `"M01L"`..`"M12L"` for lunisolar calendars).
 fn parse_month_code_for_calendar(
     mc: &str,
@@ -5534,9 +5830,9 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
         vm.heap.alloc_string(format_instant_iso(ns, 0))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
-        vm.heap.alloc_string(format_instant_iso(ns, 0))
+        temporal_to_locale_string(vm, this, args, None, || Ok(format_instant_iso(ns, 0)))
     })?;
     define_method(vm, proto, "toZonedDateTimeISO", 1, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
@@ -6176,10 +6472,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let d = get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         vm.heap.alloc_string(format_iso_duration(d))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let d = get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
-        vm.heap.alloc_string(format_iso_duration(d))
-    })?;
+    define_method(vm, proto, "toLocaleString", 0, duration_to_locale_string)?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
 }
@@ -6653,9 +6946,11 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
         vm.heap.alloc_string(format_iso_date(d))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
-        vm.heap.alloc_string(format_iso_date(d))
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
+        let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
+        temporal_to_locale_string(vm, this, args, Some(&d.calendar), || {
+            Ok(format_iso_date(&d))
+        })
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -6727,29 +7022,67 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
 
     define_method(vm, proto, "with", 1, |vm, this, args| {
-        let mut t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
         let like = arg(args, 0);
-        let _ = parse_overflow(vm, arg(args, 1))?;
-        if let Some(v) = opt_prop_f64(vm, like, "hour")? {
-            t.hour = v.trunc() as u8;
+        if !is_js_object(like) {
+            return Err(EcmaError::TypeError(
+                "PlainTime.with argument must be an object".into(),
+            ));
         }
-        if let Some(v) = opt_prop_f64(vm, like, "minute")? {
-            t.minute = v.trunc() as u8;
+        reject_temporal_like_calendar_tz(vm, like)?;
+        let h_opt = opt_prop_f64(vm, like, "hour")?;
+        let us_opt = opt_prop_f64(vm, like, "microsecond")?;
+        let ms_opt = opt_prop_f64(vm, like, "millisecond")?;
+        let min_opt = opt_prop_f64(vm, like, "minute")?;
+        let ns_opt = opt_prop_f64(vm, like, "nanosecond")?;
+        let sec_opt = opt_prop_f64(vm, like, "second")?;
+        if h_opt.is_none()
+            && min_opt.is_none()
+            && sec_opt.is_none()
+            && ms_opt.is_none()
+            && us_opt.is_none()
+            && ns_opt.is_none()
+        {
+            return Err(EcmaError::TypeError(
+                "PlainTime.with requires at least one time property".into(),
+            ));
         }
-        if let Some(v) = opt_prop_f64(vm, like, "second")? {
-            t.second = v.trunc() as u8;
-        }
-        if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
-            t.millisecond = v.trunc() as u16;
-        }
-        if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
-            t.microsecond = v.trunc() as u16;
-        }
-        if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
-            t.nanosecond = v.trunc() as u16;
-        }
-        validate_iso_time(&t)?;
-        alloc_with_data(vm, "PlainTime", t)
+        let overflow = parse_overflow(vm, arg(args, 1))?;
+        let hour = h_opt.map_or(i64::from(t.hour), |v| v.trunc() as i64);
+        let minute = min_opt.map_or(i64::from(t.minute), |v| v.trunc() as i64);
+        let second = sec_opt.map_or(i64::from(t.second), |v| v.trunc() as i64);
+        let millisecond = ms_opt.map_or(i64::from(t.millisecond), |v| v.trunc() as i64);
+        let microsecond = us_opt.map_or(i64::from(t.microsecond), |v| v.trunc() as i64);
+        let nanosecond = ns_opt.map_or(i64::from(t.nanosecond), |v| v.trunc() as i64);
+        let next = if overflow == "reject" {
+            if !(0..=23).contains(&hour)
+                || !(0..=59).contains(&minute)
+                || !(0..=59).contains(&second)
+                || !(0..=999).contains(&millisecond)
+                || !(0..=999).contains(&microsecond)
+                || !(0..=999).contains(&nanosecond)
+            {
+                return Err(EcmaError::RangeError("Time field out of range".into()));
+            }
+            TemporalPlainTimeData {
+                hour: hour as u8,
+                minute: minute as u8,
+                second: second as u8,
+                millisecond: millisecond as u16,
+                microsecond: microsecond as u16,
+                nanosecond: nanosecond as u16,
+            }
+        } else {
+            TemporalPlainTimeData {
+                hour: hour.clamp(0, 23) as u8,
+                minute: minute.clamp(0, 59) as u8,
+                second: second.clamp(0, 59) as u8,
+                millisecond: millisecond.clamp(0, 999) as u16,
+                microsecond: microsecond.clamp(0, 999) as u16,
+                nanosecond: nanosecond.clamp(0, 999) as u16,
+            }
+        };
+        alloc_with_data(vm, "PlainTime", next)
     })?;
     define_method(vm, proto, "add", 1, |vm, this, args| {
         let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
@@ -6848,9 +7181,9 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let t = get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
         vm.heap.alloc_string(format_iso_time(t))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let t = get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
-        vm.heap.alloc_string(format_iso_time(t))
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
+        let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
+        temporal_to_locale_string(vm, this, args, None, || Ok(format_iso_time(&t)))
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -7540,9 +7873,11 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?;
         vm.heap.alloc_string(format_iso_date_time(dt))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?;
-        vm.heap.alloc_string(format_iso_date_time(dt))
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
+        let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
+        temporal_to_locale_string(vm, this, args, Some(&dt.date.calendar), || {
+            Ok(format_iso_date_time(&dt))
+        })
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -7958,9 +8293,10 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let ym = get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?;
         vm.heap.alloc_string(format_ym(ym))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let ym = get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?;
-        vm.heap.alloc_string(format_ym(ym))
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
+        let ym =
+            get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
+        temporal_to_locale_string(vm, this, args, Some(&ym.calendar), || Ok(format_ym(&ym)))
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -8092,9 +8428,9 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
         vm.heap.alloc_string(format_md(md))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
-        vm.heap.alloc_string(format_md(md))
+    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
+        let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
+        temporal_to_locale_string(vm, this, args, Some(&md.calendar), || Ok(format_md(&md)))
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -8750,8 +9086,9 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     define_method(vm, proto, "equals", 1, |vm, this, args| {
         let a = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let b = to_zoned_date_time_data(vm, arg(args, 0))?;
+        let tz_eq = canonical_iana_tz(&a.time_zone) == canonical_iana_tz(&b.time_zone);
         Ok(JsValue::from_bool(
-            a.epoch_ns == b.epoch_ns && a.time_zone == b.time_zone && a.calendar == b.calendar,
+            a.epoch_ns == b.epoch_ns && tz_eq && a.calendar == b.calendar,
         ))
     })?;
     define_method(vm, proto, "toInstant", 0, |vm, this, _| {
@@ -8825,6 +9162,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
         let calendar_name = parse_calendar_name(vm, arg(args, 0))?;
         let show_offset = parse_show_offset(vm, arg(args, 0))?;
+        let tz_name_opt = parse_time_zone_name(vm, arg(args, 0))?;
         let opts = parse_to_string_options(vm, arg(args, 0))?;
         let rounded_ns =
             round_i128_mode(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
@@ -8835,12 +9173,17 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else {
             format_offset_ns(off)
         };
+        let tz_annotation = match tz_name_opt {
+            "never" => String::new(),
+            "critical" => format!("[!{}]", z.time_zone),
+            _ => format!("[{}]", z.time_zone),
+        };
         let base = format!(
-            "{}T{}{}[{}]",
+            "{}T{}{}{}",
             format_iso_date(&d),
             format_iso_time_with_precision(&t, opts.precision),
             offset_str,
-            z.time_zone
+            tz_annotation
         );
         let s = append_calendar_annotation(base, &z.calendar, calendar_name);
         vm.heap.alloc_string(s)
@@ -8850,11 +9193,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let s = format_zdt_iso(z)?;
         vm.heap.alloc_string(s)
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, _| {
-        let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
-        let s = format_zdt_iso(z)?;
-        vm.heap.alloc_string(s)
-    })?;
+    define_method(vm, proto, "toLocaleString", 0, zdt_to_locale_string)?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
 }

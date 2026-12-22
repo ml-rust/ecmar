@@ -1213,9 +1213,17 @@ impl Compiler {
                     upvalue_names,
                 })),
             };
+            let expected_arg_count = func
+                .params
+                .iter()
+                .take_while(|p| !p.is_rest && p.default.is_none())
+                .count() as u16;
             let proto_id = self.finished.len() as u32;
             self.finished.push(proto);
             self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+            if expected_arg_count != param_count {
+                self.emit_define_fn_length(dst, expected_arg_count)?;
+            }
             return Ok(());
         }
 
@@ -1344,8 +1352,248 @@ impl Compiler {
                 self.cur_mut()?.mark_boxed_reg(reg);
             }
         }
+        let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
+        let expected_arg_count = func
+            .params
+            .iter()
+            .take_while(|p| !p.is_rest && p.default.is_none())
+            .count() as u16;
         self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+        if expected_arg_count != param_count {
+            self.emit_define_fn_length(dst, expected_arg_count)?;
+        }
         Ok(())
+    }
+
+    /// Defines an own non-writable, non-enumerable, configurable data property on `obj_reg`.
+    fn emit_define_non_enum_data_prop(
+        &mut self,
+        obj_reg: u16,
+        prop_name: &str,
+        val_reg: u16,
+    ) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let desc_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::NewObject { dst: desc_reg });
+            let tmp_reg = c.alloc_temp()?;
+
+            let val_name = c.cur_mut()?.add_string_const("value")?;
+            let val_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: desc_reg,
+                name_idx: val_name,
+                val: val_reg,
+                ic_idx: val_ic,
+            });
+
+            c.cur_mut()?.emit(OpCode::LoadBool {
+                dst: tmp_reg,
+                val: false,
+            });
+            let w_name = c.cur_mut()?.add_string_const("writable")?;
+            let w_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: desc_reg,
+                name_idx: w_name,
+                val: tmp_reg,
+                ic_idx: w_ic,
+            });
+            let e_name = c.cur_mut()?.add_string_const("enumerable")?;
+            let e_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: desc_reg,
+                name_idx: e_name,
+                val: tmp_reg,
+                ic_idx: e_ic,
+            });
+
+            c.cur_mut()?.emit(OpCode::LoadBool {
+                dst: tmp_reg,
+                val: true,
+            });
+            let c_name = c.cur_mut()?.add_string_const("configurable")?;
+            let c_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: desc_reg,
+                name_idx: c_name,
+                val: tmp_reg,
+                ic_idx: c_ic,
+            });
+
+            let obj_ctor = c.alloc_temp()?;
+            let obj_name = c.cur_mut()?.add_string_const("Object")?;
+            c.cur_mut()?.emit(OpCode::GetGlobal {
+                dst: obj_ctor,
+                name_idx: obj_name,
+            });
+            let def_prop = c.alloc_temp()?;
+            let dp_name = c.cur_mut()?.add_string_const("defineProperty")?;
+            let dp_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: def_prop,
+                obj: obj_ctor,
+                name_idx: dp_name,
+                ic_idx: dp_ic,
+            });
+
+            let base = c.cur()?.next_reg;
+            let arg0 = c.alloc_temp()?;
+            let arg1 = c.alloc_temp()?;
+            let arg2 = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::Move {
+                dst: arg0,
+                src: obj_reg,
+            });
+            let pname_idx = c.cur_mut()?.add_string_const(prop_name)?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: arg1,
+                idx: pname_idx,
+            });
+            c.cur_mut()?.emit(OpCode::Move {
+                dst: arg2,
+                src: desc_reg,
+            });
+            let call_ic_idx = c.cur_mut()?.alloc_call_ic();
+            let ret_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::CallMethod {
+                dst: ret_reg,
+                this_reg: obj_ctor,
+                callee: def_prop,
+                base,
+                argc: 3,
+                call_ic_idx,
+            });
+            Ok(())
+        })
+    }
+
+    /// Defines the own `length` property on a newly created closure when its
+    /// ExpectedArgumentCount differs from `param_count` (default parameters).
+    fn emit_define_fn_length(&mut self, fn_reg: u16, expected_len: u16) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let len_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadSmi {
+                dst: len_reg,
+                val: i32::from(expected_len),
+            });
+            c.emit_define_non_enum_data_prop(fn_reg, "length", len_reg)
+        })
+    }
+
+    /// Emits ECMAScript `SetFunctionName(fn_reg, key_reg, prefix)` for computed property keys.
+    pub(super) fn emit_set_fn_name_from_key(
+        &mut self,
+        fn_reg: u16,
+        key_reg: u16,
+        prefix: &str,
+    ) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let name_reg = c.alloc_temp()?;
+            let type_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::Typeof {
+                dst: type_reg,
+                src: key_reg,
+            });
+            let sym_str_reg = c.alloc_temp()?;
+            let sym_idx = c.cur_mut()?.add_string_const("symbol")?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: sym_str_reg,
+                idx: sym_idx,
+            });
+            let is_sym = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::StrictEq {
+                dst: is_sym,
+                a: type_reg,
+                b: sym_str_reg,
+            });
+            let j_not_sym = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: is_sym,
+                target: 0,
+            });
+
+            // Symbol branch: "" if description is undefined, else "[" + description + "]".
+            let desc_reg = c.alloc_temp()?;
+            let desc_name = c.cur_mut()?.add_string_const("description")?;
+            let desc_ic = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: desc_reg,
+                obj: key_reg,
+                name_idx: desc_name,
+                ic_idx: desc_ic,
+            });
+            let undef_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+            let no_desc = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::StrictEq {
+                dst: no_desc,
+                a: desc_reg,
+                b: undef_reg,
+            });
+            let j_has_desc = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: no_desc,
+                target: 0,
+            });
+            let empty_idx = c.cur_mut()?.add_string_const("")?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: name_reg,
+                idx: empty_idx,
+            });
+            let j_sym_done = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+
+            let has_desc_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_has_desc, has_desc_pc);
+            let lbrack_reg = c.alloc_temp()?;
+            let lbrack_idx = c.cur_mut()?.add_string_const("[")?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: lbrack_reg,
+                idx: lbrack_idx,
+            });
+            let rbrack_reg = c.alloc_temp()?;
+            let rbrack_idx = c.cur_mut()?.add_string_const("]")?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: rbrack_reg,
+                idx: rbrack_idx,
+            });
+            let tmp_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::Add {
+                dst: tmp_reg,
+                a: lbrack_reg,
+                b: desc_reg,
+            });
+            c.cur_mut()?.emit(OpCode::Add {
+                dst: name_reg,
+                a: tmp_reg,
+                b: rbrack_reg,
+            });
+            let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+
+            let not_sym_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_not_sym, not_sym_pc);
+            c.cur_mut()?.emit(OpCode::ToString {
+                dst: name_reg,
+                src: key_reg,
+            });
+
+            let end_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_sym_done, end_pc);
+            c.cur_mut()?.patch_jump(j_end, end_pc);
+
+            if !prefix.is_empty() {
+                let pfx_reg = c.alloc_temp()?;
+                let pfx_idx = c.cur_mut()?.add_string_const(prefix)?;
+                c.cur_mut()?.emit(OpCode::LoadConst {
+                    dst: pfx_reg,
+                    idx: pfx_idx,
+                });
+                c.cur_mut()?.emit(OpCode::Add {
+                    dst: name_reg,
+                    a: pfx_reg,
+                    b: name_reg,
+                });
+            }
+
+            c.emit_define_non_enum_data_prop(fn_reg, "name", name_reg)
+        })
     }
 
     /// Materializes a deferred [`crate::bytecode::LazyFunctionBody`] into bytecode.
@@ -1808,6 +2056,12 @@ impl Compiler {
                 if let Some(key_expr) = &method.computed_key {
                     let key_reg = c.alloc_temp()?;
                     c.compile_expr(key_expr, key_reg)?;
+                    let prefix = match method.kind {
+                        MethodKind::Normal => "",
+                        MethodKind::Getter => "get ",
+                        MethodKind::Setter => "set ",
+                    };
+                    c.emit_set_fn_name_from_key(mreg, key_reg, prefix)?;
                     match method.kind {
                         MethodKind::Normal => {
                             c.cur_mut()?.emit(OpCode::AttachMethodKey {

@@ -1199,11 +1199,12 @@ impl Parser {
             })();
             self.restore_ctx(saved);
             let (params, body) = m_res?;
+            let prefix = if is_setter { "set " } else { "get " };
             return Ok(ObjectProp::Accessor {
                 key,
                 computed,
                 func: FuncDecl {
-                    name: fn_name,
+                    name: fn_name.map(|n| format!("{prefix}{n}")),
                     params,
                     body,
                     is_async: false,

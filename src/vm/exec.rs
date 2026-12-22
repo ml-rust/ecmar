@@ -1665,7 +1665,7 @@ impl Vm {
                     } else {
                         self.read_reg(frame_idx, cond)
                     };
-                    if !self.is_truthy(val) {
+                    if !self.is_truthy(val) || self.is_html_dda_value(val) {
                         ip = target as usize;
                     }
                     Ok(None)
@@ -1679,7 +1679,7 @@ impl Vm {
                     } else {
                         self.read_reg(frame_idx, cond)
                     };
-                    if self.is_truthy(val) {
+                    if self.is_truthy(val) && !self.is_html_dda_value(val) {
                         ip = target as usize;
                     }
                     Ok(None)
@@ -3154,7 +3154,8 @@ impl Vm {
                 self.write_reg(frame_idx, dst, Self::number_to_value(v));
             }
             OpCode::Not { dst, src } => {
-                let b = !self.is_truthy(self.read_reg(frame_idx, src));
+                let v = self.read_reg(frame_idx, src);
+                let b = !self.is_truthy(v) || self.is_html_dda_value(v);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(b));
             }
             OpCode::BitNot { dst, src } => {
@@ -3246,14 +3247,17 @@ impl Vm {
                 }
             }
             OpCode::JumpIfFalse { cond, target } => {
-                if !self.is_truthy(self.read_reg(frame_idx, cond))
+                let v = self.read_reg(frame_idx, cond);
+                if (!self.is_truthy(v) || self.is_html_dda_value(v))
                     && let Some(f) = self.frames.get_mut(frame_idx)
                 {
                     f.ip = target as usize;
                 }
             }
             OpCode::JumpIfTrue { cond, target } => {
-                if self.is_truthy(self.read_reg(frame_idx, cond))
+                let v = self.read_reg(frame_idx, cond);
+                if self.is_truthy(v)
+                    && !self.is_html_dda_value(v)
                     && let Some(f) = self.frames.get_mut(frame_idx)
                 {
                     f.ip = target as usize;
@@ -3474,6 +3478,15 @@ impl Vm {
             for method_name in method_names {
                 let method = vm.get_property(val, method_name)?;
                 if Vm::is_callable_value(method) {
+                    if method_name == "toString"
+                        && val
+                            .as_handle()
+                            .is_some_and(|h| h.kind() == HeapKind::RegExp)
+                        && vm.is_default_object_to_string(method)
+                    {
+                        let s = vm.format_value(val);
+                        return vm.heap.alloc_string(s);
+                    }
                     let res =
                         vm.with_temp_roots(&[method], |vm| vm.call_value(method, val, &[]))?;
                     if is_primitive_value(res) {
@@ -3485,6 +3498,31 @@ impl Vm {
                 "Cannot convert object to primitive value".into(),
             ))
         })
+    }
+
+    /// Returns `true` if `method` is the unmodified `Object.prototype.toString` data property.
+    fn is_default_object_to_string(&self, method: JsValue) -> bool {
+        let Some(mh) = method.as_handle() else {
+            return false;
+        };
+        if mh.kind() != HeapKind::NativeFn {
+            return false;
+        }
+        let Some(op) = self.object_proto else {
+            return false;
+        };
+        let Some(HeapObject::Object(o)) = self.heap.get(op) else {
+            return false;
+        };
+        let Some(slot) = self.shapes.lookup(o.shape, "toString") else {
+            return false;
+        };
+        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+            && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+        {
+            return false;
+        }
+        self.heap.get_object_slot(op, slot) == Some(method)
     }
 
     /// Converts `val` to a numeric primitive (Number or BigInt) via ES2024 `ToNumeric`.
@@ -3715,7 +3753,7 @@ impl Vm {
                 return Ok(a.strict_eq_non_string(b));
             }
             if a.is_nullish() || b.is_nullish() {
-                return Ok(false);
+                return Ok(self.is_html_dda_value(a) || self.is_html_dda_value(b));
             }
             if !a_prim {
                 a = self.with_temp_roots(&[b], |vm| vm.to_primitive_hint(a, "default"))?;

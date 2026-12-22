@@ -68,14 +68,6 @@ impl Compiler {
         }
     }
 
-    pub(super) fn emit_default_if_undef(
-        &mut self,
-        target_reg: u16,
-        default: &Expr,
-    ) -> EcmaResult<()> {
-        self.emit_default_if_undef_named(target_reg, default, None)
-    }
-
     pub(super) fn emit_default_if_undef_named(
         &mut self,
         target_reg: u16,

@@ -1198,13 +1198,13 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let flags_val = get_regexp_flags(vm, this)?;
-    let flags = to_string_checked(vm, flags_val)?;
-    if !flags.contains('g') {
+    let global_val = vm.get_property(this, "global")?;
+    if !vm.is_truthy(global_val) {
         return regexp_exec_abstract(vm, this, s_val);
     }
 
-    let full_unicode = flags.contains('u') || flags.contains('v');
+    let unicode_val = vm.get_property(this, "unicode")?;
+    let full_unicode = vm.is_truthy(unicode_val);
     set_last_index_strict(vm, this, JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
@@ -1388,13 +1388,16 @@ fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         Some(to_string_checked(vm, replace_arg)?)
     };
 
-    let flags_val = get_regexp_flags(vm, this)?;
-    let flags = to_string_checked(vm, flags_val)?;
-    let global = flags.contains('g');
-    let full_unicode = flags.contains('u') || flags.contains('v');
-    if global {
+    let global_val = vm.get_property(this, "global")?;
+    let global = vm.is_truthy(global_val);
+    let full_unicode = if global {
+        let unicode_val = vm.get_property(this, "unicode")?;
+        let full_unicode = vm.is_truthy(unicode_val);
         set_last_index_strict(vm, this, JsValue::from_int(0))?;
-    }
+        full_unicode
+    } else {
+        false
+    };
 
     let mut results = Vec::new();
     loop {

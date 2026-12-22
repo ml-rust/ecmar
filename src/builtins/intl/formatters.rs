@@ -1939,9 +1939,29 @@ fn canonicalize_tz_offset(tz: &str, offset_min: i64) -> String {
     if tz.starts_with('+') || tz.starts_with('-') {
         let sign = if offset_min < 0 { '-' } else { '+' };
         let abs = offset_min.unsigned_abs();
-        format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
-    } else {
-        tz.to_owned()
+        return format!("{sign}{:02}:{:02}", abs / 60, abs % 60);
+    }
+    let lower = tz.to_ascii_lowercase();
+    match lower.as_str() {
+        "utc" => "UTC".to_owned(),
+        "etc/utc" => "Etc/UTC".to_owned(),
+        "gmt" => "GMT".to_owned(),
+        "europe/london" => "Europe/London".to_owned(),
+        "asia/kuala_lumpur" => "Asia/Kuala_Lumpur".to_owned(),
+        "asia/singapore" => "Asia/Singapore".to_owned(),
+        "asia/shanghai" => "Asia/Shanghai".to_owned(),
+        "asia/tokyo" => "Asia/Tokyo".to_owned(),
+        "europe/berlin" => "Europe/Berlin".to_owned(),
+        "europe/paris" => "Europe/Paris".to_owned(),
+        "america/new_york" => "America/New_York".to_owned(),
+        "america/los_angeles" => "America/Los_Angeles".to_owned(),
+        _ => {
+            if let Some(rest) = lower.strip_prefix("etc/gmt") {
+                format!("Etc/GMT{rest}")
+            } else {
+                tz.to_owned()
+            }
+        }
     }
 }
 
@@ -2017,20 +2037,21 @@ impl HostData for DateTimeFormatData {
 }
 
 fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
-    if tz.contains('\u{2212}') {
+    if tz.is_empty() || !tz.is_ascii() || tz.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(EcmaError::RangeError(format!(
             "Invalid timeZone value '{tz}'"
         )));
     }
-    match tz {
-        "UTC" | "Etc/UTC" | "GMT" | "Europe/London" => Ok(0),
-        "Asia/Kuala_Lumpur" | "Asia/Singapore" | "Asia/Shanghai" => Ok(8 * 60),
-        "Asia/Tokyo" => Ok(9 * 60),
-        "Europe/Berlin" | "Europe/Paris" => Ok(60),
-        "America/New_York" => Ok(-5 * 60),
-        "America/Los_Angeles" => Ok(-8 * 60),
+    let lower = tz.to_ascii_lowercase();
+    match lower.as_str() {
+        "utc" | "etc/utc" | "gmt" | "europe/london" => Ok(0),
+        "asia/kuala_lumpur" | "asia/singapore" | "asia/shanghai" => Ok(8 * 60),
+        "asia/tokyo" => Ok(9 * 60),
+        "europe/berlin" | "europe/paris" => Ok(60),
+        "america/new_york" => Ok(-5 * 60),
+        "america/los_angeles" => Ok(-8 * 60),
         _ => {
-            if let Some(rest) = tz.strip_prefix("Etc/GMT") {
+            if let Some(rest) = lower.strip_prefix("etc/gmt") {
                 if rest.is_empty() || rest == "0" || rest == "+0" || rest == "-0" {
                     return Ok(0);
                 }
@@ -2092,10 +2113,35 @@ fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
                         "Invalid timeZone value '{tz}'"
                     )));
                 }
-                Ok(sign * (hh * 60 + mm))
-            } else {
-                Ok(0)
+                return Ok(sign * (hh * 60 + mm));
             }
+            if let Some((area, loc)) = lower.split_once('/')
+                && matches!(
+                    area,
+                    "africa"
+                        | "america"
+                        | "antarctica"
+                        | "arctic"
+                        | "asia"
+                        | "atlantic"
+                        | "australia"
+                        | "europe"
+                        | "indian"
+                        | "pacific"
+                        | "etc"
+                )
+                && loc.split('/').all(|seg| {
+                    !seg.is_empty()
+                        && seg.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+'
+                        })
+                })
+            {
+                return Ok(0);
+            }
+            Err(EcmaError::RangeError(format!(
+                "Invalid timeZone value '{tz}'"
+            )))
         }
     }
 }
@@ -4012,27 +4058,32 @@ fn pl_plural_category(abs: f64) -> &'static str {
 fn rtf_unit_label_pl(unit: &str, style: &str, cat: &str) -> &'static str {
     match (style, unit, cat) {
         ("long", "second", "one") => "sekundę",
-        ("long", "second", "few") => "sekundy",
+        ("long", "second", "few" | "other") => "sekundy",
         ("long", "second", _) => "sekund",
         ("long", "minute", "one") => "minutę",
-        ("long", "minute", "few") => "minuty",
+        ("long", "minute", "few" | "other") => "minuty",
         ("long", "minute", _) => "minut",
         ("long", "hour", "one") => "godzinę",
-        ("long", "hour", "few") => "godziny",
+        ("long", "hour", "few" | "other") => "godziny",
         ("long", "hour", _) => "godzin",
         ("long", "day", "one") => "dzień",
+        ("long", "day", "other") => "dnia",
         ("long", "day", _) => "dni",
         ("long", "week", "one") => "tydzień",
         ("long", "week", "few") => "tygodnie",
+        ("long", "week", "other") => "tygodnia",
         ("long", "week", _) => "tygodni",
         ("long", "month", "one") => "miesiąc",
         ("long", "month", "few") => "miesiące",
+        ("long", "month", "other") => "miesiąca",
         ("long", "month", _) => "miesięcy",
         ("long", "quarter", "one") => "kwartał",
         ("long", "quarter", "few") => "kwartały",
+        ("long", "quarter", "other") => "kwartału",
         ("long", "quarter", _) => "kwartałów",
         ("long", "year", "one") => "rok",
         ("long", "year", "few") => "lata",
+        ("long", "year", "other") => "roku",
         ("long", "year", _) => "lat",
         ("short", "second", _) => "sek.",
         ("short", "minute", _) => "min",
@@ -4041,6 +4092,7 @@ fn rtf_unit_label_pl(unit: &str, style: &str, cat: &str) -> &'static str {
         ("narrow", "minute", _) => "min",
         ("narrow", "hour", _) => "g.",
         (_, "day", "one") => "dzień",
+        (_, "day", "other") => "dnia",
         (_, "day", _) => "dni",
         (_, "week", "one") => "tydz.",
         (_, "week", _) => "tyg.",
@@ -4048,6 +4100,7 @@ fn rtf_unit_label_pl(unit: &str, style: &str, cat: &str) -> &'static str {
         (_, "quarter", _) => "kw.",
         (_, "year", "one") => "rok",
         (_, "year", "few") => "lata",
+        (_, "year", "other") => "roku",
         (_, "year", _) => "lat",
         _ => "sek.",
     }

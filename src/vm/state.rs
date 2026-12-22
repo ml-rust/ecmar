@@ -3203,6 +3203,9 @@ impl Vm {
 
     /// Evaluates ECMAScript truthiness with heap string-length and BigInt checks.
     pub fn is_truthy(&self, val: JsValue) -> bool {
+        if self.is_html_dda_value(val) {
+            return false;
+        }
         if let Some(s) = self.heap.as_str(val) {
             !s.is_empty()
         } else if let Some(b) = self.heap.as_bigint(val) {
