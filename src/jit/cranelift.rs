@@ -21,7 +21,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use target_lexicon::Triple;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
-use crate::heap::{FAST_META_ARRAY, FastSlotMeta, INLINE_PROP_SLOTS};
+use crate::heap::{FAST_META_ARRAY, FAST_META_READONLY_BIT, FastSlotMeta, INLINE_PROP_SLOTS};
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
     self, VirtualAccess, VirtualAllocKind, VirtualAllocPlan, WrappingFusion, WrappingOp,
@@ -3966,13 +3966,16 @@ fn emit_inlined_pure_callee(
                     };
                     let own_miss = proto_b.unwrap_or(slow_blk);
                     if !entries.is_empty() {
-                        let (entry_ptr, actual_shape, actual_len) = emit_load_fast_meta_entry(
+                        let (entry_ptr, raw_shape, actual_len) = emit_load_fast_meta_entry(
                             builder,
                             state,
                             obj_v,
                             OBJECT_HANDLE_PREFIX,
                             own_miss,
                         );
+                        let actual_shape = builder
+                            .ins()
+                            .band_imm_s(raw_shape, i64::from(!(FAST_META_READONLY_BIT as i32)));
                         for entry in entries {
                             let Some(_byte_off) = entry
                                 .slot
@@ -4038,12 +4041,16 @@ fn emit_inlined_pure_callee(
                         let holder_check = builder.create_block();
                         match entry.receiver_kind {
                             crate::value::HeapKind::Object => {
-                                let (recv_ptr, recv_shape, _) = emit_load_fast_meta_entry(
+                                let (recv_ptr, raw_recv_shape, _) = emit_load_fast_meta_entry(
                                     builder,
                                     state,
                                     obj_v,
                                     OBJECT_HANDLE_PREFIX,
                                     slow_blk,
+                                );
+                                let recv_shape = builder.ins().band_imm_s(
+                                    raw_recv_shape,
+                                    i64::from(!(FAST_META_READONLY_BIT as i32)),
                                 );
                                 let want_shape = builder
                                     .ins()
@@ -4296,8 +4303,11 @@ fn emit_get_prop(
     let own_miss_block = proto_block.unwrap_or(slow_block);
 
     if !ic_entries.is_empty() {
-        let (entry_ptr, actual_shape, actual_len) =
+        let (entry_ptr, raw_shape, actual_len) =
             emit_load_fast_meta_entry(builder, state, obj_v, OBJECT_HANDLE_PREFIX, own_miss_block);
+        let actual_shape = builder
+            .ins()
+            .band_imm_s(raw_shape, i64::from(!(FAST_META_READONLY_BIT as i32)));
 
         for entry in ic_entries {
             let Some(_byte_off) = entry
@@ -4364,13 +4374,16 @@ fn emit_get_prop(
         // 2. Receiver shape/kind/proto guard.
         match entry.receiver_kind {
             crate::value::HeapKind::Object => {
-                let (recv_ptr, recv_shape, _recv_len) = emit_load_fast_meta_entry(
+                let (recv_ptr, raw_recv_shape, _recv_len) = emit_load_fast_meta_entry(
                     builder,
                     state,
                     obj_v,
                     OBJECT_HANDLE_PREFIX,
                     slow_block,
                 );
+                let recv_shape = builder
+                    .ins()
+                    .band_imm_s(raw_recv_shape, i64::from(!(FAST_META_READONLY_BIT as i32)));
                 let want_shape = builder
                     .ins()
                     .iconst(types::I32, i64::from(entry.receiver_shape.0));

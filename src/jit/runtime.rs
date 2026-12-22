@@ -1058,27 +1058,16 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
     let Some(h) = arr.as_handle() else {
         return fallback;
     };
-    if h.kind() != crate::value::HeapKind::Array || vm.array_props.contains_key(&h) {
+    if h.kind() != crate::value::HeapKind::Array
+        || (!vm.array_props.is_empty() && vm.array_props.contains_key(&h))
+    {
         return fallback;
     }
-    let can_push = matches!(
-        vm.heap.get(h),
-        Some(crate::heap::HeapObject::Array(elems)) if elems.len() < i32::MAX as usize
-    );
-    if !can_push || vm.heap.grow_accounting(8).is_err() {
-        return fallback;
-    }
-    let Some(crate::heap::HeapObject::Array(elems)) = vm.heap.get_mut(h) else {
+    let val = JsValue::from_bits(val_bits);
+    let Some(new_len) = vm.heap.array_push_fast(h, val) else {
         return fallback;
     };
-    let val = JsValue::from_bits(val_bits);
-    elems.push(val);
-    let new_len = elems.len();
-    if val.as_handle().is_some() {
-        vm.heap.write_barrier(h.index() as usize);
-    }
-    vm.heap.refresh_fast_meta(h);
-    JsValue::from_int(new_len as i32).to_bits()
+    JsValue::from_int(new_len).to_bits()
 }
 
 /// Fast path for `Array.prototype.pop()` on a plain mutable array.
@@ -1100,21 +1089,14 @@ pub extern "C" fn jit_array_pop(ctx: *mut JitContext, arr_bits: u64) -> u64 {
     let Some(h) = arr.as_handle() else {
         return fallback;
     };
-    if h.kind() != crate::value::HeapKind::Array || vm.array_props.contains_key(&h) {
+    if h.kind() != crate::value::HeapKind::Array
+        || (!vm.array_props.is_empty() && vm.array_props.contains_key(&h))
+    {
         return fallback;
     }
-    let Some(crate::heap::HeapObject::Array(elems)) = vm.heap.get_mut(h) else {
+    let Some(popped) = vm.heap.array_pop_fast(h) else {
         return fallback;
     };
-    let Some(last) = elems.last().copied() else {
-        return JsValue::undefined().to_bits();
-    };
-    if last.is_empty() {
-        return fallback;
-    }
-    let popped = elems.pop().unwrap_or_else(JsValue::undefined);
-    vm.heap.shrink_accounting(8);
-    vm.heap.refresh_fast_meta(h);
     popped.to_bits()
 }
 

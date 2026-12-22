@@ -49,7 +49,7 @@ use crate::value::{Handle, HeapKind, JsValue};
 pub const CONS_MIN_BYTES: usize = 32;
 
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
-pub const SLICE_MIN_BYTES: usize = 32;
+pub const SLICE_MIN_BYTES: usize = 8;
 
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
@@ -1281,6 +1281,12 @@ pub const FAST_META_SLOW: u32 = u32::MAX;
 /// Sentinel `shape_or_tag` meaning a mutable, non-frozen array with direct `elements` pointer.
 pub const FAST_META_ARRAY: u32 = u32::MAX - 1;
 
+/// Bit set in `FastSlotMeta::shape_or_tag` for plain objects that have no accessors
+/// and no dict storage, but are frozen or carry at least one non-writable descriptor.
+/// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing `ShapeId`;
+/// writers (`SetPropIc`) leave it intact so writes always take the slow path.
+pub const FAST_META_READONLY_BIT: u32 = 1 << 30;
+
 /// Sentinel `len` tag marking a plain JS function with no upvalues or bound `this`/`new.target`.
 /// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id`.
 pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
@@ -1381,12 +1387,23 @@ impl Heap {
     #[inline]
     pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
         match obj {
-            HeapObject::Object(o)
-                if !o.frozen
-                    && o.dict.is_none()
-                    && o.descriptors.is_none()
-                    && o.shape.0 < FAST_META_ARRAY =>
-            {
+            HeapObject::Object(o) if o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT => {
+                let has_accessor = o.descriptors.as_ref().is_some_and(|d| {
+                    d.values()
+                        .any(|desc| matches!(desc.kind, PropertyKind::Accessor { .. }))
+                });
+                if has_accessor {
+                    return FastSlotMeta::default();
+                }
+                let all_writable = !o.frozen
+                    && o.descriptors
+                        .as_ref()
+                        .is_none_or(|d| d.values().all(|desc| desc.attrs.writable));
+                let shape_or_tag = if all_writable {
+                    o.shape.0
+                } else {
+                    o.shape.0 | FAST_META_READONLY_BIT
+                };
                 let data_ptr = if o.slot_len as usize <= INLINE_PROP_SLOTS {
                     INLINE_SLOT_SENTINEL
                 } else {
@@ -1395,7 +1412,7 @@ impl Heap {
                         .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr().cast::<u64>())
                 };
                 FastSlotMeta {
-                    shape_or_tag: o.shape.0,
+                    shape_or_tag,
                     len: o.slot_len,
                     proto_index: o.proto.map_or(u32::MAX, |h| h.index()),
                     data_ptr,
@@ -2097,6 +2114,65 @@ impl Heap {
         self.live_bytes = self.live_bytes.saturating_sub(delta);
     }
 
+    /// Fast single-element push onto a plain mutable array without double slot lookup.
+    ///
+    /// Returns `None` on OOM, length overflow, or non-array slot so the caller falls back.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn array_push_fast(&mut self, handle: Handle, val: JsValue) -> Option<i32> {
+        if self.live_bytes.saturating_add(8) > self.max_heap_bytes {
+            return None;
+        }
+        let idx = handle.index() as usize;
+        let Some(Some(HeapObject::Array(elems))) = self.slots.get_mut(idx) else {
+            return None;
+        };
+        if elems.len() >= i32::MAX as usize {
+            return None;
+        }
+        elems.push(val);
+        let new_len = elems.len();
+        let data_ptr = elems.as_mut_ptr().cast::<u64>();
+        self.live_bytes = self.live_bytes.saturating_add(8);
+        if self.fast_meta_enabled
+            && let Some(dst) = self.fast_meta.get_mut(idx)
+        {
+            dst.len = new_len as u32;
+            dst.data_ptr = data_ptr;
+        }
+        if val.as_handle().is_some() {
+            self.write_barrier(idx);
+        }
+        Some(new_len as i32)
+    }
+
+    /// Fast pop from a plain mutable array without double slot lookup.
+    ///
+    /// Returns `Some(undefined)` when empty, or `None` on sparse holes or non-array slot.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn array_pop_fast(&mut self, handle: Handle) -> Option<JsValue> {
+        let idx = handle.index() as usize;
+        let Some(Some(HeapObject::Array(elems))) = self.slots.get_mut(idx) else {
+            return None;
+        };
+        let Some(last) = elems.last().copied() else {
+            return Some(JsValue::undefined());
+        };
+        if last.is_empty() {
+            return None;
+        }
+        let popped = elems.pop()?;
+        let new_len = elems.len();
+        self.live_bytes = self.live_bytes.saturating_sub(8);
+        if self.fast_meta_enabled
+            && let Some(dst) = self.fast_meta.get_mut(idx)
+        {
+            dst.len = new_len as u32;
+        }
+        Some(popped)
+    }
+
     /// Returns the `BigInt` value if `value` is a `BigInt` handle.
     #[inline]
     pub fn as_bigint(&self, value: JsValue) -> Option<i128> {
@@ -2716,6 +2792,7 @@ impl Heap {
                 }
             }
         }
+        self.refresh_fast_meta(handle);
         Ok(())
     }
 
@@ -3574,7 +3651,7 @@ mod tests {
         assert_eq!(meta.len, 2);
         assert!(!meta.data_ptr.is_null());
 
-        // Descriptor makes object slow-path.
+        // Non-writable data descriptor sets FAST_META_READONLY_BIT (readable by GetPropIc, blocked for SetPropIc).
         let desc_obj = heap.alloc_object(None).expect("alloc_object desc");
         let mut non_writable = PropertyDescriptor::data_default();
         non_writable.attrs.writable = false;
@@ -3587,9 +3664,19 @@ mod tests {
                 &mut shapes,
             )
             .expect("define_property");
+        let desc_shape = match heap.get(desc_obj) {
+            Some(HeapObject::Object(o)) => o.shape.0,
+            other => {
+                assert!(
+                    matches!(other, Some(HeapObject::Object(_))),
+                    "expected Object"
+                );
+                return;
+            }
+        };
         assert_eq!(
             heap.fast_meta[desc_obj.index() as usize].shape_or_tag,
-            FAST_META_SLOW
+            desc_shape | FAST_META_READONLY_BIT
         );
 
         // Dict-mode object is slow-path.
@@ -3603,11 +3690,21 @@ mod tests {
             FAST_META_SLOW
         );
 
-        // Frozen object is slow-path.
+        // Frozen object sets FAST_META_READONLY_BIT (readable by GetPropIc, blocked for SetPropIc).
+        let frozen_shape = match heap.get(obj) {
+            Some(HeapObject::Object(o)) => o.shape.0,
+            other => {
+                assert!(
+                    matches!(other, Some(HeapObject::Object(_))),
+                    "expected Object"
+                );
+                return;
+            }
+        };
         heap.freeze_object(obj, &shapes).expect("freeze_object");
         assert_eq!(
             heap.fast_meta[obj.index() as usize].shape_or_tag,
-            FAST_META_SLOW
+            frozen_shape | FAST_META_READONLY_BIT
         );
     }
 
