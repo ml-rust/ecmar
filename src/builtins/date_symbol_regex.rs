@@ -5882,7 +5882,8 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         && !re.sticky
     {
         let regex = &re.regex;
-        let mut results_hit: Option<(usize, bool, bool, u8, [Option<(usize, usize)>; 8])> = None;
+        type ResultsHitTuple = (usize, bool, bool, u8, [Option<(usize, usize)>; 8]);
+        let mut results_hit: Option<ResultsHitTuple> = None;
         let cached = vm
             .lookup_regex_exec_cache_entry(regex, ih)
             .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
