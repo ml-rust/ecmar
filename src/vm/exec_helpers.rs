@@ -5023,9 +5023,15 @@ mod jit_deopt_tests {
              var p1 = { base: 7 }; \
              Object.defineProperty(p1, 'val', { get: function() { return (this.base + this.off) | 0; } });",
         )?;
-        for _ in 0..5 {
+        for _ in 0..6 {
             let v = realm.eval("run(p1)")?;
             assert_eq!(v.as_number(), Some(5000.0));
+        }
+        for entry in realm.vm().jit_table.iter().flatten() {
+            assert_eq!(
+                entry.recompile_count, 0,
+                "fresh Object.create(proto) should not trigger Tier-2 recompiles"
+            );
         }
         let v2 = realm.eval(
             "var p2 = { base: 7 }; \

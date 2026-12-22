@@ -225,6 +225,40 @@ impl Vm {
         Some(self.call_value(getter, receiver, &[]))
     }
 
+    #[inline]
+    fn try_hit_proto_data_ic(
+        &mut self,
+        handle: Handle,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> Option<JsValue> {
+        let entry = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ics.get(ic_idx as usize))
+            .and_then(|ic| ic.proto_entry())?;
+        if entry.getter.is_some() || !self.match_proto_ic_receiver(&entry, handle) {
+            return None;
+        }
+        let val = match self.heap.get(entry.holder_handle) {
+            Some(HeapObject::Object(h)) if h.dict.is_none() => {
+                if let Some(desc) = h
+                    .descriptors
+                    .as_ref()
+                    .and_then(|d| d.get(&entry.holder_slot))
+                    && matches!(desc.kind, PropertyKind::Accessor { .. })
+                {
+                    return None;
+                }
+                self.heap
+                    .get_object_slot(entry.holder_handle, entry.holder_slot)?
+            }
+            _ => return None,
+        };
+        self.stats.ic_hits += 1;
+        Some(val)
+    }
+
     fn record_proto_ic(
         &mut self,
         handle: Handle,
@@ -262,16 +296,32 @@ impl Vm {
             getter_proto_id,
             proto_epoch: self.proto_epoch,
         };
-        if let Some(proto) = self.protos.get_mut(proto_id as usize)
-            && proto
+        if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+            let prev_entry = proto
+                .ics
+                .get(ic_idx as usize)
+                .and_then(|ic| ic.proto_entry());
+            let prev_live = proto.live_proto_ics.get(ic_idx as usize).copied();
+            if proto
                 .ics
                 .get_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto(entry))
-        {
-            if let Some(live) = proto.live_proto_ics.get_mut(ic_idx as usize) {
-                *live = crate::ic::LiveProtoIc::from_entry(&entry);
+            {
+                let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
+                let in_place_live_update = entry.receiver_kind == HeapKind::Object
+                    && prev_live.is_some_and(|p| {
+                        p.proto_epoch != u64::MAX && p.getter_proto_id == new_live.getter_proto_id
+                    })
+                    && new_live.proto_epoch != u64::MAX
+                    && prev_entry.map(|e| (e.receiver_kind, e.getter.is_some()))
+                        == Some((entry.receiver_kind, entry.getter.is_some()));
+                if let Some(live) = proto.live_proto_ics.get_mut(ic_idx as usize) {
+                    *live = new_live;
+                }
+                if !in_place_live_update {
+                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                }
             }
-            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
         }
     }
 
@@ -462,6 +512,10 @@ impl Vm {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
+                    }
+                    // Fast path: check inline cache for prototype data property hit.
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
                     }
                     self.stats.ic_misses += 1;
 
@@ -1057,6 +1111,27 @@ impl Vm {
                         }
                         return Ok(());
                     }
+                }
+                if pre_transition.is_some()
+                    && let Some(tr) = self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.ics.get(ic_idx as usize))
+                        .and_then(|ic| ic.transition_entry())
+                    && tr.old_shape == shape
+                    && let Some(obj_proto) = self.object_proto
+                    && self.is_virtual_alloc_proto_clean()
+                    && self.heap.transition_object_inline_slot(
+                        handle,
+                        tr.old_shape,
+                        tr.new_shape,
+                        tr.slot,
+                        val,
+                        obj_proto,
+                    )
+                {
+                    self.stats.ic_hits += 1;
+                    return Ok(());
                 }
                 self.stats.ic_misses += 1;
                 if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
