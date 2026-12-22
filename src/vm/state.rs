@@ -194,7 +194,7 @@ impl Default for VmConfig {
             sync_tier2_budget_ns_per_sec: 20_000_000,
             sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
-            max_jit_code_bytes: 64 * 1024 * 1024,
+            max_jit_code_bytes: 16 * 1024 * 1024,
             watchdog: None,
         }
     }

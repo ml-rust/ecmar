@@ -333,6 +333,12 @@ impl JitCompiler {
         })
     }
 
+    /// Releases retained Cranelift IR and regalloc2 buffers while keeping target ISAs intact.
+    pub fn shrink_buffers(&mut self) {
+        self.ctx = Context::new();
+        self.fb_ctx = FunctionBuilderContext::new();
+    }
+
     /// Compiles `proto` into native machine code if every opcode is eligible.
     pub fn compile(&mut self, proto: &FunctionProto) -> Option<CompiledNativeFn> {
         if !is_eligible(proto) {

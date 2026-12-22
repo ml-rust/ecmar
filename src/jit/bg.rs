@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::fxhash::FxHashMap;
 
@@ -115,7 +115,7 @@ impl BgCompilePool {
     fn new() -> Self {
         let state = Arc::new((Mutex::new(Vec::<BgCompileJob>::new()), Condvar::new()));
         let workers = thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 4))
+            .map(|n| (n.get() / 4).clamp(1, 2))
             .unwrap_or(1);
         let mut started = 0usize;
         for idx in 0..workers {
@@ -224,6 +224,7 @@ fn pop_highest_priority(queue: &mut Vec<BgCompileJob>) -> Option<BgCompileJob> {
 
 fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: JitCompiler) {
     let (lock, cvar) = &*state;
+    let mut dirty = false;
     loop {
         let job = {
             let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,7 +232,30 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
                 if let Some(job) = pop_highest_priority(&mut queue) {
                     break job;
                 }
-                queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+                if dirty {
+                    let (guard, timeout_res) = cvar
+                        .wait_timeout(queue, Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if timeout_res.timed_out() && guard.is_empty() {
+                        drop(guard);
+                        compiler.shrink_buffers();
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        #[allow(unsafe_code)]
+                        {
+                            // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases freed per-thread
+                            // arena pages back to the OS after shrinking Cranelift's idle buffers.
+                            unsafe {
+                                let _ = libc::malloc_trim(0);
+                            }
+                        }
+                        dirty = false;
+                        queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        queue = guard;
+                    }
+                } else {
+                    queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
 
@@ -269,6 +293,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             job.optimize,
         );
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        dirty = true;
 
         if job.cancel.load(Ordering::Acquire) {
             continue;
