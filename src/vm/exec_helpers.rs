@@ -2464,6 +2464,7 @@ impl Vm {
             vm_frames_depth: self.frames.len() as u32,
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
+            fast_status: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -3030,6 +3031,7 @@ impl Vm {
             vm_frames_depth: self.frames.len() as u32,
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
+            fast_status: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -3232,6 +3234,7 @@ impl Vm {
             vm_frames_depth: self.frames.len() as u32,
             upvalues_ptr: std::ptr::null(),
             upvalues_len: 0,
+            fast_status: 0,
             pending_error: None,
         };
         Some(FastJsComparator {

@@ -134,6 +134,8 @@ pub struct JitContext {
     pub upvalues_ptr: *const u32,
     /// Number of entries in `upvalues_ptr`.
     pub upvalues_len: u32,
+    /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
+    pub fast_status: i32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }
@@ -166,6 +168,10 @@ pub struct JitHelpers {
     pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32, u32) -> u64,
     /// Invokes a monomorphic `NativeCallable::HostMethod` directly without `CallFrame` overhead.
     pub call_host_method: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
+    /// Invokes a monomorphic `NativeCallable::HostMethodFast` directly with zero VM overhead.
+    pub call_fast_host: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
+    /// Invokes a monomorphic `NativeCallable::HostGetterFast` directly with zero VM overhead.
+    pub call_fast_getter: extern "C" fn(*mut JitContext, u32, u64) -> u64,
     /// Reads a local register (dereferencing any boxed upvalue cell).
     pub get_boxed: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Writes a local register (updating any boxed upvalue cell and frame slot).
@@ -239,6 +245,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     set_index: jit_set_index,
     call: jit_call,
     call_host_method: jit_call_host_method,
+    call_fast_host: jit_call_fast_host,
+    call_fast_getter: jit_call_fast_getter,
     get_boxed: jit_get_boxed,
     set_boxed: jit_set_boxed,
     get_upvalue: jit_get_upvalue,
@@ -645,6 +653,86 @@ pub extern "C" fn jit_set_index(
             Ok(0)
         })
     })
+}
+
+/// Invokes a registered `FastHostSpec` directly with zero `CallFrame` or root-stack overhead.
+///
+/// Writes the callback status into `(*ctx).fast_status` (`0` = hit, non-zero = fallback to slow).
+pub(crate) extern "C" fn jit_call_fast_host(
+    ctx: *mut JitContext,
+    fast_id: u32,
+    this_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            (*ctx).fast_status = 1;
+            return JsValue::undefined().to_bits();
+        }
+        let vm = &mut *vm_ptr;
+        let Some(spec) = vm.fast_hosts.get(fast_id as usize) else {
+            (*ctx).fast_status = 1;
+            return JsValue::undefined().to_bits();
+        };
+        if spec.expected_argc != u8::MAX && argc != u32::from(spec.expected_argc) {
+            (*ctx).fast_status = 1;
+            return JsValue::undefined().to_bits();
+        }
+        let func = spec.func;
+        let user_data = spec.user_data;
+        let (slots_ptr, slots_len) = vm.heap.embedder_slots_raw();
+        let mut status: i32 = 0;
+        let bits = func(
+            user_data,
+            this_bits,
+            args_ptr,
+            argc,
+            slots_ptr,
+            slots_len,
+            &mut status,
+        );
+        (*ctx).fast_status = status;
+        bits
+    }
+}
+
+/// Invokes a registered `FastGetterSpec` directly with zero `CallFrame` or root-stack overhead.
+///
+/// Writes the callback status into `(*ctx).fast_status` (`0` = hit, non-zero = fallback to slow).
+pub(crate) extern "C" fn jit_call_fast_getter(
+    ctx: *mut JitContext,
+    fg_id: u32,
+    this_bits: u64,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            (*ctx).fast_status = 1;
+            return JsValue::undefined().to_bits();
+        }
+        let vm = &mut *vm_ptr;
+        let Some(spec) = vm.fast_getters.get(fg_id as usize) else {
+            (*ctx).fast_status = 1;
+            return JsValue::undefined().to_bits();
+        };
+        let func = spec.func;
+        let user_data = spec.user_data;
+        let (slots_ptr, slots_len) = vm.heap.embedder_slots_raw();
+        let mut status: i32 = 0;
+        let bits = func(user_data, this_bits, slots_ptr, slots_len, &mut status);
+        (*ctx).fast_status = status;
+        bits
+    }
 }
 
 /// Invokes a monomorphic `NativeCallable::HostMethod` directly, syncing fuel and refreshing

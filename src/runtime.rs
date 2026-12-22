@@ -7,6 +7,7 @@ use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
 use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, Vm, VmConfig, VmStats};
+pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
 /// Isolated ECMAScript realm owning a heap, shape table, bytecode prototypes, and VM.
 pub struct Realm {
@@ -85,6 +86,69 @@ impl Realm {
         f: HostMethodFn,
     ) -> EcmaResult<()> {
         self.vm.register_host_method(target, name, f)
+    }
+
+    /// Sets the embedder internal slot for `obj`.
+    pub fn set_embedder_slot(&mut self, obj: Handle, val: u64) {
+        self.vm.set_embedder_slot(obj, val);
+    }
+
+    /// Reads the embedder internal slot for `obj`, returning `0` if unset.
+    pub fn get_embedder_slot(&self, obj: Handle) -> u64 {
+        self.vm.get_embedder_slot(obj)
+    }
+
+    /// Allocates a V8-style fast-path host method paired with its `slow` fallback closure.
+    ///
+    /// # Safety
+    /// See [`Vm::alloc_host_method_fast`].
+    #[allow(unsafe_code)]
+    pub unsafe fn alloc_host_method_fast(
+        &mut self,
+        slow: HostMethodFn,
+        fast: FastHostSpec,
+    ) -> EcmaResult<JsValue> {
+        // SAFETY: Caller upholds `Vm::alloc_host_method_fast`.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.vm.alloc_host_method_fast(slow, fast)
+        }
+    }
+
+    /// Attaches a V8-style fast-path host method onto an object or prototype.
+    ///
+    /// # Safety
+    /// See [`Vm::register_host_method_fast`].
+    #[allow(unsafe_code)]
+    pub unsafe fn register_host_method_fast(
+        &mut self,
+        target: Handle,
+        name: &str,
+        slow: HostMethodFn,
+        fast: FastHostSpec,
+    ) -> EcmaResult<()> {
+        // SAFETY: Caller upholds `Vm::register_host_method_fast`.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.vm.register_host_method_fast(target, name, slow, fast)
+        }
+    }
+
+    /// Allocates a V8-style fast-path host getter paired with its `slow` fallback closure.
+    ///
+    /// # Safety
+    /// See [`Vm::alloc_host_getter_fast`].
+    #[allow(unsafe_code)]
+    pub unsafe fn alloc_host_getter_fast(
+        &mut self,
+        slow: HostMethodFn,
+        fast: FastGetterSpec,
+    ) -> EcmaResult<JsValue> {
+        // SAFETY: Caller upholds `Vm::alloc_host_getter_fast`.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.vm.alloc_host_getter_fast(slow, fast)
+        }
     }
 
     /// Creates a native host constructor paired with a fresh `.prototype` object.

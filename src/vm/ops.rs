@@ -222,6 +222,29 @@ impl Vm {
             return None;
         }
         self.stats.ic_hits += 1;
+        if let Some(fg_id) = entry.fast_getter_id
+            && let Some(spec) = self.fast_getters.get(fg_id as usize)
+        {
+            let func = spec.func;
+            let user_data = spec.user_data;
+            let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
+            let mut status: i32 = 0;
+            // SAFETY: Caller guaranteed `func` and `user_data` are valid when registering
+            // `FastGetterSpec`. `embedder_slots_raw()` returns valid backing storage.
+            #[allow(unsafe_code)]
+            let bits = unsafe {
+                func(
+                    user_data,
+                    receiver.to_bits(),
+                    slots_ptr,
+                    slots_len,
+                    &mut status,
+                )
+            };
+            if status == 0 {
+                return Some(Ok(JsValue::from_bits(bits)));
+            }
+        }
         Some(self.call_value(getter, receiver, &[]))
     }
 
@@ -273,19 +296,25 @@ impl Vm {
         else {
             return;
         };
-        let getter_proto_id =
-            getter
-                .and_then(|g| g.as_handle())
-                .and_then(|h| match self.heap.get(h) {
-                    Some(HeapObject::Function(f))
-                        if f.upvalues.is_none()
-                            && f.bound_this.is_none()
-                            && f.bound_new_target.is_none() =>
-                    {
-                        Some(f.proto_id)
-                    }
-                    _ => None,
-                });
+        let (getter_proto_id, fast_getter_id) = match getter
+            .and_then(|g| g.as_handle())
+            .and_then(|h| self.heap.get(h))
+        {
+            Some(HeapObject::Function(f))
+                if f.upvalues.is_none()
+                    && f.bound_this.is_none()
+                    && f.bound_new_target.is_none() =>
+            {
+                (Some(f.proto_id), None)
+            }
+            Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
+                Some(NativeCallable::HostGetterFast { fast_getter_id, .. }) => {
+                    (None, Some(*fast_getter_id))
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
         let entry = crate::ic::ProtoIcEntry {
             receiver_kind: handle.kind(),
             receiver_shape,
@@ -294,6 +323,7 @@ impl Vm {
             holder_slot,
             getter,
             getter_proto_id,
+            fast_getter_id,
             proto_epoch: self.proto_epoch,
         };
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
@@ -310,7 +340,9 @@ impl Vm {
                 let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
                 let in_place_live_update = entry.receiver_kind == HeapKind::Object
                     && prev_live.is_some_and(|p| {
-                        p.proto_epoch != u64::MAX && p.getter_proto_id == new_live.getter_proto_id
+                        p.proto_epoch != u64::MAX
+                            && p.getter_proto_id == new_live.getter_proto_id
+                            && p.fast_getter_id == new_live.fast_getter_id
                     })
                     && new_live.proto_epoch != u64::MAX
                     && prev_entry.map(|e| (e.receiver_kind, e.getter.is_some()))

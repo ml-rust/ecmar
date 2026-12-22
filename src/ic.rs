@@ -45,6 +45,8 @@ pub struct ProtoIcEntry {
     pub getter: Option<JsValue>,
     /// Prototype id of `getter` when it is a plain non-closure, unbound JS function.
     pub getter_proto_id: Option<u32>,
+    /// Index into `Vm::fast_getters` when `getter` is a `NativeCallable::HostGetterFast`.
+    pub fast_getter_id: Option<u32>,
     /// Global prototype epoch at which this entry was recorded.
     pub proto_epoch: u64,
 }
@@ -65,6 +67,8 @@ pub struct LiveProtoIc {
     pub holder_slot: u32,
     /// `FunctionProto` ID of pure getter, or `u32::MAX` strictly for plain data slots.
     pub getter_proto_id: u32,
+    /// Index into `Vm::fast_getters`, or `u32::MAX` when not a fast host getter.
+    pub fast_getter_id: u32,
     /// Expected receiver `ShapeId` (`receiver_shape.0`).
     pub receiver_shape: u32,
 }
@@ -77,13 +81,17 @@ impl LiveProtoIc {
         holder_idx: 0,
         holder_slot: 0,
         getter_proto_id: u32::MAX,
+        fast_getter_id: u32::MAX,
         receiver_shape: 0,
     };
 
     /// Builds a live mirror from a recorded [`ProtoIcEntry`].
     #[inline]
     pub const fn from_entry(entry: &ProtoIcEntry) -> Self {
-        if entry.getter.is_some() && entry.getter_proto_id.is_none() {
+        if entry.getter.is_some()
+            && entry.getter_proto_id.is_none()
+            && entry.fast_getter_id.is_none()
+        {
             return Self::EMPTY;
         }
         let expected_proto_idx = match entry.expected_proto {
@@ -94,12 +102,17 @@ impl LiveProtoIc {
             Some(id) => id,
             None => u32::MAX,
         };
+        let fast_getter_id = match entry.fast_getter_id {
+            Some(id) => id,
+            None => u32::MAX,
+        };
         Self {
             proto_epoch: entry.proto_epoch,
             expected_proto_idx,
             holder_idx: entry.holder_handle.index(),
             holder_slot: entry.holder_slot,
             getter_proto_id,
+            fast_getter_id,
             receiver_shape: entry.receiver_shape.0,
         }
     }
@@ -358,6 +371,13 @@ pub enum CallTarget {
         /// NaN-boxed handle bits of the observed callee.
         callee_bits: u64,
     },
+    /// Exactly one V8-style fast host method callable has been observed.
+    FastHost {
+        /// Index into `Vm::fast_hosts`.
+        fast_id: u32,
+        /// NaN-boxed handle bits of the observed callee.
+        callee_bits: u64,
+    },
     /// Multiple distinct targets or an untagged callable were observed.
     Polymorphic,
 }
@@ -427,6 +447,31 @@ impl CallIc {
                 native_id: prev_id,
                 callee_bits: prev_bits,
             } if prev_id == native_id && prev_bits == callee_bits => false,
+            CallTarget::Polymorphic => false,
+            _ => {
+                self.target = CallTarget::Polymorphic;
+                true
+            }
+        }
+    }
+
+    /// Records a call to a V8-style fast host method callable.
+    ///
+    /// Returns `true` when `target` transitioned (caller should bump `ic_epoch`).
+    pub fn record_fast_host(&mut self, fast_id: u32, callee_bits: u64) -> bool {
+        self.call_count = self.call_count.saturating_add(1);
+        match self.target {
+            CallTarget::Uninitialized => {
+                self.target = CallTarget::FastHost {
+                    fast_id,
+                    callee_bits,
+                };
+                true
+            }
+            CallTarget::FastHost {
+                fast_id: prev_id,
+                callee_bits: prev_bits,
+            } if prev_id == fast_id && prev_bits == callee_bits => false,
             CallTarget::Polymorphic => false,
             _ => {
                 self.target = CallTarget::Polymorphic;

@@ -156,6 +156,7 @@ mod x86_64_impl {
     const OFF_OUT_BITS: i32 = offset_of!(JitContext, out_bits) as i32;
     const OFF_RESUME_PC: i32 = offset_of!(JitContext, resume_pc) as i32;
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
+    const OFF_FAST_STATUS: i32 = offset_of!(JitContext, fast_status) as i32;
 
     const OFF_EXEC_SINGLE_OP: i32 = offset_of!(JitHelpers, exec_single_op) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
@@ -170,6 +171,7 @@ mod x86_64_impl {
     const OFF_SET_INDEX: i32 = offset_of!(JitHelpers, set_index) as i32;
     const OFF_CALL: i32 = offset_of!(JitHelpers, call) as i32;
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
+    const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
     const OFF_WRITE_BARRIER: i32 = offset_of!(JitHelpers, write_barrier) as i32;
 
     const OFF_FM_SHAPE: i32 = offset_of!(FastSlotMeta, shape_or_tag) as i32;
@@ -774,8 +776,41 @@ mod x86_64_impl {
             }
 
             let mut j_after_host = None;
+            let mut j_after_fast_host = None;
             let mut j_miss = None;
-            if let Some(CallTarget::HostMethod {
+            let mut j_fast_fallback = None;
+            if let Some(CallTarget::FastHost {
+                fast_id,
+                callee_bits,
+            }) = proto
+                .call_ics
+                .get(usize::from(call_ic_idx))
+                .map(|ic| ic.target)
+            {
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.a.mov_ri64(Reg::Rcx, callee_bits);
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                j_miss = Some(self.a.jcc_rel32(Cond::Ne));
+
+                if let Some(tr) = this_reg {
+                    self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));
+                } else {
+                    self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+                }
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_ri32(Reg::Rsi, fast_id);
+                self.a.lea_rm(Reg::Rcx, Reg::Rsp, 0);
+                self.a.mov_ri32(Reg::R8, u32::from(argc));
+                self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_CALL_FAST_HOST);
+                self.a.call_r(Reg::Rax);
+
+                self.a.mov_rm32(Reg::Rcx, CTX, OFF_FAST_STATUS);
+                self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+                j_fast_fallback = Some(self.a.jcc_rel32(Cond::Ne));
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                j_after_fast_host = Some(self.a.jmp_rel32());
+            } else if let Some(CallTarget::HostMethod {
                 native_id,
                 callee_bits,
             }) = proto
@@ -808,6 +843,9 @@ mod x86_64_impl {
             if let Some(jm) = j_miss {
                 self.a.patch_rel32(jm, generic_pos);
             }
+            if let Some(jf) = j_fast_fallback {
+                self.a.patch_rel32(jf, generic_pos);
+            }
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             if let Some(tr) = this_reg {
                 self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));
@@ -830,6 +868,10 @@ mod x86_64_impl {
             reload_cached_ptrs(&mut self.a);
             self.emit_check_has_error(pc);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let done_pos = self.a.pos();
+            if let Some(jaf) = j_after_fast_host {
+                self.a.patch_rel32(jaf, done_pos);
+            }
         }
 
         fn emit_load_bits(&mut self, dst: u16, bits: u64) {

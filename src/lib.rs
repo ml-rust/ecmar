@@ -6,8 +6,7 @@
 //! mark-sweep garbage collector, a FIFO Promise microtask queue, and
 //! cooperative fuel preemption.
 
-#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
-#![cfg_attr(feature = "jit", deny(unsafe_code))]
+#![deny(unsafe_code)]
 
 pub mod ast;
 pub mod builtins;
@@ -38,6 +37,6 @@ pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable};
 pub use value::{Handle, HeapKind, JsValue};
 pub use vm::{
-    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, HostFn, HostMethodFn, Microtask, Vm,
-    VmConfig, VmStats,
+    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
+    FastHostSpec, HostFn, HostMethodFn, Microtask, Vm, VmConfig, VmStats,
 };

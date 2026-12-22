@@ -204,6 +204,55 @@ pub type HostFn = Box<dyn FnMut(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 /// Host method or constructor callback receiving `this` explicitly.
 pub type HostMethodFn = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
+/// V8-style fast-path host method callback bypassing `CallFrame` and root-stack overhead.
+///
+/// Returning with `*out_status == 0` commits the returned NaN-boxed `u64` value directly.
+/// Any non-zero `*out_status` triggers a transparent fallback to the paired slow `HostMethodFn`.
+/// `args_ptr` may be null when `argc == 0` and must not be dereferenced when `argc == 0`.
+pub type FastHostFn = unsafe extern "C" fn(
+    user_data: *mut std::ffi::c_void,
+    this_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    embedder_slots: *mut u64,
+    embedder_slots_len: usize,
+    out_status: *mut i32,
+) -> u64;
+
+/// Registration descriptor for a V8-style fast-path host method.
+pub struct FastHostSpec {
+    /// Fast-path callback invoked on monomorphic hits when `expected_argc` matches.
+    pub func: FastHostFn,
+    /// Opaque embedder pointer passed as the first argument to `func` and `user_data_drop`.
+    pub user_data: *mut std::ffi::c_void,
+    /// Optional destructor invoked once when the owning [`Vm`] is dropped.
+    pub user_data_drop: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    /// Required argument count for the fast path (`u8::MAX` accepts any argument count).
+    pub expected_argc: u8,
+}
+
+/// V8-style fast-path host getter callback bypassing `CallFrame` and root-stack overhead.
+///
+/// Returning with `*out_status == 0` commits the returned NaN-boxed `u64` value directly.
+/// Any non-zero `*out_status` triggers a transparent fallback to the paired slow `HostMethodFn`.
+pub type FastGetterFn = unsafe extern "C" fn(
+    user_data: *mut std::ffi::c_void,
+    this_bits: u64,
+    embedder_slots: *mut u64,
+    embedder_slots_len: usize,
+    out_status: *mut i32,
+) -> u64;
+
+/// Registration descriptor for a V8-style fast-path host getter.
+pub struct FastGetterSpec {
+    /// Fast-path getter callback invoked on prototype accessor IC hits.
+    pub func: FastGetterFn,
+    /// Opaque embedder pointer passed as the first argument to `func` and `user_data_drop`.
+    pub user_data: *mut std::ffi::c_void,
+    /// Optional destructor invoked once when the owning [`Vm`] is dropped.
+    pub user_data_drop: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+}
+
 /// Internal native function implementation.
 pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
 
@@ -212,6 +261,14 @@ pub(crate) enum NativeCallable {
     Builtin(BuiltinFn, Option<crate::ic::BuiltinId>),
     Host(HostFn),
     HostMethod(HostMethodFn),
+    HostMethodFast {
+        f: HostMethodFn,
+        fast_id: u32,
+    },
+    HostGetterFast {
+        f: HostMethodFn,
+        fast_getter_id: u32,
+    },
     HostCtor {
         ctor: HostMethodFn,
         prototype: Handle,
@@ -608,6 +665,10 @@ pub struct Vm {
     pub(crate) gc_roots_scratch: Vec<JsValue>,
     /// Reusable scratch buffer for GC root upvalue identifiers.
     pub(crate) gc_upvalues_scratch: Vec<UpvalueId>,
+    /// Registered V8-style fast host methods indexed by `fast_id`.
+    pub(crate) fast_hosts: Vec<FastHostSpec>,
+    /// Registered V8-style fast host getters indexed by `fast_getter_id`.
+    pub(crate) fast_getters: Vec<FastGetterSpec>,
     /// Optional Cranelift native JIT compiler (present when `jit` feature is enabled).
     #[cfg(feature = "jit")]
     pub(crate) jit_compiler: Option<crate::jit::JitCompiler>,
@@ -655,12 +716,34 @@ pub struct Vm {
     pub(crate) pending_bg_jobs: crate::fxhash::FxHashSet<crate::jit::bg::BgJobKey>,
 }
 
-#[cfg(feature = "jit")]
 impl Drop for Vm {
     fn drop(&mut self) {
-        self.bg_cancel
-            .store(true, std::sync::atomic::Ordering::Release);
-        crate::jit::bg::cancel_realm(self.realm_id);
+        #[cfg(feature = "jit")]
+        {
+            self.bg_cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            crate::jit::bg::cancel_realm(self.realm_id);
+        }
+        for spec in self.fast_hosts.drain(..) {
+            if let Some(drop_fn) = spec.user_data_drop {
+                // SAFETY: Caller guaranteed `user_data_drop` is valid to call once with
+                // `user_data` when registering `FastHostSpec`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    drop_fn(spec.user_data);
+                }
+            }
+        }
+        for spec in self.fast_getters.drain(..) {
+            if let Some(drop_fn) = spec.user_data_drop {
+                // SAFETY: Caller guaranteed `user_data_drop` is valid to call once with
+                // `user_data` when registering `FastGetterSpec`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    drop_fn(spec.user_data);
+                }
+            }
+        }
     }
 }
 
@@ -832,6 +915,8 @@ impl Vm {
             unhandled_rejections: Vec::new(),
             gc_roots_scratch: Vec::new(),
             gc_upvalues_scratch: Vec::new(),
+            fast_hosts: Vec::new(),
+            fast_getters: Vec::new(),
             #[cfg(feature = "jit")]
             jit_compiler: if crate::jit::probe_wx_support() {
                 crate::jit::JitCompiler::new().ok()
@@ -1194,6 +1279,9 @@ impl Vm {
                     Some(NativeCallable::HostMethod(_)) => {
                         ic.record_host_method(id.0, callee.to_bits())
                     }
+                    Some(NativeCallable::HostMethodFast { fast_id, .. }) => {
+                        ic.record_fast_host(*fast_id, callee.to_bits())
+                    }
                     _ => ic.record_other(),
                 }
             }
@@ -1421,6 +1509,90 @@ impl Vm {
         let bag = self.resolve_prop_target(target)?;
         let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
         Ok(())
+    }
+
+    /// Sets the embedder internal slot for `obj`.
+    pub fn set_embedder_slot(&mut self, obj: Handle, val: u64) {
+        self.heap.set_embedder_slot(obj.index(), val);
+    }
+
+    /// Reads the embedder internal slot for `obj`, returning `0` if unset.
+    pub fn get_embedder_slot(&self, obj: Handle) -> u64 {
+        self.heap.get_embedder_slot(obj.index())
+    }
+
+    /// Allocates a V8-style fast-path host method paired with its `slow` fallback closure.
+    ///
+    /// # Safety
+    /// - `fast.func` must uphold the [`FastHostFn`] contract and must not trigger GC, mutate
+    ///   JS objects, or hold references into `embedder_slots` beyond the call.
+    /// - `fast.user_data` must remain valid for the lifetime of this [`Vm`] until
+    ///   `fast.user_data_drop` (if `Some`) is invoked once on drop.
+    #[allow(unsafe_code)]
+    pub unsafe fn alloc_host_method_fast(
+        &mut self,
+        slow: HostMethodFn,
+        fast: FastHostSpec,
+    ) -> EcmaResult<JsValue> {
+        let fallback_native_id =
+            u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        let fast_id = u32::try_from(self.fast_hosts.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        self.fast_hosts.push(fast);
+        self.natives
+            .push(NativeCallable::HostMethodFast { f: slow, fast_id });
+        let handle = self
+            .heap
+            .alloc(HeapObject::NativeFn(crate::heap::NativeFnId(
+                fallback_native_id,
+            )))?;
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Attaches a V8-style fast-path host method onto an object, function, or prototype.
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::alloc_host_method_fast`].
+    #[allow(unsafe_code)]
+    pub unsafe fn register_host_method_fast(
+        &mut self,
+        target: Handle,
+        name: &str,
+        slow: HostMethodFn,
+        fast: FastHostSpec,
+    ) -> EcmaResult<()> {
+        // SAFETY: Caller upholds `alloc_host_method_fast`'s contract.
+        #[allow(unsafe_code)]
+        let val = unsafe { self.alloc_host_method_fast(slow, fast)? };
+        let bag = self.resolve_prop_target(target)?;
+        let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+        Ok(())
+    }
+
+    /// Allocates a V8-style fast-path host getter paired with its `slow` fallback closure.
+    ///
+    /// # Safety
+    /// - `fast.func` must uphold the [`FastGetterFn`] contract and must not trigger GC, mutate
+    ///   JS objects, or hold references into `embedder_slots` beyond the call.
+    /// - `fast.user_data` must remain valid for the lifetime of this [`Vm`] until
+    ///   `fast.user_data_drop` (if `Some`) is invoked once on drop.
+    #[allow(unsafe_code)]
+    pub unsafe fn alloc_host_getter_fast(
+        &mut self,
+        slow: HostMethodFn,
+        fast: FastGetterSpec,
+    ) -> EcmaResult<JsValue> {
+        let native_id = u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        let fast_getter_id =
+            u32::try_from(self.fast_getters.len()).map_err(|_| EcmaError::OutOfMemory)?;
+        self.fast_getters.push(fast);
+        self.natives.push(NativeCallable::HostGetterFast {
+            f: slow,
+            fast_getter_id,
+        });
+        let handle = self
+            .heap
+            .alloc(HeapObject::NativeFn(crate::heap::NativeFnId(native_id)))?;
+        Ok(JsValue::from_handle(handle))
     }
 
     /// Creates a native host constructor paired with a fresh `.prototype` object.
@@ -1884,7 +2056,9 @@ impl Vm {
                 }
                 NativeCallable::Builtin(_, _)
                 | NativeCallable::Host(_)
-                | NativeCallable::HostMethod(_) => {}
+                | NativeCallable::HostMethod(_)
+                | NativeCallable::HostMethodFast { .. }
+                | NativeCallable::HostGetterFast { .. } => {}
             }
         }
         for proto in [

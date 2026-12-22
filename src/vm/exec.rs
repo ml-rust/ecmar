@@ -208,6 +208,63 @@ impl Vm {
                     let f = *f;
                     return f(self, this_val, args);
                 }
+                if let Some(NativeCallable::HostMethodFast { fast_id, .. }) = self.natives.get(id) {
+                    let fid = *fast_id as usize;
+                    if let Some(spec) = self.fast_hosts.get(fid)
+                        && (spec.expected_argc == u8::MAX
+                            || args.len() == spec.expected_argc as usize)
+                    {
+                        let func = spec.func;
+                        let user_data = spec.user_data;
+                        let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
+                        let mut status: i32 = 0;
+                        // SAFETY: Caller guaranteed `func` and `user_data` are valid when
+                        // registering `FastHostSpec`. `args` is a slice of `#[repr(transparent)]`
+                        // `u64` values, and `embedder_slots_raw()` returns valid backing storage.
+                        #[allow(unsafe_code)]
+                        let bits = unsafe {
+                            func(
+                                user_data,
+                                this_val.to_bits(),
+                                args.as_ptr().cast::<u64>(),
+                                args.len() as u32,
+                                slots_ptr,
+                                slots_len,
+                                &mut status,
+                            )
+                        };
+                        if status == 0 {
+                            return Ok(JsValue::from_bits(bits));
+                        }
+                    }
+                }
+                if let Some(NativeCallable::HostGetterFast { fast_getter_id, .. }) =
+                    self.natives.get(id)
+                {
+                    let fgid = *fast_getter_id as usize;
+                    if let Some(spec) = self.fast_getters.get(fgid) {
+                        let func = spec.func;
+                        let user_data = spec.user_data;
+                        let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
+                        let mut status: i32 = 0;
+                        // SAFETY: Caller guaranteed `func` and `user_data` are valid when
+                        // registering `FastGetterSpec`. `embedder_slots_raw()` returns valid
+                        // backing storage.
+                        #[allow(unsafe_code)]
+                        let bits = unsafe {
+                            func(
+                                user_data,
+                                this_val.to_bits(),
+                                slots_ptr,
+                                slots_len,
+                                &mut status,
+                            )
+                        };
+                        if status == 0 {
+                            return Ok(JsValue::from_bits(bits));
+                        }
+                    }
+                }
                 // Temporarily swap out callable to satisfy borrow checker with zero unsafe.
                 let Some(slot) = self.natives.get_mut(id) else {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
@@ -225,6 +282,8 @@ impl Vm {
                     NativeCallable::Builtin(f, _) => f(self, this_val, args),
                     NativeCallable::Host(f) => f(self, args),
                     NativeCallable::HostMethod(f) => f(self, this_val, args),
+                    NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
+                    NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
                     NativeCallable::HostCtor { ctor, prototype } => {
                         let root_mark = self.save_roots();
                         self.push_root(JsValue::from_handle(*prototype));

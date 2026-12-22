@@ -15,6 +15,7 @@ pub(crate) use state::CallFrame;
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{ArrayPropBag, BuiltinFn, NativeCallable};
 pub use state::{
-    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, GlobalIcEntry, HostFn, HostMethodFn,
-    MAX_CONSOLE_ENTRIES, Microtask, Vm, VmConfig, VmStats,
+    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
+    FastHostSpec, GlobalIcEntry, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES, Microtask, Vm,
+    VmConfig, VmStats,
 };

@@ -3982,3 +3982,232 @@ fn baseline_jit_compile_speed_under_50us() {
         );
     }
 }
+
+#[test]
+fn fast_host_method_getter_embedder_slots_and_drop() -> ecmar::EcmaResult<()> {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ecmar::{FastGetterSpec, FastHostSpec, JsValue, PropertyAttributes, Realm};
+
+    struct FastUserData {
+        drop_count: Arc<AtomicUsize>,
+        fast_hits: Arc<AtomicUsize>,
+    }
+
+    unsafe extern "C" fn drop_user_data(ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        let data = unsafe { Box::from_raw(ptr.cast::<FastUserData>()) };
+        data.drop_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn fast_add_slot(
+        user_data: *mut c_void,
+        this_bits: u64,
+        args_ptr: *const u64,
+        argc: u32,
+        embedder_slots: *mut u64,
+        embedder_slots_len: usize,
+        out_status: *mut i32,
+    ) -> u64 {
+        if argc != 1 || args_ptr.is_null() || user_data.is_null() {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let this_val = JsValue::from_bits(this_bits);
+        let Some(handle) = this_val.as_handle() else {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        };
+        let idx = handle.index() as usize;
+        if idx >= embedder_slots_len {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let delta = JsValue::from_bits(unsafe { *args_ptr })
+            .as_number()
+            .unwrap_or(f64::NAN);
+        if delta == -1.0 {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let slot = unsafe { embedder_slots.add(idx) };
+        let next = (unsafe { *slot } as i64).wrapping_add(delta as i64) as u64;
+        unsafe { *slot = next };
+        let data = unsafe { &*user_data.cast::<FastUserData>() };
+        data.fast_hits.fetch_add(1, Ordering::SeqCst);
+        unsafe { *out_status = 0 };
+        JsValue::from_f64(next as f64).to_bits()
+    }
+
+    unsafe extern "C" fn fast_get_slot(
+        user_data: *mut c_void,
+        this_bits: u64,
+        embedder_slots: *mut u64,
+        embedder_slots_len: usize,
+        out_status: *mut i32,
+    ) -> u64 {
+        if user_data.is_null() {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let this_val = JsValue::from_bits(this_bits);
+        let Some(handle) = this_val.as_handle() else {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        };
+        let idx = handle.index() as usize;
+        if idx >= embedder_slots_len {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let val = unsafe { *embedder_slots.add(idx) };
+        if val == 999_999 {
+            unsafe { *out_status = 1 };
+            return JsValue::undefined().to_bits();
+        }
+        let data = unsafe { &*user_data.cast::<FastUserData>() };
+        data.fast_hits.fetch_add(1, Ordering::SeqCst);
+        unsafe { *out_status = 0 };
+        JsValue::from_f64(val as f64).to_bits()
+    }
+
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    let method_fast_hits = Arc::new(AtomicUsize::new(0));
+    let method_slow_hits = Arc::new(AtomicUsize::new(0));
+    let getter_fast_hits = Arc::new(AtomicUsize::new(0));
+    let getter_slow_hits = Arc::new(AtomicUsize::new(0));
+
+    {
+        let mut realm = Realm::new()?;
+        let proto =
+            realm.register_constructor("Node", Box::new(|_, _, _| Ok(JsValue::undefined())))?;
+        let obj = {
+            let vm = realm.vm_mut();
+            let h = vm.heap.alloc_object(Some(proto))?;
+            vm.set_global("node", JsValue::from_handle(h));
+            h
+        };
+        realm.set_embedder_slot(obj, 42);
+        assert_eq!(realm.get_embedder_slot(obj), 42);
+
+        let m_data = Box::into_raw(Box::new(FastUserData {
+            drop_count: Arc::clone(&drop_count),
+            fast_hits: Arc::clone(&method_fast_hits),
+        }))
+        .cast::<c_void>();
+        let m_slow_hits = Arc::clone(&method_slow_hits);
+        unsafe {
+            realm.register_host_method_fast(
+                proto,
+                "addSlot",
+                Box::new(move |vm, this_val, _args| {
+                    m_slow_hits.fetch_add(1, Ordering::SeqCst);
+                    let cur = this_val
+                        .as_handle()
+                        .map(|h| vm.get_embedder_slot(h))
+                        .unwrap_or(0);
+                    Ok(JsValue::from_f64((cur + 1000) as f64))
+                }),
+                FastHostSpec {
+                    func: fast_add_slot,
+                    user_data: m_data,
+                    user_data_drop: Some(drop_user_data),
+                    expected_argc: 1,
+                },
+            )?;
+        }
+
+        let g_data = Box::into_raw(Box::new(FastUserData {
+            drop_count: Arc::clone(&drop_count),
+            fast_hits: Arc::clone(&getter_fast_hits),
+        }))
+        .cast::<c_void>();
+        let g_slow_hits = Arc::clone(&getter_slow_hits);
+        let getter_val = unsafe {
+            realm.alloc_host_getter_fast(
+                Box::new(move |vm, this_val, _args| {
+                    g_slow_hits.fetch_add(1, Ordering::SeqCst);
+                    let cur = this_val
+                        .as_handle()
+                        .map(|h| vm.get_embedder_slot(h))
+                        .unwrap_or(0);
+                    Ok(JsValue::from_f64((cur * 10) as f64))
+                }),
+                FastGetterSpec {
+                    func: fast_get_slot,
+                    user_data: g_data,
+                    user_data_drop: Some(drop_user_data),
+                },
+            )?
+        };
+        realm.define_accessor(
+            proto,
+            "slotVal",
+            Some(getter_val),
+            None,
+            PropertyAttributes::default(),
+        )?;
+
+        let res = realm.eval(
+            r#"
+                function run(n) {
+                    let acc = 0;
+                    for (let i = 0; i < 600; i++) {
+                        acc += n.addSlot(1);
+                        acc += n.slotVal;
+                    }
+                    return acc;
+                }
+                let sum = 0;
+                for (let k = 0; k < 5; k++) {
+                    sum += run(node);
+                }
+                sum;
+                "#,
+        )?;
+        let expected_sum: f64 = (1..=3000u64).map(|t| 2 * (42 + t)).sum::<u64>() as f64;
+        assert_eq!(res.as_number(), Some(expected_sum));
+        assert_eq!(realm.get_embedder_slot(obj), 42 + 600 * 5);
+        assert!(method_fast_hits.load(Ordering::SeqCst) > 0);
+        assert!(getter_fast_hits.load(Ordering::SeqCst) > 0);
+        assert_eq!(method_slow_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(getter_slow_hits.load(Ordering::SeqCst), 0);
+
+        // Method fallback via out_status != 0.
+        let fb_m = realm.eval("node.addSlot(-1)")?;
+        assert_eq!(fb_m.as_number(), Some((42 + 3000 + 1000) as f64));
+        assert_eq!(method_slow_hits.load(Ordering::SeqCst), 1);
+
+        // Getter fallback via out_status != 0.
+        realm.set_embedder_slot(obj, 999_999);
+        let fb_g = realm.eval("node.slotVal")?;
+        assert_eq!(fb_g.as_number(), Some(9_999_990.0));
+        assert_eq!(getter_slow_hits.load(Ordering::SeqCst), 1);
+
+        // GC must clear embedder_slots on swept objects so reused indices read 0.
+        let dead_handles: Vec<ecmar::Handle> = {
+            let vm = realm.vm_mut();
+            let mut hs = Vec::new();
+            for i in 0..128u64 {
+                let h = vm.heap.alloc_object(None)?;
+                vm.set_embedder_slot(h, 0xDEAD_0000 + i);
+                hs.push(h);
+            }
+            hs
+        };
+        let _ = realm.collect_garbage();
+        for h in dead_handles {
+            assert_eq!(realm.get_embedder_slot(h), 0);
+        }
+        let fresh = realm.vm_mut().heap.alloc_object(None)?;
+        assert_eq!(realm.get_embedder_slot(fresh), 0);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 0);
+    }
+
+    assert_eq!(drop_count.load(Ordering::SeqCst), 2);
+    Ok(())
+}

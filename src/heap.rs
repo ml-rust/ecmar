@@ -1423,6 +1423,7 @@ pub(crate) const GEN_REMEMBERED: u8 = 3;
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
     inline_slots: Vec<[JsValue; INLINE_PROP_SLOTS]>,
+    embedder_slots: Vec<u64>,
     fast_meta: Vec<FastSlotMeta>,
     fast_meta_enabled: bool,
     marks: Vec<bool>,
@@ -1457,6 +1458,7 @@ impl Heap {
         Self {
             slots: Vec::new(),
             inline_slots: Vec::new(),
+            embedder_slots: Vec::new(),
             fast_meta: Vec::new(),
             fast_meta_enabled: false,
             marks: Vec::new(),
@@ -1477,6 +1479,29 @@ impl Heap {
             max_heap_bytes,
             gc_runs: 0,
         }
+    }
+
+    /// Sets the embedder internal slot at heap index `idx`, lazily allocating the side table.
+    #[inline]
+    pub(crate) fn set_embedder_slot(&mut self, idx: u32, val: u64) {
+        if self.embedder_slots.is_empty() {
+            self.embedder_slots.resize(self.slots.len(), 0);
+        }
+        if let Some(slot) = self.embedder_slots.get_mut(idx as usize) {
+            *slot = val;
+        }
+    }
+
+    /// Reads the embedder internal slot at heap index `idx`, returning `0` if unset.
+    #[inline]
+    pub(crate) fn get_embedder_slot(&self, idx: u32) -> u64 {
+        self.embedder_slots.get(idx as usize).copied().unwrap_or(0)
+    }
+
+    /// Returns a raw mutable pointer and length for the embedder internal slots side table.
+    #[inline]
+    pub(crate) fn embedder_slots_raw(&mut self) -> (*mut u64, usize) {
+        (self.embedder_slots.as_mut_ptr(), self.embedder_slots.len())
     }
 
     /// Computes the [`FastSlotMeta`] descriptor for `obj`.
@@ -1930,6 +1955,11 @@ impl Heap {
             if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
                 *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
             }
+            if !self.embedder_slots.is_empty()
+                && let Some(eslot) = self.embedder_slots.get_mut(idx as usize)
+            {
+                *eslot = 0;
+            }
             if let Some(slot) = self.slots.get_mut(idx as usize) {
                 *slot = Some(obj);
             }
@@ -1962,6 +1992,9 @@ impl Heap {
             self.slots.push(Some(obj));
             self.inline_slots
                 .push([JsValue::undefined(); INLINE_PROP_SLOTS]);
+            if !self.embedder_slots.is_empty() {
+                self.embedder_slots.push(0);
+            }
             if self.fast_meta_enabled {
                 let meta = if is_ta {
                     self.compute_typed_array_fast_meta(idx as usize)
@@ -3553,6 +3586,11 @@ impl Heap {
                 {
                     *fm = FastSlotMeta::default();
                 }
+                if !self.embedder_slots.is_empty()
+                    && let Some(eslot) = self.embedder_slots.get_mut(idx)
+                {
+                    *eslot = 0;
+                }
                 if let Some(g) = self.slot_gen.get_mut(idx) {
                     *g = GEN_YOUNG;
                 }
@@ -3740,6 +3778,11 @@ impl Heap {
             } else if let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
                 if let Some(islot) = self.inline_slots.get_mut(idx) {
                     *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
+                }
+                if !self.embedder_slots.is_empty()
+                    && let Some(eslot) = self.embedder_slots.get_mut(idx)
+                {
+                    *eslot = 0;
                 }
                 if self.fast_meta_enabled
                     && let Some(fm) = self.fast_meta.get_mut(idx)
