@@ -1,6 +1,6 @@
 //! Cranelift IR-to-native-machine-code compiler for hot ECMAScript bytecode functions.
 //!
-//! Every virtual register holds a raw 64-bit NaN-boxed [`JsValue`](crate::value::JsValue)
+//! Every virtual register holds a raw 64-bit NaN-boxed [`JsValue`]
 //! bit pattern (`types::I64`), allowing exact zero-conversion interop with the VM frame
 //! and seamless deoptimization back to the interpreter at any bytecode PC.
 

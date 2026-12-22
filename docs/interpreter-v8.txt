@@ -1,0 +1,29 @@
+Node v22.24.0, V8 12.4.254.21-node.57, linux/x64
+ID  | Name               | ecmar Fresh |  V8 Fresh | Fresh Rat |  ecmar Warm |   V8 Warm |  Warm Rat | Checksum
+----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------
+B01 | smi_loop           |    47.872ms |     0.736ms |     65.0x |    53.851ms |     0.232ms |    232.0x | 1783293664
+B02 | float_bitwise      |    32.172ms |     1.098ms |     29.3x |    34.168ms |     0.545ms |     62.7x | -2100989081
+B03 | own_prop_ic        |    28.579ms |     2.861ms |     10.0x |    30.570ms |     0.730ms |     41.9x | -1172923168
+B04 | proto_chain        |    19.771ms |     1.403ms |     14.1x |    19.712ms |     1.637ms |     12.0x | 1250875000
+B05 | late_warm_ic       |    16.618ms |     5.947ms |      2.8x |    16.657ms |     0.032ms |    519.9x | 703000
+B06 | array_hof_sort     |     2.124ms |     0.352ms |      6.0x |     2.081ms |     0.314ms |      6.6x | 65488
+B07 | alloc_jit_2mib     |     9.709ms |     0.982ms |      9.9x |    10.327ms |     0.044ms |    234.2x | 705032704
+B08 | deopt_loop         |    27.926ms |     6.443ms |      4.3x |    24.971ms |     0.381ms |     65.6x | 750000
+B09 | call_heavy         |     6.317ms |     1.933ms |      3.3x |     5.864ms |     0.227ms |     25.8x | 12687468
+B10 | str_regexp_assign  |    26.570ms |    10.475ms |      2.5x |    26.155ms |     5.889ms |      4.4x | 445530
+B11 | cold_glue_200      |     1.850ms |     1.029ms |      1.8x |     0.896ms |     0.077ms |     11.6x | 782904000
+B12 | shapes_64          |     3.466ms |     2.099ms |      1.7x |     3.392ms |     1.106ms |      3.1x | 999
+B13 | rope_concat_slice  |     0.549ms |     0.100ms |      5.5x |     0.509ms |     0.094ms |      5.4x | 193000
+B14 | escape_alloc_heavy |    26.080ms |     2.436ms |     10.7x |    28.602ms |     0.439ms |     65.2x | -770053776
+B15 | nursery_churn      |     7.371ms |     1.071ms |      6.9x |     7.798ms |     0.067ms |    115.6x | 900000000
+B16 | math_string_intrinsics |    15.396ms |    16.599ms |      0.9x |    15.400ms |     0.323ms |     47.7x | 5349341
+B17 | mat4_float32_threejs |    53.508ms |     3.745ms |     14.3x |    53.362ms |     0.722ms |     73.9x | 243392
+B18 | vertex_project_3d  |    18.922ms |     6.609ms |      2.9x |    18.564ms |     0.927ms |     20.0x | 2094020
+B19 | particle_physics_wgl |    28.223ms |    22.364ms |      1.3x |    27.888ms |     0.742ms |     37.6x | 59435
+B20 | scene_graph_frustum |     7.165ms |     6.407ms |      1.1x |     6.792ms |     0.584ms |     11.6x | 163
+B21 | threejs_project_scene |     7.367ms |     2.978ms |      2.5x |     6.652ms |     0.501ms |     13.3x | 66515
+B22 | array_sort_objects |     7.491ms |     2.072ms |      3.6x |     7.068ms |     0.564ms |     12.5x | -1223567144
+B23 | mat4_vec3_unrolled |    43.907ms |     7.676ms |      5.7x |    42.529ms |     0.417ms |    102.0x | 2134752
+B24 | canvas2d_dispatch_6k |     1.728ms |     0.256ms |      6.7x |     1.609ms |     0.108ms |     14.9x | 5930
+----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------
+SUM | total              |   440.681ms |   107.673ms |      4.1x |   445.417ms |    16.703ms |     26.7x |

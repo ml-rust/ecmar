@@ -10,7 +10,7 @@ mod state;
 pub(crate) use exec::f64_to_i32;
 #[cfg(feature = "jit")]
 pub(crate) use exec_helpers::FastJsComparator;
-#[cfg(any(test, feature = "jit"))]
+#[cfg(feature = "jit")]
 pub(crate) use state::CallFrame;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;

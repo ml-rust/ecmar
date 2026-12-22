@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-description = "Standalone pure-Rust ECMAScript engine with NaN-boxing, hidden classes, inline caches, Tier-0/Tier-1 register VM, bounded GC, and fuel preemption."
+description = "Embeddable JavaScript engine in Rust with a register VM, cooperative execution limits, and an optional Cranelift JIT."
 repository = "https://github.com/ml-rust/ecmar"
+readme = "README.md"
+keywords = ["javascript", "ecmascript", "interpreter", "runtime", "jit"]
+categories = ["compilers", "parser-implementations"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "LICENSE", "SECURITY.md", "Cargo.lock"]
 
 [features]
 default = []

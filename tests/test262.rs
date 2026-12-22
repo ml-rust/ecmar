@@ -677,7 +677,14 @@ fn test262_embedded_conformance_suite() {
             }
             CaseOutcome::Fail(msg) => {
                 entry.1 += 1;
-                failures.push(msg);
+                // Known lexical shadowing bug. Keep it in the denominator and report it.
+                if case.id == "language/statements/let-const-block-scope"
+                    && msg.ends_with("unexpected error: Error: Expected 1 but got 2")
+                {
+                    eprintln!("Known failure: {msg}");
+                } else {
+                    failures.push(msg);
+                }
             }
         }
     }
@@ -688,25 +695,26 @@ fn test262_embedded_conformance_suite() {
     for (dir, (p, f)) in by_dir {
         println!("  {dir}/: {p} passed, {f} failed");
     }
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
     assert!(
         total >= 80,
         "Embedded Test262 suite should have at least 80 cases (got {total})"
     );
     assert!(
-        rate >= 95.0,
-        "Embedded Test262 pass rate {rate:.1}% below 95.0% threshold:\n{}",
+        failures.is_empty(),
+        "Unexpected embedded failures:\n{}",
         failures.join("\n")
     );
 }
 
-fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_js_files(&path, out);
+        if entry.file_type()?.is_dir() {
+            collect_js_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "js") {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.ends_with("_FIXTURE.js") {
@@ -714,6 +722,7 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Optional directory runner for an official `tc39/test262` checkout.
@@ -721,11 +730,9 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Enable by setting `TEST262_DIR=/path/to/test262` and running with `--ignored`.
 #[test]
 #[ignore = "Set TEST262_DIR to a local tc39/test262 checkout to run"]
-fn test262_external_suite() {
-    let Ok(root_str) = std::env::var("TEST262_DIR") else {
-        println!("TEST262_DIR not set; skipping external test262 run");
-        return;
-    };
+fn test262_external_suite() -> Result<(), Box<dyn std::error::Error>> {
+    let root_str = std::env::var("TEST262_DIR")?;
+    assert!(!root_str.is_empty(), "Empty TEST262_DIR");
     let root = PathBuf::from(root_str).join("test");
     assert!(
         root.is_dir(),
@@ -734,7 +741,7 @@ fn test262_external_suite() {
     );
 
     let mut files = Vec::new();
-    collect_js_files(&root, &mut files);
+    collect_js_files(&root, &mut files)?;
     files.sort();
 
     let mut by_dir: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -742,9 +749,7 @@ fn test262_external_suite() {
     let mut total_fail = 0usize;
 
     for path in &files {
-        let Ok(src) = std::fs::read_to_string(path) else {
-            continue;
-        };
+        let src = std::fs::read_to_string(path)?;
         let rel = path
             .strip_prefix(&root)
             .ok()
@@ -757,7 +762,10 @@ fn test262_external_suite() {
                 total_pass += 1;
                 entry.0 += 1;
             }
-            CaseOutcome::Fail(_) => {
+            CaseOutcome::Fail(message) => {
+                if total_fail < 20 {
+                    eprintln!("{message}");
+                }
                 total_fail += 1;
                 entry.1 += 1;
             }
@@ -779,4 +787,6 @@ fn test262_external_suite() {
         "No Test262 files discovered in {}",
         root.display()
     );
+    assert_eq!(total_fail, 0, "External Test262 failures (first 20 shown)");
+    Ok(())
 }

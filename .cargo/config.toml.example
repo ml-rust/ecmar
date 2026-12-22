@@ -1,4 +1,4 @@
-[build]
-target-dir = "/mnt/target-shared/ecmar"
-[env]
-TMPDIR = "/mnt/tmp"
+# Optional local build cache. Cargo defaults to target/ without this file.
+# Copy to .cargo/config.toml and choose a writable directory to share artifacts.
+# [build]
+# target-dir = "/path/to/shared/target/ecmar"

@@ -858,7 +858,7 @@ function parseArgs(argv) {
       }
       filter = argv[++i];
       extraFlags.push("--filter", filter);
-    } else if (arg === "--jit" || arg === "--no-jit") {
+    } else if (arg === "--jit" || arg === "--no-jit" || arg === "--sync-jit") {
       extraFlags.push(arg);
     } else {
       throw new Error(`unknown argument: ${arg}`);
@@ -942,8 +942,9 @@ function runV8Fresh(source) {
   const samples = [];
   let checksum = null;
   for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
+    const context = vm.createContext();
     const start = performance.now();
-    const val = vm.runInNewContext(source);
+    const val = vm.runInContext(source, context);
     const elapsed = performance.now() - start;
     const str = String(val);
     if (checksum === null) {
@@ -1182,12 +1183,14 @@ function fmtRatio(ecmarMs, v8Ms) {
 
 function main() {
   const { bin, extraFlags, filter, lumenBin, jscBin } = parseArgs(process.argv.slice(2));
-  const ecmarFresh = runEcmar(bin, "fresh", extraFlags);
-  const ecmarWarm = runEcmar(bin, "warm", extraFlags);
-
   const selected = filter
     ? BENCHMARKS.filter((b) => b.id.includes(filter) || b.name.includes(filter))
     : BENCHMARKS;
+
+  if (!selected.length) throw new Error("no shared benchmarks matched --filter");
+  console.error(`Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}`);
+  const ecmarFresh = runEcmar(bin, "fresh", extraFlags);
+  const ecmarWarm = runEcmar(bin, "warm", extraFlags);
 
   if (jscBin) {
     if (lumenBin) {
@@ -1312,14 +1315,14 @@ function main() {
         "----+--------------------+------------+------------+------------+------------+-----------+-----------+------------+------------+------------+------------+-----------+-----------+-----------+------------",
       );
       console.log(
-        `SUM | ${"total".padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+        `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
       );
     } else {
       console.log(
         "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
       );
       console.log(
-        `SUM | ${"total".padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+        `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
       );
     }
 
@@ -1366,6 +1369,7 @@ function main() {
           `CHECKSUM MISMATCH ${bench.id} (${bench.name}): ecmar_fresh=${ef.checksum} v8_fresh=${vf.checksum} ecmar_warm=${ew.checksum} v8_warm=${vw.checksum}`,
         );
         mismatches++;
+        continue;
       }
 
       sumEcmarFresh += ef.medianMs;
@@ -1382,7 +1386,7 @@ function main() {
       "----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------",
     );
     console.log(
-      `SUM | ${"total".padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumV8Fresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumV8Fresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
     );
 
     if (mismatches > 0) {
@@ -1469,7 +1473,7 @@ function main() {
     "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
   );
   console.log(
-    `SUM | ${"total".padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+    `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
   );
 
   if (mismatches > 0) {

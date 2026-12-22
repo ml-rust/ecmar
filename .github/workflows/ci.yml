@@ -1,0 +1,43 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust: 1.95.0
+            flags: ""
+          - rust: 1.97.0
+            flags: "--features jit"
+          - rust: stable
+            flags: ""
+          - rust: stable
+            flags: "--features jit"
+    env:
+      RUST_MIN_STACK: "33554432"
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - if: matrix.rust == 'stable'
+        run: |
+          rustup component add clippy rustfmt
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
+          cargo doc --locked --no-deps ${{ matrix.flags }}
+      - run: cargo test --locked ${{ matrix.flags }}
+      - if: matrix.rust == 'stable' && matrix.flags == ''
+        run: cargo package --locked

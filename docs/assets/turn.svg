@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 286" width="1080" height="286" role="img" aria-labelledby="title desc">
+<title id="title">A turn through the JavaScript engine</title>
+<desc id="desc">Rust calls eval, JavaScript reads the viewport from Rust and logs script finished, then Rust drains the queue and the Promise handler logs width 1280.</desc>
+<defs>
+  <linearGradient id="line"><stop stop-color="#ffbd78"/><stop offset=".5" stop-color="#ff6173"/><stop offset="1" stop-color="#ad96ff"/></linearGradient>
+</defs>
+<rect width="1080" height="286" rx="20" fill="#100f19"/>
+<g font-family="monospace" font-size="19">
+  <text x="38" y="95" fill="#ffbd78">RUST</text>
+  <text x="38" y="205" fill="#c4afff">JS</text>
+  <path stroke="#343141" stroke-dasharray="5 8" d="M115 88H1040M115 198H1040"/>
+  <path fill="none" stroke="url(#line)" stroke-width="5" d="M115 88H165Q185 88 185 108V178Q185 198 205 198H268Q288 198 288 178V108Q288 88 308 88H392Q412 88 412 108V178Q412 198 432 198H638Q658 198 658 178V108Q658 88 678 88H811Q831 88 831 108V178Q831 198 851 198H1036"/>
+  <path fill="#ad96ff" d="M1024 186L1044 198L1024 210Z"/>
+  <g fill="#fff8eb" text-anchor="middle">
+    <text x="150" y="57">eval()</text>
+    <text x="350" y="57">viewportWidth()</text>
+    <text x="745" y="57">drain_microtasks()</text>
+    <text x="236" y="242">read</text>
+    <text x="535" y="242">script finished</text>
+    <text x="930" y="242">width 1280</text>
+  </g>
+</g>
+</svg>

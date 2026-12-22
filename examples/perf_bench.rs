@@ -1,4 +1,4 @@
-//! Deterministic performance and JIT benchmark harness (`B01`–`B24`).
+//! Deterministic performance and JIT benchmark harness (`B01`–`B25`).
 //!
 //! Run with:
 //! - `cargo run --release --example perf_bench`
@@ -1165,6 +1165,7 @@ fn run_iframe_churn(
     spec: &BenchSpec,
     sources: &[String],
     jit_enabled: bool,
+    sync_jit: bool,
 ) -> Result<Result<IframeChurnRun, &'static str>, String> {
     let mut agg_stats = VmStats::default();
     let mut peak_live_bytes = 0usize;
@@ -1172,7 +1173,7 @@ fn run_iframe_churn(
 
     let start = Instant::now();
     for (idx, source) in sources.iter().enumerate() {
-        let cfg = make_config(spec, false);
+        let cfg = make_config(spec, sync_jit);
         let mut realm = Realm::with_config(cfg)
             .map_err(|err| format!("failed to create realm {idx} for {}: {err}", spec.id))?;
         realm.set_jit_enabled(jit_enabled);
@@ -1304,6 +1305,8 @@ fn main() -> Result<(), String> {
     let mut sum_fg_ms = 0.0_f64;
     let mut sum_bg_ms = 0.0_f64;
 
+    let mut selected = 0;
+    let mut failures = 0;
     for spec in &benchmarks {
         if let Some(f) = &filter
             && !spec.id.contains(f.as_str())
@@ -1312,6 +1315,7 @@ fn main() -> Result<(), String> {
             continue;
         }
 
+        selected += 1;
         let mut failed: Option<&'static str> = None;
         let mut expected_bits: Option<u64> = None;
         let mut checksum = String::new();
@@ -1324,7 +1328,7 @@ fn main() -> Result<(), String> {
                 .map(build_iframe_churn_source)
                 .collect();
             for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                match run_iframe_churn(spec, &sources, jit_enabled)? {
+                match run_iframe_churn(spec, &sources, jit_enabled, sync_jit)? {
                     Ok(run) => {
                         let bits = run.checksum.to_bits();
                         if let Some(expected) = expected_bits {
@@ -1438,6 +1442,7 @@ fn main() -> Result<(), String> {
         }
 
         if let Some(variant) = failed {
+            failures += 1;
             println!("{:<4} {:<22} ERR({variant})", spec.id, spec.name);
             continue;
         }
@@ -1500,6 +1505,12 @@ fn main() -> Result<(), String> {
         }
     }
 
+    if selected == 0 {
+        return Err("no benchmarks matched --filter".to_owned());
+    }
+    if failures > 0 {
+        return Err(format!("{failures}/{selected} benchmarks failed"));
+    }
     println!("SUM_MEDIAN_MS={sum_median_ms:.3}");
     if profile {
         println!("SUM_JIT_MS={sum_jit_ms:.3}");

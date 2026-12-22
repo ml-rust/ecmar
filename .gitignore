@@ -1,3 +1,11 @@
 /target
 .cargo/config.toml
 *.swp
+
+# Local workspace settings and credentials
+/.agents/
+/.codex/
+/.aws/
+.env
+.env.*
+!.env.example

@@ -1,10 +1,24 @@
-//! Standalone pure-Rust ECMAScript engine.
+//! An embeddable JavaScript engine written in Rust.
 //!
-//! Features NaN-boxed 64-bit values, hidden-class shape transitions with inline
-//! property caches, a Tier-0 register bytecode VM, a Tier-1 hot-path optimizer
-//! with specialized integer arithmetic and superinstruction fusion, a bounded
-//! mark-sweep garbage collector, a FIFO Promise microtask queue, and
-//! cooperative fuel preemption.
+//! Start with a [`Realm`]. Each realm owns its globals and heap. Use
+//! [`Realm::register_host_fn`] to expose Rust callbacks and [`Realm::drain_microtasks`]
+//! to run pending Promise jobs at a host checkpoint.
+//!
+//! ```
+//! use ecmar::{EcmaResult, Realm};
+//!
+//! fn main() -> EcmaResult<()> {
+//!     let mut realm = Realm::new()?;
+//!     realm.eval("const point = { x: 41 }")?;
+//!     let answer = realm.eval("point.x + 1")?;
+//!     assert_eq!(realm.format_value(answer), "42");
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`VmConfig`] controls cooperative fuel and tracked heap limits. These limits
+//! do not isolate untrusted code. The optional `jit` feature adds Cranelift
+//! native compilation to the bytecode runtime.
 
 #![deny(unsafe_code)]
 
