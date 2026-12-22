@@ -798,6 +798,8 @@ impl HelperSigs {
     }
 }
 
+type HoistedTaSlot = (u16, u32, Variable, Variable, Option<u16>);
+
 struct IrState<'a> {
     proto: &'a FunctionProto,
     protos: &'a [FunctionProto],
@@ -817,7 +819,7 @@ struct IrState<'a> {
     active_no_overflow_inc_mask: Cell<u64>,
     active_loop_range: Cell<Option<(usize, usize)>>,
     active_loop_idx: Cell<Option<usize>>,
-    hoisted_ta_vars: Vec<Vec<(u16, u32, Variable, Variable)>>,
+    hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
     virtual_allocs: VirtualAllocPlan,
@@ -927,18 +929,18 @@ impl<'a> IrState<'a> {
             && let Some(vars) = self.hoisted_ta_vars.get(lidx)
         {
             let zero_ptr = builder.ins().iconst(self.ptr_ty, 0);
-            for &(_, _, ptr_var, _) in vars {
+            for &(_, _, ptr_var, _, _) in vars {
                 builder.def_var(ptr_var, zero_ptr);
             }
         }
     }
 
-    fn find_active_hoisted_ta(&self, reg: u16) -> Option<(u32, Variable, Variable)> {
+    fn find_active_hoisted_ta(&self, reg: u16) -> Option<(u32, Variable, Variable, Option<u16>)> {
         let lidx = self.active_loop_idx.get()?;
         let vars = self.hoisted_ta_vars.get(lidx)?;
-        vars.iter()
-            .find(|&&(r, _, _, _)| r == reg)
-            .map(|&(_, ta_tag, ptr_var, len_var)| (ta_tag, ptr_var, len_var))
+        vars.iter().find(|&&(r, _, _, _, _)| r == reg).map(
+            |&(_, ta_tag, ptr_var, len_var, bce_iv_reg)| (ta_tag, ptr_var, len_var, bce_iv_reg),
+        )
     }
 
     fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
@@ -1976,12 +1978,11 @@ fn build_ir<'a>(
         }
     }
     let mut preheader_by_header: Vec<Option<Block>> = vec![None; proto.code.len()];
-    let mut hoisted_ta_vars: Vec<Vec<(u16, u32, Variable, Variable)>> =
-        Vec::with_capacity(if is_large_fn {
-            0
-        } else {
-            ir_analysis.typed_loops.len()
-        });
+    let mut hoisted_ta_vars: Vec<Vec<HoistedTaSlot>> = Vec::with_capacity(if is_large_fn {
+        0
+    } else {
+        ir_analysis.typed_loops.len()
+    });
     for tloop in if is_large_fn {
         &[][..]
     } else {
@@ -1994,7 +1995,12 @@ fn build_ir<'a>(
         for hta in &tloop.hoisted_tas {
             let ptr_var = builder.declare_var(ptr_ty);
             let len_var = builder.declare_var(types::I32);
-            loop_tas.push((hta.reg, hta.ta_tag, ptr_var, len_var));
+            let bce_iv_reg = if hta.bce_exclusive_iv {
+                tloop.bce_iv.map(|(idx_reg, _)| idx_reg)
+            } else {
+                None
+            };
+            loop_tas.push((hta.reg, hta.ta_tag, ptr_var, len_var, bce_iv_reg));
         }
         hoisted_ta_vars.push(loop_tas);
     }
@@ -2344,7 +2350,42 @@ fn build_ir<'a>(
             }
         }
         if let Some(ta_vars) = state.hoisted_ta_vars.get(lidx) {
-            for (hta, &(_, _, ptr_var, len_var)) in tloop.hoisted_tas.iter().zip(ta_vars.iter()) {
+            let bce_iv_info = if tloop.hoisted_tas.iter().any(|h| h.bce_exclusive_iv) {
+                tloop.bce_iv.and_then(|(idx_reg, bound_reg)| {
+                    let idx_var = state.i32_vars.get(idx_reg as usize).copied().flatten()?;
+                    let idx_init = builder.use_var(idx_var);
+                    let idx_non_neg =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, idx_init, 0);
+                    let (bound_i32, bound_ok) = if (tloop.i32_mask & (1u64 << bound_reg)) != 0
+                        && let Some(bound_var) =
+                            state.i32_vars.get(bound_reg as usize).copied().flatten()
+                    {
+                        let b = builder.use_var(bound_var);
+                        let non_neg =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, b, 0);
+                        (b, non_neg)
+                    } else {
+                        let bound_v = builder.use_var(state.val_vars[bound_reg as usize]);
+                        let is_i = state.is_int(builder, bound_v);
+                        let b = builder.ins().ireduce(types::I32, bound_v);
+                        let non_neg =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, b, 0);
+                        (b, builder.ins().band(is_i, non_neg))
+                    };
+                    let iv_range_ok = builder.ins().band(idx_non_neg, bound_ok);
+                    Some((bound_i32, iv_range_ok))
+                })
+            } else {
+                None
+            };
+            for (hta, &(_, _, ptr_var, len_var, _)) in tloop.hoisted_tas.iter().zip(ta_vars.iter())
+            {
                 let val = builder.use_var(state.val_vars[hta.reg as usize]);
                 let shift_32 = builder.ins().iconst(types::I64, 32);
                 let prefix = builder.ins().ushr(val, shift_32);
@@ -2406,6 +2447,18 @@ fn build_ir<'a>(
                     );
                     let is_dirty = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_idx, 0);
                     ok = builder.ins().band(ok, is_dirty);
+                }
+                if hta.bce_exclusive_iv {
+                    if let Some((bound_i32, iv_range_ok)) = bce_iv_info {
+                        let bound_in_len =
+                            builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, bound_i32, len);
+                        let bce_ok = builder.ins().band(iv_range_ok, bound_in_len);
+                        ok = builder.ins().band(ok, bce_ok);
+                    } else {
+                        ok = builder.ins().iconst(types::I8, 0);
+                    }
                 }
                 let ok_blk = builder.create_block();
                 builder.ins().brif(ok, ok_blk, &[], fail_blk, &[]);
@@ -5571,15 +5624,19 @@ fn emit_get_index(
     obj: u16,
     key: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var)) = state.find_active_hoisted_ta(obj) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = state.find_active_hoisted_ta(obj) {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
         let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
         let (key_i32, fast_ok) = if let Some(key_i32_var) = state.active_i32_var(key) {
             let k = builder.use_var(key_i32_var);
-            let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, k, len);
-            (k, builder.ins().band(ptr_ok, in_bounds))
+            if bce_iv_reg == Some(key) {
+                (k, ptr_ok)
+            } else {
+                let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, k, len);
+                (k, builder.ins().band(ptr_ok, in_bounds))
+            }
         } else {
             let kval = state.read_reg(builder, key, pc)?;
             let is_int = state.is_int(builder, kval);
@@ -6066,15 +6123,19 @@ fn emit_set_index(
     key: u16,
     val: u16,
 ) -> Option<bool> {
-    if let Some((ta_tag, ptr_var, len_var)) = state.find_active_hoisted_ta(obj) {
+    if let Some((ta_tag, ptr_var, len_var, bce_iv_reg)) = state.find_active_hoisted_ta(obj) {
         let data_ptr = builder.use_var(ptr_var);
         let len = builder.use_var(len_var);
         let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
         let ptr_ok = builder.ins().icmp(IntCC::NotEqual, data_ptr, zero_ptr);
         let (key_i32, fast_ok) = if let Some(key_i32_var) = state.active_i32_var(key) {
             let k = builder.use_var(key_i32_var);
-            let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, k, len);
-            (k, builder.ins().band(ptr_ok, in_bounds))
+            if bce_iv_reg == Some(key) {
+                (k, ptr_ok)
+            } else {
+                let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, k, len);
+                (k, builder.ins().band(ptr_ok, in_bounds))
+            }
         } else {
             let kval = state.read_reg(builder, key, pc)?;
             let is_int = state.is_int(builder, kval);

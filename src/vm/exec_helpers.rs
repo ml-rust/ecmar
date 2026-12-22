@@ -4770,4 +4770,66 @@ mod jit_deopt_tests {
         assert_eq!(patched.as_int(), Some(777));
         Ok(())
     }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_preheader_typed_array_bce_and_oob_bound_fallback() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        // (a) n === a.length (BCE active, 0 deopts)
+        let in_bounds = realm.eval(
+            "function vecAdd(out, a, b, n) { \
+                for (var i = 0; i < n; i++) { out[i] = a[i] + b[i]; } \
+                return out[n - 1]; \
+             } \
+             const a = new Float64Array(8); \
+             const b = new Float64Array(8); \
+             const out = new Float64Array(8); \
+             for (var k = 0; k < 8; k++) { a[k] = k + 1; b[k] = (k + 1) * 10; } \
+             let last = 0; \
+             for (var r = 0; r < 500; r++) { last = vecAdd(out, a, b, 8); } \
+             last;",
+        )?;
+        assert_eq!(in_bounds.as_number(), Some(88.0));
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.compiled.is_some()),
+            "expected vecAdd to JIT-compile"
+        );
+        let any_deopt = realm
+            .vm()
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|e| e.deopt_count > 0);
+        assert!(!any_deopt, "expected zero deopts on in-bounds BCE path");
+
+        // (b) n > a.length (preheader bound <= ta_len fails cleanly, slow path writes NaN for OOB)
+        let oob_bound = realm.eval(
+            "const a2 = new Float64Array(4); \
+             const b2 = new Float64Array(4); \
+             const out2 = new Float64Array(6); \
+             for (var k = 0; k < 4; k++) { a2[k] = k + 1; b2[k] = 100; } \
+             vecAdd(out2, a2, b2, 6); \
+             out2[0] === 101 && out2[3] === 104 && Number.isNaN(out2[4]) && Number.isNaN(out2[5]);",
+        )?;
+        assert_eq!(oob_bound.as_bool(), Some(true));
+
+        // (c) negative initial index i = -1 (preheader idx_init >= 0 fails cleanly, no OOB read)
+        let neg_init = realm.eval(
+            "function vecNeg(a, start, n) { \
+                let sum = 0; \
+                for (var i = start; i < n; i++) { sum = sum + a[i]; } \
+                return sum; \
+             } \
+             const a3 = new Float64Array([1, 2, 3, 4]); \
+             for (var r = 0; r < 500; r++) { vecNeg(a3, 0, 4); } \
+             Number.isNaN(vecNeg(a3, -1, 4));",
+        )?;
+        assert_eq!(neg_init.as_bool(), Some(true));
+        Ok(())
+    }
 }

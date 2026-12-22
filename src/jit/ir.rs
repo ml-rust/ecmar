@@ -51,6 +51,8 @@ pub struct HoistedTypedArray {
     pub ta_tag: u32,
     /// Whether the loop performs any `SetIndex` into this register (requires `proto_index != 0` dirty guard in preheader).
     pub has_store: bool,
+    /// Whether every `GetIndex`/`SetIndex` on `reg` in the loop uses the loop's proven bounded `bce_iv` index.
+    pub bce_exclusive_iv: bool,
 }
 
 /// Unboxed register classification for a single call-free natural loop `[header..=back_pc]`.
@@ -74,6 +76,8 @@ pub struct TypedLoop {
     pub guard_f64_mask: u64,
     /// Subset of `modified_i32_mask` induction registers proven `< i32::MAX` before their sole `IncLocal`.
     pub no_overflow_inc_mask: u64,
+    /// Bounded induction variable `(idx_reg, bound_reg)` proven for preheader TypedArray BCE.
+    pub bce_iv: Option<(u16, u16)>,
     /// Loop-invariant `TypedArray` handles hoisted into the loop preheader.
     pub hoisted_tas: Vec<HoistedTypedArray>,
 }
@@ -1304,6 +1308,7 @@ pub fn analyze(
                                 reg: obj,
                                 ta_tag,
                                 has_store: false,
+                                bce_exclusive_iv: false,
                             });
                         }
                     } else {
@@ -1331,6 +1336,7 @@ pub fn analyze(
                                 reg: obj,
                                 ta_tag,
                                 has_store: true,
+                                bce_exclusive_iv: false,
                             });
                         }
                     } else {
@@ -1667,6 +1673,99 @@ pub fn analyze(
             &wrapping_i32_ops,
         );
 
+        let bce_iv = if header < back_pc {
+            match (code[header], code[header + 1]) {
+                (
+                    OpCode::Lt {
+                        dst: cmp,
+                        a: idx_reg,
+                        b: bound_reg,
+                    }
+                    | OpCode::LessInt {
+                        dst: cmp,
+                        a: idx_reg,
+                        b: bound_reg,
+                    },
+                    OpCode::JumpIfFalse {
+                        cond,
+                        target: exit_pc,
+                    },
+                ) if cond == cmp
+                    && (exit_pc as usize) > back_pc
+                    && idx_reg < 64
+                    && bound_reg < 64
+                    && (i32_mask & reg_bit(idx_reg)) != 0
+                    && (no_overflow_inc_mask & reg_bit(idx_reg)) != 0
+                    && (writes_all & reg_bit(bound_reg)) == 0
+                    && !is_boxed(boxed_mask, bound_reg) =>
+                {
+                    let mut idx_only_inc = true;
+                    let mut bce_pc = header;
+                    while bce_pc <= back_pc {
+                        if let Some(fusion) = wrapping_i32_ops.get(bce_pc).copied().flatten()
+                            && fusion.end_pc <= back_pc + 1
+                        {
+                            if fusion.dst == idx_reg {
+                                idx_only_inc = false;
+                                break;
+                            }
+                            bce_pc = fusion.end_pc;
+                            continue;
+                        }
+                        match code[bce_pc] {
+                            OpCode::IncLocal { dst } if dst == idx_reg => {}
+                            other => {
+                                if op_simple_def(other) == Some(idx_reg)
+                                    || matches!(
+                                        other,
+                                        OpCode::CallMethod { dst, .. } if dst == idx_reg
+                                    )
+                                {
+                                    idx_only_inc = false;
+                                    break;
+                                }
+                            }
+                        }
+                        bce_pc += 1;
+                    }
+                    if idx_only_inc {
+                        Some((idx_reg, bound_reg))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((idx_reg, _)) = bce_iv {
+            for hta in &mut hoisted_tas {
+                let mut exclusive = true;
+                let mut seen_inc = false;
+                let mut seen_access = false;
+                for &op in &code[header..=back_pc] {
+                    match op {
+                        OpCode::IncLocal { dst } if dst == idx_reg => {
+                            seen_inc = true;
+                        }
+                        OpCode::GetIndex { obj, key, .. } | OpCode::SetIndex { obj, key, .. }
+                            if obj == hta.reg =>
+                        {
+                            if key != idx_reg || seen_inc {
+                                exclusive = false;
+                                break;
+                            }
+                            seen_access = true;
+                        }
+                        _ => {}
+                    }
+                }
+                hta.bce_exclusive_iv = exclusive && seen_access;
+            }
+        }
+
         any_i32_mask |= i32_mask;
         any_f64_mask |= f64_mask;
         typed_loops.push(TypedLoop {
@@ -1679,6 +1778,7 @@ pub fn analyze(
             guard_i32_mask,
             guard_f64_mask,
             no_overflow_inc_mask,
+            bce_iv,
             hoisted_tas,
         });
     }
