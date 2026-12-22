@@ -10430,7 +10430,8 @@ fn emit_arith(
                     state.set_local_f64_clean(b_reg, fb);
                 }
                 (fa, fb)
-            } else if let Some(fb) = b_f64 {
+            } else {
+                let fb = b_f64?;
                 let a_val = state.read_reg(builder, a_reg, pc)?;
                 state.unbox_number_to_var(builder, a_val, state.tmp_f64_a, pc);
                 let fa = builder.use_var(state.tmp_f64_a);
@@ -10442,8 +10443,6 @@ fn emit_arith(
                     state.set_local_f64_clean(a_reg, fa);
                 }
                 (fa, fb)
-            } else {
-                return None;
             };
             let fres = match kind {
                 ArithKind::Sub => builder.ins().fsub(fa, fb),

@@ -607,6 +607,7 @@ pub extern "C" fn jit_set_prop(
 }
 
 /// Reads a computed property (`obj[key]`) including arrays and TypedArrays.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u64) -> u64 {
     let obj = JsValue::from_bits(obj_bits);
     let key = JsValue::from_bits(key_bits);
@@ -1275,6 +1276,7 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
 }
 
 /// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
