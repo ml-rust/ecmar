@@ -7888,7 +7888,7 @@ mod tests {
     }
 
     #[test]
-    fn regexp_class_hyphen_after_range() -> EcmaResult<()> {
+    fn regexp_class_hyphen_after_range() -> crate::EcmaResult<()> {
         let mut realm = Realm::new()?;
         let res = realm.eval(
             r#"
