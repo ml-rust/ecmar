@@ -1196,7 +1196,7 @@ pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
     if !ctx.is_null() {
-        let vm_ptr = unsafe { (*ctx).vm_ptr };
+        let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if !vm.heap.should_collect() {
