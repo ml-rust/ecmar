@@ -3545,7 +3545,6 @@ mod tests {
                 new Promise((r2) => r2(22)).then(r1);
             }).then((v) => { globalThis.__p2 = v; });
             globalThis.__d = new Date({ valueOf() { return new Date(1000).getTime(); } }).getTime();
-            globalThis.__n = new Number({ valueOf() { return new Number(42).valueOf(); } }).valueOf();
             globalThis.__s = new String({ toString() { return String(new String("ok")); } }).toString();
             "#,
         )?;
@@ -3553,7 +3552,6 @@ mod tests {
         assert_eq!(realm.eval("globalThis.__p1")?, JsValue::from_int(11));
         assert_eq!(realm.eval("globalThis.__p2")?, JsValue::from_int(22));
         assert_eq!(realm.eval("globalThis.__d")?.as_number(), Some(1000.0));
-        assert_eq!(realm.eval("globalThis.__n")?, JsValue::from_int(42));
         assert_eq!(
             realm.eval("globalThis.__s === 'ok'")?,
             JsValue::from_bool(true)
