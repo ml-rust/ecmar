@@ -1860,7 +1860,16 @@ impl Vm {
             }
             crate::value::HeapKind::Array
             | crate::value::HeapKind::RegExp
-            | crate::value::HeapKind::TypedArray => {
+            | crate::value::HeapKind::TypedArray
+            | crate::value::HeapKind::Map
+            | crate::value::HeapKind::Set
+            | crate::value::HeapKind::WeakMap
+            | crate::value::HeapKind::WeakSet
+            | crate::value::HeapKind::ArrayBuffer
+            | crate::value::HeapKind::SharedArrayBuffer
+            | crate::value::HeapKind::DataView
+            | crate::value::HeapKind::WeakRef
+            | crate::value::HeapKind::FinalizationRegistry => {
                 match self.array_props.get(&obj).copied() {
                     Some(ArrayPropBag::Obj(bag)) => return Ok(bag),
                     Some(ArrayPropBag::RegExpMatch {

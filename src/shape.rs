@@ -151,6 +151,8 @@ pub struct Shape {
     desc_id: u32,
     /// Number of properties visible to this shape (`desc.keys[..own_count]`).
     own_count: u32,
+    /// Whether this shape or any ancestor defines a `"__proto__"` own property.
+    has_proto_key: bool,
     /// Cached outgoing transitions keyed by added property name.
     transitions: ShapeTransitions,
 }
@@ -196,6 +198,7 @@ impl ShapeTable {
             parent: None,
             desc_id: 0,
             own_count: 0,
+            has_proto_key: false,
             transitions: ShapeTransitions::default(),
         };
         Self {
@@ -222,6 +225,14 @@ impl ShapeTable {
     #[inline]
     pub fn lookup(&self, shape: ShapeId, key: &str) -> Option<u32> {
         self.slot_of(shape, key)
+    }
+
+    /// Returns whether this shape or any ancestor defines a `"__proto__"` property.
+    #[inline]
+    pub(crate) fn has_proto_key(&self, id: ShapeId) -> bool {
+        self.shapes
+            .get(id.0 as usize)
+            .is_some_and(|s| s.has_proto_key)
     }
 
     /// Returns the ordered property names for a shape as a zero-copy slice.
@@ -251,6 +262,7 @@ impl ShapeTable {
         };
         let parent_desc_id = parent.desc_id;
         let parent_own_count = parent.own_count;
+        let parent_has_proto_key = parent.has_proto_key;
 
         if let Some(next) = parent.transitions.get(key)
             && let Some(next_shape) = self.shapes.get(next.0 as usize)
@@ -301,6 +313,7 @@ impl ShapeTable {
             parent: Some(shape),
             desc_id: child_desc_id,
             own_count: slot + 1,
+            has_proto_key: parent_has_proto_key || key == "__proto__",
             transitions: ShapeTransitions::default(),
         };
         self.shapes.push(child);

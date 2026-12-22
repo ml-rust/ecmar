@@ -2515,18 +2515,18 @@ impl Vm {
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
+                if !self.sync_jit {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
                             entry_pc: target,
                             boxed_key: Some(boxed.clone()),
                         },
-                        2,
+                        0,
                         true,
                         osr_boxed,
                     );
-                } else {
+                } else if self.can_spend_sync_tier2_budget() {
                     let t0 = std::time::Instant::now();
                     let recompiled = match (
                         self.jit_compiler.as_mut(),
@@ -2761,18 +2761,18 @@ impl Vm {
                 }
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
-                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
+                if !self.sync_jit {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
                             entry_pc: target,
                             boxed_key: None,
                         },
-                        2,
+                        0,
                         true,
                         osr_boxed,
                     );
-                } else {
+                } else if self.can_spend_sync_tier2_budget() {
                     let t0 = std::time::Instant::now();
                     let recompiled = match (
                         self.jit_compiler.as_mut(),
@@ -2979,7 +2979,7 @@ impl Vm {
 
         match outcome {
             crate::jit::JitOutcome::Value(bits) => {
-                if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
+                if !self.sync_jit {
                     let should_enqueue = match &boxed_key {
                         Some(boxed) => self
                             .osr_boxed_cache
@@ -3012,7 +3012,7 @@ impl Vm {
                                 entry_pc: target,
                                 boxed_key,
                             },
-                            2,
+                            0,
                             true,
                             osr_boxed,
                         );
@@ -3256,12 +3256,11 @@ impl Vm {
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
         }
-        let Some((proto_ic_epoch, is_large_fn, allow_sync_tier2, has_loop)) =
+        let Some((proto_ic_epoch, is_large_fn, has_loop)) =
             self.protos.get(idx).map(|p| {
                 (
                     p.ic_epoch,
                     p.code.len() > 512 || p.reg_count > 64,
-                    p.code.len() <= 512 && p.reg_count <= 128,
                     p.has_loop,
                 )
             })
@@ -3308,14 +3307,12 @@ impl Vm {
                 }
             }
             let extra_boxed = self.collect_captured_local_regs(proto_id);
-            let use_sync_tier2 = self.sync_jit
-                || (is_baseline
-                    && optimize
-                    && allow_sync_tier2
-                    && self.can_spend_sync_tier2_budget());
+            let use_sync_tier2 = self.sync_jit;
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
-                let priority = if optimize && (has_loop || fast_execs >= 512) {
+                let priority = if is_baseline && optimize {
+                    0
+                } else if optimize && (has_loop || fast_execs >= 512) {
                     1
                 } else {
                     0
@@ -6810,10 +6807,24 @@ mod jit_deopt_tests {
 
         // Long single-call loop exits Baseline OSR at the slice and promotes to Tier-2.
         let mut long_realm = crate::Realm::with_config(cfg(u64::MAX))?;
+        let wait_bg_tier2 = |realm: &mut crate::Realm| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while realm.stats().jit_tier2_compiles == 0
+                && !realm.vm().pending_bg_jobs.is_empty()
+                && std::time::Instant::now() < deadline
+            {
+                realm.vm_mut().poll_bg_compilations();
+                if realm.stats().jit_tier2_compiles == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+
         let long_val =
             long_realm.eval("let s = 0; for (let i = 0; i < 30000; i++) { s = s + i; } s;")?;
         assert_eq!(long_val.as_number(), Some(449_985_000.0));
         assert!(long_realm.stats().jit_baseline_compiles >= 1);
+        wait_bg_tier2(&mut long_realm);
         assert!(long_realm.stats().jit_tier2_compiles >= 1);
         for entry in long_realm.vm().osr_unboxed_cache.values() {
             assert_eq!(entry.deopt_count, 0);
@@ -6839,6 +6850,7 @@ mod jit_deopt_tests {
         )?;
         assert_eq!(call_val.as_number(), Some(450_015_000.0));
         assert!(call_realm.stats().jit_baseline_compiles >= 1);
+        wait_bg_tier2(&mut call_realm);
         assert!(call_realm.stats().jit_tier2_compiles >= 1);
         for entry in call_realm.vm().osr_unboxed_cache.values() {
             assert_eq!(entry.deopt_count, 0);

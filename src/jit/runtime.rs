@@ -1807,7 +1807,7 @@ pub extern "C" fn jit_object_assign_one(
         }
         _ => return fallback,
     };
-    if vm.shapes.slot_of(src_shape, "__proto__").is_some() {
+    if vm.shapes.has_proto_key(src_shape) {
         return fallback;
     }
     vm.heap.clone_object_slots_into(src_h, target_h, src_shape);

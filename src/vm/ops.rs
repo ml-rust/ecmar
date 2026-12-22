@@ -862,6 +862,12 @@ impl Vm {
                 )
             }
             HeapKind::Map => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if name == "size" {
                     let len = match self.heap.get(handle) {
                         Some(HeapObject::Map(m)) => m.entries.len(),
@@ -876,6 +882,12 @@ impl Vm {
                 )
             }
             HeapKind::Set => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if name == "size" {
                     let len = match self.heap.get(handle) {
                         Some(HeapObject::Set(s)) => s.entries.len(),
@@ -903,6 +915,12 @@ impl Vm {
                 self.get_proto_property(self.symbol_proto, obj, name)
             }
             HeapKind::ArrayBuffer => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if let Some(HeapObject::ArrayBuffer(b)) = self.heap.get(handle) {
                     if name == "byteLength" {
                         let len = if b.detached { 0 } else { b.data.len() };
@@ -933,6 +951,12 @@ impl Vm {
                 )
             }
             HeapKind::SharedArrayBuffer => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if name == "byteLength" {
                     let len = match self.heap.get(handle) {
                         Some(HeapObject::SharedArrayBuffer(b)) => b.len(),
@@ -950,6 +974,12 @@ impl Vm {
                 )
             }
             HeapKind::DataView => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if let Some(HeapObject::DataView(dv)) = self.heap.get(handle) {
                     let dv = *dv;
                     match name {
@@ -1041,10 +1071,40 @@ impl Vm {
                     crate::builtins::proxy_get(self, handle, key, obj)
                 }
             }
-            HeapKind::WeakMap => self.get_proto_property(self.weak_map_proto, obj, name),
-            HeapKind::WeakSet => self.get_proto_property(self.weak_set_proto, obj, name),
-            HeapKind::WeakRef => self.get_proto_property(self.weak_ref_proto, obj, name),
+            HeapKind::WeakMap => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
+                self.get_proto_property(self.weak_map_proto, obj, name)
+            }
+            HeapKind::WeakSet => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
+                self.get_proto_property(self.weak_set_proto, obj, name)
+            }
+            HeapKind::WeakRef => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
+                self.get_proto_property(self.weak_ref_proto, obj, name)
+            }
             HeapKind::FinalizationRegistry => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 self.get_proto_property(self.finalization_registry_proto, obj, name)
             }
             HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
@@ -1897,6 +1957,41 @@ impl Vm {
                 }
                 Ok(())
             }
+            HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                {
+                    if let Some(setter_opt) = self.find_own_accessor_setter(bag, name) {
+                        if let Some(setter) = setter_opt.flatten() {
+                            let _ = self.call_value(setter, obj, &[val])?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some((_, desc)) =
+                        self.heap.get_property_descriptor(bag, name, &self.shapes)
+                        && !desc.attrs.writable
+                    {
+                        if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
+                let bag = self.resolve_prop_target(handle)?;
+                let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -2660,6 +2755,25 @@ impl Vm {
                 .copied()
                 .map(|p| self.own_keys(JsValue::from_handle(p)))
                 .unwrap_or_default(),
+            Some(
+                HeapObject::Map(_)
+                | HeapObject::Set(_)
+                | HeapObject::WeakMap(_)
+                | HeapObject::WeakSet(_)
+                | HeapObject::ArrayBuffer(_)
+                | HeapObject::SharedArrayBuffer(_)
+                | HeapObject::DataView(_)
+                | HeapObject::WeakRef(_)
+                | HeapObject::FinalizationRegistry(_),
+            ) => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                {
+                    self.own_keys(JsValue::from_handle(bag))
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         }
     }
@@ -3241,7 +3355,16 @@ impl Vm {
                 }
                 Ok(true)
             }
-            HeapKind::Promise => {
+            HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
                 {

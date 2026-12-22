@@ -1386,7 +1386,6 @@ impl<'c, 't> CaptureSource<'c, 't> {
 trait StrSink {
     fn len(&self) -> usize;
     fn push_str(&mut self, s: &str);
-    fn push_char(&mut self, c: char);
 }
 
 impl StrSink for String {
@@ -1398,11 +1397,6 @@ impl StrSink for String {
     #[inline]
     fn push_str(&mut self, s: &str) {
         String::push_str(self, s);
-    }
-
-    #[inline]
-    fn push_char(&mut self, c: char) {
-        String::push(self, c);
     }
 }
 
@@ -1454,12 +1448,6 @@ impl SmallStrBuf {
     }
 
     #[inline]
-    fn push_char(&mut self, ch: char) {
-        let mut tmp = [0u8; 4];
-        self.push_str(ch.encode_utf8(&mut tmp));
-    }
-
-    #[inline]
     fn alloc_in(self, heap: &mut crate::heap::Heap) -> EcmaResult<JsValue> {
         match self {
             Self::Inline { buf, len } => {
@@ -1485,11 +1473,6 @@ impl StrSink for SmallStrBuf {
     fn push_str(&mut self, s: &str) {
         SmallStrBuf::push_str(self, s);
     }
-
-    #[inline]
-    fn push_char(&mut self, c: char) {
-        SmallStrBuf::push_char(self, c);
-    }
 }
 
 #[inline]
@@ -1498,15 +1481,6 @@ fn checked_push_str<O: StrSink>(out: &mut O, s: &str, max_len: usize) -> EcmaRes
         return Err(EcmaError::RangeError("Invalid string length".into()));
     }
     out.push_str(s);
-    Ok(())
-}
-
-#[inline]
-fn checked_push_char<O: StrSink>(out: &mut O, c: char, max_len: usize) -> EcmaResult<()> {
-    if out.len().saturating_add(c.len_utf8()) > max_len {
-        return Err(EcmaError::RangeError("Invalid string length".into()));
-    }
-    out.push_char(c);
     Ok(())
 }
 
@@ -1522,70 +1496,71 @@ fn expand_replacement_into<'t, O: StrSink>(
     max_len: usize,
 ) -> EcmaResult<()> {
     let bytes = template.as_bytes();
-    if !bytes.contains(&b'$') {
+    let Some(first_dollar) = bytes.iter().position(|&b| b == b'$') else {
         return checked_push_str(out, template, max_len);
-    }
-    let mut i = 0usize;
+    };
+    let mut i = first_dollar;
     let mut chunk_start = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if i > chunk_start {
-                checked_push_str(out, &template[chunk_start..i], max_len)?;
+    loop {
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        if i > chunk_start {
+            checked_push_str(out, &template[chunk_start..i], max_len)?;
+        }
+        match bytes[i + 1] {
+            b'$' => {
+                checked_push_str(out, "$", max_len)?;
+                i += 2;
             }
-            match bytes[i + 1] {
-                b'$' => {
-                    checked_push_char(out, '$', max_len)?;
-                    i += 2;
-                }
-                b'&' => {
-                    checked_push_str(out, full_match, max_len)?;
-                    i += 2;
-                }
-                b'`' => {
-                    checked_push_str(out, &input[..match_start], max_len)?;
-                    i += 2;
-                }
-                b'\'' => {
-                    checked_push_str(out, &input[match_end..], max_len)?;
-                    i += 2;
-                }
-                d @ b'0'..=b'9' => {
-                    let first = (d - b'0') as usize;
-                    if let Some(c) = &caps {
-                        let (idx, step) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                            let two = first * 10 + (bytes[i + 2] - b'0') as usize;
-                            if two > 0 && two < c.len() {
-                                (two, 3usize)
-                            } else {
-                                (first, 2usize)
-                            }
+            b'&' => {
+                checked_push_str(out, full_match, max_len)?;
+                i += 2;
+            }
+            b'`' => {
+                checked_push_str(out, &input[..match_start], max_len)?;
+                i += 2;
+            }
+            b'\'' => {
+                checked_push_str(out, &input[match_end..], max_len)?;
+                i += 2;
+            }
+            d @ b'0'..=b'9' => {
+                let first = (d - b'0') as usize;
+                if let Some(c) = &caps {
+                    let (idx, step) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let two = first * 10 + (bytes[i + 2] - b'0') as usize;
+                        if two > 0 && two < c.len() {
+                            (two, 3usize)
                         } else {
                             (first, 2usize)
-                        };
-                        if idx == 0 || idx >= c.len() {
-                            checked_push_char(out, '$', max_len)?;
-                            checked_push_char(out, d as char, max_len)?;
-                            i += 2;
-                        } else {
-                            if let Some(m) = c.get_str(idx, input) {
-                                checked_push_str(out, m, max_len)?;
-                            }
-                            i += step;
                         }
                     } else {
-                        checked_push_char(out, '$', max_len)?;
-                        checked_push_char(out, d as char, max_len)?;
+                        (first, 2usize)
+                    };
+                    if idx == 0 || idx >= c.len() {
+                        checked_push_str(out, &template[i..i + 2], max_len)?;
                         i += 2;
+                    } else {
+                        if let Some(m) = c.get_str(idx, input) {
+                            checked_push_str(out, m, max_len)?;
+                        }
+                        i += step;
                     }
-                }
-                _ => {
-                    checked_push_char(out, '$', max_len)?;
-                    i += 1;
+                } else {
+                    checked_push_str(out, &template[i..i + 2], max_len)?;
+                    i += 2;
                 }
             }
-            chunk_start = i;
-        } else {
-            i += 1;
+            _ => {
+                checked_push_str(out, "$", max_len)?;
+                i += 1;
+            }
+        }
+        chunk_start = i;
+        match bytes[chunk_start..].iter().position(|&b| b == b'$') {
+            Some(rel) => i = chunk_start + rel,
+            None => break,
         }
     }
     if chunk_start < bytes.len() {
@@ -1961,7 +1936,11 @@ pub(crate) fn str_replace_plain(
                         (None, None)
                     } else if let Some(spans) = spans_opt {
                         if let Some((abs_start, abs_end)) = spans.first().copied().flatten() {
-                            let mut buf = SmallStrBuf::new();
+                            let est_len = s
+                                .len()
+                                .saturating_sub(abs_end - abs_start)
+                                .saturating_add(rep_str.len());
+                            let mut buf = SmallStrBuf::with_capacity(est_len);
                             buf.push_str(&s[..abs_start]);
                             expand_replacement_into(
                                 &mut buf,

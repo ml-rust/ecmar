@@ -1806,7 +1806,19 @@ fn check_callable(val: JsValue, label: &str) -> EcmaResult<Option<JsValue>> {
 
 fn has_desc_prop(vm: &Vm, desc_val: JsValue, desc_h: Handle, key: &str) -> bool {
     match desc_h.kind() {
-        HeapKind::Array | HeapKind::RegExp | HeapKind::Promise | HeapKind::TypedArray => {
+        HeapKind::Array
+        | HeapKind::RegExp
+        | HeapKind::Promise
+        | HeapKind::TypedArray
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => {
             if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&desc_h).copied()
                 && vm.heap.get_own_property(bag, key, &vm.shapes).is_some()
             {
@@ -2149,9 +2161,19 @@ fn resolve_define_target(
     };
     match h.kind() {
         HeapKind::Object => Ok(Some(h)),
-        HeapKind::Function | HeapKind::NativeFn | HeapKind::Array | HeapKind::RegExp => {
-            vm.resolve_prop_target(h).map(Some)
-        }
+        HeapKind::Function
+        | HeapKind::NativeFn
+        | HeapKind::Array
+        | HeapKind::RegExp
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => vm.resolve_prop_target(h).map(Some),
         HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),
         HeapKind::TypedArray => Ok(Some(h)),
         HeapKind::Proxy => {
@@ -2697,6 +2719,40 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
+        Some(
+            HeapObject::Map(_)
+            | HeapObject::Set(_)
+            | HeapObject::WeakMap(_)
+            | HeapObject::WeakSet(_)
+            | HeapObject::ArrayBuffer(_)
+            | HeapObject::SharedArrayBuffer(_)
+            | HeapObject::DataView(_)
+            | HeapObject::WeakRef(_)
+            | HeapObject::FinalizationRegistry(_),
+        ) => {
+            if vm.array_props_len > 0
+                && let Some(bag) = existing_prop_bag(vm, h)
+                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+            {
+                if let Some(dict) = o.dict.as_ref() {
+                    dict.entries
+                        .iter()
+                        .map(|(k, _, _)| k)
+                        .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
+                        .cloned()
+                        .collect()
+                } else {
+                    vm.shapes
+                        .keys(o.shape)
+                        .iter()
+                        .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
+                        .map(|k| k.to_string())
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -2774,7 +2830,18 @@ fn get_own_descriptor_for(
             }
             Ok(None)
         }
-        HeapKind::RegExp | HeapKind::Promise | HeapKind::TypedArray => {
+        HeapKind::RegExp
+        | HeapKind::Promise
+        | HeapKind::TypedArray
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
             {
@@ -3455,7 +3522,17 @@ fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn own_enumerable_keys_for(vm: &Vm, props_h: Handle) -> Vec<String> {
     match props_h.kind() {
-        HeapKind::RegExp | HeapKind::Promise => existing_prop_bag(vm, props_h)
+        HeapKind::RegExp
+        | HeapKind::Promise
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => existing_prop_bag(vm, props_h)
             .map(|bag| vm.own_keys(JsValue::from_handle(bag)))
             .unwrap_or_default(),
         _ => vm.own_keys(JsValue::from_handle(props_h)),
@@ -3465,12 +3542,21 @@ fn own_enumerable_keys_for(vm: &Vm, props_h: Handle) -> Vec<String> {
 fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
     match h.kind() {
         HeapKind::Object => Some(h),
-        HeapKind::Array | HeapKind::Promise | HeapKind::RegExp => {
-            match vm.array_props.get(&h).copied() {
-                Some(crate::vm::ArrayPropBag::Obj(bag)) => Some(bag),
-                Some(crate::vm::ArrayPropBag::RegExpMatch { .. }) | None => None,
-            }
-        }
+        HeapKind::Array
+        | HeapKind::Promise
+        | HeapKind::RegExp
+        | HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => match vm.array_props.get(&h).copied() {
+            Some(crate::vm::ArrayPropBag::Obj(bag)) => Some(bag),
+            Some(crate::vm::ArrayPropBag::RegExpMatch { .. }) | None => None,
+        },
         HeapKind::Function => match vm.heap.get(h) {
             Some(HeapObject::Function(f)) => f.props,
             _ => None,
@@ -3496,21 +3582,19 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
         | HeapKind::Promise
         | HeapKind::RegExp
         | HeapKind::Function
-        | HeapKind::NativeFn => {
-            Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
-        }
-        HeapKind::Map
+        | HeapKind::NativeFn
+        | HeapKind::Map
         | HeapKind::Set
         | HeapKind::ArrayBuffer
-        | HeapKind::TypedArray
-        | HeapKind::Generator
         | HeapKind::WeakMap
         | HeapKind::WeakSet
         | HeapKind::WeakRef
         | HeapKind::FinalizationRegistry
         | HeapKind::DataView
-        | HeapKind::SharedArrayBuffer
-        | HeapKind::Iterator => Ok(true),
+        | HeapKind::SharedArrayBuffer => {
+            Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
+        }
+        HeapKind::TypedArray | HeapKind::Generator | HeapKind::Iterator => Ok(true),
     }
 }
 
@@ -4134,7 +4218,30 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             "source" | "flags" | "ignoreCase" | "multiline" | "dotAll" | "global" | "lastIndex"
         ),
         HeapKind::Symbol => key == "description",
-        HeapKind::ArrayBuffer => key == "byteLength",
+        HeapKind::ArrayBuffer => {
+            key == "byteLength"
+                || (vm.array_props_len > 0
+                    && matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                    ))
+        }
+        HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::SharedArrayBuffer
+        | HeapKind::DataView
+        | HeapKind::WeakRef
+        | HeapKind::FinalizationRegistry => {
+            vm.array_props_len > 0
+                && matches!(
+                    vm.array_props.get(&h),
+                    Some(&crate::vm::ArrayPropBag::Obj(bag))
+                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                )
+        }
         HeapKind::Generator => false,
         HeapKind::Function => {
             let props = match vm.heap.get(h) {
@@ -4740,6 +4847,76 @@ mod tests {
                 }
 
                 cloneOk && mergeOk && setterOk && protoSetterOk && threw;
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn define_properties_on_builtin_collections_and_intern_map() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                const targets = [
+                    new Map(),
+                    new Set(),
+                    new WeakMap(),
+                    new WeakSet(),
+                    new Date(0),
+                    new ArrayBuffer(8),
+                    new DataView(new ArrayBuffer(8)),
+                ];
+                const allOk = targets.every((t) => {
+                    Object.defineProperties(t, {
+                        _key: { value: () => 42, enumerable: true, configurable: true },
+                    });
+                    t.extra = 7;
+                    const desc = Object.getOwnPropertyDescriptor(t, "_key");
+                    return typeof t._key === "function"
+                        && t._key() === 42
+                        && t.extra === 7
+                        && desc !== undefined
+                        && desc.enumerable === true
+                        && desc.writable === false
+                        && desc.configurable === true
+                        && Object.keys(t).includes("_key")
+                        && Object.keys(t).includes("extra")
+                        && Object.getOwnPropertyNames(t).includes("_key")
+                        && delete t._key
+                        && t._key === undefined;
+                });
+
+                class InternMap extends Map {
+                    constructor(entries, key = (x) => x) {
+                        super();
+                        Object.defineProperties(this, {
+                            _intern: { value: new Map() },
+                            _key: { value: key },
+                        });
+                        if (entries != null) {
+                            for (const [k, v] of entries) this.set(k, v);
+                        }
+                    }
+                    get(k) {
+                        return super.get(this._key(k));
+                    }
+                    set(k, v) {
+                        const ik = this._key(k);
+                        if (!this._intern.has(ik)) {
+                            this._intern.set(ik, k);
+                        }
+                        return super.set(ik, v);
+                    }
+                }
+                const im = new InternMap([[{ id: 1 }, "one"]], (o) => o.id);
+                const internOk = typeof im._key === "function"
+                    && im.get({ id: 1 }) === "one"
+                    && im._intern.size === 1
+                    && im.size === 1;
+
+                allOk && internOk;
                 "#,
             )
             .expect("eval");
