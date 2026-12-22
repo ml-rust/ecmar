@@ -1475,10 +1475,10 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::Rsp, 64, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_TOP_PTR);
                 self.a.mov_mr(Reg::Rsp, 88, Reg::R10);
-                self.a.mov_rm(Reg::R10, CTX, OFF_OSR_BUDGET);
-                self.a.mov_mr(Reg::Rsp, 104, Reg::R10);
                 // Update reg_top = new_top.
                 self.a.mov_mr(Reg::R10, 0, Reg::Rax);
+                self.a.mov_rm(Reg::R10, CTX, OFF_OSR_BUDGET);
+                self.a.mov_mr(Reg::Rsp, 104, Reg::R10);
 
                 // Compute callee_regs_ptr = reg_stack_base_ptr + caller_top * 8.
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_STACK_BASE_PTR);
