@@ -7596,4 +7596,57 @@ mod jit_deopt_tests {
         assert!(realm.stats().jit_tier2_compiles >= 1);
         Ok(())
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_baseline_direct_call_sets_frame_idx_sentinel_and_preserves_caller_regs()
+    -> EcmaResult<()> {
+        // Reproduces TodoMVC-JavaScript-ES5 `view.js` `showEntries`:
+        // Baseline-compiled caller evaluates `self._replaceContentWithHtml` and `self.$todoList`
+        // into live registers, then direct-calls `self.template.show(param)` which executes
+        // slow-path string/property ops via `jit_exec_single_op`. Without `frame_idx = usize::MAX`,
+        // callee trampolines clobber the caller's live `vm.frames[frame_idx]` registers.
+        let mut realm = crate::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 16,
+            baseline_threshold: 4,
+            ..crate::vm::VmConfig::default()
+        })?;
+        let res = realm.eval(
+            r#"
+            function Template() {
+                this.prefix = "<li>";
+            }
+            Template.prototype.show = function(items) {
+                let out = "";
+                for (let i = 0; i < items.length; i++) {
+                    const obj = { title: items[i].title, idx: i };
+                    out += this.prefix + obj.title + ":" + obj.idx + "</li>";
+                }
+                return out;
+            };
+            function View() {
+                this.$todoList = { html: "" };
+                this.template = new Template();
+            }
+            View.prototype._replaceContentWithHtml = function(el, html) {
+                el.html = html;
+                return html.length;
+            };
+            View.prototype.showEntries = function(parameter) {
+                const self = this;
+                return self._replaceContentWithHtml(self.$todoList, self.template.show(parameter));
+            };
+            const v = new View();
+            const items = [{ title: "a" }, { title: "bb" }];
+            let total = 0;
+            for (let k = 0; k < 60; k++) {
+                total += v.showEntries(items);
+            }
+            total;
+            "#,
+        )?;
+        assert_eq!(res.as_number(), Some(60.0 * 25.0));
+        Ok(())
+    }
 }

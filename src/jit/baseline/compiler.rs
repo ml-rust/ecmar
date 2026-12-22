@@ -176,6 +176,7 @@ mod x86_64_impl {
     const INLINE_SLOTS: Reg = Reg::R14;
     const FUEL: Reg = Reg::R15;
 
+    const OFF_FRAME_IDX: i32 = offset_of!(JitContext, frame_idx) as i32;
     const OFF_HAS_ERROR: i32 = offset_of!(JitContext, has_error) as i32;
     const OFF_REGS_PTR: i32 = offset_of!(JitContext, regs_ptr) as i32;
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
@@ -1448,7 +1449,7 @@ mod x86_64_impl {
                 //   R9  = old_jf_len
                 //   R11 = caller_top
                 //   Rax = new_top
-                self.a.sub_ri64(Reg::Rsp, 112);
+                self.a.sub_ri64(Reg::Rsp, 128);
                 self.a.mov_mr(Reg::Rsp, 72, Reg::R8); // jit_frames_len_ptr
                 self.a.mov_mr(Reg::Rsp, 80, Reg::R9); // old_jf_len
                 self.a.mov_mr(Reg::Rsp, 96, Reg::R11); // caller_top
@@ -1462,7 +1463,7 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::Rsp, 16, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_BASE);
                 self.a.mov_mr(Reg::Rsp, 24, Reg::R10);
-                self.a.mov_rm(Reg::R10, CTX, OFF_REGS_PTR);
+                self.a.mov_rm(Reg::R10, CTX, OFF_FRAME_IDX);
                 self.a.mov_mr(Reg::Rsp, 32, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_COUNT);
                 self.a.mov_mr(Reg::Rsp, 40, Reg::R10);
@@ -1474,6 +1475,8 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::Rsp, 64, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_TOP_PTR);
                 self.a.mov_mr(Reg::Rsp, 88, Reg::R10);
+                self.a.mov_rm(Reg::R10, CTX, OFF_OSR_BUDGET);
+                self.a.mov_mr(Reg::Rsp, 104, Reg::R10);
                 // Update reg_top = new_top.
                 self.a.mov_mr(Reg::R10, 0, Reg::Rax);
 
@@ -1557,6 +1560,11 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
 
                 // Populate callee's dynamic JitContext fields.
+                // Direct-called callees have no `vm.frames` entry, so `frame_idx` MUST
+                // be `usize::MAX` (otherwise callee trampolines overwrite the caller's frame!).
+                self.a.mov_ri64(Reg::Rax, u64::MAX);
+                self.a.mov_mr(CTX, OFF_FRAME_IDX, Reg::Rax);
+                self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::Rax);
                 self.a.mov_ri32(Reg::Rax, target_proto_id);
                 self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rax);
                 self.a.mov_rm(Reg::Rax, Reg::Rdx, OFF_FM_DATA_PTR);
@@ -1598,10 +1606,16 @@ mod x86_64_impl {
                 self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 16);
                 self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::R10);
-                self.a.mov_rm(Reg::R10, Reg::Rsp, 24);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 24); // caller reg_base
                 self.a.mov_mr(CTX, OFF_REG_BASE, Reg::R10);
-                self.a.mov_rm(Reg::R10, Reg::Rsp, 32);
+                // Recompute caller's `regs_ptr = reg_stack_base_ptr + reg_base * 8`
+                // in case the callee reallocated `vm.reg_stack`.
+                self.a.shl_ri8(Reg::R10, 3);
+                self.a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_BASE_PTR);
+                self.a.add_rr(Reg::R10, Reg::R11);
                 self.a.mov_mr(CTX, OFF_REGS_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 32);
+                self.a.mov_mr(CTX, OFF_FRAME_IDX, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 40);
                 self.a.mov_mr(CTX, OFF_REG_COUNT, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 48);
@@ -1610,7 +1624,9 @@ mod x86_64_impl {
                 self.a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 64);
                 self.a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::R10);
-                self.a.add_ri64(Reg::Rsp, 112);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 104);
+                self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::R10);
+                self.a.add_ri64(Reg::Rsp, 128);
 
                 reload_cached_ptrs(&mut self.a);
                 // If status <= JIT_STATUS_OK_UNDEF, read out_bits and store to dst.
