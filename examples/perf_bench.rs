@@ -3,7 +3,7 @@
 //! Run with:
 //! - `cargo run --release --example perf_bench`
 //! - `cargo run --release --features jit --example perf_bench`
-//! - Optional flags: `--jit`, `--no-jit`, `--fresh`, `--warm`, `--filter <substr>`
+//! - Optional flags: `--jit`, `--no-jit`, `--sync-jit`, `--fresh`, `--warm`, `--filter <substr>`
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -923,9 +923,10 @@ run();
     ]
 }
 
-fn make_config(spec: &BenchSpec) -> VmConfig {
+fn make_config(spec: &BenchSpec, sync_jit: bool) -> VmConfig {
     let mut cfg = VmConfig {
         max_heap_bytes: spec.max_heap_bytes,
+        sync_jit,
         ..VmConfig::default()
     };
     if let Some(fuel) = spec.fuel {
@@ -1169,7 +1170,7 @@ fn run_iframe_churn(
 
     let start = Instant::now();
     for (idx, source) in sources.iter().enumerate() {
-        let cfg = make_config(spec);
+        let cfg = make_config(spec, false);
         let mut realm = Realm::with_config(cfg)
             .map_err(|err| format!("failed to create realm {idx} for {}: {err}", spec.id))?;
         realm.set_jit_enabled(jit_enabled);
@@ -1208,11 +1209,12 @@ fn format_checksum(val: ecmar::JsValue) -> String {
     }
 }
 
-fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool), String> {
+fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool), String> {
     let mut jit_enabled = cfg!(feature = "jit");
     let mut mode = BenchMode::Fresh;
     let mut filter: Option<String> = None;
     let mut profile = false;
+    let mut sync_jit = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -1226,6 +1228,7 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool), String> {
                 jit_enabled = true;
             }
             "--no-jit" => jit_enabled = false,
+            "--sync-jit" => sync_jit = true,
             "--fresh" => mode = BenchMode::Fresh,
             "--warm" => mode = BenchMode::Warm,
             "--profile" => profile = true,
@@ -1241,11 +1244,11 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool), String> {
         }
     }
 
-    Ok((jit_enabled, mode, filter, profile))
+    Ok((jit_enabled, mode, filter, profile, sync_jit))
 }
 
 fn main() -> Result<(), String> {
-    let (jit_enabled, mode, filter, profile) = parse_args()?;
+    let (jit_enabled, mode, filter, profile, sync_jit) = parse_args()?;
     let benchmarks = build_benchmarks();
 
     println!(
@@ -1341,7 +1344,7 @@ fn main() -> Result<(), String> {
             match mode {
                 BenchMode::Fresh => {
                     for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                        let cfg = make_config(spec);
+                        let cfg = make_config(spec, sync_jit);
                         let mut realm = Realm::with_config(cfg).map_err(|err| {
                             format!("failed to create realm for {}: {err}", spec.id)
                         })?;
@@ -1377,7 +1380,7 @@ fn main() -> Result<(), String> {
                     }
                 }
                 BenchMode::Warm => {
-                    let cfg = make_config(spec);
+                    let cfg = make_config(spec, sync_jit);
                     let fuel = spec.fuel.map(|_| cfg.fuel);
                     let mut realm = Realm::with_config(cfg)
                         .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;

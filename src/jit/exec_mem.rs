@@ -737,24 +737,21 @@ mod tests {
         if !probe_wx_support() {
             return Ok(());
         }
-        let baseline = TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire);
         let mut arena = CodeArena::new(4 * 1024 * 1024);
         let fn_a = arena.alloc(&[0xC3; 16], 0)?;
-        let slab_cap = match &fn_a.backing {
-            ExecMemBacking::Slab { slab, .. } => slab.cap,
+        let weak = match &fn_a.backing {
+            ExecMemBacking::Slab { slab, .. } => Arc::downgrade(slab),
             ExecMemBacking::Dedicated { .. } => {
                 return Err("expected slab backing".into());
             }
         };
-        assert!(TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire) >= baseline + slab_cap);
+        assert_eq!(weak.strong_count(), 2);
 
         drop(arena);
-        let after_arena_drop = TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire);
-        assert!(after_arena_drop >= baseline + slab_cap);
+        assert_eq!(weak.strong_count(), 1);
 
         drop(fn_a);
-        let after_mem_drop = TOTAL_JIT_CODE_BYTES.load(Ordering::Acquire);
-        assert!(after_mem_drop <= after_arena_drop.saturating_sub(slab_cap));
+        assert!(weak.upgrade().is_none());
         Ok(())
     }
 

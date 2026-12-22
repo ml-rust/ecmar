@@ -1,5 +1,7 @@
 //! Optional Cranelift-backed native JIT compiler and W^X executable memory manager.
 
+#[cfg(feature = "jit")]
+pub mod bg;
 pub mod cranelift;
 pub mod exec_mem;
 #[cfg(feature = "jit")]

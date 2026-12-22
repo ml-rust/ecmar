@@ -542,6 +542,7 @@ fn cranelift_native_jit_hot_loop_and_fuel_preemption() -> EcmaResult<()> {
     let mut realm = Realm::with_config(VmConfig {
         hot_threshold: 4,
         fuel: 5_000_000,
+        sync_jit: true,
         ..VmConfig::default()
     })?;
 
@@ -573,6 +574,7 @@ fn cranelift_native_jit_hot_loop_and_fuel_preemption() -> EcmaResult<()> {
     let mut fuel_realm = Realm::with_config(VmConfig {
         hot_threshold: 2,
         fuel: 5_000,
+        sync_jit: true,
         ..VmConfig::default()
     })?;
     fuel_realm.eval(
@@ -697,6 +699,7 @@ fn cranelift_single_call_hot_loop_osr() -> EcmaResult<()> {
     let mut realm = Realm::with_config(VmConfig {
         hot_threshold: 4,
         fuel: 5_000_000,
+        sync_jit: true,
         ..VmConfig::default()
     })?;
 
@@ -2238,7 +2241,10 @@ fn jit_and_osr_float64_globals_ic_index_calls_and_boxed_locals() -> EcmaResult<(
     let interp_out = interp_realm.eval(script)?;
     let interp_str = interp_realm.format_value(interp_out);
 
-    let mut jit_realm = Realm::new()?;
+    let mut jit_realm = Realm::with_config(VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
     jit_realm.vm_mut().set_jit_enabled(true);
     let jit_out = jit_realm.eval(script)?;
     let jit_str = jit_realm.format_value(jit_out);
@@ -2297,7 +2303,10 @@ fn jit_deopt_and_trampoline_error_propagation() -> EcmaResult<()> {
     interp_realm.vm_mut().set_jit_enabled(false);
     let interp_out = interp_realm.eval(script)?;
 
-    let mut jit_realm = Realm::new()?;
+    let mut jit_realm = Realm::with_config(VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
     jit_realm.vm_mut().set_jit_enabled(true);
     let jit_out = jit_realm.eval(script)?;
 
@@ -2327,7 +2336,10 @@ fn jit_mul_preserves_negative_zero() -> EcmaResult<()> {
     let interp_out = interp_realm.eval(script)?;
     assert_eq!(interp_out.as_bool(), Some(true));
 
-    let mut jit_realm = Realm::new()?;
+    let mut jit_realm = Realm::with_config(VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
     jit_realm.vm_mut().set_jit_enabled(true);
     let jit_out = jit_realm.eval(script)?;
     assert_eq!(jit_out.as_bool(), Some(true));
@@ -3606,6 +3618,7 @@ fn jit_loop_free_starts_at_tier1() -> EcmaResult<()> {
     let cfg = VmConfig {
         hot_threshold: 4,
         jit_loop_free_threshold: 16,
+        sync_jit: true,
         ..VmConfig::default()
     };
     let mut realm = Realm::with_config(cfg)?;
@@ -3641,6 +3654,7 @@ fn jit_zero_sync_tier2_budget_defers_tier_up() -> EcmaResult<()> {
         hot_threshold: 2,
         jit_loop_free_threshold: 8,
         sync_tier2_budget_ns_per_sec: 0,
+        sync_jit: true,
         ..VmConfig::default()
     };
     let mut realm = Realm::with_config(cfg)?;
@@ -3661,5 +3675,50 @@ fn jit_zero_sync_tier2_budget_defers_tier_up() -> EcmaResult<()> {
         "expected zero Tier-2 compiles when sync_tier2_budget_ns_per_sec == 0, got {stats:?}"
     );
     assert_eq!(stats.jit_compile_failures, 0);
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn bg_jit_compiles_and_executes_async() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(ecmar::vm::VmConfig {
+        sync_jit: false,
+        ..ecmar::vm::VmConfig::default()
+    })?;
+    realm.eval(
+        "function hot(n) { var s = 0; for (var i = 0; i < n; i++) s = (s + i) | 0; return s; }",
+    )?;
+    let mut last = 0;
+    for _ in 0..2000 {
+        last = realm.eval("hot(200)")?.as_int().unwrap_or(-1);
+        assert_eq!(last, 19_900);
+        if realm.stats().native_jit_compilations > 0 && realm.stats().native_jit_executions > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(last, 19_900);
+    assert!(
+        realm.stats().native_jit_compilations > 0,
+        "expected async background JIT compilation, got {:?}",
+        realm.stats()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn bg_jit_rapid_realm_drop_cancellation() -> ecmar::EcmaResult<()> {
+    for _ in 0..20 {
+        let mut realm = Realm::with_config(ecmar::vm::VmConfig {
+            sync_jit: false,
+            ..ecmar::vm::VmConfig::default()
+        })?;
+        let val = realm.eval(
+            "function f(n) { var s = 0; for (var i = 0; i < n; i++) s = (s + i) | 0; return s; } f(1000);",
+        )?;
+        assert_eq!(val.as_int(), Some(499_500));
+        drop(realm);
+    }
     Ok(())
 }

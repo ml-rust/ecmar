@@ -91,6 +91,8 @@ pub struct VmConfig {
     pub jit_loop_free_threshold: u32,
     /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
     pub sync_tier2_budget_ns_per_sec: u64,
+    /// Whether JIT compilation runs synchronously on the main thread (default `false`: uses background worker pool).
+    pub sync_jit: bool,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
     /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
@@ -110,6 +112,7 @@ impl std::fmt::Debug for VmConfig {
                 "sync_tier2_budget_ns_per_sec",
                 &self.sync_tier2_budget_ns_per_sec,
             )
+            .field("sync_jit", &self.sync_jit)
             .field("max_call_depth", &self.max_call_depth)
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .field("has_watchdog", &self.watchdog.is_some())
@@ -125,6 +128,7 @@ impl Default for VmConfig {
             hot_threshold: DEFAULT_HOT_THRESHOLD,
             jit_loop_free_threshold: DEFAULT_HOT_THRESHOLD * 16,
             sync_tier2_budget_ns_per_sec: 20_000_000,
+            sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_jit_code_bytes: 64 * 1024 * 1024,
             watchdog: None,
@@ -566,6 +570,33 @@ pub struct Vm {
     /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to OSR entries with boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_boxed_cache: FxHashMap<(u32, u32, Box<[u16]>), OsrCacheEntry>,
+    /// Whether JIT compilation runs synchronously on the main thread.
+    #[cfg(feature = "jit")]
+    pub(crate) sync_jit: bool,
+    /// Monotonic realm identifier used to cancel queued background JIT jobs on drop.
+    #[cfg(feature = "jit")]
+    pub(crate) realm_id: u64,
+    /// Cooperative cancellation flag shared with background JIT workers.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Fast-path flag set by workers when `bg_completed` becomes non-empty.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_has_completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Completed background JIT results awaiting main-thread installation.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_completed: std::sync::Arc<std::sync::Mutex<Vec<crate::jit::bg::BgCompileResult>>>,
+    /// Set of in-flight background JIT job keys for deduplication.
+    #[cfg(feature = "jit")]
+    pub(crate) pending_bg_jobs: crate::fxhash::FxHashSet<crate::jit::bg::BgJobKey>,
+}
+
+#[cfg(feature = "jit")]
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.bg_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::jit::bg::cancel_realm(self.realm_id);
+    }
 }
 
 /// Maximum number of JIT bailouts before a compiled entry is permanently disabled.
@@ -742,6 +773,22 @@ impl Vm {
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
             osr_boxed_cache: FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            sync_jit: config.sync_jit,
+            #[cfg(feature = "jit")]
+            realm_id: {
+                static NEXT_REALM_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                NEXT_REALM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            #[cfg(feature = "jit")]
+            bg_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "jit")]
+            bg_has_completed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "jit")]
+            bg_completed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(feature = "jit")]
+            pending_bg_jobs: crate::fxhash::FxHashSet::default(),
         }
     }
 

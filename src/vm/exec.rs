@@ -373,6 +373,8 @@ impl Vm {
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         if !is_generator {
+            #[cfg(feature = "jit")]
+            self.poll_bg_compilations();
             self.maybe_promote_tier1(proto_id);
             #[cfg(feature = "jit")]
             if !is_async
@@ -1449,6 +1451,8 @@ impl Vm {
                 }
                 OpCode::LoopBack { target } => {
                     self.consume_fuel()?;
+                    #[cfg(feature = "jit")]
+                    self.poll_bg_compilations();
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     #[cfg(feature = "jit")]
                     if is_hot {
@@ -2640,6 +2644,8 @@ impl Vm {
             }
             OpCode::LoopBack { target } => {
                 self.consume_fuel()?;
+                #[cfg(feature = "jit")]
+                self.poll_bg_compilations();
                 let is_hot = self.maybe_promote_tier1(proto_id);
                 #[cfg(feature = "jit")]
                 if is_hot {

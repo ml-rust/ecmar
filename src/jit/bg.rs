@@ -1,0 +1,295 @@
+//! Process-global background Cranelift compilation worker pool.
+//!
+//! Workers compile cloned [`FunctionProto`] snapshots using [`JitCompiler::compile_bytes_with_view`]
+//! without ever touching a VM's [`CodeArena`](crate::jit::CodeArena) or dereferencing target
+//! `live_proto_ics` pointers.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use crate::fxhash::FxHashMap;
+
+use crate::bytecode::FunctionProto;
+use crate::jit::cranelift::{JitCompiler, ProtoView};
+
+/// Maximum number of pending jobs retained in the global background compile queue.
+pub const MAX_BG_QUEUE_LEN: usize = 128;
+
+/// Identifies the compilation target for a background JIT job.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BgJobKind {
+    /// Whole-function compilation for `proto_id`.
+    WholeFn {
+        /// Prototype index in the owning VM's `protos` table.
+        proto_id: u32,
+    },
+    /// On-stack-replacement compilation for a loop header inside `proto_id`.
+    Osr {
+        /// Prototype index in the owning VM's `protos` table.
+        proto_id: u32,
+        /// Bytecode PC of the loop header.
+        entry_pc: u32,
+        /// Optional sorted list of boxed local registers for the active frame.
+        boxed_key: Option<Box<[u16]>>,
+    },
+}
+
+impl BgJobKind {
+    /// Returns the owning function prototype index.
+    #[inline]
+    pub fn proto_id(&self) -> u32 {
+        match *self {
+            Self::WholeFn { proto_id } | Self::Osr { proto_id, .. } => proto_id,
+        }
+    }
+}
+
+/// Deduplication key for pending background jobs on a VM: `(kind, optimize)`.
+pub type BgJobKey = (BgJobKind, bool);
+
+/// Snapshot job submitted by a VM to the background compilation pool.
+pub struct BgCompileJob {
+    /// Unique owning VM realm identifier used for cancellation on drop.
+    pub realm_id: u64,
+    /// Cooperative cancellation flag set when the owning VM is dropped.
+    pub cancel: Arc<AtomicBool>,
+    /// Flag set by the worker after appending a result to `completed_tx`.
+    pub has_completed: Arc<AtomicBool>,
+    /// Shared completion queue drained by the owning VM on its main thread.
+    pub completed_tx: Arc<Mutex<Vec<BgCompileResult>>>,
+    /// Target compilation kind (whole-function or OSR).
+    pub kind: BgJobKind,
+    /// Scheduling priority (`2` = OSR, `1` = Tier-2 loop, `0` = normal).
+    pub priority: u8,
+    /// `true` for Tier-2 optimized compilation, `false` for Tier-1 fast compilation.
+    pub optimize: bool,
+    /// Cloned snapshot of the main function prototype.
+    pub main: FunctionProto,
+    /// Target VM's `main.live_proto_ics.as_ptr() as usize` (`0` if empty; never dereferenced by worker).
+    pub main_live_proto_ics_base: usize,
+    /// Cloned snapshots of reachable monomorphic callees paired with their target `live_proto_ics` bases.
+    pub callees: FxHashMap<u32, (FunctionProto, usize)>,
+    /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
+    pub extra_boxed: Box<[u16]>,
+    /// Owning VM's `proto_epoch` when the snapshot was captured.
+    pub proto_epoch: u64,
+    /// `main.ic_epoch` when the snapshot was captured.
+    pub ic_epoch: u32,
+    /// Whether `Object.prototype` was clean when the snapshot was captured.
+    pub object_proto_clean: bool,
+    /// Whether the owning VM enforces a finite fuel limit.
+    pub has_fuel_limit: bool,
+}
+
+/// Completed compilation result returned to the owning VM's main thread.
+pub struct BgCompileResult {
+    /// Target compilation kind.
+    pub kind: BgJobKind,
+    /// `true` if compiled with Tier-2 optimizations.
+    pub optimize: bool,
+    /// `main.ic_epoch` at snapshot time.
+    pub ic_epoch: u32,
+    /// Owning VM's `proto_epoch` at snapshot time.
+    pub proto_epoch: u64,
+    /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
+    pub main_live_proto_ics_base: usize,
+    /// Target VM's `(proto_id, live_proto_ics_base)` for every snapshotted callee.
+    pub callee_live_bases: Vec<(u32, usize)>,
+    /// Raw compiled machine-code bytes and boxed register list, or `None` if ineligible/failed.
+    pub compiled: Option<(Vec<u8>, Vec<u16>)>,
+    /// Wall-clock compile time in nanoseconds.
+    pub compile_ns: u64,
+    /// `true` when the job was evicted from a full queue before compiling.
+    pub evicted: bool,
+}
+
+/// Process-global background Cranelift compilation pool.
+pub struct BgCompilePool {
+    state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>,
+    active_workers: AtomicUsize,
+}
+
+impl BgCompilePool {
+    fn new() -> Self {
+        let state = Arc::new((Mutex::new(Vec::<BgCompileJob>::new()), Condvar::new()));
+        let workers = thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 4))
+            .unwrap_or(1);
+        let mut started = 0usize;
+        for idx in 0..workers {
+            let Ok(compiler) = JitCompiler::new() else {
+                continue;
+            };
+            let shared = Arc::clone(&state);
+            if thread::Builder::new()
+                .name(format!("ecmar-jit-{idx}"))
+                .spawn(move || worker_loop(shared, compiler))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        Self {
+            state,
+            active_workers: AtomicUsize::new(started),
+        }
+    }
+
+    /// Returns the process-global pool, spawning daemon worker threads on first use.
+    pub fn global() -> &'static Self {
+        static POOL: LazyLock<BgCompilePool> = LazyLock::new(BgCompilePool::new);
+        &POOL
+    }
+
+    /// Enqueues `job` into the bounded priority queue.
+    ///
+    /// Returns `false` if the queue is full and no lower-priority non-OSR job can be evicted.
+    pub fn enqueue(&self, job: BgCompileJob) -> bool {
+        if self.active_workers.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let evicted = {
+            let (lock, cvar) = &*self.state;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let evicted = if queue.len() >= MAX_BG_QUEUE_LEN {
+                // Find the lowest-priority non-OSR job (priority < 2) to evict.
+                let evict_idx = queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, j)| j.priority < 2 && j.priority < job.priority)
+                    .min_by_key(|(_, j)| j.priority)
+                    .map(|(i, _)| i);
+                match evict_idx {
+                    Some(idx) => Some(queue.swap_remove(idx)),
+                    None => return false,
+                }
+            } else {
+                None
+            };
+            queue.push(job);
+            cvar.notify_one();
+            evicted
+        };
+        if let Some(evicted_job) = evicted {
+            let mut completed = evicted_job
+                .completed_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            completed.push(BgCompileResult {
+                kind: evicted_job.kind,
+                optimize: evicted_job.optimize,
+                ic_epoch: evicted_job.ic_epoch,
+                proto_epoch: evicted_job.proto_epoch,
+                main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
+                callee_live_bases: Vec::new(),
+                compiled: None,
+                compile_ns: 0,
+                evicted: true,
+            });
+            evicted_job.has_completed.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    /// Drops all queued jobs belonging to `realm_id`.
+    pub fn cancel_realm(&self, realm_id: u64) {
+        let (lock, _) = &*self.state;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.retain(|j| j.realm_id != realm_id);
+    }
+}
+
+/// Enqueues `job` onto the global background compilation pool.
+#[inline]
+pub fn enqueue(job: BgCompileJob) -> bool {
+    BgCompilePool::global().enqueue(job)
+}
+
+/// Cancels all queued jobs for `realm_id` in the global background compilation pool.
+#[inline]
+pub fn cancel_realm(realm_id: u64) {
+    BgCompilePool::global().cancel_realm(realm_id);
+}
+
+fn pop_highest_priority(queue: &mut Vec<BgCompileJob>) -> Option<BgCompileJob> {
+    let best_idx = queue
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, j)| j.priority)
+        .map(|(i, _)| i)?;
+    Some(queue.swap_remove(best_idx))
+}
+
+fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: JitCompiler) {
+    let (lock, cvar) = &*state;
+    loop {
+        let job = {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = pop_highest_priority(&mut queue) {
+                    break job;
+                }
+                queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        if job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let entry_pc = match job.kind {
+            BgJobKind::WholeFn { .. } => None,
+            BgJobKind::Osr { entry_pc, .. } => Some(entry_pc),
+        };
+        let main_view = ProtoView {
+            proto: &job.main,
+            live_proto_ics_base: job.main_live_proto_ics_base,
+        };
+        let lookup = |pid: u32| {
+            job.callees.get(&pid).map(|(proto, base)| ProtoView {
+                proto,
+                live_proto_ics_base: *base,
+            })
+        };
+
+        let t0 = Instant::now();
+        let compiled = compiler.compile_bytes_with_view(
+            main_view,
+            entry_pc,
+            &job.extra_boxed,
+            &lookup,
+            job.proto_epoch,
+            job.object_proto_clean,
+            job.has_fuel_limit,
+            job.optimize,
+        );
+        let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        if job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let callee_live_bases = job
+            .callees
+            .iter()
+            .map(|(&pid, (_, base))| (pid, *base))
+            .collect();
+        let result = BgCompileResult {
+            kind: job.kind,
+            optimize: job.optimize,
+            ic_epoch: job.ic_epoch,
+            proto_epoch: job.proto_epoch,
+            main_live_proto_ics_base: job.main_live_proto_ics_base,
+            callee_live_bases,
+            compiled,
+            compile_ns,
+            evicted: false,
+        };
+
+        let mut completed = job.completed_tx.lock().unwrap_or_else(|e| e.into_inner());
+        completed.push(result);
+        job.has_completed.store(true, Ordering::Release);
+    }
+}
