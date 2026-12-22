@@ -228,6 +228,7 @@ impl ShapeTable {
     }
 
     /// Returns whether this shape or any ancestor defines a `"__proto__"` property.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn has_proto_key(&self, id: ShapeId) -> bool {
         self.shapes

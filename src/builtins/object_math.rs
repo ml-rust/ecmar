@@ -4227,9 +4227,16 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
                             if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
                     ))
         }
-        HeapKind::Map
-        | HeapKind::Set
-        | HeapKind::WeakMap
+        HeapKind::Map | HeapKind::Set => {
+            key == "size"
+                || (vm.array_props_len > 0
+                    && matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                    ))
+        }
+        HeapKind::WeakMap
         | HeapKind::WeakSet
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
@@ -4295,7 +4302,6 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             }
             _ => false,
         },
-        HeapKind::Map | HeapKind::Set => key == "size",
         HeapKind::Proxy => {
             let key_owned = key;
             let key_val = vm.heap.alloc_string(key_owned)?;
@@ -4311,14 +4317,7 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
                 false
             }
         }
-        HeapKind::WeakMap
-        | HeapKind::WeakSet
-        | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry
-        | HeapKind::BigInt
-        | HeapKind::DataView
-        | HeapKind::SharedArrayBuffer
-        | HeapKind::Iterator => false,
+        HeapKind::BigInt | HeapKind::Iterator => false,
     };
     Ok(JsValue::from_bool(has))
 }
