@@ -207,24 +207,145 @@ fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>
     })
 }
 
+/// Key identifying an in-flight background Tier-2 JIT compilation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BgJobKey {
+    Func(u32),
+    Osr {
+        proto_id: u32,
+        target: u32,
+        boxed: bool,
+    },
+}
+
+/// Snapshot payload sent to the global background Tier-2 Cranelift worker thread.
+pub(crate) struct BgCompileJob {
+    pub(crate) key: BgJobKey,
+    pub(crate) proto_id: u32,
+    pub(crate) proto: FunctionProto,
+    pub(crate) osr_entry: Option<usize>,
+    pub(crate) boxed_regs: Vec<u16>,
+    pub(crate) cache_boxed_regs: Box<[u16]>,
+    pub(crate) protos: Vec<FunctionProto>,
+    pub(crate) live_ic_bases: Vec<usize>,
+    pub(crate) cur_proto_epoch: u64,
+    pub(crate) compiled_ic_epoch: u32,
+    pub(crate) object_proto_clean: bool,
+    pub(crate) has_fuel_limit: bool,
+    pub(crate) reply: std::sync::mpsc::Sender<BgCompileResult>,
+}
+
+/// Result returned from the global background Tier-2 Cranelift worker thread.
+pub(crate) struct BgCompileResult {
+    pub(crate) key: BgJobKey,
+    pub(crate) cache_boxed_regs: Box<[u16]>,
+    pub(crate) compiled_ic_epoch: u32,
+    pub(crate) compiled: Option<CompiledNativeFn>,
+    pub(crate) elapsed_ns: u64,
+}
+
+/// Enqueues a Tier-2 background compilation job on the process-wide daemon worker thread.
+///
+/// Returns `false` if the worker thread could not be initialized or has exited.
+pub(crate) fn enqueue_bg_compile(job: BgCompileJob) -> bool {
+    static BG_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BgCompileJob>>> =
+        std::sync::OnceLock::new();
+    let Some(tx) = BG_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<BgCompileJob>();
+        let spawn = std::thread::Builder::new()
+            .name("ecmar-jit-bg".into())
+            .spawn(move || {
+                let Ok(mut compiler) = JitCompiler::new() else {
+                    return;
+                };
+                while let Ok(job) = rx.recv() {
+                    let t0 = std::time::Instant::now();
+                    let compiled = compiler.compile_bg_job(&job);
+                    let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let result = BgCompileResult {
+                        key: job.key,
+                        cache_boxed_regs: job.cache_boxed_regs,
+                        compiled_ic_epoch: job.compiled_ic_epoch,
+                        compiled,
+                        elapsed_ns,
+                    };
+                    let _ = job.reply.send(result);
+                }
+            });
+        spawn.ok().map(|_| tx)
+    }) else {
+        return false;
+    };
+    tx.send(job).is_ok()
+}
+
 impl JitCompiler {
     /// Creates a Cranelift compiler configured for the host target triple.
     pub fn new() -> Result<Self, String> {
-        let triple = Triple::host();
-        #[cfg(target_arch = "aarch64")]
-        let has_native_floor = true;
-        #[cfg(target_arch = "x86_64")]
-        let has_native_floor = std::is_x86_feature_detected!("sse4.1");
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let has_native_floor = false;
-        let isa = build_host_isa(&triple, "speed")?;
-        let fast_isa = build_host_isa(&triple, "none")?;
+        type CachedHostIsas = Result<
+            (
+                std::sync::Arc<dyn TargetIsa>,
+                std::sync::Arc<dyn TargetIsa>,
+                bool,
+            ),
+            String,
+        >;
+        static HOST_ISAS: std::sync::OnceLock<CachedHostIsas> = std::sync::OnceLock::new();
+        let cached = HOST_ISAS.get_or_init(|| {
+            let triple = Triple::host();
+            #[cfg(target_arch = "aarch64")]
+            let has_native_floor = true;
+            #[cfg(target_arch = "x86_64")]
+            let has_native_floor = std::is_x86_feature_detected!("sse4.1");
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let has_native_floor = false;
+            let isa = build_host_isa(&triple, "speed")?;
+            let fast_isa = build_host_isa(&triple, "none")?;
+            Ok((isa, fast_isa, has_native_floor))
+        });
+        let (isa, fast_isa, has_native_floor) = cached.as_ref().map_err(Clone::clone)?;
         Ok(Self {
-            isa,
-            fast_isa,
+            isa: std::sync::Arc::clone(isa),
+            fast_isa: std::sync::Arc::clone(fast_isa),
             ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
-            has_native_floor,
+            has_native_floor: *has_native_floor,
+        })
+    }
+
+    /// Compiles a background Tier-2 job using pointer-stable `live_ic_bases`.
+    pub(crate) fn compile_bg_job(&mut self, job: &BgCompileJob) -> Option<CompiledNativeFn> {
+        if !is_eligible(&job.proto) {
+            return None;
+        }
+        if let Some(entry_pc) = job.osr_entry
+            && entry_pc >= job.proto.code.len()
+        {
+            return None;
+        }
+        let code_bytes = self.emit_machine_code(
+            &job.proto,
+            job.osr_entry,
+            &job.boxed_regs,
+            &job.protos,
+            Some(&job.live_ic_bases),
+            job.proto_id,
+            job.cur_proto_epoch,
+            job.object_proto_clean,
+            job.has_fuel_limit,
+            true,
+        )?;
+        let code_size = code_bytes.len();
+        let reg_slots = if job.osr_entry.is_some() {
+            job.proto.reg_count as usize
+        } else {
+            job.proto.param_count as usize
+        };
+        let mem = ExecMem::from_code(&code_bytes, reg_slots).ok()?;
+        Some(CompiledNativeFn {
+            mem,
+            code_size,
+            boxed_regs: job.boxed_regs.clone(),
         })
     }
 
@@ -258,6 +379,8 @@ impl JitCompiler {
             None,
             &boxed_regs,
             protos,
+            None,
+            0,
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
@@ -296,6 +419,8 @@ impl JitCompiler {
             Some(entry_pc as usize),
             &boxed_regs,
             protos,
+            None,
+            0,
             cur_proto_epoch,
             object_proto_clean,
             has_fuel_limit,
@@ -317,6 +442,8 @@ impl JitCompiler {
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
         protos: &[FunctionProto],
+        live_ic_bases: Option<&[usize]>,
+        live_ic_proto_id: u32,
         cur_proto_epoch: u64,
         object_proto_clean: bool,
         has_fuel_limit: bool,
@@ -343,6 +470,8 @@ impl JitCompiler {
                 osr_entry,
                 boxed_regs,
                 protos,
+                live_ic_bases,
+                live_ic_proto_id,
                 ptr_ty,
                 call_conv,
                 self.has_native_floor,
@@ -813,6 +942,8 @@ struct LocalTaEntry {
 struct IrState<'a> {
     proto: &'a FunctionProto,
     protos: &'a [FunctionProto],
+    live_ic_bases: Option<&'a [usize]>,
+    live_ic_proto_id: u32,
     object_proto_clean: bool,
     ptr_ty: types::Type,
     ctx_ptr: Value,
@@ -1962,6 +2093,8 @@ fn build_ir<'a>(
     osr_entry: Option<usize>,
     boxed_regs: &[u16],
     protos: &'a [FunctionProto],
+    live_ic_bases: Option<&'a [usize]>,
+    live_ic_proto_id: u32,
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_native_floor: bool,
@@ -2338,6 +2471,8 @@ fn build_ir<'a>(
     let state = IrState {
         proto,
         protos,
+        live_ic_bases,
+        live_ic_proto_id,
         object_proto_clean,
         ptr_ty,
         ctx_ptr,
@@ -3980,10 +4115,12 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
 /// Any return stores the result into `state.tmp_i64` and jumps to `done_blk`.
 /// Any IC miss, unsupported tag, or overflow jumps directly to `slow_blk` before any
 /// caller state is modified.
+#[allow(clippy::too_many_arguments)]
 fn emit_inlined_pure_callee(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     callee: &FunctionProto,
+    callee_proto_id: Option<u32>,
     this_v: Value,
     arg_vals: &[Value],
     slow_blk: Block,
@@ -4918,13 +5055,27 @@ fn emit_inlined_pure_callee(
                             builder.switch_to_block(pb);
                         }
                         let live_ic_ptr = (entry.receiver_kind == crate::value::HeapKind::Object)
-                            .then(|| callee.live_proto_ics.get(ic_idx as usize))
+                            .then(|| {
+                                if let Some(bases) = state.live_ic_bases {
+                                    let pid = callee_proto_id?;
+                                    let base =
+                                        bases.get(pid as usize).copied().filter(|&b| b != 0)?;
+                                    if (ic_idx as usize) >= callee.live_proto_ics.len() {
+                                        return None;
+                                    }
+                                    Some(
+                                        base + (ic_idx as usize)
+                                            * std::mem::size_of::<crate::ic::LiveProtoIc>(),
+                                    )
+                                } else {
+                                    callee
+                                        .live_proto_ics
+                                        .get(ic_idx as usize)
+                                        .map(|live| std::ptr::from_ref(live) as usize)
+                                }
+                            })
                             .flatten()
-                            .map(|live| {
-                                builder
-                                    .ins()
-                                    .iconst(state.ptr_ty, std::ptr::from_ref(live) as usize as i64)
-                            });
+                            .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
                         let epoch_ptr = builder.ins().load(
                             state.ptr_ty,
                             MemFlagsData::trusted(),
@@ -5529,13 +5680,26 @@ fn emit_get_prop(
             builder.switch_to_block(pb);
         }
         let live_ic_ptr = (entry.receiver_kind == crate::value::HeapKind::Object)
-            .then(|| state.proto.live_proto_ics.get(ic_idx as usize))
+            .then(|| {
+                if let Some(bases) = state.live_ic_bases {
+                    let base = bases
+                        .get(state.live_ic_proto_id as usize)
+                        .copied()
+                        .filter(|&b| b != 0)?;
+                    if (ic_idx as usize) >= state.proto.live_proto_ics.len() {
+                        return None;
+                    }
+                    Some(base + (ic_idx as usize) * std::mem::size_of::<crate::ic::LiveProtoIc>())
+                } else {
+                    state
+                        .proto
+                        .live_proto_ics
+                        .get(ic_idx as usize)
+                        .map(|live| std::ptr::from_ref(live) as usize)
+                }
+            })
             .flatten()
-            .map(|live| {
-                builder
-                    .ins()
-                    .iconst(state.ptr_ty, std::ptr::from_ref(live) as usize as i64)
-            });
+            .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
 
         // 1. Check global prototype epoch.
         let epoch_ptr = builder.ins().load(
@@ -5694,6 +5858,7 @@ fn emit_get_prop(
                 builder,
                 state,
                 getter_proto,
+                Some(g_pid),
                 obj_v,
                 &[],
                 slow_block,
@@ -8460,6 +8625,7 @@ fn emit_call(
             builder,
             state,
             callee_proto,
+            Some(target_proto_id),
             effective_this,
             &arg_vals,
             slow_blk,

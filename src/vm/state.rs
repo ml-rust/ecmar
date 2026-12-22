@@ -536,6 +536,18 @@ pub struct Vm {
     /// Cache mapping `(proto_id, loop_header_pc, boxed_regs)` to OSR entries with boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_boxed_cache: FxHashMap<(u32, u32, Box<[u16]>), OsrCacheEntry>,
+    /// Sender cloned into background Tier-2 JIT jobs for this VM.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_bg_tx: Option<std::sync::mpsc::Sender<crate::jit::cranelift::BgCompileResult>>,
+    /// Receiver polled by this VM to install completed background Tier-2 JIT results.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_bg_rx: Option<std::sync::mpsc::Receiver<crate::jit::cranelift::BgCompileResult>>,
+    /// Number of background Tier-2 JIT jobs currently in flight for this VM.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_bg_pending: u32,
+    /// Set of keys for background Tier-2 JIT jobs currently in flight for this VM.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_bg_in_flight: crate::fxhash::FxHashSet<crate::jit::cranelift::BgJobKey>,
 }
 
 /// Maximum number of JIT bailouts before a compiled entry is permanently disabled.
@@ -702,6 +714,14 @@ impl Vm {
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
             osr_boxed_cache: FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            jit_bg_tx: None,
+            #[cfg(feature = "jit")]
+            jit_bg_rx: None,
+            #[cfg(feature = "jit")]
+            jit_bg_pending: 0,
+            #[cfg(feature = "jit")]
+            jit_bg_in_flight: crate::fxhash::FxHashSet::default(),
         }
     }
 
