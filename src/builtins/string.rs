@@ -1643,6 +1643,11 @@ pub(crate) fn str_replace_plain(
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
+        // The fast paths below do not build `groups`, which `$<name>` and replacer
+        // callbacks need.
+        if regex.capture_names().next().is_some() {
+            return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
+        }
         let sticky = matches!(
             vm.heap.get(handle),
             Some(crate::heap::HeapObject::RegExp(re)) if re.sticky

@@ -1051,7 +1051,11 @@ fn get_substitution(
     Ok(out)
 }
 
-fn regexp_symbol_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn regexp_symbol_replace(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if !is_object_value(this) {
         return Err(EcmaError::TypeError(
             "RegExp.prototype[Symbol.replace] called on non-object".into(),
@@ -3177,6 +3181,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         };
         items.push(val);
     }
+    let groups_val = alloc_named_groups(vm, h, &regex, &items)?;
     let arr = vm.heap.alloc_array(items)?;
     let arr_val = JsValue::from_handle(arr);
     if let Some((a_start, a_end, groups, last_paren)) = statics
@@ -3189,11 +3194,77 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         crate::vm::ArrayPropBag::RegExpMatch {
             index: u32::try_from(match_index_u16).unwrap_or(u32::MAX),
             input: input_val,
-            groups: JsValue::undefined(),
+            groups: groups_val,
         },
     );
     vm.array_props_len = vm.array_props.len() as u64;
     Ok(arr_val)
+}
+
+/// Lists named capture groups as `(name, group index)` in source order.
+///
+/// `regexr` stores names in a hash map, while `groups` must enumerate its properties
+/// in the order in which the names appear in the pattern.
+fn named_group_indices(source: &str) -> Vec<(&str, usize)> {
+    let mut named = Vec::new();
+    let mut group = 0;
+    let mut in_class = false;
+    let mut chars = source.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                let rest = &source[pos + 1..];
+                if let Some(tail) = rest.strip_prefix("?<") {
+                    // `(?<=` and `(?<!` are lookbehind assertions, not groups.
+                    if !tail.starts_with(['=', '!']) {
+                        group += 1;
+                        if let Some((name, _)) = tail.split_once('>') {
+                            named.push((name, group));
+                        }
+                    }
+                } else if !rest.starts_with('?') {
+                    group += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    named
+}
+
+/// Builds the `groups` value of a match result from its captures.
+///
+/// Returns `undefined` when the pattern has no named groups. Unmatched groups are
+/// present with the value `undefined`.
+fn alloc_named_groups(
+    vm: &mut Vm,
+    regexp: Handle,
+    regex: &regexr::Regex,
+    items: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if regex.capture_names().next().is_none() {
+        return Ok(JsValue::undefined());
+    }
+    let source = match vm.heap.get(regexp) {
+        Some(HeapObject::RegExp(re)) => re.source.clone(),
+        _ => return Ok(JsValue::undefined()),
+    };
+    let groups = vm.heap.alloc_object(None)?;
+    for (name, idx) in named_group_indices(&source) {
+        let val = items.get(idx).copied().unwrap_or_else(JsValue::undefined);
+        vm.define_property(
+            groups,
+            name,
+            val,
+            crate::property::PropertyAttributes::DATA_DEFAULT,
+        )?;
+    }
+    Ok(JsValue::from_handle(groups))
 }
 
 fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {

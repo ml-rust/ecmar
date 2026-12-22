@@ -1207,6 +1207,37 @@ fn real_error_objects_stack_cause_and_is_error() -> EcmaResult<()> {
 }
 
 #[test]
+fn regexp_match_exposes_named_groups() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+            const date = /(?<year>\d{4})-(\d\d)-(?<day>\d\d)/.exec("2026-12-22");
+            const either = /(?<a>x)|(?<b>y)/.exec("y").groups;
+            const pairs = [..."a1b2".matchAll(/(?<l>[a-z])(?<d>\d)/g)];
+            [
+                date.groups.year,
+                Object.keys(date.groups).join(),
+                Object.getPrototypeOf(date.groups),
+                "a" in either,
+                either.a,
+                either.b,
+                /(.)/.exec("z").groups,
+                /(?<=\$)[(?<x>](\()(?<n>\d)/.exec("$((7").groups.n,
+                Object.keys(/(?<__proto__>.)/.exec("p").groups).join(),
+                pairs.map((m) => m.groups.d + m.groups.l).join(),
+                "2026-12".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"),
+                "a1".replace(/(?<l>[a-z])(?<d>\d)/, (...args) => args.at(-1).d),
+            ].map(String).join("|");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(result),
+        "2026|year,day|null|true|undefined|y|undefined|7|__proto__|1a,2b|12/2026|1"
+    );
+    Ok(())
+}
+
+#[test]
 fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(
