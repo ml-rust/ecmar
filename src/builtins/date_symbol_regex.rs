@@ -983,6 +983,17 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     }
 
     impl ExecSpans {
+        fn from_slice(s: &[Option<(usize, usize)>]) -> Self {
+            let n = s.len();
+            if n <= 16 {
+                let mut arr = [None; 16];
+                arr[..n].copy_from_slice(s);
+                Self::Inline(arr, n)
+            } else {
+                Self::Heap(s.to_vec())
+            }
+        }
+
         fn len(&self) -> usize {
             match self {
                 Self::Inline(_, n) => *n,
@@ -1084,7 +1095,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                         if !c.matched {
                             Some(None)
                         } else {
-                            c.spans.as_deref().map(|s| Some(s.to_vec()))
+                            c.spans.as_deref().map(|s| Some(ExecSpans::from_slice(s)))
                         }
                     } else {
                         None
@@ -1100,7 +1111,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     if !matched {
                         Some(None)
                     } else {
-                        spans.map(|s| Some(s.to_vec()))
+                        spans.map(|s| Some(ExecSpans::from_slice(s)))
                     }
                 });
             let advance = |abs_start: usize, abs_end: usize| {
@@ -1124,11 +1135,14 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             match cache_hit {
                 Some(None) => ExecOutcome::NoMatch { cache_update: None },
                 Some(Some(cached_spans)) => {
-                    if let Some((abs_start, abs_end)) = cached_spans.first().copied().flatten() {
+                    if let Some((abs_start, abs_end)) =
+                        cached_spans.as_slice().first().copied().flatten()
+                    {
                         if sticky && abs_start != start {
                             ExecOutcome::NoMatch { cache_update: None }
                         } else {
-                            let (groups, last_paren) = capture_groups_from_spans(&cached_spans);
+                            let (groups, last_paren) =
+                                capture_groups_from_spans(cached_spans.as_slice());
                             let match_index_u16 = if is_ascii {
                                 abs_start
                             } else {
@@ -1145,7 +1159,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                                 match_index_u16,
                                 input_byte_len,
                                 statics: Some((abs_start, abs_end, groups, last_paren)),
-                                spans: ExecSpans::Heap(cached_spans),
+                                spans: cached_spans,
                                 next_last_index,
                                 cache_update: None,
                             }
@@ -1160,7 +1174,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                             match_index_u16,
                             input_byte_len,
                             statics: None,
-                            spans: ExecSpans::Heap(cached_spans),
+                            spans: cached_spans,
                             next_last_index: None,
                             cache_update: None,
                         }

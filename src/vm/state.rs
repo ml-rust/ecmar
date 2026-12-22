@@ -843,6 +843,7 @@ impl Vm {
     }
 
     /// Updates the single-entry regex match/capture cache (cleared on every GC cycle).
+    /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
     #[inline]
     pub(crate) fn store_regex_exec_cache(
         &mut self,
@@ -852,6 +853,20 @@ impl Vm {
         matched: bool,
         spans: Option<Vec<Option<(usize, usize)>>>,
     ) {
+        let spans = match spans {
+            Some(s) => Some(s),
+            None => match self.regex_exec_cache.take() {
+                Some(prev)
+                    if prev.input == input
+                        && prev.start_byte == start_byte
+                        && std::sync::Arc::ptr_eq(&prev.regex, &regex)
+                        && prev.spans.is_some() =>
+                {
+                    prev.spans
+                }
+                _ => None,
+            },
+        };
         self.regex_exec_cache = Some(RegexExecCache {
             regex,
             input,
