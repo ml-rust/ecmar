@@ -10411,6 +10411,53 @@ fn emit_arith(
             }
             return Some(false);
         }
+        // When one operand is already an unboxed f64 and the op always deopts
+        // on non-numbers (Sub/Mul/Div), unbox the other operand once and cache
+        // it in `local_f64` so subsequent uses stay unboxed.
+        if matches!(kind, ArithKind::Sub | ArithKind::Mul | ArithKind::Div)
+            && (a_f64.is_some() ^ b_f64.is_some())
+            && (dst_f64.is_some() || can_local_f64)
+        {
+            let (fa, fb) = if let Some(fa) = a_f64 {
+                let b_val = state.read_reg(builder, b_reg, pc)?;
+                state.unbox_number_to_var(builder, b_val, state.tmp_f64_b, pc);
+                let fb = builder.use_var(state.tmp_f64_b);
+                if (b_reg as usize) < 64
+                    && !state.boxed_mask.get(b_reg as usize).copied().unwrap_or(true)
+                    && state.active_i32_var(b_reg).is_none()
+                    && state.active_f64_var(b_reg).is_none()
+                {
+                    state.set_local_f64_clean(b_reg, fb);
+                }
+                (fa, fb)
+            } else if let Some(fb) = b_f64 {
+                let a_val = state.read_reg(builder, a_reg, pc)?;
+                state.unbox_number_to_var(builder, a_val, state.tmp_f64_a, pc);
+                let fa = builder.use_var(state.tmp_f64_a);
+                if (a_reg as usize) < 64
+                    && !state.boxed_mask.get(a_reg as usize).copied().unwrap_or(true)
+                    && state.active_i32_var(a_reg).is_none()
+                    && state.active_f64_var(a_reg).is_none()
+                {
+                    state.set_local_f64_clean(a_reg, fa);
+                }
+                (fa, fb)
+            } else {
+                return None;
+            };
+            let fres = match kind {
+                ArithKind::Sub => builder.ins().fsub(fa, fb),
+                ArithKind::Mul => builder.ins().fmul(fa, fb),
+                ArithKind::Div => builder.ins().fdiv(fa, fb),
+                _ => return None,
+            };
+            if let Some(dv) = dst_f64 {
+                builder.def_var(dv, fres);
+            } else {
+                state.set_local_f64(dst, fres);
+            }
+            return Some(false);
+        }
     }
 
     let a = state.read_reg(builder, a_reg, pc)?;

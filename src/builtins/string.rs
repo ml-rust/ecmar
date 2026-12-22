@@ -1951,7 +1951,8 @@ pub(crate) fn str_replace_plain(
                 };
                 let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
                 let cached_hit = vm
-                    .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
+                    .lookup_last_regexp_hit(regex_arc, receiver_handle, 0)
+                    .or_else(|| vm.lookup_regex_exec_cache(regex_arc, receiver_handle, 0))
                     .or_else(|| vm.lookup_regexp_results_cache(regex_arc, &s, 0));
                 let (out, upd) = replace_with_regex_plain(
                     &s, regex_arc, false, false, rep_str, cached_hit, true, max_len,

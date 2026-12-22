@@ -610,6 +610,25 @@ pub extern "C" fn jit_set_prop(
 pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u64) -> u64 {
     let obj = JsValue::from_bits(obj_bits);
     let key = JsValue::from_bits(key_bits);
+    if !ctx.is_null()
+        && let Some(h) = obj.as_handle()
+        && h.kind() == HeapKind::String
+        && let Some(idx) = key.as_int()
+        && idx >= 0
+    {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            if let Some(s) = vm.heap.as_str(obj)
+                && s.is_ascii()
+                && let Some(&byte) = s.as_bytes().get(idx as usize)
+                && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize)
+            {
+                return JsValue::from_handle(*ch_h).to_bits();
+            }
+        }
+    }
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
@@ -1259,6 +1278,71 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            if !vm.heap.should_collect() {
+                let inline_buf = if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
+                    && ha.kind() == crate::value::HeapKind::String
+                    && hb.kind() == crate::value::HeapKind::String
+                {
+                    if let (Some(sa), Some(sb)) = (vm.heap.as_str(va), vm.heap.as_str(vb)) {
+                        let total = sa.len() + sb.len();
+                        if total <= crate::heap::INLINE_STR_MAX_BYTES {
+                            let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                            out[..sa.len()].copy_from_slice(sa.as_bytes());
+                            out[sa.len()..total].copy_from_slice(sb.as_bytes());
+                            Some((out, total))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
+                    && ha.kind() == crate::value::HeapKind::String
+                {
+                    let mut num_buf = [0u8; 12];
+                    let num_len = fmt_i32_to_stack(bi, &mut num_buf);
+                    vm.heap.as_str(va).and_then(|sa| {
+                        let total = sa.len() + num_len;
+                        if total <= crate::heap::INLINE_STR_MAX_BYTES {
+                            let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                            out[..sa.len()].copy_from_slice(sa.as_bytes());
+                            out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
+                            Some((out, total))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some((out, total)) = inline_buf
+                    && let Ok(s) = std::str::from_utf8(&out[..total])
+                {
+                    let (old_fm_ptr, old_fm_len) =
+                        unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                    if let Ok(h) = vm.heap.alloc_str(s) {
+                        let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                        if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                            let inline_slots_ptr = vm.heap.inline_slots_raw();
+                            let slot_gen_ptr = vm.heap.slot_gen_raw();
+                            unsafe {
+                                (*ctx).fast_meta_ptr = fm_ptr;
+                                (*ctx).fast_meta_len = fm_len;
+                                (*ctx).inline_slots_ptr = inline_slots_ptr;
+                                (*ctx).slot_gen_ptr = slot_gen_ptr;
+                            }
+                        }
+                        return JsValue::from_handle(h).to_bits();
+                    }
+                }
+            }
+        }
+    }
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),

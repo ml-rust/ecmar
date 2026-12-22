@@ -3273,6 +3273,7 @@ impl Vm {
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
             let is_baseline = entry.tier == JitCodeTier::Baseline;
+            let fast_execs = entry.fast_execs;
             let ic_stale = !is_baseline
                 && entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles;
@@ -3282,10 +3283,10 @@ impl Vm {
                 } else {
                     self.baseline_tier_up_threshold()
                 };
-                !entry.optimized && entry.fast_execs >= tier_up_threshold
+                !entry.optimized && fast_execs >= tier_up_threshold
             } else {
                 !entry.optimized
-                    && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
+                    && fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
             };
             let needs_recompile = !entry.disabled
                 && (self.sync_jit || !entry.bg_pending)
@@ -3310,11 +3311,15 @@ impl Vm {
             let use_sync_tier2 = self.sync_jit
                 || (is_baseline
                     && optimize
-                    && allow_sync_tier2
+                    && (allow_sync_tier2 || (!is_large_fn && fast_execs >= 2048))
                     && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
-                let priority = if optimize && has_loop { 1 } else { 0 };
+                let priority = if optimize && (has_loop || fast_execs >= 512) {
+                    1
+                } else {
+                    0
+                };
                 self.enqueue_bg_compile(
                     crate::jit::bg::BgJobKind::WholeFn { proto_id },
                     priority,

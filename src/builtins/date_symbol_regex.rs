@@ -5882,6 +5882,7 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         && !re.sticky
     {
         let regex = &re.regex;
+        let mut results_hit: Option<(usize, bool, bool, u8, [Option<(usize, usize)>; 8])> = None;
         let cached = vm
             .lookup_regex_exec_cache_entry(regex, ih)
             .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
@@ -5890,19 +5891,46 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     .as_str(arg0)
                     .filter(|s| s.len() <= MAX_INPUT_BYTES)
                     .and_then(|s| {
-                        crate::vm::lookup_regexp_results_cache_slice(
+                        let (matched, spans) = crate::vm::lookup_regexp_results_cache_slice(
                             &vm.regexp_results_cache,
                             regex,
                             &s,
                             0,
-                        )
-                        .map(|(matched, _)| matched)
+                        )?;
+                        let mut buf = [None; 8];
+                        let (has_spans, spans_len) = match spans {
+                            Some(sp) if sp.len() <= buf.len() => {
+                                buf[..sp.len()].copy_from_slice(sp);
+                                (true, sp.len() as u8)
+                            }
+                            Some(_) | None => (false, 0),
+                        };
+                        results_hit = Some((
+                            std::ptr::from_ref(regex.as_ref()) as usize,
+                            matched,
+                            has_spans,
+                            spans_len,
+                            buf,
+                        ));
+                        Some(matched)
                     })
             });
         match cached {
-            Some(false) => return Ok(JsValue::from_bool(false)),
+            Some(false) => {
+                if let Some((regex_ptr, matched, has_spans, spans_len, spans)) = results_hit {
+                    vm.store_last_regexp_hit_raw(
+                        regex_ptr, ih, 0, matched, has_spans, spans_len, spans,
+                    );
+                }
+                return Ok(JsValue::from_bool(false));
+            }
             Some(true) => {
                 let regex_arc = Arc::clone(regex);
+                if let Some((regex_ptr, matched, has_spans, spans_len, spans)) = results_hit {
+                    vm.store_last_regexp_hit_raw(
+                        regex_ptr, ih, 0, matched, has_spans, spans_len, spans,
+                    );
+                }
                 vm.record_regexp_match_lazy(ih, regex_arc, 0);
                 return Ok(JsValue::from_bool(true));
             }
@@ -6190,8 +6218,11 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     {
         let regex = &re.regex;
         let cached_no_match = vm
-            .lookup_regex_exec_cache_entry(regex, ih)
-            .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
+            .lookup_last_regexp_hit(regex, ih, 0)
+            .is_some_and(|(matched, _)| !matched)
+            || vm
+                .lookup_regex_exec_cache_entry(regex, ih)
+                .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
             || vm
                 .heap
                 .as_str(arg0)
@@ -6368,6 +6399,13 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             };
             let cache_hit = str_handle
                 .and_then(|ih| {
+                    if let Some((matched, spans)) = vm.lookup_last_regexp_hit(&regex, ih, start) {
+                        return if !matched {
+                            Some(None)
+                        } else {
+                            spans.map(|s| Some(ExecSpans::from_slice(s)))
+                        };
+                    }
                     let c = vm.regex_exec_cache.as_ref()?;
                     if std::sync::Arc::ptr_eq(&c.regex, &regex)
                         && c.input == ih

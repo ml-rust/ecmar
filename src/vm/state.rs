@@ -451,6 +451,19 @@ pub(crate) struct RegexExecCache {
     pub(crate) spans: Option<Vec<OptCaptureSpan>>,
 }
 
+/// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)`.
+/// Cleared on every GC cycle (Minor and Major) so `input` is never dangling.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LastRegexpHit {
+    pub(crate) regex_ptr: usize,
+    pub(crate) input: Handle,
+    pub(crate) start_byte: usize,
+    pub(crate) matched: bool,
+    pub(crate) has_spans: bool,
+    pub(crate) spans_len: u8,
+    pub(crate) spans: [OptCaptureSpan; 8],
+}
+
 /// Entry in the V8-style 256-slot content-keyed `RegExpResultsCache`.
 #[derive(Debug, Clone)]
 pub(crate) struct RegExpResultCacheEntry {
@@ -676,6 +689,8 @@ pub struct Vm {
     pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Single-entry weak cache of the most recent regex match/capture result (cleared on GC).
     pub(crate) regex_exec_cache: Option<RegexExecCache>,
+    /// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)` (cleared on GC).
+    pub(crate) last_regexp_hit: Option<LastRegexpHit>,
     /// Lazy 256-slot content-keyed `RegExpResultsCache` (V8-style; empty until first insert).
     pub(crate) regexp_results_cache: Vec<Option<RegExpResultCacheEntry>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
@@ -955,6 +970,7 @@ impl Vm {
             regexp_match_bag_shape: None,
             regex_cache: FxHashMap::default(),
             regex_exec_cache: None,
+            last_regexp_hit: None,
             regexp_results_cache: Vec::new(),
             pending_exception: None,
             async_continuations: FxHashMap::default(),
@@ -1351,6 +1367,96 @@ impl Vm {
             last_paren: None,
             pending_regex: Some((regex, start_byte)),
         });
+    }
+
+    /// Looks up the 1-slot zero-alloc regex hit cache for `(regex, input, start_byte)`.
+    #[inline]
+    pub(crate) fn lookup_last_regexp_hit(
+        &self,
+        regex: &regexr::Regex,
+        input: Handle,
+        start_byte: usize,
+    ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
+        let hit = self.last_regexp_hit.as_ref()?;
+        if hit.regex_ptr == std::ptr::from_ref(regex) as usize
+            && hit.input == input
+            && hit.start_byte == start_byte
+        {
+            let spans = if hit.has_spans {
+                Some(&hit.spans[..hit.spans_len as usize])
+            } else {
+                None
+            };
+            Some((hit.matched, spans))
+        } else {
+            None
+        }
+    }
+
+    /// Stores a regex result in the 1-slot zero-alloc cache when `spans` fits in 8 slots.
+    /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_last_regexp_hit_raw(
+        &mut self,
+        regex_ptr: usize,
+        input: Handle,
+        start_byte: usize,
+        matched: bool,
+        has_spans: bool,
+        spans_len: u8,
+        spans: [OptCaptureSpan; 8],
+    ) {
+        if !has_spans
+            && self.last_regexp_hit.as_ref().is_some_and(|prev| {
+                prev.regex_ptr == regex_ptr
+                    && prev.input == input
+                    && prev.start_byte == start_byte
+                    && prev.has_spans
+            })
+        {
+            return;
+        }
+        self.last_regexp_hit = Some(LastRegexpHit {
+            regex_ptr,
+            input,
+            start_byte,
+            matched,
+            has_spans,
+            spans_len,
+            spans,
+        });
+    }
+
+    /// Stores a regex result in the 1-slot zero-alloc cache when `spans` fits in 8 slots.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn store_last_regexp_hit(
+        &mut self,
+        regex: &regexr::Regex,
+        input: Handle,
+        start_byte: usize,
+        matched: bool,
+        spans: Option<&[OptCaptureSpan]>,
+    ) {
+        let mut buf = [None; 8];
+        let (has_spans, spans_len) = match spans {
+            Some(s) if s.len() <= buf.len() => {
+                buf[..s.len()].copy_from_slice(s);
+                (true, s.len() as u8)
+            }
+            Some(_) => return,
+            None => (false, 0),
+        };
+        self.store_last_regexp_hit_raw(
+            std::ptr::from_ref(regex) as usize,
+            input,
+            start_byte,
+            matched,
+            has_spans,
+            spans_len,
+            buf,
+        );
     }
 
     /// Looks up the single-entry regex match/capture cache for `(regex, input, start_byte)`.
@@ -2459,6 +2565,7 @@ impl Vm {
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
         self.regex_exec_cache = None;
+        self.last_regexp_hit = None;
         self.array_props
             .retain(|arr, _| self.heap.get(*arr).is_some());
         self.array_props_len = self.array_props.len() as u64;
