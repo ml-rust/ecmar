@@ -208,7 +208,8 @@ impl Vm {
                     let f = *f;
                     return f(self, this_val, args);
                 }
-                if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id) {
+                if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id)
+                {
                     let ctor = *ctor;
                     let proto = *prototype;
                     let root_mark = self.save_roots();
