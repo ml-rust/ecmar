@@ -5015,13 +5015,13 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
             .or_else(|| {
                 vm.heap
-                    .flatten_string(ih)
+                    .as_str(arg0)
                     .filter(|s| s.len() <= MAX_INPUT_BYTES)
                     .and_then(|s| {
                         crate::vm::lookup_regexp_results_cache_slice(
                             &vm.regexp_results_cache,
                             regex,
-                            s,
+                            &s,
                             0,
                         )
                         .map(|(matched, _)| matched)
@@ -5322,13 +5322,13 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
             || vm
                 .heap
-                .flatten_string(ih)
+                .as_str(arg0)
                 .filter(|s| s.len() <= MAX_INPUT_BYTES)
                 .is_some_and(|s| {
                     crate::vm::lookup_regexp_results_cache_slice(
                         &vm.regexp_results_cache,
                         regex,
-                        s,
+                        &s,
                         0,
                     )
                     .is_some_and(|(matched, _)| !matched)

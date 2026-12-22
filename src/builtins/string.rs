@@ -1723,7 +1723,7 @@ pub(crate) fn str_replace_plain(
                     true,
                     max_len,
                 )?;
-                let upd = upd.map(|u| (u, Arc::clone(regex_arc)));
+                let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
                 (out, upd)
             };
             if let Some(((matched, spans), regex_arc)) = cache_update {
@@ -1743,7 +1743,7 @@ pub(crate) fn str_replace_plain(
             };
         }
         let regex = match vm.heap.get(handle) {
-            Some(crate::heap::HeapObject::RegExp(re)) => Arc::clone(&re.regex),
+            Some(crate::heap::HeapObject::RegExp(re)) => std::sync::Arc::clone(&re.regex),
             _ => return Err(EcmaError::TypeError("Expected RegExp search value".into())),
         };
         if global {
