@@ -6130,7 +6130,7 @@ fn emit_call(
         let done_blk = builder.create_block();
 
         // 1. Guard callee is a plain Function handle matching `target_proto_id`.
-        let (_meta_entry, actual_proto_id, actual_len) =
+        let (meta_entry, actual_proto_id, actual_len) =
             emit_load_fast_meta_entry(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
         let tag_ok = builder.ins().icmp_imm_s(
             IntCC::Equal,
@@ -6441,6 +6441,30 @@ fn emit_call(
             dt_len,
             child_ctx_ptr,
             offset_of!(JitContext, direct_targets_len) as i32,
+        );
+        let uv_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            meta_entry,
+            offset_of!(FastSlotMeta, data_ptr) as i32,
+        );
+        let uv_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            meta_entry,
+            offset_of!(FastSlotMeta, proto_index) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            uv_ptr,
+            child_ctx_ptr,
+            offset_of!(JitContext, upvalues_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            uv_len,
+            child_ctx_ptr,
+            offset_of!(JitContext, upvalues_len) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -8022,6 +8046,8 @@ mod tests {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
+            upvalues_ptr: std::ptr::null(),
+            upvalues_len: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -8402,6 +8428,8 @@ mod tests {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
+            upvalues_ptr: std::ptr::null(),
+            upvalues_len: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);

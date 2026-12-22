@@ -1885,6 +1885,8 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
+            upvalues_ptr: std::ptr::null(),
+            upvalues_len: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -2090,8 +2092,17 @@ impl Vm {
         }
         // Replace the child's shadow JitFrame with a real CallFrame at the same reg_base,
         // preserving all register values the child already wrote in `self.reg_stack`.
+        let upvalues = self
+            .jit_frames_len
+            .checked_sub(1)
+            .and_then(|i| self.jit_frames.get(i))
+            .and_then(|jf| JsValue::from_bits(jf.callee_bits).as_handle())
+            .and_then(|h| match self.heap.get(h) {
+                Some(HeapObject::Function(f)) => f.upvalues.clone(),
+                _ => None,
+            });
         let frame_idx = self.frames.len();
-        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, None, this_val);
+        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, upvalues, this_val);
         frame.ip = resume_pc as usize;
         self.frames.push(frame);
         self.jit_frames_len = self.jit_frames_len.saturating_sub(1);
@@ -2214,6 +2225,8 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
+            upvalues_ptr: std::ptr::null(),
+            upvalues_len: 0,
             pending_error: None,
         };
         let outcome = compiled.execute(&mut ctx);
@@ -3685,6 +3698,48 @@ mod jit_deopt_tests {
             "#,
         )?;
         assert_eq!(guard_ok.as_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_direct_call_closure_with_upvalue_and_deopt() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let sum = realm.eval(
+            r#"
+            function make(x) {
+                return function(y) {
+                    return (x + y) | 0;
+                };
+            }
+            let acc = 0;
+            for (let i = 0; i < 600; i++) {
+                const fn = make(i & 15);
+                acc += fn(2);
+            }
+            acc
+            "#,
+        )?;
+        let expected: i32 = (0..600).map(|i| (i & 15) + 2).sum();
+        assert_eq!(sum.as_number(), Some(f64::from(expected)));
+        assert!(
+            realm
+                .vm()
+                .jit_direct_targets
+                .iter()
+                .any(|t| !t.fn_ptr.is_null()),
+            "expected at least one closure proto to be registered in jit_direct_targets"
+        );
+
+        let deopt = realm.eval(
+            r#"
+            const add5 = make(5);
+            for (let i = 0; i < 200; i++) {
+                add5(1);
+            }
+            add5("x")
+            "#,
+        )?;
+        assert_eq!(deopt.as_number(), Some(0.0));
         Ok(())
     }
 }

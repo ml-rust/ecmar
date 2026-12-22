@@ -1160,7 +1160,6 @@ impl Vm {
             && !proto.has_rest
             && !proto.is_arrow
             && proto.arguments_reg.is_none()
-            && proto.upvalues.is_empty()
             && !proto.code.iter().any(|op| {
                 matches!(
                     op,

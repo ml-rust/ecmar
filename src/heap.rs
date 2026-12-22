@@ -190,6 +190,7 @@ pub(crate) const WEAK_SET_ENTRY_BYTES: usize = 16;
 pub struct NativeFnId(pub u32);
 
 /// Identifier referencing a heap-tracked mutable upvalue cell.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UpvalueId(pub u32);
 
@@ -1451,16 +1452,21 @@ impl Heap {
                     data_ptr: a.as_mut_ptr().cast::<u64>(),
                 }
             }
-            HeapObject::Function(f)
-                if f.upvalues.is_none()
-                    && f.bound_this.is_none()
-                    && f.bound_new_target.is_none() =>
-            {
+            HeapObject::Function(f) if f.bound_this.is_none() && f.bound_new_target.is_none() => {
+                let (uv_ptr, uv_len) = match f.upvalues.as_deref() {
+                    Some(uvs) => {
+                        let Ok(uv_len) = u32::try_from(uvs.len()) else {
+                            return FastSlotMeta::default();
+                        };
+                        (uvs.as_ptr().cast::<u64>().cast_mut(), uv_len)
+                    }
+                    None => (std::ptr::null_mut(), 0),
+                };
                 FastSlotMeta {
                     shape_or_tag: f.proto_id,
                     len: FAST_META_DIRECT_FN_TAG,
-                    proto_index: u32::MAX,
-                    data_ptr: std::ptr::null_mut(),
+                    proto_index: uv_len,
+                    data_ptr: uv_ptr,
                 }
             }
             HeapObject::String(s) => {

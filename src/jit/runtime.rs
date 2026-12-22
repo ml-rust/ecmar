@@ -130,6 +130,10 @@ pub struct JitContext {
     pub global_this_bits: u64,
     /// Active `Vm::frames.len()` at entry to this native JIT frame.
     pub vm_frames_depth: u32,
+    /// Pointer to the closure's captured `UpvalueId` slice for direct JIT calls.
+    pub upvalues_ptr: *const u32,
+    /// Number of entries in `upvalues_ptr`.
+    pub upvalues_len: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
 }
@@ -756,15 +760,31 @@ pub extern "C" fn jit_set_boxed(ctx: *mut JitContext, reg: u32, val_bits: u64) -
 }
 
 /// Reads a captured upvalue slot from the active frame.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_get_upvalue(ctx: *mut JitContext, idx: u32) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
+    let (uv_ptr, uv_len, frame_idx) =
+        unsafe { ((*ctx).upvalues_ptr, (*ctx).upvalues_len, (*ctx).frame_idx) };
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, frame_idx, _proto_id| {
-            let uv = vm
-                .frames
-                .get(frame_idx)
-                .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
+        |vm, _frame_idx, _proto_id| {
+            let uv = if frame_idx == usize::MAX {
+                if !uv_ptr.is_null() && idx < uv_len {
+                    // SAFETY: `uv_ptr` points to the GC-rooted closure's `Rc<[UpvalueId]>` buffer
+                    // with at least `uv_len` elements.
+                    Some(crate::heap::UpvalueId(unsafe { *uv_ptr.add(idx as usize) }))
+                } else {
+                    None
+                }
+            } else {
+                vm.frames
+                    .get(frame_idx)
+                    .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
+            };
             let val = uv
                 .map(|u| vm.heap.get_upvalue(u))
                 .unwrap_or_else(JsValue::undefined);
@@ -774,12 +794,28 @@ pub extern "C" fn jit_get_upvalue(ctx: *mut JitContext, idx: u32) -> u64 {
 }
 
 /// Writes a captured upvalue slot on the active frame.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_set_upvalue(ctx: *mut JitContext, idx: u32, val_bits: u64) -> i32 {
-    with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
-        let uv = vm
-            .frames
-            .get(frame_idx)
-            .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied());
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
+    let (uv_ptr, uv_len, frame_idx) =
+        unsafe { ((*ctx).upvalues_ptr, (*ctx).upvalues_len, (*ctx).frame_idx) };
+    with_ctx_vm(ctx, 1, |vm, _frame_idx, _proto_id| {
+        let uv = if frame_idx == usize::MAX {
+            if !uv_ptr.is_null() && idx < uv_len {
+                // SAFETY: `uv_ptr` points to the GC-rooted closure's `Rc<[UpvalueId]>` buffer
+                // with at least `uv_len` elements.
+                Some(crate::heap::UpvalueId(unsafe { *uv_ptr.add(idx as usize) }))
+            } else {
+                None
+            }
+        } else {
+            vm.frames
+                .get(frame_idx)
+                .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
+        };
         if let Some(u) = uv {
             vm.heap.set_upvalue(u, JsValue::from_bits(val_bits));
         }
