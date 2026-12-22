@@ -449,8 +449,103 @@ impl<'c, 't> CaptureSource<'c, 't> {
     }
 }
 
-fn expand_replacement_into<'t>(
-    out: &mut String,
+trait StrSink {
+    fn push_str(&mut self, s: &str);
+    fn push_char(&mut self, c: char);
+}
+
+impl StrSink for String {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+enum SmallStrBuf {
+    Inline {
+        buf: [u8; crate::heap::INLINE_STR_MAX_BYTES],
+        len: usize,
+    },
+    Heap(String),
+}
+
+impl SmallStrBuf {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0u8; crate::heap::INLINE_STR_MAX_BYTES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap > crate::heap::INLINE_STR_MAX_BYTES {
+            Self::Heap(String::with_capacity(cap))
+        } else {
+            Self::new()
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Inline { buf, len } => {
+                let new_len = *len + s.len();
+                if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
+                    buf[*len..new_len].copy_from_slice(s.as_bytes());
+                    *len = new_len;
+                } else {
+                    let mut heap = String::with_capacity(new_len.max(32));
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..*len]) {
+                        heap.push_str(prefix);
+                    }
+                    heap.push_str(s);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(heap) => heap.push_str(s),
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut tmp));
+    }
+
+    #[inline]
+    fn alloc_in(self, heap: &mut crate::heap::Heap) -> EcmaResult<JsValue> {
+        match self {
+            Self::Inline { buf, len } => {
+                let s = std::str::from_utf8(&buf[..len])
+                    .map_err(|_| EcmaError::RangeError("Invalid UTF-8 string".into()))?;
+                heap.alloc_str(s).map(JsValue::from_handle)
+            }
+            Self::Heap(s) => heap.alloc_string(s),
+        }
+    }
+}
+
+impl StrSink for SmallStrBuf {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        SmallStrBuf::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        SmallStrBuf::push_char(self, c);
+    }
+}
+
+fn expand_replacement_into<'t, O: StrSink>(
+    out: &mut O,
     template: &str,
     full_match: &str,
     input: &'t str,
@@ -472,7 +567,7 @@ fn expand_replacement_into<'t>(
             }
             match bytes[i + 1] {
                 b'$' => {
-                    out.push('$');
+                    out.push_char('$');
                     i += 2;
                 }
                 b'&' => {
@@ -501,8 +596,8 @@ fn expand_replacement_into<'t>(
                             (first, 2usize)
                         };
                         if idx == 0 || idx >= c.len() {
-                            out.push('$');
-                            out.push(d as char);
+                            out.push_char('$');
+                            out.push_char(d as char);
                             i += 2;
                         } else {
                             if let Some(m) = c.get_str(idx, input) {
@@ -511,13 +606,13 @@ fn expand_replacement_into<'t>(
                             i += step;
                         }
                     } else {
-                        out.push('$');
-                        out.push(d as char);
+                        out.push_char('$');
+                        out.push_char(d as char);
                         i += 2;
                     }
                 }
                 _ => {
-                    out.push('$');
+                    out.push_char('$');
                     i += 1;
                 }
             }
@@ -542,7 +637,7 @@ fn replace_with_regex_plain(
     rep_str: &str,
     cached_hit: Option<(bool, Option<&[OptCaptureSpan]>)>,
     record_cache: bool,
-) -> EcmaResult<(Option<String>, Option<PlainReplaceCacheUpdate>)> {
+) -> EcmaResult<(Option<SmallStrBuf>, Option<PlainReplaceCacheUpdate>)> {
     if !global
         && !sticky
         && let Some((matched, spans_opt)) = cached_hit
@@ -554,7 +649,7 @@ fn replace_with_regex_plain(
             let Some((abs_start, abs_end)) = spans.first().copied().flatten() else {
                 return Ok((None, None));
             };
-            let mut buf = String::with_capacity(s.len());
+            let mut buf = SmallStrBuf::new();
             buf.push_str(&s[..abs_start]);
             expand_replacement_into(
                 &mut buf,
@@ -569,7 +664,7 @@ fn replace_with_regex_plain(
             return Ok((Some(buf), None));
         }
     }
-    let mut out: Option<String> = None;
+    let mut out: Option<SmallStrBuf> = None;
     let mut cache_update: Option<PlainReplaceCacheUpdate> = None;
     let mut pos = 0usize;
     let mut replaced_any = false;
@@ -604,7 +699,13 @@ fn replace_with_regex_plain(
             }
             cache_update = Some((true, Some(spans)));
         }
-        let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        let buf = out.get_or_insert_with(|| {
+            if global {
+                SmallStrBuf::with_capacity(s.len())
+            } else {
+                SmallStrBuf::new()
+            }
+        });
         buf.push_str(&s[pos..abs_start]);
         expand_replacement_into(
             buf,
@@ -803,7 +904,7 @@ pub(crate) fn str_replace_plain(
             vm.store_regex_exec_cache(regex, receiver_handle, 0, matched, spans);
         }
         return match out {
-            Some(s) => vm.heap.alloc_string(s),
+            Some(s) => s.alloc_in(&mut vm.heap),
             None => Ok(this),
         };
     }
@@ -910,7 +1011,7 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             replace_with_regex_plain(&s, &regex, true, false, &rep_str, None, false)?
         };
         return match out {
-            Some(s) => vm.heap.alloc_string(s),
+            Some(s) => s.alloc_in(&mut vm.heap),
             None => Ok(this),
         };
     }
