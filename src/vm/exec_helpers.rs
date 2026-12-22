@@ -1269,6 +1269,11 @@ impl Vm {
         } else {
             None
         };
+        let captured_with_stack = self
+            .frames
+            .get(frame_idx)
+            .map(|f| f.with_stack.clone())
+            .unwrap_or_default();
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             upvalues: if captured.is_empty() {
@@ -1285,6 +1290,7 @@ impl Vm {
             proto: None,
             bound_this,
             bound_new_target,
+            captured_with_stack,
         }))?;
         self.write_reg(frame_idx, dst, JsValue::from_handle(handle));
         Ok(())
@@ -3607,16 +3613,17 @@ impl Vm {
                                         && !e.optimized
                                         && e.fast_execs >= osr_tier_up_threshold
                                 }),
-                            None => self
-                                .osr_unboxed_cache
-                                .get(&(proto_id, target))
-                                .is_some_and(|e| {
-                                    !e.disabled
-                                        && !e.bg_pending
-                                        && e.compiled.is_some()
-                                        && !e.optimized
-                                        && e.fast_execs >= osr_tier_up_threshold
-                                }),
+                            None => {
+                                self.osr_unboxed_cache
+                                    .get(&(proto_id, target))
+                                    .is_some_and(|e| {
+                                        !e.disabled
+                                            && !e.bg_pending
+                                            && e.compiled.is_some()
+                                            && !e.optimized
+                                            && e.fast_execs >= osr_tier_up_threshold
+                                    })
+                            }
                         };
                         if should_enqueue {
                             let mut osr_boxed =

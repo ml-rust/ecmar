@@ -68,6 +68,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
+    crate::builtins::intl::set_to_string_tag(vm, proto, "WeakMap")?;
     vm.globals.insert("WeakMap".into(), ctor);
     Ok(())
 }
@@ -223,6 +224,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
+    crate::builtins::intl::set_to_string_tag(vm, proto, "WeakSet")?;
     vm.globals.insert("WeakSet".into(), ctor);
     Ok(())
 }

@@ -563,6 +563,8 @@ pub struct Vm {
     pub(crate) protos: Vec<FunctionProto>,
     /// Global environment bindings.
     pub(crate) globals: FxHashMap<String, JsValue>,
+    /// Top-level script `const` binding names.
+    pub(crate) global_consts: crate::fxhash::FxHashSet<String>,
     /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
     pub(crate) global_this: JsValue,
     /// Monotonic epoch incremented on every global mutation and GC run.
@@ -919,6 +921,7 @@ impl Vm {
             shapes: ShapeTable::new(),
             protos: Vec::new(),
             globals: FxHashMap::default(),
+            global_consts: crate::fxhash::FxHashSet::default(),
             global_this: JsValue::undefined(),
             global_epoch: 1,
             proto_epoch: 0,
@@ -1241,8 +1244,52 @@ impl Vm {
     fn predeclare_script_vars(&mut self, program: &crate::ast::Program) {
         let mut added = false;
         self.predeclare_script_vars_stmts(&program.body, &mut added);
+        self.collect_script_const_stmts(&program.body);
         if added {
             self.bump_global_epoch();
+        }
+    }
+
+    fn collect_script_const_stmts(&mut self, stmts: &[crate::ast::Stmt]) {
+        use crate::ast::{Stmt, VarKind};
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDecl {
+                    kind: VarKind::Const,
+                    pattern,
+                    ..
+                } => self.collect_script_const_pattern(pattern),
+                Stmt::VarDeclList(decls) => self.collect_script_const_stmts(decls),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_script_const_pattern(&mut self, pattern: &crate::ast::Pattern) {
+        use crate::ast::{ObjectPatProp, Pattern};
+        match pattern {
+            Pattern::Ident(name) => {
+                self.global_consts.insert(name.clone());
+            }
+            Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.collect_script_const_pattern(pat);
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        ObjectPatProp::Key { pattern, .. } => {
+                            self.collect_script_const_pattern(pattern);
+                        }
+                        ObjectPatProp::Rest(name) => {
+                            self.global_consts.insert(name.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2703,9 +2750,7 @@ impl Vm {
             return None;
         }
         let idx = handle.index() as usize;
-        self.regexp_match_slots
-            .get_mut(idx)
-            .and_then(Option::take)
+        self.regexp_match_slots.get_mut(idx).and_then(Option::take)
     }
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {

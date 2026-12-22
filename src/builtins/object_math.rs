@@ -354,6 +354,10 @@ fn obj_proto_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
                     "Date"
                 } else if vm.heap.host_data::<BooleanData>(h).is_some() {
                     "Boolean"
+                } else if super::string::has_string_data(vm, h) {
+                    "String"
+                } else if super::number::has_number_data(vm, h) {
+                    "Number"
                 } else {
                     "Object"
                 }

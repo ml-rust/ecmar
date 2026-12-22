@@ -428,6 +428,7 @@ impl Vm {
             bound_this,
             bound_new_target,
             is_derived_ctor,
+            captured_with_stack,
         ) = match self.heap.get(handle) {
             Some(HeapObject::Function(f)) => (
                 f.proto_id,
@@ -437,6 +438,7 @@ impl Vm {
                 f.bound_this,
                 f.bound_new_target,
                 f.super_ctor.is_some(),
+                f.captured_with_stack.clone(),
             ),
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
         };
@@ -486,6 +488,7 @@ impl Vm {
             self.maybe_promote_tier1(proto_id);
             #[cfg(feature = "jit")]
             if !is_async
+                && captured_with_stack.is_empty()
                 && effective_new_target.is_undefined()
                 && let Some(res) =
                     self.try_exec_native_jit(proto_id, args, effective_this, upvalues.as_ref())
@@ -533,6 +536,7 @@ impl Vm {
             let mut frame =
                 CallFrame::new(proto_id, 0, reg_count as usize, upvalues, effective_this);
             frame.new_target = effective_new_target;
+            frame.with_stack = captured_with_stack;
             let frame_idx = self.push_frame(frame)?;
             {
                 let regs = self.frame_regs_mut(frame_idx);
@@ -617,6 +621,7 @@ impl Vm {
         let mut frame = CallFrame::new(proto_id, 0, reg_count as usize, upvalues, effective_this);
         frame.new_target = effective_new_target;
         frame.is_derived_ctor = is_derived_ctor;
+        frame.with_stack = captured_with_stack;
         let async_promise = if is_async {
             let p = self.heap.alloc_promise()?;
             frame.async_promise = Some(p);
@@ -1111,6 +1116,10 @@ impl Vm {
                             (name, p.is_strict)
                         })
                         .unwrap_or(("", false));
+                    if self.global_consts.contains(name) && self.globals.contains_key(name) {
+                        let msg = format!("Assignment to constant variable '{name}'");
+                        return Err(EcmaError::TypeError(msg));
+                    }
                     if let Some(slot) = self.globals.get_mut(name) {
                         *slot = val;
                     } else if is_strict && frame_idx > 0 {
@@ -2571,6 +2580,11 @@ impl Vm {
                     .get(proto_id as usize)
                     .is_some_and(|p| p.is_strict);
                 let val = self.read_reg(frame_idx, src);
+                if self.global_consts.contains(&name) && self.globals.contains_key(&name) {
+                    return Err(EcmaError::TypeError(format!(
+                        "Assignment to constant variable '{name}'"
+                    )));
+                }
                 if let Some(slot) = self.globals.get_mut(&name) {
                     *slot = val;
                 } else if is_strict && frame_idx > 0 {

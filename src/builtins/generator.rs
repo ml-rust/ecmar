@@ -78,9 +78,9 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
     )?;
     set_to_string_tag(vm, gen_fn_proto, "GeneratorFunction")?;
 
-    define_method(vm, async_gen_proto, "next", 1.0, gen_next)?;
-    define_method(vm, async_gen_proto, "return", 1.0, gen_return)?;
-    define_method(vm, async_gen_proto, "throw", 1.0, gen_throw)?;
+    define_method(vm, async_gen_proto, "next", 1.0, async_gen_next)?;
+    define_method(vm, async_gen_proto, "return", 1.0, async_gen_return)?;
+    define_method(vm, async_gen_proto, "throw", 1.0, async_gen_throw)?;
     set_to_string_tag(vm, async_gen_proto, "AsyncGenerator")?;
 
     let async_iter_proto = vm.heap.alloc_object(vm.object_proto)?;
@@ -173,6 +173,42 @@ fn require_not_executing(vm: &Vm, gen_h: Handle) -> EcmaResult<bool> {
         }
         _ => Err(EcmaError::TypeError("Expected Generator receiver".into())),
     }
+}
+
+fn reject_with_type_error(vm: &mut Vm, msg: &str) -> EcmaResult<JsValue> {
+    let err = vm.error_to_js_value(&EcmaError::TypeError(msg.into()))?;
+    let p = vm.heap.alloc_promise()?;
+    vm.reject_promise(p, err);
+    Ok(JsValue::from_handle(p))
+}
+
+fn require_async_generator(vm: &Vm, this: JsValue) -> Option<Handle> {
+    let h = this.as_handle()?;
+    match vm.heap.get(h) {
+        Some(HeapObject::Generator(g)) if g.is_async => Some(h),
+        _ => None,
+    }
+}
+
+fn async_gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if require_async_generator(vm, this).is_none() {
+        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
+    }
+    gen_next(vm, this, args)
+}
+
+fn async_gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if require_async_generator(vm, this).is_none() {
+        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
+    }
+    gen_return(vm, this, args)
+}
+
+fn async_gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if require_async_generator(vm, this).is_none() {
+        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
+    }
+    gen_throw(vm, this, args)
 }
 
 fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

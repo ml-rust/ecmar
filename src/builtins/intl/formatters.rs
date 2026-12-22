@@ -1170,6 +1170,7 @@ fn format_number_parts_dec(
                 ("zh", "short" | "narrow", "kilometer-per-hour") => {
                     (cfg.unit_display == "short", "公里/小時")
                 }
+                (_, "short" | "narrow", "percent") => (false, "%"),
                 ("de", "narrow", _) => (
                     true,
                     unit_label(unit, &cfg.unit_display, &cfg.lang, is_input_one),
@@ -1736,13 +1737,43 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 }
 
 fn to_intl_numeric_f64(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
-    let trimmed_opt = vm.heap.as_str(val).and_then(|s| {
+    let str_info = vm.heap.as_str(val).map(|s| {
         let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-        (trimmed.len() != s.len()).then(|| trimmed.to_owned())
+        let non_dec = if let Some(rest) = trimmed
+            .strip_prefix("0b")
+            .or_else(|| trimmed.strip_prefix("0B"))
+        {
+            Some(
+                u128::from_str_radix(rest, 2)
+                    .map(|n| n as f64)
+                    .unwrap_or(f64::NAN),
+            )
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0o")
+            .or_else(|| trimmed.strip_prefix("0O"))
+        {
+            Some(
+                u128::from_str_radix(rest, 8)
+                    .map(|n| n as f64)
+                    .unwrap_or(f64::NAN),
+            )
+        } else {
+            trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map(|rest| {
+                    u128::from_str_radix(rest, 16)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN)
+                })
+        };
+        let owned = (non_dec.is_none() && trimmed.len() != s.len()).then(|| trimmed.to_owned());
+        (non_dec, owned)
     });
-    let val = match trimmed_opt {
-        Some(t) => vm.heap.alloc_string(t)?,
-        None => val,
+    let val = match str_info {
+        Some((Some(n), _)) => return Ok(n),
+        Some((None, Some(t))) => vm.heap.alloc_string(t)?,
+        _ => val,
     };
     let num = vm.to_numeric_checked(val)?;
     if let Some(bi) = vm.heap.as_bigint(num) {
@@ -3437,8 +3468,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             }
             (None, opt_hour12.unwrap_or(true))
         };
-        let has_explicit_components = weekday.is_some()
-            || era.is_some()
+        let has_date_time_components = weekday.is_some()
             || year.is_some()
             || month.is_some()
             || day.is_some()
@@ -3446,15 +3476,16 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             || hour.is_some()
             || minute.is_some()
             || second.is_some()
-            || fractional_second_digits.is_some()
-            || time_zone_name.is_some();
+            || fractional_second_digits.is_some();
+        let has_explicit_components =
+            has_date_time_components || era.is_some() || time_zone_name.is_some();
         if (date_style.is_some() || time_style.is_some()) && has_explicit_components {
             return Err(EcmaError::TypeError(
                 "dateStyle and timeStyle cannot be used with explicit format components".into(),
             ));
         }
         let no_explicit_fields =
-            date_style.is_none() && time_style.is_none() && !has_explicit_components;
+            date_style.is_none() && time_style.is_none() && !has_date_time_components;
         let (year, month, day) = if no_explicit_fields {
             (
                 Some("numeric".to_owned()),
@@ -4059,8 +4090,12 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
         loc.hour_cycle = None;
         loc.numbering_system = None;
         let col_opt = get_opt_str(vm, opts, "collation")?;
-        let is_supported_col =
-            |s: &str| matches!(s, "dict" | "emoji" | "eor" | "phonebk" | "pinyin");
+        let is_supported_col = |s: &str| {
+            matches!(
+                (loc.language.as_str(), s),
+                (_, "eor" | "emoji") | ("de", "phonebk") | ("zh", "pinyin") | ("th", "dict")
+            )
+        };
         let loc_col_valid = loc
             .collation
             .as_deref()
@@ -4288,7 +4323,7 @@ impl HostData for PluralRulesData {
     }
 }
 
-fn select_plural(lang: &str, kind: &str, raw: f64) -> &'static str {
+fn select_plural(lang: &str, kind: &str, notation: &str, raw: f64) -> &'static str {
     let n = raw.abs();
     let is_int = n.fract() == 0.0;
     let i = n as u64;
@@ -4339,7 +4374,9 @@ fn select_plural(lang: &str, kind: &str, raw: f64) -> &'static str {
         "fr" => {
             if n == 0.0 || n == 1.0 {
                 "one"
-            } else if is_int && i != 0 && i.is_multiple_of(1_000_000) {
+            } else if (notation == "compact" && n >= 1_000_000.0)
+                || (is_int && i != 0 && i.is_multiple_of(1_000_000))
+            {
                 "many"
             } else {
                 "other"
@@ -4410,6 +4447,10 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
             let mx = get_opt_usize(vm, opts, "maximumFractionDigits")?.unwrap_or_else(|| 3.max(mn));
             (Some(mn), Some(mx), None, None)
         };
+        let _ = get_opt_usize(vm, opts, "roundingIncrement")?;
+        let _ = get_opt_str(vm, opts, "roundingMode")?;
+        let _ = get_opt_str(vm, opts, "roundingPriority")?;
+        let _ = get_opt_str(vm, opts, "trailingZeroDisplay")?;
         vm.heap.set_host_data(
             obj,
             Box::new(PluralRulesData {
@@ -4458,35 +4499,8 @@ fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "selectRange requires start and end arguments".into(),
         ));
     }
-    let to_mv = |vm: &mut Vm, v: JsValue| -> EcmaResult<f64> {
-        if let Some(h) = v.as_handle() {
-            if let Some(crate::heap::HeapObject::BigInt(bi)) = vm.heap.get(h) {
-                return Ok(*bi as f64);
-            }
-            if h.kind() == crate::value::HeapKind::String {
-                let s = vm.format_value(v);
-                let t = s.trim();
-                if let Some(rest) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-                    return Ok(u128::from_str_radix(rest, 2)
-                        .map(|n| n as f64)
-                        .unwrap_or(f64::NAN));
-                }
-                if let Some(rest) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
-                    return Ok(u128::from_str_radix(rest, 8)
-                        .map(|n| n as f64)
-                        .unwrap_or(f64::NAN));
-                }
-                if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                    return Ok(u128::from_str_radix(rest, 16)
-                        .map(|n| n as f64)
-                        .unwrap_or(f64::NAN));
-                }
-            }
-        }
-        vm.to_number_checked(v)
-    };
-    let start = to_mv(vm, start_arg)?;
-    let end = to_mv(vm, end_arg)?;
+    let start = to_intl_numeric_f64(vm, start_arg)?;
+    let end = to_intl_numeric_f64(vm, end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in selectRange".into(),
@@ -4497,7 +4511,7 @@ fn pr_select_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let c2 = select_plural(&d.lang, &d.kind, end);
+    let c2 = select_plural(&d.lang, &d.kind, &d.notation, end);
     vm.heap.alloc_string(c2)
 }
 
@@ -4513,7 +4527,7 @@ fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let cat = select_plural(&d.lang, &d.kind, n);
+    let cat = select_plural(&d.lang, &d.kind, &d.notation, n);
     vm.heap.alloc_string(cat)
 }
 
@@ -4603,6 +4617,8 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         ("cardinal", "ar") => &["zero", "one", "two", "few", "many", "other"],
         ("cardinal", "fr") => &["one", "many", "other"],
         ("cardinal", "ja" | "zh" | "ko" | "th" | "vi" | "id" | "ms") => &["other"],
+        ("cardinal", "gv") => &["one", "two", "few", "many", "other"],
+        ("cardinal", "sl") => &["one", "two", "few", "other"],
         ("cardinal", "ru" | "uk" | "pl") => &["one", "few", "many", "other"],
         ("cardinal", _) => &["one", "other"],
         _ => &["other"],
@@ -4836,7 +4852,10 @@ fn format_rtf_parts(
         parts.push(("literal", prefix.to_owned()));
     }
     if lang == "pl" && int_digits.len() <= 4 {
-        parts.push(("integer", int_digits.to_owned()));
+        parts.push((
+            "integer",
+            transliterate_digits(int_digits, &cfg.numbering_system),
+        ));
     } else {
         let grouped = group_int_digits(int_digits, group_sep);
         let chunks: Vec<&str> = grouped.split(group_sep).collect();
@@ -4844,12 +4863,18 @@ fn format_rtf_parts(
             if idx > 0 {
                 parts.push(("group", group_sep.to_owned()));
             }
-            parts.push(("integer", (*chunk).to_owned()));
+            parts.push((
+                "integer",
+                transliterate_digits(chunk, &cfg.numbering_system),
+            ));
         }
     }
     if let Some(frac) = frac_digits {
         parts.push(("decimal", dec_sep.to_owned()));
-        parts.push(("fraction", frac.to_owned()));
+        parts.push((
+            "fraction",
+            transliterate_digits(frac, &cfg.numbering_system),
+        ));
     }
     parts.push(("literal", format!(" {label}{suffix}")));
     Ok(parts)

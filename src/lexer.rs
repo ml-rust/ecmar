@@ -1017,8 +1017,20 @@ impl<'a> Lexer<'a> {
             if ch == quote {
                 return Ok((out, has_escape, has_legacy_octal));
             }
+            if matches!(ch, '\n' | '\r') {
+                return Err(EcmaError::SyntaxError("Unterminated string literal".into()));
+            }
             if ch == '\\' {
                 has_escape = true;
+                if let Some(next) = self.peek()
+                    && matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+                {
+                    self.advance();
+                    if next == '\r' && self.peek() == Some('\n') {
+                        self.advance();
+                    }
+                    continue;
+                }
                 let (decoded, is_legacy) = self.read_escape()?;
                 has_legacy_octal |= is_legacy;
                 out.push(decoded);

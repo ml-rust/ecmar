@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::builtins::unwrap_array_handle;
+use crate::builtins::{
+    proxy_define_property, proxy_delete_property, proxy_get_own_descriptor, proxy_own_keys,
+    unwrap_array_handle,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
@@ -198,6 +201,161 @@ fn same_value_for_reviver(a: JsValue, b: JsValue) -> bool {
     a.to_bits() == b.to_bits()
 }
 
+fn parse_array_index_key(key: &str) -> Option<u32> {
+    if key.is_empty() {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    let idx: u32 = key.parse().ok()?;
+    if idx == u32::MAX {
+        return None;
+    }
+    Some(idx)
+}
+
+fn sort_property_keys(keys: &mut Vec<String>) {
+    let mut indices: Vec<(u32, String)> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for k in keys.drain(..) {
+        if let Some(idx) = parse_array_index_key(&k) {
+            indices.push((idx, k));
+        } else {
+            others.push(k);
+        }
+    }
+    indices.sort_by_key(|(idx, _)| *idx);
+    keys.reserve(indices.len() + others.len());
+    for (_, k) in indices {
+        keys.push(k);
+    }
+    keys.extend(others);
+}
+
+fn create_data_property_reviver(
+    vm: &mut Vm,
+    h: Handle,
+    key: &str,
+    new_elem: JsValue,
+) -> EcmaResult<()> {
+    match h.kind() {
+        HeapKind::Proxy => {
+            let key_val = vm.heap.alloc_string(key)?;
+            let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+            let def = PropertyDescriptor::data_default();
+            let _ = vm
+                .heap
+                .define_property(desc_obj, "value", new_elem, def, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "writable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "enumerable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let _ = vm.heap.define_property(
+                desc_obj,
+                "configurable",
+                JsValue::from_bool(true),
+                def,
+                &mut vm.shapes,
+            )?;
+            let _ = proxy_define_property(vm, h, key_val, JsValue::from_handle(desc_obj))?;
+            Ok(())
+        }
+        HeapKind::Array => {
+            if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
+                && let Some((_, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+                && !desc.attrs.configurable
+            {
+                return Ok(());
+            }
+            if let Some(idx) = parse_array_index_key(key)
+                && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+            {
+                let i = idx as usize;
+                if i < a.len() {
+                    a[i] = new_elem;
+                } else {
+                    a.resize(i + 1, JsValue::empty());
+                    a[i] = new_elem;
+                }
+            } else {
+                let bag = vm.resolve_prop_target(h)?;
+                let _ = vm.heap.define_property(
+                    bag,
+                    key,
+                    new_elem,
+                    PropertyDescriptor::data_default(),
+                    &mut vm.shapes,
+                )?;
+            }
+            Ok(())
+        }
+        HeapKind::Object => {
+            if let Some((_, desc)) = vm.heap.get_property_descriptor(h, key, &vm.shapes)
+                && !desc.attrs.configurable
+            {
+                return Ok(());
+            }
+            let _ = vm.heap.define_property(
+                h,
+                key,
+                new_elem,
+                PropertyDescriptor::data_default(),
+                &mut vm.shapes,
+            )?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn delete_property_reviver(vm: &mut Vm, h: Handle, key: &str) -> EcmaResult<()> {
+    match h.kind() {
+        HeapKind::Proxy => {
+            let key_val = vm.heap.alloc_string(key)?;
+            let _ = proxy_delete_property(vm, h, key_val)?;
+            Ok(())
+        }
+        HeapKind::Array => {
+            if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied() {
+                if let Some((_, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+                    && !desc.attrs.configurable
+                {
+                    return Ok(());
+                }
+                let _ = vm.heap.remove_property(bag, key, &mut vm.shapes)?;
+            }
+            if let Some(idx) = parse_array_index_key(key)
+                && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+                && let Some(slot) = a.get_mut(idx as usize)
+            {
+                *slot = JsValue::empty();
+            }
+            Ok(())
+        }
+        HeapKind::Object => {
+            if let Some((_, desc)) = vm.heap.get_property_descriptor(h, key, &vm.shapes)
+                && !desc.attrs.configurable
+            {
+                return Ok(());
+            }
+            let _ = vm.heap.remove_property(h, key, &mut vm.shapes)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn revive_value(
     vm: &mut Vm,
     reviver: JsValue,
@@ -224,80 +382,72 @@ fn revive_value(
             }
         }
     }
-    if let Some(h) = val.as_handle() {
-        match h.kind() {
-            HeapKind::Array => {
-                let len = match vm.heap.get(h) {
-                    Some(HeapObject::Array(a)) => a.len(),
-                    _ => 0,
+    if let Some(h) = val.as_handle()
+        && matches!(
+            h.kind(),
+            HeapKind::Array | HeapKind::Object | HeapKind::Proxy
+        )
+    {
+        let is_array = unwrap_array_handle(vm, val)?.is_some();
+        if is_array {
+            let len = to_json_length(vm, val)?;
+            for i in 0..len {
+                let key = i.to_string();
+                let child_node = if node_matches {
+                    match node {
+                        Some(ParsedSource::Array { elements, .. }) => elements.get(i),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                for i in 0..len {
-                    let key = i.to_string();
-                    let child_node = if node_matches {
-                        match node {
-                            Some(ParsedSource::Array { elements, .. }) => elements.get(i),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
-                    if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
-                        && let Some(slot) = a.get_mut(i)
-                    {
-                        *slot = new_elem;
-                    }
+                let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
+                if new_elem.is_undefined() {
+                    delete_property_reviver(vm, h, &key)?;
+                } else {
+                    create_data_property_reviver(vm, h, &key, new_elem)?;
                 }
             }
-            HeapKind::Proxy => {
-                if let Some(arr_h) = unwrap_array_handle(vm, val)? {
-                    let len = match vm.heap.get(arr_h) {
-                        Some(HeapObject::Array(a)) => a.len(),
-                        _ => 0,
-                    };
-                    for i in 0..len {
-                        let key = i.to_string();
-                        let child_node = if node_matches {
-                            match node {
-                                Some(ParsedSource::Array { elements, .. }) => elements.get(i),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
-                        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
-                            && let Some(slot) = a.get_mut(i)
-                        {
-                            *slot = new_elem;
+        } else {
+            let keys = if h.kind() == HeapKind::Proxy {
+                let raw_keys = proxy_own_keys(vm, h)?;
+                let mut enum_keys = Vec::with_capacity(raw_keys.len());
+                for k in raw_keys {
+                    let key_val = vm.heap.alloc_string(k.as_str())?;
+                    let desc = proxy_get_own_descriptor(vm, h, key_val)?;
+                    if !desc.is_undefined() {
+                        let enumerable = vm.get_property(desc, "enumerable")?;
+                        if vm.is_truthy(enumerable) {
+                            enum_keys.push(k);
                         }
                     }
                 }
-            }
-            HeapKind::Object => {
-                let keys = vm.own_keys(val);
-                for key in keys {
-                    let child_node = if node_matches {
-                        match node {
-                            Some(ParsedSource::Object { entries, .. }) => entries
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| k == &key)
-                                .map(|(_, v)| v),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
-                    if new_elem.is_undefined() {
-                        let _ = vm.heap.remove_property(h, &key, &mut vm.shapes)?;
-                    } else {
-                        let _ = vm.heap.set_property(h, &key, new_elem, &mut vm.shapes)?;
+                enum_keys
+            } else {
+                let mut k = vm.own_keys(val);
+                sort_property_keys(&mut k);
+                k
+            };
+            for key in keys {
+                let child_node = if node_matches {
+                    match node {
+                        Some(ParsedSource::Object { entries, .. }) => entries
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == &key)
+                            .map(|(_, v)| v),
+                        _ => None,
                     }
+                } else {
+                    None
+                };
+                let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
+                if new_elem.is_undefined() {
+                    delete_property_reviver(vm, h, &key)?;
+                } else {
+                    create_data_property_reviver(vm, h, &key, new_elem)?;
                 }
             }
-            _ => {}
         }
     }
     let key_val = vm.heap.alloc_string(name)?;
@@ -581,7 +731,11 @@ fn stringify_value(
                 visited.push(h);
                 let keys = match replacer {
                     Replacer::AllowList(list) => list.clone(),
-                    _ => vm.own_keys(val),
+                    _ => {
+                        let mut k = vm.own_keys(val);
+                        sort_property_keys(&mut k);
+                        k
+                    }
                 };
                 out.push('{');
                 let child_indent = indent.repeat(depth + 1);

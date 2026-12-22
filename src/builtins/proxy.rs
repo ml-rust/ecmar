@@ -1360,11 +1360,20 @@ fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     {
         proxy_own_keys(vm, h)?
     } else {
-        vm.own_keys(target)
+        target_all_own_keys(vm, target)
     };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {
-        vals.push(vm.heap.alloc_string(k)?);
+        if let Some(id_str) = k.strip_prefix("\u{0001}__sym_")
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            let description = vm.symbol_description(id);
+            vals.push(JsValue::from_handle(vm.heap.alloc(HeapObject::Symbol(
+                crate::heap::JsSymbol { id, description },
+            ))?));
+        } else {
+            vals.push(vm.heap.alloc_string(k)?);
+        }
     }
     let arr = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(arr))

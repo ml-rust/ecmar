@@ -518,6 +518,8 @@ pub struct JsClosure {
     pub bound_this: Option<JsValue>,
     /// Bound `new.target` value (used by arrow functions).
     pub bound_new_target: Option<JsValue>,
+    /// Captured `with` scope objects active when this closure was created.
+    pub captured_with_stack: Vec<JsValue>,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
@@ -1636,7 +1638,11 @@ impl Heap {
                     data_ptr: a.as_mut_ptr().cast::<u64>(),
                 }
             }
-            HeapObject::Function(f) if f.bound_this.is_none() && f.bound_new_target.is_none() => {
+            HeapObject::Function(f)
+                if f.bound_this.is_none()
+                    && f.bound_new_target.is_none()
+                    && f.captured_with_stack.is_empty() =>
+            {
                 let (uv_ptr, uv_len) = match f.upvalues.as_deref() {
                     Some(uvs) => {
                         let Ok(uv_len) = u32::try_from(uvs.len()) else {
@@ -4199,11 +4205,8 @@ impl Heap {
                             worklist.push(bag);
                         }
                         if matches!(obj, HeapObject::Array(_))
-                            && let Some(m) = native_tables
-                                .regexp_match_slots
-                                .get(idx)
-                                .copied()
-                                .flatten()
+                            && let Some(m) =
+                                native_tables.regexp_match_slots.get(idx).copied().flatten()
                         {
                             if let Some(h) = m.input.as_handle() {
                                 worklist.push(h);
@@ -4497,6 +4500,11 @@ impl Heap {
                     && let Some(h) = nt_val.as_handle()
                 {
                     worklist.push(h);
+                }
+                for wv in &f.captured_with_stack {
+                    if let Some(h) = wv.as_handle() {
+                        worklist.push(h);
+                    }
                 }
                 for uv in f.upvalues.as_deref().unwrap_or(&[]) {
                     if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)

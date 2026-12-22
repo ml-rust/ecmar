@@ -967,8 +967,7 @@ impl Vm {
                     return Ok(Self::number_to_value(len as f64));
                 }
                 if let Some(m) = self.get_regexp_match(handle)
-                    && let Some(val) =
-                        ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                    && let Some(val) = ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
                 {
                     return Ok(val);
                 }
@@ -1318,6 +1317,15 @@ impl Vm {
                         }
                         "flags" => {
                             let f = re.flags.clone();
+                            let re_proto = self.effective_builtin_proto(handle, self.regexp_proto);
+                            if let Some(p) = re_proto
+                                && self
+                                    .heap
+                                    .get_property_descriptor(p, "flags", &self.shapes)
+                                    .is_some()
+                            {
+                                return self.get_proto_property(re_proto, obj, "flags");
+                            }
                             return self.heap.alloc_string(f);
                         }
                         "ignoreCase" => return Ok(JsValue::from_bool(re.ignore_case)),
@@ -2335,8 +2343,7 @@ impl Vm {
                     return Ok(Self::number_to_value(len as f64));
                 }
                 if let Some(m) = self.get_regexp_match(handle)
-                    && let Some(val) =
-                        ArrayPropBag::regexp_prop(m.index, m.input, m.groups, &name)
+                    && let Some(val) = ArrayPropBag::regexp_prop(m.index, m.input, m.groups, &name)
                 {
                     return Ok(val);
                 }
@@ -3161,6 +3168,22 @@ impl Vm {
                 .copied()
                 .map(|p| self.own_keys(JsValue::from_handle(p)))
                 .unwrap_or_default(),
+            Some(HeapObject::TypedArray(ta)) => {
+                let cur_len = typed_array_current_length(&self.heap, *ta).unwrap_or(0);
+                let mut keys: Vec<String> = (0..cur_len).map(|i| i.to_string()).collect();
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                {
+                    for k in self.own_keys(JsValue::from_handle(bag)) {
+                        if !k.starts_with(SYMBOL_KEY_PREFIX)
+                            && !k.parse::<usize>().is_ok_and(|i| i < cur_len)
+                        {
+                            keys.push(k);
+                        }
+                    }
+                }
+                keys
+            }
             Some(
                 HeapObject::Map(_)
                 | HeapObject::Set(_)

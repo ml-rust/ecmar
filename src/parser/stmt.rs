@@ -1868,7 +1868,7 @@ impl Parser {
     }
 
     fn eat_contextual(&mut self, word: &str) -> bool {
-        if matches!(self.peek(), TokenKind::Ident(s) if s == word) {
+        if self.is_unescaped_ident(0, word) {
             self.advance();
             true
         } else {

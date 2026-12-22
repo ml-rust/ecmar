@@ -111,9 +111,8 @@ pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
 
 /// Installs `Iterator` global, `Iterator.from`, and `Iterator.prototype` helpers.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 17] = [
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 16] = [
         ("next", iter_next_method, 0),
-        ("return", iter_return_method, 0),
         ("map", iter_map, 1),
         ("filter", iter_filter, 1),
         ("take", iter_take, 1),
@@ -218,6 +217,13 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "Iterator Helper",
         tag_key_ref,
     )?;
+    if let Some(helper_proto) = vm
+        .heap
+        .get_own_property(proto, ITER_HELPER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+    {
+        define_proto_method(vm, helper_proto, "return", iter_return_method, 0)?;
+    }
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
@@ -241,6 +247,17 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.set_native_prop(nid, "zip", zip_fn)?;
     vm.set_native_prop(nid, "zipKeyed", zip_keyed_fn)?;
     vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+    if let Some(bag) = vm.native_props.get(&nid).copied() {
+        vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
+                false, false, false,
+            )),
+            &mut vm.shapes,
+        )?;
+    }
     vm.globals.insert("Iterator".into(), ctor);
     Ok(())
 }
@@ -879,6 +896,14 @@ fn iterator_proto_handle(vm: &mut Vm) -> Option<Handle> {
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "prototype", u32::MAX, 0).ok())
         .and_then(|v| v.as_handle())
+}
+
+fn iterator_helper_proto_handle(vm: &mut Vm) -> Option<Handle> {
+    let iter_proto = iterator_proto_handle(vm)?;
+    vm.heap
+        .get_own_property(iter_proto, ITER_HELPER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+        .or(Some(iter_proto))
 }
 
 fn is_js_object(val: JsValue) -> bool {
@@ -2361,7 +2386,7 @@ fn alloc_zip_helper(
     mode: &'static str,
     keys: Option<Vec<String>>,
 ) -> EcmaResult<JsValue> {
-    let proto = iterator_proto_handle(vm);
+    let proto = iterator_helper_proto_handle(vm);
     let wrapper = vm.heap.alloc_object(proto)?;
     let next_fn = vm.alloc_builtin(iterator_zip_next)?;
     let _ = vm
@@ -2504,6 +2529,60 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     alloc_zip_helper(vm, iters, nexts, padding, mode, None)
 }
 
+fn key_string_to_js_value_for_zip(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
+    if let Some(id_str) = key.strip_prefix("\u{0001}__sym_")
+        && let Ok(id) = id_str.parse::<u64>()
+    {
+        let description = vm.symbol_description(id);
+        return vm
+            .heap
+            .alloc(HeapObject::Symbol(crate::heap::JsSymbol {
+                id,
+                description,
+            }))
+            .map(JsValue::from_handle);
+    }
+    vm.heap.alloc_string(key.to_string())
+}
+
+fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec<String>> {
+    let Some(h) = iterables.as_handle() else {
+        return Ok(Vec::new());
+    };
+    if h.kind() == HeapKind::Proxy {
+        return crate::builtins::proxy_own_keys(vm, h);
+    }
+    if let Some(HeapObject::Object(o)) = vm.heap.get(h) {
+        if let Some(dict) = o.dict.as_ref() {
+            return Ok(dict
+                .entries
+                .iter()
+                .map(|(k, _, _)| k)
+                .filter(|k| {
+                    !k.starts_with('\0')
+                        && (!k.starts_with("\u{0001}__sym_")
+                            || k.strip_prefix("\u{0001}__sym_")
+                                .is_some_and(|rest| rest.parse::<u64>().is_ok()))
+                })
+                .cloned()
+                .collect());
+        }
+        return Ok(vm
+            .shapes
+            .keys(o.shape)
+            .iter()
+            .filter(|k| {
+                !k.starts_with('\0')
+                    && (!k.starts_with("\u{0001}__sym_")
+                        || k.strip_prefix("\u{0001}__sym_")
+                            .is_some_and(|rest| rest.parse::<u64>().is_ok()))
+            })
+            .map(|k| k.to_string())
+            .collect());
+    }
+    Ok(vm.own_keys(iterables))
+}
+
 fn iterator_zip_keyed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let iterables = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !is_js_object(iterables) {
@@ -2512,14 +2591,57 @@ fn iterator_zip_keyed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         ));
     }
     let (mode, padding_opt) = parse_zip_options(vm, args)?;
-    let all_keys = vm.own_keys(iterables);
+    let all_keys = collect_zip_keyed_own_keys(vm, iterables)?;
     let mut keys = Vec::new();
     let mut iters = Vec::new();
     let mut nexts = Vec::new();
     let root_mark = vm.save_roots();
     vm.push_root(iterables);
     vm.push_root(padding_opt);
+    let iterables_h = iterables.as_handle();
+    let is_proxy = iterables_h.is_some_and(|h| h.kind() == HeapKind::Proxy);
     for k in all_keys {
+        let is_enumerable = if is_proxy && let Some(h) = iterables_h {
+            let key_val = match key_string_to_js_value_for_zip(vm, &k) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(root_mark);
+                    close_all_open_iters(vm, &iters);
+                    return Err(e);
+                }
+            };
+            let desc = match crate::builtins::proxy_get_own_descriptor(vm, h, key_val) {
+                Ok(d) => d,
+                Err(e) => {
+                    vm.restore_roots(root_mark);
+                    close_all_open_iters(vm, &iters);
+                    return Err(e);
+                }
+            };
+            if desc.is_undefined() {
+                false
+            } else {
+                match vm.get_property(desc, "enumerable") {
+                    Ok(ev) => vm.is_truthy(ev),
+                    Err(e) => {
+                        vm.restore_roots(root_mark);
+                        close_all_open_iters(vm, &iters);
+                        return Err(e);
+                    }
+                }
+            }
+        } else if let Some(h) = iterables_h
+            && h.kind() == HeapKind::Object
+        {
+            vm.heap
+                .get_property_descriptor(h, &k, &vm.shapes)
+                .is_some_and(|(_, d)| d.attrs.enumerable)
+        } else {
+            true
+        };
+        if !is_enumerable {
+            continue;
+        }
         let val = match vm.get_prop_ic(iterables, &k, u32::MAX, 0) {
             Ok(v) => v,
             Err(e) => {
@@ -2610,6 +2732,7 @@ fn iterator_zip_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             "next method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_ZIP_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))
@@ -2668,7 +2791,7 @@ fn iterator_zip_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             Ok(None) => {
                 iters[i] = JsValue::null();
                 if mode == "shortest" {
-                    close_all_open_iters(vm, &iters);
+                    let close_res = close_all_open_iters_normal(vm, &iters);
                     store_zip_iters(vm, iters_val, iters);
                     let _ = vm.heap.set_property(
                         wh,
@@ -2676,6 +2799,7 @@ fn iterator_zip_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
                         JsValue::from_bool(true),
                         &mut vm.shapes,
                     )?;
+                    close_res?;
                     return make_iter_result(vm, JsValue::undefined(), true);
                 } else if mode == "strict" {
                     if i != 0 {
@@ -2773,6 +2897,7 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "return method called on incompatible Iterator".into(),
         ));
     };
+    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_ZIP_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))

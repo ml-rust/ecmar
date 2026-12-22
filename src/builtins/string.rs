@@ -165,6 +165,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 /// Internal `[[StringData]]` slot attached to boxed `String` wrapper objects.
 struct StringData(JsValue);
 
+pub(crate) fn has_string_data(vm: &Vm, h: Handle) -> bool {
+    vm.heap.host_data::<StringData>(h).is_some()
+}
+
 impl crate::property::HostData for StringData {
     fn as_any(&self) -> &dyn std::any::Any {
         self

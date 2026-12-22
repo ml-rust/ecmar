@@ -149,6 +149,10 @@ fn global_is_finite(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 /// Internal `[[NumberData]]` slot attached to boxed `Number` wrapper objects.
 struct NumberData(f64);
 
+pub(crate) fn has_number_data(vm: &Vm, h: Handle) -> bool {
+    vm.heap.host_data::<NumberData>(h).is_some()
+}
+
 impl HostData for NumberData {
     fn as_any(&self) -> &dyn std::any::Any {
         self

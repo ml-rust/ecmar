@@ -7499,6 +7499,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let overflow = parse_overflow(vm, arg(args, 1))?;
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
+            let orig_cy = cy;
             let year_opt = opt_prop_f64(vm, like, "year")?;
             let mut era_year_resolved: Option<i32> = None;
             let mut invalid_lunisolar_era = false;
@@ -7565,7 +7566,17 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                 (None, Some(mc)) => {
                     cm = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if cy != orig_cy {
+                        let orig_mc = cal_month_code(&d.calendar, orig_cy, cm);
+                        cm = parse_month_code_for_calendar(
+                            &orig_mc,
+                            &d.calendar,
+                            Some(cy),
+                            overflow,
+                        )?;
+                    }
+                }
             }
             let day_opt = opt_prop_f64(vm, like, "day")?;
             if invalid_lunisolar_era
@@ -7687,18 +7698,27 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
-        let next = add_date_duration(&d, &dur, overflow)?;
+        let extra_days = (duration_time_ns(&dur, false) / NS_PER_DAY) as f64;
+        let date_dur = TemporalDurationData {
+            years: dur.years,
+            months: dur.months,
+            weeks: dur.weeks,
+            days: dur.days + extra_days,
+            ..Default::default()
+        };
+        let next = add_date_duration(&d, &date_dur, overflow)?;
         alloc_with_data(vm, "PlainDate", next)
     })?;
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
+        let extra_days = (duration_time_ns(&dur, false) / NS_PER_DAY) as f64;
         let neg = TemporalDurationData {
             years: -dur.years,
             months: -dur.months,
             weeks: -dur.weeks,
-            days: -dur.days,
+            days: -dur.days - extra_days,
             ..Default::default()
         };
         let next = add_date_duration(&d, &neg, overflow)?;
@@ -7732,6 +7752,7 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         } else {
             to_plain_time_data(vm, arg(args, 0))?
         };
+        validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
         alloc_with_data(
             vm,
             "PlainDateTime",
@@ -8064,19 +8085,15 @@ fn plain_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let calendar = to_calendar_id_arg(vm, arg(args, 9))?;
     validate_iso_date(year, month, day)?;
     validate_iso_time(&time)?;
+    let date = TemporalPlainDateData {
+        year,
+        month,
+        day,
+        calendar,
+    };
+    validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
     let h = ctor_target(vm, this, "PlainDateTime")?;
-    vm.set_host_data(
-        h,
-        Box::new(TemporalPlainDateTimeData {
-            date: TemporalPlainDateData {
-                year,
-                month,
-                day,
-                calendar,
-            },
-            time,
-        }),
-    )?;
+    vm.set_host_data(h, Box::new(TemporalPlainDateTimeData { date, time }))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -8282,6 +8299,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         if is_arithmetic_calendar(&dt.date.calendar) {
             let (mut cy, mut cm, mut cd) =
                 iso_to_cal_ymd(&dt.date.calendar, dt.date.year, dt.date.month, dt.date.day);
+            let orig_cy = cy;
             let year_opt = opt_prop_f64(vm, like, "year")?;
             let mut era_year_resolved: Option<i32> = None;
             let mut invalid_lunisolar_era = false;
@@ -8360,7 +8378,17 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 (None, Some(mc)) => {
                     cm = parse_month_code_for_calendar(&mc, &dt.date.calendar, Some(cy), overflow)?;
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if cy != orig_cy {
+                        let orig_mc = cal_month_code(&dt.date.calendar, orig_cy, cm);
+                        cm = parse_month_code_for_calendar(
+                            &orig_mc,
+                            &dt.date.calendar,
+                            Some(cy),
+                            overflow,
+                        )?;
+                    }
+                }
             }
             if let Some(v) = opt_prop_f64(vm, like, "day")? {
                 let di = v.trunc() as i32;
@@ -8857,20 +8885,64 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         let overflow = parse_overflow(vm, arg(args, 1))?;
         if is_arithmetic_calendar(&ym.calendar) {
             let (mut cy, mut cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
-            if let Some(y) = opt_prop_f64(vm, like, "year")? {
-                cy = y.trunc() as i32;
+            let orig_cy = cy;
+            let year_opt = opt_prop_f64(vm, like, "year")?;
+            let mut era_year_resolved: Option<i32> = None;
+            let mut invalid_lunisolar_era = false;
+            if lunisolar_tz_hours(&ym.calendar).is_none() {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                match (era_opt, era_year_val.is_undefined()) {
+                    (Some(era), false) => {
+                        let ey = req_i32(vm, era_year_val)?;
+                        era_year_resolved = Some(cal_year_from_era(&ym.calendar, &era, ey)?);
+                    }
+                    (Some(_), true) | (None, false) => {
+                        return Err(EcmaError::TypeError(
+                            "era and eraYear must both be provided".into(),
+                        ));
+                    }
+                    (None, true) => {}
+                }
+            } else {
+                let era_opt = opt_prop_str(vm, like, "era")?;
+                let era_year_val = vm.get_property(like, "eraYear")?;
+                if era_opt.is_some() || !era_year_val.is_undefined() {
+                    invalid_lunisolar_era = true;
+                }
+            }
+            if let Some(y) = year_opt {
+                let yi = y.trunc() as i32;
+                if let Some(ey) = era_year_resolved
+                    && ey != yi
+                {
+                    return Err(EcmaError::RangeError(format!(
+                        "year ({yi}) does not match era/eraYear"
+                    )));
+                }
+                cy = yi;
+            } else if let Some(ey) = era_year_resolved {
+                cy = ey;
             }
             let month_opt = opt_prop_f64(vm, like, "month")?;
             let mc_opt = opt_prop_month_code(vm, like)?;
+            if invalid_lunisolar_era
+                && year_opt.is_none()
+                && month_opt.is_none()
+                && mc_opt.is_none()
+            {
+                return Err(EcmaError::TypeError(
+                    "era and eraYear are invalid for this calendar".into(),
+                ));
+            }
             let max_m = i32::from(cal_months_in_year(&ym.calendar, cy));
-            match (month_opt, mc_opt) {
+            match (month_opt, mc_opt.as_deref()) {
                 (Some(m), Some(mc)) => {
                     let mi = m.trunc() as i32;
                     if mi < 1 || (mi > max_m && overflow == "reject") {
                         return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                     }
-                    let mc_m =
-                        parse_month_code_for_calendar(&mc, &ym.calendar, Some(cy), overflow)?;
+                    let mc_m = parse_month_code_for_calendar(mc, &ym.calendar, Some(cy), overflow)?;
                     if mi as u8 != mc_m {
                         return Err(EcmaError::RangeError(format!(
                             "month ({mi}) and monthCode ({mc}) do not match"
@@ -8886,9 +8958,19 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
                     cm = mi.min(max_m) as u8;
                 }
                 (None, Some(mc)) => {
-                    cm = parse_month_code_for_calendar(&mc, &ym.calendar, Some(cy), overflow)?;
+                    cm = parse_month_code_for_calendar(mc, &ym.calendar, Some(cy), overflow)?;
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if cy != orig_cy {
+                        let orig_mc = cal_month_code(&ym.calendar, orig_cy, cm);
+                        cm = parse_month_code_for_calendar(
+                            &orig_mc,
+                            &ym.calendar,
+                            Some(cy),
+                            overflow,
+                        )?;
+                    }
+                }
             }
             let (y, m, d) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
             ym.year = y;

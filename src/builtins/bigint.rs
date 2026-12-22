@@ -76,6 +76,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "valueOf", val_of, non_enum, &mut vm.shapes)?;
+    crate::builtins::intl::set_to_string_tag(vm, proto, "BigInt")?;
 
     let ctor = vm.alloc_builtin(bigint_ctor)?;
     set_fn_meta(vm, ctor, "BigInt", 1)?;

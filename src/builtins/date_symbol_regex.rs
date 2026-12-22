@@ -89,6 +89,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.globals.insert("Symbol".into(), ctor);
+    crate::builtins::intl::set_to_string_tag(vm, proto, "Symbol")?;
     Ok(())
 }
 

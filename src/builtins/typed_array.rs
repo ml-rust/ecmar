@@ -2180,6 +2180,22 @@ fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
                         }
                         return Ok(f64::NAN);
                     }
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let mut acc = 0.0_f64;
+                            for b in hex.bytes() {
+                                let d = match b {
+                                    b'0'..=b'9' => b - b'0',
+                                    b'a'..=b'f' => b - b'a' + 10,
+                                    b'A'..=b'F' => b - b'A' + 10,
+                                    _ => return Ok(f64::NAN),
+                                };
+                                acc = acc * 16.0 + f64::from(d);
+                            }
+                            return Ok(acc);
+                        }
+                        return Ok(f64::NAN);
+                    }
                 }
             }
             _ => {}
@@ -3597,6 +3613,11 @@ pub(crate) fn write_element_value(
             "Cannot write to immutable ArrayBuffer".into(),
         ));
     }
+    let (num, bi) = if ta.kind.is_bigint() {
+        (0.0, to_bigint_strict(vm, val)?)
+    } else {
+        (to_number_checked(vm, val)?, 0)
+    };
     let Some(cur_len) = typed_array_current_length(&vm.heap, ta) else {
         return Ok(());
     };
@@ -3609,11 +3630,6 @@ pub(crate) fn write_element_value(
         .and_then(|off| ta.byte_offset.checked_add(off))
     else {
         return Ok(());
-    };
-    let (num, bi) = if ta.kind.is_bigint() {
-        (0.0, to_bigint_strict(vm, val)?)
-    } else {
-        (to_number_checked(vm, val)?, 0)
     };
     if let Some(bytes) = vm.heap.buffer_bytes_mut(ta.buffer)
         && let Some(end) = start.checked_add(width)
@@ -3820,10 +3836,13 @@ fn validate_atomics_ta_access(
             "Atomics requires an integer TypedArray".into(),
         ));
     }
-    let len = typed_array_current_length(&vm.heap, ta).ok_or_else(|| {
+    let _ = typed_array_current_length(&vm.heap, ta).ok_or_else(|| {
         EcmaError::TypeError("TypedArray buffer is detached or out of bounds".into())
     })?;
     let idx = parse_byte_length(vm, idx_val)?;
+    let len = typed_array_current_length(&vm.heap, ta).ok_or_else(|| {
+        EcmaError::TypeError("TypedArray buffer is detached or out of bounds".into())
+    })?;
     if idx >= len {
         return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
     }

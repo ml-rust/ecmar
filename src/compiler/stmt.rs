@@ -1549,6 +1549,7 @@ impl Compiler {
         state.eval_allow_new_target = eval_allow_new_target;
         state.eval_in_class_field_init = eval_in_class_field_init;
         state.eval_param_names = eval_param_names;
+        state.with_depth = self.cur().map_or(0, |s| s.with_depth);
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);
