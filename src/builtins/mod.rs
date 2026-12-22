@@ -39,5 +39,5 @@ pub(crate) use proxy::{
     proxy_own_keys, proxy_prevent_extensions, proxy_set, proxy_set_with_handle,
 };
 #[cfg(feature = "jit")]
-pub(crate) use string::{lookup_symbol_replace, str_replace};
+pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 pub(crate) use typed_array::{typed_array_get, typed_array_get_mut, typed_array_set_num};

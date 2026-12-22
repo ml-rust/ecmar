@@ -1837,10 +1837,10 @@ pub extern "C" fn jit_string_replace(
     let res = if did_gc {
         vm.with_temp_roots(&[str_val, search_val, repl_val], |vm| {
             vm.collect_garbage_auto();
-            crate::builtins::str_replace(vm, str_val, &[search_val, repl_val])
+            crate::builtins::str_replace_plain(vm, str_val, search_val, repl_val)
         })
     } else {
-        crate::builtins::str_replace(vm, str_val, &[search_val, repl_val])
+        crate::builtins::str_replace_plain(vm, str_val, search_val, repl_val)
     };
     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
     if did_gc || fm_ptr != old_fm_ptr || fm_len != old_fm_len {

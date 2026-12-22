@@ -734,15 +734,24 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
 }
 
 pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let receiver_handle = this
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::String)
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if let Some(replacer_fn) = lookup_symbol_replace(vm, search) {
         return vm.call_value(replacer_fn, search, &[this, rep_arg]);
     }
+    str_replace_plain(vm, this, search, rep_arg)
+}
+
+pub(crate) fn str_replace_plain(
+    vm: &mut Vm,
+    this: JsValue,
+    search: JsValue,
+    rep_arg: JsValue,
+) -> EcmaResult<JsValue> {
+    let receiver_handle = this
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     if let Some((regex, global, _, handle)) = extract_regexp(vm, search) {
         let sticky = matches!(
             vm.heap.get(handle),
