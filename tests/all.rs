@@ -3977,7 +3977,7 @@ fn baseline_jit_compile_speed_under_50us() {
     );
     if let Some(compiled) = compiled {
         assert!(
-            compiled.code_size() > 0 && compiled.code_size() < 16_384,
+            compiled.code_size() > 0 && compiled.code_size() < 32_768,
             "unexpected baseline code size: {} bytes",
             compiled.code_size()
         );

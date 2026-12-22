@@ -2090,63 +2090,104 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
-                if !self.sync_jit && is_large_fn {
-                    let kind = crate::jit::bg::BgJobKind::Osr {
-                        proto_id,
-                        entry_pc: target,
-                        boxed_key: Some(boxed.clone()),
-                    };
-                    if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
-                        let mut osr_boxed = boxed.to_vec();
-                        osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                        self.enqueue_bg_compile(kind, 2, false, osr_boxed);
-                    }
-                    return OsrOutcome::Skip;
-                }
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                let Some(compiler) = self.jit_compiler.as_mut() else {
-                    return OsrOutcome::Skip;
-                };
-                let Some(proto) = self.protos.get(proto_id as usize) else {
-                    return OsrOutcome::Skip;
-                };
-                let t0 = std::time::Instant::now();
-                let compiled = compiler
-                    .compile_osr(
-                        proto,
-                        target,
-                        &osr_boxed,
-                        &self.protos,
-                        proto_epoch,
-                        virtual_alloc_clean,
-                        self.fuel != u64::MAX,
-                        false,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new);
-                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                if compiled.is_some() {
-                    self.stats.native_jit_compilations += 1;
-                    self.stats.jit_tier1_compiles += 1;
+                let baseline_enabled =
+                    self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
+                let baseline_compiled = if !self.sync_jit && baseline_enabled {
+                    self.protos.get(proto_id as usize).and_then(|proto| {
+                        let t0 = std::time::Instant::now();
+                        let f = crate::jit::baseline::compile_baseline_osr(
+                            proto,
+                            target as usize,
+                            &osr_boxed,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new);
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_compile_ns =
+                            self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        if f.is_some() {
+                            self.stats.native_jit_compilations += 1;
+                            self.stats.jit_baseline_compiles += 1;
+                        }
+                        f
+                    })
                 } else {
-                    self.stats.jit_compile_failures += 1;
+                    None
+                };
+                if let Some(f) = baseline_compiled {
+                    self.heap.enable_fast_meta();
+                    self.osr_boxed_cache.insert(
+                        key.clone(),
+                        OsrCacheEntry {
+                            compiled: Some(f),
+                            deopt_count: 0,
+                            disabled: false,
+                            compiled_ic_epoch: proto_ic_epoch,
+                            recompile_count: 0,
+                            optimized: false,
+                            fast_execs: 0,
+                            bg_pending: false,
+                        },
+                    );
+                } else {
+                    if !self.sync_jit && is_large_fn {
+                        let kind = crate::jit::bg::BgJobKind::Osr {
+                            proto_id,
+                            entry_pc: target,
+                            boxed_key: Some(boxed.clone()),
+                        };
+                        if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                            self.enqueue_bg_compile(kind, 2, false, osr_boxed);
+                        }
+                        return OsrOutcome::Skip;
+                    }
+                    let Some(compiler) = self.jit_compiler.as_mut() else {
+                        return OsrOutcome::Skip;
+                    };
+                    let Some(proto) = self.protos.get(proto_id as usize) else {
+                        return OsrOutcome::Skip;
+                    };
+                    let t0 = std::time::Instant::now();
+                    let compiled = compiler
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                            self.fuel != u64::MAX,
+                            false,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new);
+                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                    self.stats.jit_fg_compile_ns =
+                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    if compiled.is_some() {
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_tier1_compiles += 1;
+                    } else {
+                        self.stats.jit_compile_failures += 1;
+                    }
+                    self.osr_boxed_cache.insert(
+                        key.clone(),
+                        OsrCacheEntry {
+                            compiled,
+                            deopt_count: 0,
+                            disabled: false,
+                            compiled_ic_epoch: proto_ic_epoch,
+                            recompile_count: 0,
+                            optimized: false,
+                            fast_execs: 0,
+                            bg_pending: false,
+                        },
+                    );
                 }
-                self.osr_boxed_cache.insert(
-                    key.clone(),
-                    OsrCacheEntry {
-                        compiled,
-                        deopt_count: 0,
-                        disabled: false,
-                        compiled_ic_epoch: proto_ic_epoch,
-                        recompile_count: 0,
-                        optimized: false,
-                        fast_execs: 0,
-                        bg_pending: false,
-                    },
-                );
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
@@ -2295,62 +2336,104 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
-                if !self.sync_jit && is_large_fn {
-                    let kind = crate::jit::bg::BgJobKind::Osr {
-                        proto_id,
-                        entry_pc: target,
-                        boxed_key: None,
-                    };
-                    if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
-                        let osr_boxed = self.collect_captured_local_regs(proto_id);
-                        self.enqueue_bg_compile(kind, 2, false, osr_boxed);
-                    }
-                    return OsrOutcome::Skip;
-                }
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
-                let Some(compiler) = self.jit_compiler.as_mut() else {
-                    return OsrOutcome::Skip;
-                };
-                let Some(proto) = self.protos.get(proto_id as usize) else {
-                    return OsrOutcome::Skip;
-                };
-                let t0 = std::time::Instant::now();
-                let compiled = compiler
-                    .compile_osr(
-                        proto,
-                        target,
-                        &osr_boxed,
-                        &self.protos,
-                        proto_epoch,
-                        virtual_alloc_clean,
-                        self.fuel != u64::MAX,
-                        false,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new);
-                let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                let compiled_ok = compiled.is_some();
-                if compiled_ok {
-                    self.stats.native_jit_compilations += 1;
-                    self.stats.jit_tier1_compiles += 1;
+                let baseline_enabled =
+                    self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
+                let baseline_compiled = if !self.sync_jit && baseline_enabled {
+                    self.protos.get(proto_id as usize).and_then(|proto| {
+                        let t0 = std::time::Instant::now();
+                        let f = crate::jit::baseline::compile_baseline_osr(
+                            proto,
+                            target as usize,
+                            &osr_boxed,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new);
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_compile_ns =
+                            self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        if f.is_some() {
+                            self.stats.native_jit_compilations += 1;
+                            self.stats.jit_baseline_compiles += 1;
+                        }
+                        f
+                    })
                 } else {
-                    self.stats.jit_compile_failures += 1;
+                    None
+                };
+                if let Some(f) = baseline_compiled {
+                    self.heap.enable_fast_meta();
+                    self.osr_unboxed_cache.insert(
+                        key,
+                        OsrCacheEntry {
+                            compiled: Some(f),
+                            deopt_count: 0,
+                            disabled: false,
+                            compiled_ic_epoch: proto_ic_epoch,
+                            recompile_count: 0,
+                            optimized: false,
+                            fast_execs: 0,
+                            bg_pending: false,
+                        },
+                    );
+                } else {
+                    if !self.sync_jit && is_large_fn {
+                        let kind = crate::jit::bg::BgJobKind::Osr {
+                            proto_id,
+                            entry_pc: target,
+                            boxed_key: None,
+                        };
+                        if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                            self.enqueue_bg_compile(kind, 2, false, osr_boxed);
+                        }
+                        return OsrOutcome::Skip;
+                    }
+                    let Some(compiler) = self.jit_compiler.as_mut() else {
+                        return OsrOutcome::Skip;
+                    };
+                    let Some(proto) = self.protos.get(proto_id as usize) else {
+                        return OsrOutcome::Skip;
+                    };
+                    let t0 = std::time::Instant::now();
+                    let compiled = compiler
+                        .compile_osr(
+                            proto,
+                            target,
+                            &osr_boxed,
+                            &self.protos,
+                            proto_epoch,
+                            virtual_alloc_clean,
+                            self.fuel != u64::MAX,
+                            false,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new);
+                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                    self.stats.jit_fg_compile_ns =
+                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                    let compiled_ok = compiled.is_some();
+                    if compiled_ok {
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_tier1_compiles += 1;
+                    } else {
+                        self.stats.jit_compile_failures += 1;
+                    }
+                    self.osr_unboxed_cache.insert(
+                        key,
+                        OsrCacheEntry {
+                            compiled,
+                            deopt_count: 0,
+                            disabled: false,
+                            compiled_ic_epoch: proto_ic_epoch,
+                            recompile_count: 0,
+                            optimized: false,
+                            fast_execs: 0,
+                            bg_pending: false,
+                        },
+                    );
                 }
-                self.osr_unboxed_cache.insert(
-                    key,
-                    OsrCacheEntry {
-                        compiled,
-                        deopt_count: 0,
-                        disabled: false,
-                        compiled_ic_epoch: proto_ic_epoch,
-                        recompile_count: 0,
-                        optimized: false,
-                        fast_execs: 0,
-                        bg_pending: false,
-                    },
-                );
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
                 if !self.sync_jit && (is_large_fn || !self.can_spend_sync_tier2_budget()) {
@@ -2750,6 +2833,14 @@ impl Vm {
         if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
             return;
         }
+        // If this function already ran via Baseline OSR, let its next call
+        // hit `try_exec_osr` Tier-2 promotion rather than installing a second
+        // whole-function Baseline copy that resets `fast_execs`.
+        if self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
+            || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id)
+        {
+            return;
+        }
         let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
             return;
         };
@@ -2757,14 +2848,7 @@ impl Vm {
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
-        if proto.has_rest
-            || proto.arguments_reg.is_some()
-            || proto.has_loop
-            || proto
-                .code
-                .iter()
-                .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
-        {
+        if proto.has_rest || proto.arguments_reg.is_some() {
             return;
         }
         let t0 = std::time::Instant::now();
@@ -2822,7 +2906,12 @@ impl Vm {
                 && entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles;
             let tier_up = if is_baseline {
-                !entry.optimized && entry.fast_execs >= self.baseline_tier_up_threshold()
+                let tier_up_threshold = if has_loop {
+                    1
+                } else {
+                    self.baseline_tier_up_threshold()
+                };
+                !entry.optimized && entry.fast_execs >= tier_up_threshold
             } else {
                 !entry.optimized
                     && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
@@ -3059,7 +3148,12 @@ impl Vm {
                 }
                 let has_loop = proto.is_some_and(|p| p.has_loop);
                 if entry.tier == JitCodeTier::Baseline {
-                    !entry.optimized && entry.fast_execs >= self.baseline_tier_up_threshold()
+                    let tier_up_threshold = if has_loop {
+                        1
+                    } else {
+                        self.baseline_tier_up_threshold()
+                    };
+                    !entry.optimized && entry.fast_execs >= tier_up_threshold
                 } else {
                     (entry.compiled_ic_epoch != proto_ic_epoch
                         && entry.recompile_count < max_recompiles)
@@ -6199,6 +6293,61 @@ mod jit_deopt_tests {
             )),
             "Baseline entry with optimized=true must not re-enqueue Tier-2 jobs"
         );
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_baseline_osr_float_and_typed_array() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 8,
+            baseline_threshold: 4,
+            ..crate::vm::VmConfig::default()
+        })?;
+        let res = realm.eval(
+            "
+            let a = new Float32Array(64);
+            let b = new Float32Array(64);
+            let c = new Float32Array(64);
+            for (let i = 0; i < 64; i++) {
+                a[i] = i * 0.5 + 1.0;
+                b[i] = i * 0.25 + 2.0;
+            }
+            let sum = 0.0;
+            let lt_nan = false;
+            let div_nan = 0 / 0;
+            for (let iter = 0; iter < 50; iter++) {
+                for (let i = 0; i < 64; i++) {
+                    let x = a[i];
+                    let y = b[i];
+                    let z = ((x + y) - (x - y)) * 0.5 / 2.0;
+                    c[i] = z;
+                    if (z < 10.0) {
+                        sum = sum + c[i];
+                    }
+                    if (div_nan < z) {
+                        lt_nan = true;
+                    }
+                }
+            }
+            let ok = (div_nan !== div_nan) && !lt_nan && (sum > 0);
+            ok ? Math.round(sum * 100) : -1
+            ",
+        )?;
+        assert!(realm.stats().jit_baseline_compiles >= 1);
+        let mut expected = 0.0f64;
+        for _ in 0..50 {
+            for i in 0..64 {
+                let x = ((i as f64) * 0.5 + 1.0) as f32 as f64;
+                let y = ((i as f64) * 0.25 + 2.0) as f32 as f64;
+                let z = (((x + y) - (x - y)) * 0.5 / 2.0) as f32 as f64;
+                if z < 10.0 {
+                    expected += z;
+                }
+            }
+        }
+        assert_eq!(res.as_number(), Some((expected * 100.0).round()));
         Ok(())
     }
 }

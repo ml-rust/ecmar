@@ -13,7 +13,7 @@ pub fn compile_baseline(
 ) -> Option<CompiledNativeFn> {
     #[cfg(target_arch = "x86_64")]
     {
-        x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena)
+        x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, None)
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -24,6 +24,25 @@ pub fn compile_baseline(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (proto, extra_boxed, arena);
+        None
+    }
+}
+
+/// Compiles `proto` for on-stack replacement starting at bytecode offset `entry_pc`.
+/// Returns `None` on non-`x86_64` targets or ineligible prototypes.
+pub fn compile_baseline_osr(
+    proto: &FunctionProto,
+    entry_pc: usize,
+    extra_boxed: &[u16],
+    arena: Option<&mut CodeArena>,
+) -> Option<CompiledNativeFn> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, Some(entry_pc))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (proto, entry_pc, extra_boxed, arena);
         None
     }
 }
@@ -61,6 +80,7 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::AddInt { dst, a, b }
         | OpCode::Sub { dst, a, b }
         | OpCode::Mul { dst, a, b }
+        | OpCode::Div { dst, a, b }
         | OpCode::BitOr { dst, a, b }
         | OpCode::BitAnd { dst, a, b }
         | OpCode::BitXor { dst, a, b }
@@ -114,12 +134,12 @@ mod x86_64_impl {
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
-        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FastSlotMeta, GEN_OLD,
-        GEN_YOUNG, INLINE_PROP_SLOTS,
+        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FAST_META_TA_F32,
+        FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
     use crate::ic::{CallTarget, LiveProtoIc};
     use crate::jit::CodeArena;
-    use crate::jit::baseline::x64::{Cond, Reg, X64Asm};
+    use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
         CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
         JIT_STATUS_OK_INT, collect_boxed_regs,
@@ -133,6 +153,8 @@ mod x86_64_impl {
     const MAX_BASELINE_CODE_LEN: usize = 8192;
 
     const TAG_MASK: u64 = 0xffff_0000_0000_0000;
+    const TAG_BASE_MASK: u64 = 0xfff8_0000_0000_0000;
+    const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
     const TAG_INT: u64 = 0xfff9_0000_0000_0000;
     const TAG_BOOL: u64 = 0xfffa_0000_0000_0000;
     const TAG_NULL: u64 = 0xfffb_0000_0000_0000;
@@ -141,6 +163,7 @@ mod x86_64_impl {
     const STRING_HANDLE_PREFIX: u64 = 0xfffd_0000;
     const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
     const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
+    const TYPED_ARRAY_HANDLE_PREFIX: u64 = 0xfffd_000a;
     const REGEXP_HANDLE_PREFIX: u64 = 0xfffd_000b;
 
     // Fixed callee-saved register assignments matching the System V ABI contract.
@@ -164,6 +187,7 @@ mod x86_64_impl {
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
     const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
+    const OFF_IC_HITS: i32 = offset_of!(JitContext, ic_hits) as i32;
     const OFF_OUT_BITS: i32 = offset_of!(JitContext, out_bits) as i32;
     const OFF_RESUME_PC: i32 = offset_of!(JitContext, resume_pc) as i32;
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
@@ -570,6 +594,9 @@ mod x86_64_impl {
                     self.a.mov_rm(Reg::Rax, Reg::R9, ovf_off);
                 }
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
+                self.a.add_ri64(Reg::R9, 1);
+                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
                 j_done = Some(self.a.jmp_rel32());
             } else if let Some(entry) = proto
                 .ics
@@ -829,6 +856,9 @@ mod x86_64_impl {
                     self.a.mov_mr(Reg::R9, ovf_off, Reg::Rcx);
                 }
                 self.emit_write_barrier(Reg::R8, Reg::Rcx);
+                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
+                self.a.add_ri64(Reg::R9, 1);
+                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
                 j_done = Some(self.a.jmp_rel32());
             }
 
@@ -856,8 +886,9 @@ mod x86_64_impl {
 
         fn emit_get_index(&mut self, pc: u32, dst: u16, obj: u16, key: u16) {
             let mut miss = Vec::new();
+            let mut not_array = Vec::new();
             self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut miss);
+            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut not_array);
 
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
             self.a.mov_ri64(Reg::R9, TAG_MASK);
@@ -886,7 +917,41 @@ mod x86_64_impl {
             miss.push(self.a.jcc_rel32(Cond::E));
 
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-            let j_done = self.a.jmp_rel32();
+            let j_done_arr = self.a.jmp_rel32();
+
+            // Float32Array fast path (no array_props_len guard needed).
+            let ta_pos = self.a.pos();
+            for p in not_array {
+                self.a.patch_rel32(p, ta_pos);
+            }
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+            self.emit_load_fast_meta_addr(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
+
+            self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+            self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.shl_ri8(Reg::R9, 2);
+            self.a.add_rr(Reg::Rdx, Reg::R9);
+            self.a.movss_xm(Xmm::Xmm0, Reg::Rdx, 0);
+            self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+            let j_done_ta = self.a.jmp_rel32();
 
             let slow_pos = self.a.pos();
             for p in miss {
@@ -904,18 +969,20 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
 
             let done_pos = self.a.pos();
-            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_done_arr, done_pos);
+            self.a.patch_rel32(j_done_ta, done_pos);
         }
 
         fn emit_set_index(&mut self, pc: u32, obj: u16, key: u16, val: u16) {
             let mut miss = Vec::new();
-            self.a.mov_rm(Reg::Rax, CTX, OFF_ARRAY_PROPS_LEN_PTR);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, 0);
-            self.a.test_rr(Reg::Rax, Reg::Rax);
-            miss.push(self.a.jcc_rel32(Cond::Ne));
-
+            let mut not_array = Vec::new();
             self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut miss);
+            self.emit_load_fast_meta_addr(ARRAY_HANDLE_PREFIX, &mut not_array);
+
+            self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
+            self.a.mov_rm(Reg::R9, Reg::R9, 0);
+            self.a.test_rr(Reg::R9, Reg::R9);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
 
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
             self.a.mov_ri64(Reg::R9, TAG_MASK);
@@ -945,7 +1012,42 @@ mod x86_64_impl {
             self.a.add_rr(Reg::Rdx, Reg::R9);
             self.a.mov_mr(Reg::Rdx, 0, Reg::Rcx);
             self.emit_write_barrier(Reg::R8, Reg::Rcx);
-            let j_done = self.a.jmp_rel32();
+            let j_done_arr = self.a.jmp_rel32();
+
+            // Float32Array fast path (no array_props_len guard or write barrier needed).
+            let ta_pos = self.a.pos();
+            for p in not_array {
+                self.a.patch_rel32(p, ta_pos);
+            }
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+            self.emit_load_fast_meta_addr(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
+
+            self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+            self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            // Keep element address in R11 (preserved across emit_load_number_xmm).
+            self.a.mov_rm(Reg::R11, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::R11, Reg::R11);
+            miss.push(self.a.jcc_rel32(Cond::E));
+            self.a.shl_ri8(Reg::R9, 2);
+            self.a.add_rr(Reg::R11, Reg::R9);
+
+            self.emit_load_number_xmm(val, Xmm::Xmm0, &mut miss);
+            self.a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0);
+            self.a.movss_mx(Reg::R11, 0, Xmm::Xmm0);
+            let j_done_ta = self.a.jmp_rel32();
 
             let slow_pos = self.a.pos();
             for p in miss {
@@ -963,7 +1065,8 @@ mod x86_64_impl {
             self.emit_check_i32_error(pc);
 
             let done_pos = self.a.pos();
-            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_done_arr, done_pos);
+            self.a.patch_rel32(j_done_ta, done_pos);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1100,6 +1203,48 @@ mod x86_64_impl {
             self.a.jcc_rel32(Cond::Ne)
         }
 
+        /// Loads a JS number (`f64` or `i32` Smi) from `reg` into `dst`.
+        /// Clobbers `Rax`, `Rdx`, `R9`, `R10`; preserves `Rcx`, `R8`, `R11`.
+        fn emit_load_number_xmm(&mut self, reg: u16, dst: Xmm, miss: &mut Vec<usize>) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(reg));
+            self.a.mov_ri64(Reg::R9, TAG_BASE_MASK);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let is_f64 = self.a.jcc_rel32(Cond::B);
+
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            self.a.mov_rr(Reg::Rdx, Reg::Rax);
+            self.a.and_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_ri64(Reg::R10, TAG_INT);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+            self.a.cvtsi2sd_xr32(dst, Reg::Rax);
+            let j_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(is_f64, f64_pos);
+            self.a.movq_xr(dst, Reg::Rax);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        /// Stores `src` (`f64`) to `dst`, canonicalizing NaN to `CANONICAL_NAN`.
+        fn emit_store_xmm_f64(&mut self, dst: u16, src: Xmm) {
+            self.a.ucomisd(src, src);
+            let is_ordered = self.a.jcc_rel32(Cond::Np);
+            self.a.mov_ri64(Reg::Rax, CANONICAL_NAN);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done = self.a.jmp_rel32();
+
+            let ord_pos = self.a.pos();
+            self.a.patch_rel32(is_ordered, ord_pos);
+            self.a.movq_rx(Reg::Rax, src);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
         /// Boxes the 32-bit integer result in `rax` (already zero-extended) as `TAG_INT | eax`.
         fn emit_store_smi_rax(&mut self, dst: u16) {
             self.a.mov_ri64(Reg::Rcx, TAG_INT);
@@ -1147,6 +1292,66 @@ mod x86_64_impl {
             self.a.patch_rel32(j_done, done_pos);
         }
 
+        fn emit_smi_binary_f64(
+            &mut self,
+            pc: u32,
+            dst: u16,
+            a_reg: u16,
+            b_reg: u16,
+            emit_smi: impl FnOnce(&mut X64Asm) -> Option<usize>,
+            emit_f64: impl FnOnce(&mut X64Asm),
+        ) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
+            let ovf = emit_smi(&mut self.a);
+            self.emit_store_smi_rax(dst);
+            let j_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            self.a.patch_rel32(s2, f64_pos);
+            if let Some(o) = ovf {
+                self.a.patch_rel32(o, f64_pos);
+            }
+            let mut f64_miss = Vec::new();
+            self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut f64_miss);
+            self.emit_load_number_xmm(b_reg, Xmm::Xmm1, &mut f64_miss);
+            emit_f64(&mut self.a);
+            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+        }
+
+        fn emit_f64_div(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
+            let mut miss = Vec::new();
+            self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut miss);
+            self.emit_load_number_xmm(b_reg, Xmm::Xmm1, &mut miss);
+            self.a.divsd(Xmm::Xmm0, Xmm::Xmm1);
+            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
         fn emit_smi_cmp(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, cond: Cond) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
@@ -1164,6 +1369,52 @@ mod x86_64_impl {
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
+        }
+
+        fn emit_smi_cmp_f64(
+            &mut self,
+            pc: u32,
+            dst: u16,
+            a_reg: u16,
+            b_reg: u16,
+            smi_cond: Cond,
+            f64_cond: Cond,
+        ) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
+            self.a.cmp_rr32(Reg::Rax, Reg::Rcx);
+            self.emit_store_bool(dst, smi_cond);
+            let j_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            self.a.patch_rel32(s2, f64_pos);
+            let mut f64_miss = Vec::new();
+            self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut f64_miss);
+            self.emit_load_number_xmm(b_reg, Xmm::Xmm1, &mut f64_miss);
+            self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+            let j_nan = self.a.jcc_rel32(Cond::P);
+            self.emit_store_bool(dst, f64_cond);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let nan_pos = self.a.pos();
+            self.a.patch_rel32(j_nan, nan_pos);
+            self.emit_load_bits(dst, TAG_BOOL);
+            let j_nan_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+            self.a.patch_rel32(j_nan_done, done_pos);
         }
 
         fn emit_branch_truthy(&mut self, cond_reg: u16, target: u32, jump_if_true: bool) {
@@ -1528,15 +1779,27 @@ mod x86_64_impl {
             self.emit_store_smi_rax(dst);
             let j_done = self.a.jmp_rel32();
 
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            self.a.patch_rel32(s2, f64_pos);
+            self.a.patch_rel32(ovf, f64_pos);
+            self.a.patch_rel32(neg_zero, f64_pos);
+            let mut f64_miss = Vec::new();
+            self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut f64_miss);
+            self.emit_load_number_xmm(b_reg, Xmm::Xmm1, &mut f64_miss);
+            self.a.mulsd(Xmm::Xmm0, Xmm::Xmm1);
+            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+            let j_f64_done = self.a.jmp_rel32();
+
             let slow_pos = self.a.pos();
-            self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s2, slow_pos);
-            self.a.patch_rel32(ovf, slow_pos);
-            self.a.patch_rel32(neg_zero, slow_pos);
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
             self.emit_single_op(pc);
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
         }
 
         fn emit_inc_local(&mut self, pc: u32, dst: u16) {
@@ -1585,6 +1848,7 @@ mod x86_64_impl {
         proto: &FunctionProto,
         extra_boxed: &[u16],
         arena: Option<&mut CodeArena>,
+        osr_entry: Option<usize>,
     ) -> Option<CompiledNativeFn> {
         if proto.is_async
             || proto.is_generator
@@ -1596,10 +1860,27 @@ mod x86_64_impl {
         {
             return None;
         }
+        if let Some(epc) = osr_entry
+            && epc >= proto.code.len()
+        {
+            return None;
+        }
+        if proto.code.iter().any(|op| {
+            matches!(
+                op,
+                OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. }
+            )
+        }) {
+            return None;
+        }
 
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
         let mut e = BaselineEmitter::new(proto.code.len());
         e.emit_prologue();
+        if let Some(epc) = osr_entry {
+            let j_osr = e.a.jmp_rel32();
+            e.pc_patches.push((j_osr, epc as u32));
+        }
 
         let mut slow_ops = 0usize;
         let mut pc_offsets = Vec::with_capacity(proto.code.len() + 1);
@@ -1706,19 +1987,40 @@ mod x86_64_impl {
                     e.exit_ok_patches.push(j);
                 }
                 OpCode::IncLocal { dst } => e.emit_inc_local(pc, dst),
-                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                OpCode::Add { dst, a, b } => {
+                    e.emit_smi_binary_f64(
+                        pc,
+                        dst,
+                        a,
+                        b,
+                        |asm| {
+                            asm.add_rr32(Reg::Rax, Reg::Rcx);
+                            Some(asm.jcc_rel32(Cond::O))
+                        },
+                        |asm| asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
+                    );
+                }
+                OpCode::AddInt { dst, a, b } => {
                     e.emit_smi_binary(pc, dst, a, b, |asm| {
                         asm.add_rr32(Reg::Rax, Reg::Rcx);
                         Some(asm.jcc_rel32(Cond::O))
                     });
                 }
                 OpCode::Sub { dst, a, b } => {
-                    e.emit_smi_binary(pc, dst, a, b, |asm| {
-                        asm.sub_rr32(Reg::Rax, Reg::Rcx);
-                        Some(asm.jcc_rel32(Cond::O))
-                    });
+                    e.emit_smi_binary_f64(
+                        pc,
+                        dst,
+                        a,
+                        b,
+                        |asm| {
+                            asm.sub_rr32(Reg::Rax, Reg::Rcx);
+                            Some(asm.jcc_rel32(Cond::O))
+                        },
+                        |asm| asm.subsd(Xmm::Xmm0, Xmm::Xmm1),
+                    );
                 }
                 OpCode::Mul { dst, a, b } => e.emit_mul(pc, dst, a, b),
+                OpCode::Div { dst, a, b } => e.emit_f64_div(pc, dst, a, b),
                 OpCode::BitOr { dst, a, b } => {
                     e.emit_smi_binary(pc, dst, a, b, |asm| {
                         asm.or_rr32(Reg::Rax, Reg::Rcx);
@@ -1737,17 +2039,20 @@ mod x86_64_impl {
                         None
                     });
                 }
-                OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
+                OpCode::LessInt { dst, a, b } => {
                     e.emit_smi_cmp(pc, dst, a, b, Cond::L);
                 }
+                OpCode::Lt { dst, a, b } => {
+                    e.emit_smi_cmp_f64(pc, dst, a, b, Cond::L, Cond::B);
+                }
                 OpCode::LtEq { dst, a, b } => {
-                    e.emit_smi_cmp(pc, dst, a, b, Cond::Le);
+                    e.emit_smi_cmp_f64(pc, dst, a, b, Cond::Le, Cond::Be);
                 }
                 OpCode::Gt { dst, a, b } => {
-                    e.emit_smi_cmp(pc, dst, a, b, Cond::G);
+                    e.emit_smi_cmp_f64(pc, dst, a, b, Cond::G, Cond::A);
                 }
                 OpCode::GtEq { dst, a, b } => {
-                    e.emit_smi_cmp(pc, dst, a, b, Cond::Ge);
+                    e.emit_smi_cmp_f64(pc, dst, a, b, Cond::Ge, Cond::Ae);
                 }
                 OpCode::StrictEq { dst, a, b } => e.emit_strict_eq(pc, dst, a, b, false),
                 OpCode::StrictNe { dst, a, b } => e.emit_strict_eq(pc, dst, a, b, true),
