@@ -1472,7 +1472,7 @@ impl Vm {
                 {
                     let idx = i as usize;
                     if self.array_props_len > 0
-                        && let Some(bag) = self.array_props.get(&handle).copied()
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                         && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
                     {
                         return Ok(());
@@ -1630,7 +1630,7 @@ impl Vm {
 
     fn set_array_index(&mut self, handle: Handle, idx: usize, val: JsValue) -> EcmaResult<()> {
         if self.array_props_len > 0
-            && let Some(bag) = self.array_props.get(&handle).copied()
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
             && matches!(self.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
         {
             return Ok(());
