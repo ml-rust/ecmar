@@ -4525,8 +4525,11 @@ mod tests {
 
         let before = heap.live_bytes();
         // Run Minor GC with only `old_obj` in roots.
-        let reclaimed =
-            heap.collect_minor_garbage(&[JsValue::from_handle(old_obj)], &FxHashMap::default());
+        let reclaimed = heap.collect_minor_garbage(
+            &[JsValue::from_handle(old_obj)],
+            &FxHashMap::default(),
+            &[],
+        );
         assert!(reclaimed > 0);
         assert!(heap.minor_gc_runs() > 0);
         assert!(heap.live_bytes() < before);

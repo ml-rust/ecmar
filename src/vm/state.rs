@@ -2445,7 +2445,9 @@ impl Vm {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, None, true);
-            let reclaimed = self.heap.collect_minor_garbage(&roots, &self.array_props);
+            let reclaimed =
+                self.heap
+                    .collect_minor_garbage(&roots, &self.array_props, &self.natives);
             roots.clear();
             self.gc_roots_scratch = roots;
             self.finish_gc_sweep(Vec::new());
