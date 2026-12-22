@@ -1288,6 +1288,14 @@ pub const FAST_META_ARRAY: u32 = u32::MAX - 1;
 /// writers (`SetPropIc`) leave it intact so writes always take the slow path.
 pub const FAST_META_READONLY_BIT: u32 = 1 << 30;
 
+/// Sentinel `proto_index` (low 31 bits) meaning `proto == None`.
+pub(crate) const FAST_META_NO_PROTO: u32 = 0x7FFF_FFFF;
+
+/// Bit set in `FastSlotMeta::proto_index` for plain objects with `is_prototype == true`.
+/// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing prototype index;
+/// writers (`SetPropIc`) check `proto_index >= 0` (signed) so prototype writes take the slow path.
+pub(crate) const FAST_META_IS_PROTOTYPE_BIT: u32 = 0x8000_0000;
+
 /// Sentinel `len` tag marking a plain JS function with no upvalues or bound `this`/`new.target`.
 /// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id`.
 pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
@@ -1320,7 +1328,8 @@ pub struct FastSlotMeta {
     pub shape_or_tag: u32,
     /// Number of valid `u64` elements at `data_ptr`.
     pub len: u32,
-    /// Direct prototype slot index, or `u32::MAX` when `None` / non-object.
+    /// Low 31 bits: direct prototype slot index, or `FAST_META_NO_PROTO` (`0x7FFF_FFFF`) when
+    /// `None` / non-object. Bit 31: `FAST_META_IS_PROTOTYPE_BIT` (`0x8000_0000`) when set.
     pub proto_index: u32,
     /// Direct pointer to `JsValue` (`u64`) backing buffer (`JsObject::slots` or array elements).
     pub data_ptr: *mut u64,
@@ -1410,9 +1419,7 @@ impl Heap {
     #[inline]
     pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
         match obj {
-            HeapObject::Object(o)
-                if !o.is_prototype && o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT =>
-            {
+            HeapObject::Object(o) if o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT => {
                 let has_accessor = o.descriptors.as_ref().is_some_and(|d| {
                     d.values()
                         .any(|desc| matches!(desc.kind, PropertyKind::Accessor { .. }))
@@ -1436,10 +1443,16 @@ impl Heap {
                         .as_mut()
                         .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr().cast::<u64>())
                 };
+                let base_proto = o.proto.map_or(FAST_META_NO_PROTO, |p| p.index());
+                let proto_index = if o.is_prototype {
+                    base_proto | FAST_META_IS_PROTOTYPE_BIT
+                } else {
+                    base_proto
+                };
                 FastSlotMeta {
                     shape_or_tag,
                     len: o.slot_len,
-                    proto_index: o.proto.map_or(u32::MAX, |h| h.index()),
+                    proto_index,
                     data_ptr,
                 }
             }
@@ -2194,16 +2207,17 @@ impl Heap {
         }))
     }
 
-    /// Allocates an ordinary object with `shape` and three initialized inline slots.
-    pub(crate) fn alloc_object_with_inline_3(
+    /// Allocates an ordinary object with `shape` and up to `INLINE_PROP_SLOTS` initialized inline slots.
+    pub(crate) fn alloc_object_with_inline(
         &mut self,
         proto: Option<Handle>,
         shape: ShapeId,
-        slots: [JsValue; 3],
+        slots: &[JsValue],
     ) -> EcmaResult<Handle> {
+        let count = slots.len().min(INLINE_PROP_SLOTS);
         let handle = self.alloc(HeapObject::Object(JsObject {
             shape,
-            slot_len: 3,
+            slot_len: count as u32,
             overflow: None,
             proto,
             descriptors: None,
@@ -2215,13 +2229,27 @@ impl Heap {
             host_data: None,
         }))?;
         let idx = handle.index() as usize;
-        if let Some(dst) = self.inline_slots.get_mut(idx).and_then(|r| r.get_mut(..3)) {
-            dst.copy_from_slice(&slots);
+        if let Some(dst) = self
+            .inline_slots
+            .get_mut(idx)
+            .and_then(|r| r.get_mut(..count))
+        {
+            dst.copy_from_slice(&slots[..count]);
         }
         if self.fast_meta_enabled {
             self.refresh_fast_meta(handle);
         }
         Ok(handle)
+    }
+
+    /// Allocates an ordinary object with `shape` and three initialized inline slots.
+    pub(crate) fn alloc_object_with_inline_3(
+        &mut self,
+        proto: Option<Handle>,
+        shape: ShapeId,
+        slots: [JsValue; 3],
+    ) -> EcmaResult<Handle> {
+        self.alloc_object_with_inline(proto, shape, &slots)
     }
 
     /// Marks an ordinary object as having been installed as a prototype.

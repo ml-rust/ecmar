@@ -22,12 +22,14 @@ use target_lexicon::Triple;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{
-    FAST_META_ARRAY, FAST_META_READONLY_BIT, FAST_META_STRING, FAST_META_TA_F32, FAST_META_TA_F64,
-    FAST_META_TA_I32, FAST_META_TA_U16, FastSlotMeta, INLINE_PROP_SLOTS,
+    FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FAST_META_STRING,
+    FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32, FAST_META_TA_U16, FastSlotMeta,
+    INLINE_PROP_SLOTS,
 };
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
-    self, VirtualAccess, VirtualAllocKind, VirtualAllocPlan, WrappingFusion, WrappingOp,
+    self, ObjectLiteralInitAction, ObjectLiteralInitPlan, VirtualAccess, VirtualAllocKind,
+    VirtualAllocPlan, WrappingFusion, WrappingOp,
 };
 use crate::jit::runtime::{JitContext, JitHelpers};
 use crate::value::JsValue;
@@ -662,6 +664,7 @@ struct HelperSigs {
     load_const_str: SigRef,
     typeof_val: SigRef,
     new_object: SigRef,
+    new_object_with_shape_inline: SigRef,
     new_array: SigRef,
     add_slow: SigRef,
     exec_single_op: SigRef,
@@ -748,6 +751,8 @@ impl HelperSigs {
             load_const_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
+            new_object_with_shape_inline: builder
+                .import_signature(mk(&[ptr_ty, types::I32, ptr_ty, types::I32], types::I64)),
             new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             add_slow: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             exec_single_op: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
@@ -816,6 +821,7 @@ struct IrState<'a> {
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
     virtual_allocs: VirtualAllocPlan,
+    object_literal_inits: ObjectLiteralInitPlan,
     virtual_slot_vars: Vec<Variable>,
     cur_proto_epoch: u64,
     current_deopt_rewind_pc: Cell<Option<u32>>,
@@ -825,6 +831,7 @@ struct IrState<'a> {
     has_native_floor: bool,
     has_fuel_limit: bool,
     args_slot: Option<StackSlot>,
+    lit_vals_slot: Option<StackSlot>,
     child_ctx_slot: Option<StackSlot>,
     resume_pc_var: Variable,
     fuel_var: Variable,
@@ -1945,7 +1952,13 @@ fn build_ir<'a>(
         val_vars.push(builder.declare_var(types::I64));
     }
     let live_at = compute_liveness(&proto.code, reg_count);
-    let ir_analysis = ir::analyze(proto, &live_at, &boxed_mask, osr_entry, object_proto_clean);
+    let ir_analysis = ir::analyze(
+        proto,
+        &live_at,
+        &boxed_mask,
+        osr_entry,
+        object_proto_clean && !is_large_fn,
+    );
     let mut virtual_slot_vars = Vec::with_capacity(ir_analysis.virtual_allocs.total_slots);
     for _ in 0..ir_analysis.virtual_allocs.total_slots {
         virtual_slot_vars.push(builder.declare_var(types::I64));
@@ -2003,6 +2016,15 @@ fn build_ir<'a>(
         Some(builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             size,
+            3,
+        )))
+    } else {
+        None
+    };
+    let lit_vals_slot = if ir_analysis.object_literal_inits.has_any {
+        Some(builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (crate::heap::INLINE_PROP_SLOTS * 8) as u32,
             3,
         )))
     } else {
@@ -2234,6 +2256,7 @@ fn build_ir<'a>(
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
         virtual_allocs: ir_analysis.virtual_allocs,
+        object_literal_inits: ir_analysis.object_literal_inits,
         virtual_slot_vars,
         cur_proto_epoch,
         current_deopt_rewind_pc: Cell::new(None),
@@ -2243,6 +2266,7 @@ fn build_ir<'a>(
         has_native_floor,
         has_fuel_limit,
         args_slot,
+        lit_vals_slot,
         child_ctx_slot,
         resume_pc_var,
         fuel_var,
@@ -2498,7 +2522,15 @@ fn build_ir<'a>(
                 .deopt_rewind_pc
                 .get(idx)
                 .copied()
-                .flatten(),
+                .flatten()
+                .or_else(|| {
+                    state
+                        .object_literal_inits
+                        .deopt_rewind_pc
+                        .get(idx)
+                        .copied()
+                        .flatten()
+                }),
         );
         if let Some(fusion) = state.wrapping_i32_ops.get(idx).copied().flatten() {
             block_terminated = emit_wrapping_fusion(builder, &state, idx as u32, fusion)?;
@@ -2523,6 +2555,18 @@ fn build_ir<'a>(
             .unwrap_or(false)
         {
             block_terminated = false;
+            idx += 1;
+            continue;
+        }
+        if let Some(action) = state
+            .object_literal_inits
+            .action_at
+            .get(idx)
+            .copied()
+            .flatten()
+        {
+            block_terminated =
+                emit_object_literal_init_action(builder, &state, idx as u32, action)?;
             idx += 1;
             continue;
         }
@@ -3195,6 +3239,71 @@ fn emit_new_object(
     state.reload_fast_meta(builder);
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
+}
+
+fn emit_object_literal_init_action(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    action: ObjectLiteralInitAction,
+) -> Option<bool> {
+    match action {
+        ObjectLiteralInitAction::SkipNewObject => Some(false),
+        ObjectLiteralInitAction::CaptureSlot { slot_idx, val_reg } => {
+            let slot = state.lit_vals_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            let val = state.read_reg(builder, val_reg, pc)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val, ptr, (slot_idx as i32) * 8);
+            Some(false)
+        }
+        ObjectLiteralInitAction::EmitFinal {
+            slot_idx,
+            val_reg,
+            dst,
+            final_shape,
+            count,
+            new_pc,
+        } => {
+            let slot = state.lit_vals_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            let final_val = state.read_reg(builder, val_reg, pc)?;
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                final_val,
+                ptr,
+                (slot_idx as i32) * 8,
+            );
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            let shape_v = builder.ins().iconst(types::I32, i64::from(final_shape));
+            let count_v = builder.ins().iconst(types::I32, i64::from(count));
+            let fn_ptr = state.load_helper_fn(
+                builder,
+                offset_of!(JitHelpers, new_object_with_shape_inline),
+            );
+            let inst = builder.ins().call_indirect(
+                state.sigs.new_object_with_shape_inline,
+                fn_ptr,
+                &[state.ctx_ptr, shape_v, ptr, count_v],
+            );
+            let val = *builder.inst_results(inst).first()?;
+            state.check_helper_error(builder, pc + 1);
+            let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
+            let bail_bb = builder.create_block();
+            let ok_bb = builder.create_block();
+            builder.ins().brif(is_empty, bail_bb, &[], ok_bb, &[]);
+
+            builder.switch_to_block(bail_bb);
+            state.current_deopt_rewind_pc.set(Some(new_pc));
+            state.jump_deopt(builder, new_pc);
+
+            builder.switch_to_block(ok_bb);
+            state.reload_fast_meta(builder);
+            state.write_reg(builder, dst, val, pc + 1)?;
+            Some(false)
+        }
+    }
 }
 
 fn emit_new_array(
@@ -4684,14 +4793,18 @@ fn emit_inlined_pure_callee(
                                     .iconst(types::I32, i64::from(entry.receiver_shape.0));
                                 let shape_ok =
                                     builder.ins().icmp(IntCC::Equal, recv_shape, want_shape);
-                                let recv_proto = builder.ins().load(
+                                let raw_recv_proto = builder.ins().load(
                                     types::I32,
                                     MemFlagsData::trusted(),
                                     recv_ptr,
                                     offset_of!(FastSlotMeta, proto_index) as i32,
                                 );
-                                let want_proto_idx =
-                                    entry.expected_proto.map_or(u32::MAX, |h| h.index());
+                                let recv_proto = builder
+                                    .ins()
+                                    .band_imm_s(raw_recv_proto, i64::from(FAST_META_NO_PROTO));
+                                let want_proto_idx = entry
+                                    .expected_proto
+                                    .map_or(FAST_META_NO_PROTO, |h| h.index());
                                 let want_proto =
                                     builder.ins().iconst(types::I32, i64::from(want_proto_idx));
                                 let proto_ok =
@@ -5114,13 +5227,18 @@ fn emit_get_prop(
                     .ins()
                     .iconst(types::I32, i64::from(entry.receiver_shape.0));
                 let shape_ok = builder.ins().icmp(IntCC::Equal, recv_shape, want_shape);
-                let recv_proto = builder.ins().load(
+                let raw_recv_proto = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
                     recv_ptr,
                     offset_of!(FastSlotMeta, proto_index) as i32,
                 );
-                let want_proto_idx = entry.expected_proto.map_or(u32::MAX, |h| h.index());
+                let recv_proto = builder
+                    .ins()
+                    .band_imm_s(raw_recv_proto, i64::from(FAST_META_NO_PROTO));
+                let want_proto_idx = entry
+                    .expected_proto
+                    .map_or(FAST_META_NO_PROTO, |h| h.index());
                 let want_proto = builder.ins().iconst(types::I32, i64::from(want_proto_idx));
                 let proto_ok = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
                 let recv_ok = builder.ins().band(shape_ok, proto_ok);
@@ -5327,6 +5445,23 @@ fn emit_set_prop(
 
     let (entry_ptr, actual_shape, actual_len) =
         emit_load_fast_meta_entry(builder, state, obj_v, OBJECT_HANDLE_PREFIX, slow_block);
+
+    if !ic_entries.is_empty() || transition_entry.is_some() {
+        let proto_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            entry_ptr,
+            offset_of!(FastSlotMeta, proto_index) as i32,
+        );
+        let not_proto = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, proto_idx, 0);
+        let check_block = builder.create_block();
+        builder
+            .ins()
+            .brif(not_proto, check_block, &[], slow_block, &[]);
+        builder.switch_to_block(check_block);
+    }
 
     for entry in ic_entries {
         let Some(_byte_off) = entry

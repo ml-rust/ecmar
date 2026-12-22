@@ -148,6 +148,48 @@ pub struct VirtualAllocPlan {
     pub deopt_rewind_pc: Vec<Option<u32>>,
 }
 
+/// Action to emit at a bytecode PC belonging to a fused final-shape object literal init.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectLiteralInitAction {
+    /// Skip the `NewObject` allocation; the object will be allocated at `EmitFinal`.
+    SkipNewObject,
+    /// Capture `val_reg` into `slot_idx` of the reusable 4-slot literal buffer and skip `SetPropIc`.
+    CaptureSlot {
+        /// Inline slot index (`0..INLINE_PROP_SLOTS`).
+        slot_idx: u8,
+        /// Bytecode register holding the property value.
+        val_reg: u16,
+    },
+    /// Capture `val_reg` into `slot_idx`, allocate the object directly in `final_shape` with
+    /// `count` inline slots, bail out to `new_pc` on `TAG_EMPTY`, and store into `dst`.
+    EmitFinal {
+        /// Inline slot index of the final property (`count - 1`).
+        slot_idx: u8,
+        /// Bytecode register holding the final property value.
+        val_reg: u16,
+        /// Destination register of the original `NewObject`.
+        dst: u16,
+        /// Final `ShapeId` raw value after all `count` transitions.
+        final_shape: u32,
+        /// Number of inline properties initialized (`1..=INLINE_PROP_SLOTS`).
+        count: u8,
+        /// Bytecode PC of the skipped `NewObject` (bailout rewind target).
+        new_pc: u32,
+    },
+}
+
+/// Fused final-shape `NewObject` + consecutive `SetPropIc` literal initialization plan.
+#[derive(Debug, Clone)]
+pub struct ObjectLiteralInitPlan {
+    /// Indexed by `pc`: action to emit if `pc` belongs to a fused object literal init.
+    pub action_at: Vec<Option<ObjectLiteralInitAction>>,
+    /// Indexed by `pc`: rewind target (`new_pc`) for intervening ops whose bailout must
+    /// re-execute the skipped `NewObject`.
+    pub deopt_rewind_pc: Vec<Option<u32>>,
+    /// True if at least one fused object literal init was found.
+    pub has_any: bool,
+}
+
 /// Combined analysis result consumed by the Cranelift IR builder.
 #[derive(Debug, Clone)]
 pub struct JitIrAnalysis {
@@ -161,6 +203,8 @@ pub struct JitIrAnalysis {
     pub any_f64_mask: u64,
     /// Intra-block escape analysis & scalar replacement plan.
     pub virtual_allocs: VirtualAllocPlan,
+    /// Fused final-shape object literal initialization plan.
+    pub object_literal_inits: ObjectLiteralInitPlan,
 }
 
 #[inline]
@@ -1180,6 +1224,15 @@ pub fn analyze(
             skip_at: Vec::new(),
         }
     };
+    let object_literal_inits = if enable_virtual_allocs {
+        find_object_literal_inits(proto, boxed_mask, &jump_targets, &virtual_allocs)
+    } else {
+        ObjectLiteralInitPlan {
+            action_at: vec![None; code.len()],
+            deopt_rewind_pc: vec![None; code.len()],
+            has_any: false,
+        }
+    };
 
     let mut non_boxed_64: u64 = 0;
     for r in 0..proto.reg_count.min(64) {
@@ -1636,5 +1689,158 @@ pub fn analyze(
         any_i32_mask,
         any_f64_mask,
         virtual_allocs,
+        object_literal_inits,
     }
+}
+
+/// Returns `true` for pure, non-throwing ops allowed between `NewObject` and its
+/// consecutive `SetPropIc` literal initializers when they do not read or write `dst`.
+#[inline]
+fn pure_literal_init_op_regs(op: OpCode) -> Option<(Option<u16>, [Option<u16>; 2])> {
+    match op {
+        OpCode::LoadConst { dst: d, .. }
+        | OpCode::LoadSmi { dst: d, .. }
+        | OpCode::LoadBool { dst: d, .. }
+        | OpCode::LoadUndef { dst: d }
+        | OpCode::LoadNull { dst: d } => Some((Some(d), [None, None])),
+        OpCode::Move { dst: d, src: s }
+        | OpCode::Neg { dst: d, src: s }
+        | OpCode::BitNot { dst: d, src: s }
+        | OpCode::Not { dst: d, src: s } => Some((Some(d), [Some(s), None])),
+        OpCode::Add { dst: d, a, b }
+        | OpCode::Sub { dst: d, a, b }
+        | OpCode::Mul { dst: d, a, b }
+        | OpCode::Div { dst: d, a, b }
+        | OpCode::Mod { dst: d, a, b }
+        | OpCode::BitAnd { dst: d, a, b }
+        | OpCode::BitOr { dst: d, a, b }
+        | OpCode::BitXor { dst: d, a, b }
+        | OpCode::Shl { dst: d, a, b }
+        | OpCode::Shr { dst: d, a, b }
+        | OpCode::UShr { dst: d, a, b } => Some((Some(d), [Some(a), Some(b)])),
+        _ => None,
+    }
+}
+
+/// Detects escaping `NewObject { dst }` followed in the same basic block by 1..=`INLINE_PROP_SLOTS`
+/// consecutive `SetPropIc` ops whose IC transition entries chain cleanly from `ShapeId::ROOT`.
+fn find_object_literal_inits(
+    proto: &FunctionProto,
+    boxed_mask: &[bool],
+    jump_targets: &HashSet<usize>,
+    virtual_allocs: &VirtualAllocPlan,
+) -> ObjectLiteralInitPlan {
+    let code = &proto.code;
+    let n = code.len();
+    let mut plan = ObjectLiteralInitPlan {
+        action_at: vec![None; n],
+        deopt_rewind_pc: vec![None; n],
+        has_any: false,
+    };
+    if proto.reg_count > 64 {
+        return plan;
+    }
+
+    let mut new_pc = 0usize;
+    while new_pc < n {
+        let OpCode::NewObject { dst } = code[new_pc] else {
+            new_pc += 1;
+            continue;
+        };
+        if (dst as usize) >= 64
+            || is_boxed(boxed_mask, dst)
+            || virtual_allocs
+                .alloc_at
+                .get(new_pc)
+                .copied()
+                .flatten()
+                .is_some()
+        {
+            new_pc += 1;
+            continue;
+        }
+
+        let mut cur_shape = crate::shape::ShapeId::ROOT;
+        let mut captures: Vec<(usize, u8, u16)> = Vec::new(); // (pc, slot_idx, val_reg)
+        let mut read_mask: u64 = 0;
+        let mut safe_to_rewind = true;
+        let mut scan_pc = new_pc + 1;
+
+        while scan_pc < n && captures.len() < crate::heap::INLINE_PROP_SLOTS {
+            if jump_targets.contains(&scan_pc) {
+                break;
+            }
+            let op = code[scan_pc];
+            if let OpCode::SetPropIc {
+                obj, val, ic_idx, ..
+            } = op
+            {
+                if obj != dst || val == dst {
+                    break;
+                }
+                let Some(tr) = proto
+                    .ics
+                    .get(ic_idx as usize)
+                    .and_then(|ic| ic.transition_entry())
+                else {
+                    break;
+                };
+                if tr.old_shape != cur_shape || tr.slot != captures.len() as u32 {
+                    break;
+                }
+                read_mask |= reg_bit(val);
+                captures.push((scan_pc, captures.len() as u8, val));
+                cur_shape = tr.new_shape;
+                scan_pc += 1;
+                continue;
+            }
+            let Some((dst_opt, src_regs)) = pure_literal_init_op_regs(op) else {
+                break;
+            };
+            if dst_opt.is_some_and(|d| d >= 64 || d == dst)
+                || src_regs.into_iter().flatten().any(|r| r >= 64 || r == dst)
+            {
+                break;
+            }
+            for src in src_regs.into_iter().flatten() {
+                read_mask |= reg_bit(src);
+            }
+            // Reject if dst was read by this op (self-mutation) or any earlier op in the window.
+            if let Some(d) = dst_opt
+                && (read_mask & reg_bit(d)) != 0
+            {
+                safe_to_rewind = false;
+            }
+            scan_pc += 1;
+        }
+
+        if !captures.is_empty() && cur_shape != crate::shape::ShapeId::ROOT && safe_to_rewind {
+            let count = captures.len() as u8;
+            let last_pc = captures[captures.len() - 1].0;
+            plan.action_at[new_pc] = Some(ObjectLiteralInitAction::SkipNewObject);
+            for &(cap_pc, slot_idx, val_reg) in &captures[..captures.len() - 1] {
+                plan.action_at[cap_pc] =
+                    Some(ObjectLiteralInitAction::CaptureSlot { slot_idx, val_reg });
+            }
+            let (final_pc, final_slot, final_val) = captures[captures.len() - 1];
+            plan.action_at[final_pc] = Some(ObjectLiteralInitAction::EmitFinal {
+                slot_idx: final_slot,
+                val_reg: final_val,
+                dst,
+                final_shape: cur_shape.0,
+                count,
+                new_pc: new_pc as u32,
+            });
+            for slot in &mut plan.deopt_rewind_pc[new_pc..=last_pc] {
+                *slot = Some(new_pc as u32);
+            }
+            plan.has_any = true;
+            new_pc = last_pc + 1;
+            continue;
+        }
+
+        new_pc += 1;
+    }
+
+    plan
 }

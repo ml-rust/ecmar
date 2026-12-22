@@ -184,6 +184,9 @@ pub struct JitHelpers {
     pub typeof_val: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Allocates an empty ordinary object.
     pub new_object: extern "C" fn(*mut JitContext) -> u64,
+    /// Allocates an ordinary object with `shape_id` and up to 4 inline slots from `vals_ptr`.
+    /// Returns `TAG_EMPTY` if `Object.prototype` is no longer clean (setter installed).
+    pub new_object_with_shape_inline: extern "C" fn(*mut JitContext, u32, *const u64, u32) -> u64,
     /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
     pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Evaluates non-numeric ECMAScript `+` (string concatenation, BigInt, coercion).
@@ -245,6 +248,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     load_const_str: jit_load_const_str,
     typeof_val: jit_typeof_val,
     new_object: jit_new_object,
+    new_object_with_shape_inline: jit_new_object_with_shape_inline,
     new_array: jit_new_array,
     add_slow: jit_add_slow,
     exec_single_op: jit_exec_single_op,
@@ -1001,6 +1005,39 @@ pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
             Ok(JsValue::from_handle(h).to_bits())
         },
     )
+}
+
+/// Allocates an ordinary object with `shape_id` and up to `INLINE_PROP_SLOTS` inline slots
+/// copied from `vals_ptr[..count]`. Returns `TAG_EMPTY` (`0xfffe_0000_0000_0000`) when
+/// `Object.prototype` is no longer clean so the JIT can fall back to the interpreter.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_new_object_with_shape_inline(
+    ctx: *mut JitContext,
+    shape_id: u32,
+    vals_ptr: *const u64,
+    count: u32,
+) -> u64 {
+    const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
+    let n = (count as usize).min(crate::heap::INLINE_PROP_SLOTS);
+    let mut vals = [JsValue::undefined(); crate::heap::INLINE_PROP_SLOTS];
+    if n > 0 && !vals_ptr.is_null() {
+        // SAFETY: Cranelift stack slot holds `n` initialized `u64` NaN-boxed values.
+        let raw = unsafe { slice::from_raw_parts(vals_ptr, n) };
+        for (dst, &bits) in vals[..n].iter_mut().zip(raw.iter()) {
+            *dst = JsValue::from_bits(bits);
+        }
+    }
+    with_ctx_vm_gc_retry(ctx, TAG_EMPTY, &vals[..n], |vm, _frame_idx, _proto_id| {
+        if !vm.is_virtual_alloc_proto_clean() {
+            return Ok(TAG_EMPTY);
+        }
+        let h = vm.heap.alloc_object_with_inline(
+            vm.object_proto,
+            crate::shape::ShapeId(shape_id),
+            &vals[..n],
+        )?;
+        Ok(JsValue::from_handle(h).to_bits())
+    })
 }
 
 /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.

@@ -2726,6 +2726,70 @@ mod jit_deopt_tests {
     }
 
     #[test]
+    fn jit_final_shape_object_literal_init_and_proto_setter_fallback() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        })?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let val = realm.eval(
+            "function make(n) { \
+                const out = []; \
+                for (let i = 0; i < n; i++) { \
+                    out.push({ a: i, b: i + 1 }); \
+                } \
+                let sum = 0; \
+                for (let i = 0; i < out.length; i++) { \
+                    sum += out[i].a + out[i].b; \
+                } \
+                return sum; \
+            } \
+            make(1500);",
+        )?;
+        assert_eq!(val.as_number(), Some(2_250_000.0));
+        for entry in realm.vm().jit_table.iter().flatten() {
+            assert_eq!(entry.deopt_count, 0);
+        }
+
+        let setter_hits = realm.eval(
+            "let hits = 0; \
+            Object.defineProperty(Object.prototype, 'b', { \
+                set(v) { hits += v; }, \
+                configurable: true \
+            }); \
+            make(5); \
+            delete Object.prototype.b; \
+            hits;",
+        )?;
+        assert_eq!(setter_hits.as_number(), Some(15.0));
+
+        // Self-mutating initializer (`x += 2`) must not be rewound twice on proto setter bailout.
+        let x_after = realm.eval(
+            "let x = 0; \
+            function makeMut(n) { \
+                let last = null; \
+                for (let i = 0; i < n; i++) { \
+                    last = { a: x + 1, b: (x += 2) }; \
+                } \
+                return last; \
+            } \
+            makeMut(1500); \
+            const before = x; \
+            Object.defineProperty(Object.prototype, 'b', { \
+                set(_v) {}, \
+                configurable: true \
+            }); \
+            makeMut(1); \
+            delete Object.prototype.b; \
+            x - before;",
+        )?;
+        assert_eq!(x_after.as_number(), Some(2.0));
+        Ok(())
+    }
+
+    #[test]
     fn osr_deopt_loop_caps_and_disables() -> EcmaResult<()> {
         let mut vm = Vm::new(VmConfig::default());
         if vm.jit_compiler.is_none() {
