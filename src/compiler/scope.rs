@@ -501,6 +501,26 @@ impl Compiler {
                 body,
                 Some(result_reg),
             ),
+            Stmt::ForOf {
+                kind,
+                pattern,
+                iterable,
+                body,
+                is_await,
+            } => self.compile_for_of_with_result(
+                *kind,
+                pattern,
+                iterable,
+                body,
+                *is_await,
+                Some(result_reg),
+            ),
+            Stmt::ForIn {
+                kind,
+                pattern,
+                object,
+                body,
+            } => self.compile_for_in_with_result(*kind, pattern, object, body, Some(result_reg)),
             Stmt::Block(stmts) => {
                 if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
                     if !stmts.iter().all(stmt_has_empty_completion) {

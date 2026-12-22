@@ -466,6 +466,24 @@ fn target_own_descriptor(
             }
             None
         }
+        HeapObject::RegExp(re) => {
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                && let Some((val, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+            {
+                return Some((val, Some(desc)));
+            }
+            if key == "lastIndex" {
+                let val = Vm::number_to_value(re.last_index as f64);
+                return Some((
+                    val,
+                    Some(crate::property::PropertyDescriptor::data(
+                        crate::property::PropertyAttributes::new(true, false, false),
+                    )),
+                ));
+            }
+            None
+        }
         _ => None,
     }
 }

@@ -650,7 +650,7 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
 fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
     validate_inline_modifiers(source)?;
-    validate_duplicate_named_groups(source)?;
+    validate_duplicate_named_groups(source, has_u_or_v)?;
     validate_consecutive_quantifiers(source)?;
     if parsed.unicode_sets {
         validate_unicode_sets_char_classes(source)?;
@@ -4579,9 +4579,10 @@ fn validate_group_name(name: &str) -> EcmaResult<()> {
     Ok(())
 }
 
-/// Validates that duplicate named capturing groups do not appear in the same alternative.
-fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
-    if !pattern.contains("(?<") {
+/// Validates named capturing group specifiers, duplicate names within the same alternative,
+/// and `\k<...>` named backreferences (always in `u`/`v` mode, or when any named group exists).
+fn validate_duplicate_named_groups(pattern: &str, has_u_or_v: bool) -> EcmaResult<()> {
+    if !pattern.contains("(?<") && !pattern.contains("\\k") {
         return Ok(());
     }
     struct Scope {
@@ -4592,13 +4593,39 @@ fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
         current_alt: std::collections::HashSet::new(),
         group_union: std::collections::HashSet::new(),
     }];
+    let mut all_group_names = std::collections::HashSet::new();
+    let mut k_refs: Vec<Result<String, &'static str>> = Vec::new();
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     let mut in_class = false;
     while i < chars.len() {
         match chars[i] {
             '\\' => {
-                i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+                if !in_class && chars.get(i + 1) == Some(&'k') {
+                    if chars.get(i + 2) == Some(&'<') {
+                        let name_start = i + 3;
+                        let mut j = name_start;
+                        while j < chars.len() && chars[j] != '>' {
+                            j += 1;
+                        }
+                        if j >= chars.len() {
+                            k_refs.push(Err("Invalid RegExp: invalid named backreference syntax"));
+                            i += 2;
+                        } else if j == name_start {
+                            k_refs.push(Err("Invalid RegExp: empty named backreference"));
+                            i = j + 1;
+                        } else {
+                            let name: String = chars[name_start..j].iter().collect();
+                            k_refs.push(Ok(name));
+                            i = j + 1;
+                        }
+                    } else {
+                        k_refs.push(Err("Invalid RegExp: invalid named backreference syntax"));
+                        i += 2;
+                    }
+                } else {
+                    i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+                }
             }
             '[' if !in_class => {
                 in_class = true;
@@ -4615,32 +4642,38 @@ fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
                 i += 1;
             }
             '(' if !in_class => {
-                if i + 3 < chars.len()
-                    && chars[i + 1] == '?'
-                    && chars[i + 2] == '<'
-                    && chars[i + 3] != '='
-                    && chars[i + 3] != '!'
+                if chars.get(i + 1) == Some(&'?')
+                    && chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=' | '!'))
                 {
                     let name_start = i + 3;
                     let mut j = name_start;
                     while j < chars.len() && chars[j] != '>' {
                         j += 1;
                     }
-                    if j < chars.len() && j > name_start {
-                        let name: String = chars[name_start..j].iter().collect();
-                        validate_group_name(&name)?;
-                        if stack.iter().any(|s| s.current_alt.contains(&name)) {
-                            return Err(EcmaError::SyntaxError(format!(
-                                "Invalid RegExp: duplicate capture group name '{name}'"
-                            )));
-                        }
-                        if let Some(top) = stack.last_mut() {
-                            top.current_alt.insert(name);
-                        }
-                        i = j + 1;
-                    } else {
-                        i += 1;
+                    if j >= chars.len() {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: unterminated capture group name".into(),
+                        ));
                     }
+                    if j == name_start {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: empty capture group name".into(),
+                        ));
+                    }
+                    let name: String = chars[name_start..j].iter().collect();
+                    validate_group_name(&name)?;
+                    let decoded = decode_reg_exp_group_name(&name);
+                    if stack.iter().any(|s| s.current_alt.contains(&decoded)) {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: duplicate capture group name '{name}'"
+                        )));
+                    }
+                    all_group_names.insert(decoded.clone());
+                    if let Some(top) = stack.last_mut() {
+                        top.current_alt.insert(decoded);
+                    }
+                    i = j + 1;
                 } else {
                     i += 1;
                 }
@@ -4668,6 +4701,18 @@ fn validate_duplicate_named_groups(pattern: &str) -> EcmaResult<()> {
                 i += 1;
             }
             _ => i += 1,
+        }
+    }
+    if has_u_or_v || !all_group_names.is_empty() {
+        for k_ref in k_refs {
+            let name = k_ref.map_err(|msg| EcmaError::SyntaxError(msg.into()))?;
+            validate_group_name(&name)?;
+            let decoded = decode_reg_exp_group_name(&name);
+            if !all_group_names.contains(&decoded) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Invalid RegExp: unknown named capture group '{name}'"
+                )));
+            }
         }
     }
     Ok(())

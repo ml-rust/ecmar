@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    ArrayElem, AssignOp, BinOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl,
-    ExportSpec, Expr, ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp,
-    ObjectProp, Param, Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
+    ArrayElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, Expr,
+    ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp, ObjectProp, Param,
+    Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -22,6 +22,7 @@ pub(super) struct ParserCtx {
     in_method: bool,
     in_derived_ctor: bool,
     in_function: bool,
+    allow_in: bool,
     in_new_target: bool,
     in_class_field_init: bool,
     loop_depth: u32,
@@ -43,6 +44,7 @@ pub struct Parser {
     pub(super) in_method: bool,
     pub(super) in_derived_ctor: bool,
     pub(super) in_function: bool,
+    pub(super) allow_in: bool,
     pub(super) in_new_target: bool,
     pub(super) in_class_field_init: bool,
     pub(super) loop_depth: u32,
@@ -66,6 +68,7 @@ impl Parser {
             in_method: false,
             in_derived_ctor: false,
             in_function: false,
+            allow_in: true,
             in_new_target: false,
             in_class_field_init: false,
             loop_depth: 0,
@@ -84,6 +87,7 @@ impl Parser {
             in_method: self.in_method,
             in_derived_ctor: self.in_derived_ctor,
             in_function: self.in_function,
+            allow_in: self.allow_in,
             in_new_target: self.in_new_target,
             in_class_field_init: self.in_class_field_init,
             loop_depth: self.loop_depth,
@@ -101,11 +105,25 @@ impl Parser {
         self.in_method = ctx.in_method;
         self.in_derived_ctor = ctx.in_derived_ctor;
         self.in_function = ctx.in_function;
+        self.allow_in = ctx.allow_in;
         self.in_new_target = ctx.in_new_target;
         self.in_class_field_init = ctx.in_class_field_init;
         self.loop_depth = ctx.loop_depth;
         self.switch_depth = ctx.switch_depth;
         self.active_labels = ctx.active_labels;
+    }
+
+    #[inline]
+    pub(super) fn with_allow_in<T>(
+        &mut self,
+        allow_in: bool,
+        f: impl FnOnce(&mut Self) -> EcmaResult<T>,
+    ) -> EcmaResult<T> {
+        let saved = self.allow_in;
+        self.allow_in = allow_in;
+        let res = f(self);
+        self.allow_in = saved;
+        res
     }
 
     pub(super) fn validate_ident_ref(&self, name: &str) -> EcmaResult<()> {
@@ -130,6 +148,11 @@ impl Parser {
             return Err(EcmaError::SyntaxError(
                 "'arguments' is not allowed in class field initializer".into(),
             ));
+        }
+        if self.is_strict && is_strict_mode_reserved_word(name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Unexpected strict mode reserved word '{name}'"
+            )));
         }
         Ok(())
     }
@@ -982,6 +1005,7 @@ impl Parser {
             }
         }
         let saved = self.save_ctx();
+        self.allow_in = true;
         self.in_async = is_async;
         self.in_async_params = is_async;
         self.in_static_block = false;
@@ -1030,6 +1054,7 @@ impl Parser {
     pub(super) fn parse_class_decl(&mut self, require_name: bool) -> EcmaResult<ClassDecl> {
         self.expect(&TokenKind::Class)?;
         let class_saved = self.save_ctx();
+        self.allow_in = true;
         self.is_strict = true;
         let res = (|| {
             let name = if Self::is_contextual_ident(self.peek()) {
@@ -1069,6 +1094,7 @@ impl Parser {
                 }
                 if is_static && matches!(self.peek(), TokenKind::LBrace) {
                     let saved = self.save_ctx();
+                    self.allow_in = true;
                     self.in_async = false;
                     self.in_async_params = false;
                     self.in_static_block = true;
@@ -1076,7 +1102,7 @@ impl Parser {
                     self.in_method = true;
                     self.in_derived_ctor = false;
                     self.in_function = false;
-                    self.in_new_target = false;
+                    self.in_new_target = true;
                     self.loop_depth = 0;
                     self.switch_depth = 0;
                     self.active_labels.clear();
@@ -1218,6 +1244,7 @@ impl Parser {
                         && member_name == "constructor"
                         && super_class.is_some();
                     let saved = self.save_ctx();
+                    self.allow_in = true;
                     self.in_async = is_async;
                     self.in_async_params = is_async;
                     self.in_static_block = false;
@@ -1293,6 +1320,7 @@ impl Parser {
                     }
                     let init = if self.eat(&TokenKind::Eq) {
                         let saved = self.save_ctx();
+                        self.allow_in = true;
                         self.in_async = false;
                         self.in_async_params = false;
                         self.in_static_block = false;
@@ -1560,7 +1588,7 @@ impl Parser {
             }
             let mut decls = Vec::new();
             let first_init = if self.eat(&TokenKind::Eq) {
-                Some(self.parse_assign_expr()?)
+                Some(self.with_allow_in(false, |p| p.parse_assign_expr())?)
             } else if var_kind == VarKind::Const {
                 return Err(EcmaError::SyntaxError(
                     "Missing initializer in const declaration".into(),
@@ -1601,7 +1629,7 @@ impl Parser {
                 }
                 self.validate_pattern_bindings(&next_pat)?;
                 let next_init = if self.eat(&TokenKind::Eq) {
-                    Some(self.parse_assign_expr()?)
+                    Some(self.with_allow_in(false, |p| p.parse_assign_expr())?)
                 } else if var_kind == VarKind::Const {
                     return Err(EcmaError::SyntaxError(
                         "Missing initializer in const declaration".into(),
@@ -1646,7 +1674,7 @@ impl Parser {
             });
         }
         let lhs_start = self.pos;
-        let init_expr = self.parse_expr()?;
+        let init_expr = self.with_allow_in(false, |p| p.parse_expr())?;
         let lhs_end = self.pos;
         if self.eat(&TokenKind::Of) {
             if !is_await
@@ -1685,19 +1713,6 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
             return Ok(Self::finish_for_in_lhs(init_expr, object, body));
-        }
-        if matches!(self.peek(), TokenKind::RParen)
-            && let Expr::Binary {
-                op: BinOp::In,
-                left,
-                right,
-            } = init_expr
-        {
-            self.validate_assign_target(&left)?;
-            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
-            self.advance();
-            let body = *self.parse_loop_body()?;
-            return Ok(Self::finish_for_in_lhs(*left, *right, body));
         }
         self.expect(&TokenKind::Semi)?;
         self.parse_for_tail(Some(ForInit::Expr(init_expr)))

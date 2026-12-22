@@ -1,8 +1,9 @@
 //! Statement bytecode compilation.
 
 use crate::ast::{
-    CallArg, ClassDecl, ClassField, ClassMethod, Expr, ForInit, FuncDecl, MethodKind, Param,
-    Pattern, Stmt, SwitchCase, TryStmt, VarKind,
+    ArrayElem, ArrayPatElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, Expr, ForInit,
+    FuncDecl, MethodKind, ObjectPatProp, ObjectProp, Param, Pattern, Stmt, SwitchCase, TryStmt,
+    VarKind,
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
@@ -15,6 +16,89 @@ fn next_using_name() -> String {
     static NEXT_USING_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT_USING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("__ecmar_using_{id}")
+}
+
+fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
+    match expr {
+        Expr::Ident(name) => Some(Pattern::Ident(name.clone())),
+        Expr::Array(elems) => {
+            let mut pat_elems = Vec::with_capacity(elems.len());
+            for elem in elems {
+                match elem {
+                    ArrayElem::Hole => pat_elems.push(ArrayPatElem {
+                        pattern: None,
+                        default: None,
+                        is_rest: false,
+                    }),
+                    ArrayElem::Spread(inner) => pat_elems.push(ArrayPatElem {
+                        pattern: Some(expr_to_assign_pattern(inner)?),
+                        default: None,
+                        is_rest: true,
+                    }),
+                    ArrayElem::Value(inner) => {
+                        if let Expr::Assign {
+                            op: AssignOp::Assign,
+                            target,
+                            value,
+                        } = inner
+                        {
+                            pat_elems.push(ArrayPatElem {
+                                pattern: Some(expr_to_assign_pattern(target)?),
+                                default: Some(value.as_ref().clone()),
+                                is_rest: false,
+                            });
+                        } else {
+                            pat_elems.push(ArrayPatElem {
+                                pattern: Some(expr_to_assign_pattern(inner)?),
+                                default: None,
+                                is_rest: false,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(Pattern::Array(pat_elems))
+        }
+        Expr::Object(props) => {
+            let mut pat_props = Vec::with_capacity(props.len());
+            for prop in props {
+                match prop {
+                    ObjectProp::Spread(Expr::Ident(name)) => {
+                        pat_props.push(ObjectPatProp::Rest(name.clone()));
+                    }
+                    ObjectProp::KeyValue {
+                        key,
+                        value,
+                        computed,
+                    } => {
+                        if let Expr::Assign {
+                            op: AssignOp::Assign,
+                            target,
+                            value: default,
+                        } = value
+                        {
+                            pat_props.push(ObjectPatProp::Key {
+                                key: key.clone(),
+                                computed: *computed,
+                                pattern: expr_to_assign_pattern(target)?,
+                                default: Some(default.as_ref().clone()),
+                            });
+                        } else {
+                            pat_props.push(ObjectPatProp::Key {
+                                key: key.clone(),
+                                computed: *computed,
+                                pattern: expr_to_assign_pattern(value)?,
+                                default: None,
+                            });
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(Pattern::Object(pat_props))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn next_home_name() -> String {
@@ -2161,26 +2245,16 @@ impl Compiler {
         bind_global: Option<&str>,
         inferred_name: Option<&str>,
     ) -> EcmaResult<()> {
-        let inner_binding_reg = if bind_global.is_none() {
+        let inner_binding_reg =
             if let Some(inner_name) = class.name.as_deref().filter(|n| !n.is_empty()) {
-                if self
-                    .resolve_local_at(self.funcs.len() - 1, inner_name)
-                    .map(|(r, _)| r)
-                    != Some(dst)
-                {
-                    self.push_scope()?;
-                    let inner_reg = self.declare_local(inner_name, true)?;
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: inner_reg });
-                    Some(inner_reg)
-                } else {
-                    None
-                }
+                self.push_scope()?;
+                let inner_reg = self.declare_local(inner_name, true)?;
+                self.set_local_tdz(inner_reg, true);
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: inner_reg });
+                Some(inner_reg)
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         let mut pushed_super_scope = false;
         let super_binding: Option<(String, Option<u16>)> =
@@ -2562,11 +2636,13 @@ impl Compiler {
             ) {
                 self.emit_set_module_export(&ns, &exp, dst)?;
             }
-        } else if let Some(inner_reg) = inner_binding_reg {
+        }
+        if let Some(inner_reg) = inner_binding_reg {
             self.cur_mut()?.emit(OpCode::Move {
                 dst: inner_reg,
                 src: dst,
             });
+            self.set_local_tdz(inner_reg, false);
         }
 
         let static_fields: Vec<ClassField> = hoisted_fields
@@ -2967,6 +3043,39 @@ impl Compiler {
         body: &Stmt,
         is_await: bool,
     ) -> EcmaResult<()> {
+        self.compile_for_of_with_result(kind, pattern, iterable, body, is_await, None)
+    }
+
+    pub(super) fn compile_for_of_with_result(
+        &mut self,
+        kind: Option<VarKind>,
+        pattern: &Pattern,
+        iterable: &crate::ast::Expr,
+        body: &Stmt,
+        is_await: bool,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
+        if let (Some(VarKind::Const), Pattern::Ident(tmp_name), Stmt::Block(stmts)) =
+            (kind, pattern, body)
+            && tmp_name == "\0for_lhs"
+            && stmts.len() == 2
+            && let Stmt::Expr(Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            }) = &stmts[0]
+            && matches!(value.as_ref(), Expr::Ident(v) if v == "\0for_lhs")
+            && let Some(assign_pat) = expr_to_assign_pattern(target)
+        {
+            return self.compile_for_of_with_result(
+                None,
+                &assign_pat,
+                iterable,
+                &stmts[1],
+                is_await,
+                result_reg,
+            );
+        }
         if let (Some(k @ (VarKind::Using | VarKind::AwaitUsing)), Pattern::Ident(name)) =
             (kind, pattern)
         {
@@ -2979,15 +3088,19 @@ impl Compiler {
                 },
                 body.clone(),
             ]);
-            return self.compile_for_of(
+            return self.compile_for_of_with_result(
                 Some(VarKind::Const),
                 &Pattern::Ident(tmp_name),
                 iterable,
                 &desugared_body,
                 is_await,
+                result_reg,
             );
         }
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         self.push_scope()?;
         let src_reg = self.alloc_temp()?;
         self.compile_expr(iterable, src_reg)?;
@@ -3089,7 +3202,10 @@ impl Compiler {
             state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
-        let body_res = self.compile_stmt(body);
+        let body_res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         if has_cl {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
@@ -3119,7 +3235,21 @@ impl Compiler {
         object: &crate::ast::Expr,
         body: &Stmt,
     ) -> EcmaResult<()> {
+        self.compile_for_in_with_result(kind, pattern, object, body, None)
+    }
+
+    pub(super) fn compile_for_in_with_result(
+        &mut self,
+        kind: Option<VarKind>,
+        pattern: &Pattern,
+        object: &crate::ast::Expr,
+        body: &Stmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         self.push_scope()?;
         let obj_reg = self.alloc_temp()?;
         self.compile_expr(object, obj_reg)?;
@@ -3128,7 +3258,7 @@ impl Compiler {
             dst: keys_reg,
             obj: obj_reg,
         });
-        self.compile_array_iter_loop(labels, kind, pattern, keys_reg, body)?;
+        self.compile_array_iter_loop(labels, kind, pattern, keys_reg, body, result_reg)?;
         self.pop_scope()
     }
 
@@ -3139,6 +3269,7 @@ impl Compiler {
         pattern: &Pattern,
         arr_reg: u16,
         body: &Stmt,
+        result_reg: Option<u16>,
     ) -> EcmaResult<()> {
         let idx_reg = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::LoadSmi {
@@ -3226,7 +3357,10 @@ impl Compiler {
             state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
             state.closure_loop_depth += 1;
         }
-        let body_res = self.compile_stmt(body);
+        let body_res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         if has_cl {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);

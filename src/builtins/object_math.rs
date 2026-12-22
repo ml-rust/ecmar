@@ -2795,8 +2795,30 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             keys
         }
         Some(HeapObject::Array(a)) => {
-            let mut keys: Vec<String> = (0..a.len()).map(|i| i.to_string()).collect();
+            let mut keys: Vec<String> = a
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(i, _)| i.to_string())
+                .collect();
             keys.push("length".into());
+            if let Some(bag) = existing_prop_bag(vm, h)
+                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+            {
+                if let Some(dict) = o.dict.as_ref() {
+                    for (k, _, _) in &dict.entries {
+                        if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k != "length" {
+                            keys.push(k.clone());
+                        }
+                    }
+                } else {
+                    for k in vm.shapes.keys(o.shape) {
+                        if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k.as_ref() != "length" {
+                            keys.push(k.to_string());
+                        }
+                    }
+                }
+            }
             keys
         }
         Some(HeapObject::String(_)) => {
@@ -2830,7 +2852,31 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
-        Some(HeapObject::RegExp(_)) => vec!["lastIndex".into()],
+        Some(HeapObject::RegExp(_)) => {
+            let mut keys = vec!["lastIndex".into()];
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+            {
+                if let Some(dict) = o.dict.as_ref() {
+                    for (k, _, _) in &dict.entries {
+                        if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k != "lastIndex" {
+                            keys.push(k.clone());
+                        }
+                    }
+                } else {
+                    for k in vm.shapes.keys(o.shape) {
+                        if !Vm::is_symbol_key(k)
+                            && !k.starts_with('\0')
+                            && k.as_ref() != "lastIndex"
+                        {
+                            keys.push(k.to_string());
+                        }
+                    }
+                }
+            }
+            keys
+        }
         Some(HeapObject::Function(f)) => {
             let mut keys = f
                 .props
@@ -3070,8 +3116,19 @@ fn get_own_descriptor_for(
         | HeapKind::FinalizationRegistry => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
+                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
             {
-                return Ok(vm.heap.get_property_descriptor(bag, key, &vm.shapes));
+                return Ok(Some(found));
+            }
+            if target_h.kind() == HeapKind::RegExp && key == "lastIndex" {
+                let li = match vm.heap.get(target_h) {
+                    Some(HeapObject::RegExp(re)) => Vm::number_to_value(re.last_index as f64),
+                    _ => JsValue::from_int(0),
+                };
+                return Ok(Some((
+                    li,
+                    PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                )));
             }
             Ok(None)
         }
@@ -3395,6 +3452,20 @@ fn obj_get_own_property_descriptors(
             let _ =
                 vm.heap
                     .define_property(out, "length", len_desc, out_data_desc, &mut vm.shapes)?;
+        }
+        HeapKind::RegExp => {
+            for key in all_own_string_keys(vm, target) {
+                if let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? {
+                    let desc_obj = build_property_descriptor(vm, val, desc)?;
+                    let _ = vm.heap.define_property(
+                        out,
+                        &key,
+                        desc_obj,
+                        out_data_desc,
+                        &mut vm.shapes,
+                    )?;
+                }
+            }
         }
         HeapKind::Proxy => {
             for key in crate::builtins::proxy_own_keys(vm, target_h)? {

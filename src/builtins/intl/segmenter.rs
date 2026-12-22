@@ -1191,6 +1191,34 @@ fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10
             "Duration argument must be an object".into(),
         ));
     }
+    if let Some(h) = duration.as_handle()
+        && let Some(td) = vm
+            .heap
+            .host_data::<crate::builtins::temporal::TemporalDurationData>(h)
+    {
+        let raw = [
+            td.years,
+            td.months,
+            td.weeks,
+            td.days,
+            td.hours,
+            td.minutes,
+            td.seconds,
+            td.milliseconds,
+            td.microseconds,
+            td.nanoseconds,
+        ];
+        let mut vals = [0i128; 10];
+        let mut neg = false;
+        for (i, &n) in raw.iter().enumerate() {
+            if n < 0.0 {
+                neg = true;
+            }
+            vals[i] = if n == 0.0 { 0i128 } else { n as i128 };
+        }
+        let has_nonzero = vals.iter().any(|&v| v != 0);
+        return Ok((vals, neg && has_nonzero));
+    }
     let mut vals = [0i128; 10];
     let mut sign: i8 = 0;
     let mut any_defined = false;
@@ -1338,6 +1366,7 @@ fn format_duration_parts(
             parts.push(("literal", " ".to_owned(), Some(singular)));
         }
         let label = match unit_style {
+            "short" if idx == 3 && mag != 1 => "days",
             "short" => short,
             "narrow" => narrow,
             _ => {

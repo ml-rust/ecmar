@@ -1880,7 +1880,7 @@ fn calendar_era_and_year(
                 Some(("showa", year - 1925))
             } else if ymd >= (1912, 7, 30) {
                 Some(("taisho", year - 1911))
-            } else if ymd >= (1868, 10, 23) {
+            } else if ymd >= (1873, 1, 1) {
                 Some(("meiji", year - 1867))
             } else if year >= 1 {
                 Some(("ce", year))
@@ -2961,11 +2961,7 @@ fn format_iso_duration_with_options(
             .saturating_mul(NS_PER_HOUR as u128)
             .saturating_add(mi_u.saturating_mul(NS_PER_MIN as u128))
             .saturating_add(rounded_sub);
-        let h_bal = total / (NS_PER_HOUR as u128);
-        let rem_h = total % (NS_PER_HOUR as u128);
-        let mi_bal = rem_h / (NS_PER_MIN as u128);
-        let sec_bal = rem_h % (NS_PER_MIN as u128);
-        (h_bal, mi_bal, sec_bal, total)
+        (h_u, mi_u, rounded_sub, total)
     } else {
         let rounded_ns = round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode)
             .unsigned_abs();
@@ -6068,22 +6064,34 @@ fn to_plain_month_day_data_with_overflow(
         } else {
             raw_day as u8
         };
-        for y in (1873..=1972).rev() {
-            let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
-            for m in 1..=n_months {
-                if lunisolar_month_code(y, m, tz) == target_mc && day <= lens[usize::from(m - 1)] {
-                    let ep = lunisolar_to_epoch_days(y, m, day, tz);
-                    let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
-                    if iso_y <= 1972 {
-                        return Ok(TemporalPlainMonthDayData {
-                            month: iso_m,
-                            day: iso_d,
-                            ref_year: iso_y,
-                            calendar,
-                        });
+        let find_ref = |mc: &str| -> Option<TemporalPlainMonthDayData> {
+            for y in (1873..=1972).rev() {
+                let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
+                for m in 1..=n_months {
+                    if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
+                        let ep = lunisolar_to_epoch_days(y, m, day, tz);
+                        let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                        if iso_y <= 1972 {
+                            return Some(TemporalPlainMonthDayData {
+                                month: iso_m,
+                                day: iso_d,
+                                ref_year: iso_y,
+                                calendar: calendar.clone(),
+                            });
+                        }
                     }
                 }
             }
+            None
+        };
+        if let Some(found) = find_ref(&target_mc) {
+            return Ok(found);
+        }
+        if overflow == "constrain"
+            && let Some(non_leap_mc) = target_mc.strip_suffix('L')
+            && let Some(found) = find_ref(non_leap_mc)
+        {
+            return Ok(found);
         }
         return Err(EcmaError::RangeError(format!(
             "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
@@ -8498,6 +8506,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 let era_year_val = vm.get_property(like, "eraYear")?;
                 let era_resolved = match (era_opt, era_year_val.is_undefined()) {
                     (Some(era), false) => {
+                        any_defined = true;
                         let ey = req_i32(vm, era_year_val)?;
                         Some(iso_year_from_era(&dt.date.calendar, &era, ey)?)
                     }
@@ -9147,15 +9156,33 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
         let dur = to_duration_data(vm, arg(args, 0))?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
+        if dur.weeks != 0.0
+            || dur.days != 0.0
+            || dur.hours != 0.0
+            || dur.minutes != 0.0
+            || dur.seconds != 0.0
+            || dur.milliseconds != 0.0
+            || dur.microseconds != 0.0
+            || dur.nanoseconds != 0.0
+        {
+            return Err(EcmaError::RangeError(
+                "PlainYearMonth.prototype.add does not support weeks, days, or time units".into(),
+            ));
+        }
         let (cy, cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
         let (iy, im, id) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
+        validate_iso_date(iy, im, id)?;
         let first_of_month = TemporalPlainDateData {
             year: iy,
             month: im,
             day: id,
             calendar: ym.calendar.clone(),
         };
-        let base = if duration_sign(&dur) < 0 {
+        let is_solar_12 = matches!(
+            ym.calendar.as_str(),
+            ISO_CALENDAR | "gregory" | "buddhist" | "roc" | "japanese"
+        );
+        let base = if duration_sign(&dur) < 0 && !is_solar_12 {
             let one_month = TemporalDurationData {
                 months: 1.0,
                 ..Default::default()
@@ -9199,16 +9226,41 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         dur.months = -dur.months;
         dur.weeks = -dur.weeks;
         dur.days = -dur.days;
+        dur.hours = -dur.hours;
+        dur.minutes = -dur.minutes;
+        dur.seconds = -dur.seconds;
+        dur.milliseconds = -dur.milliseconds;
+        dur.microseconds = -dur.microseconds;
+        dur.nanoseconds = -dur.nanoseconds;
         let overflow = parse_overflow(vm, arg(args, 1))?;
+        if dur.weeks != 0.0
+            || dur.days != 0.0
+            || dur.hours != 0.0
+            || dur.minutes != 0.0
+            || dur.seconds != 0.0
+            || dur.milliseconds != 0.0
+            || dur.microseconds != 0.0
+            || dur.nanoseconds != 0.0
+        {
+            return Err(EcmaError::RangeError(
+                "PlainYearMonth.prototype.subtract does not support weeks, days, or time units"
+                    .into(),
+            ));
+        }
         let (cy, cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
         let (iy, im, id) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
+        validate_iso_date(iy, im, id)?;
         let first_of_month = TemporalPlainDateData {
             year: iy,
             month: im,
             day: id,
             calendar: ym.calendar.clone(),
         };
-        let base = if duration_sign(&dur) < 0 {
+        let is_solar_12 = matches!(
+            ym.calendar.as_str(),
+            ISO_CALENDAR | "gregory" | "buddhist" | "roc" | "japanese"
+        );
+        let base = if duration_sign(&dur) < 0 && !is_solar_12 {
             let one_month = TemporalDurationData {
                 months: 1.0,
                 ..Default::default()

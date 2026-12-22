@@ -470,6 +470,17 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         _ => None,
     }) {
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(sab_proto))?;
+        if let Some(bag) = vm.native_props.get(&nid).copied() {
+            let _ = vm.heap.define_property(
+                bag,
+                "prototype",
+                JsValue::from_handle(sab_proto),
+                crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(false, false, false),
+                ),
+                &mut vm.shapes,
+            )?;
+        }
     }
     if let Some(sab_ctor_h) = sab_ctor.as_handle() {
         install_species_getter(vm, sab_ctor_h)?;
@@ -978,6 +989,8 @@ fn get_max_byte_length_option(vm: &mut Vm, options: Option<JsValue>) -> EcmaResu
     Ok(Some(parse_byte_length(vm, Some(max_v))?))
 }
 
+const MAX_BUFFER_BYTE_LENGTH: u64 = 1u64 << 32;
+
 fn array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if this
         .as_handle()
@@ -989,12 +1002,17 @@ fn array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     }
     let byte_len = parse_byte_length(vm, args.first().copied())?;
     let max_byte_length = get_max_byte_length_option(vm, args.get(1).copied())?;
-    if let Some(max_len) = max_byte_length
-        && max_len < byte_len
-    {
-        return Err(EcmaError::RangeError(
-            "maxByteLength must be >= byteLength".into(),
-        ));
+    if let Some(max_len) = max_byte_length {
+        if max_len < byte_len {
+            return Err(EcmaError::RangeError(
+                "maxByteLength must be >= byteLength".into(),
+            ));
+        }
+        if (max_len as u64) > MAX_BUFFER_BYTE_LENGTH {
+            return Err(EcmaError::RangeError(
+                "Array buffer allocation failed".into(),
+            ));
+        }
     }
     vm.heap
         .check_budget(byte_len.saturating_add(32))
@@ -1512,12 +1530,17 @@ fn shared_array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     }
     let byte_len = parse_byte_length(vm, args.first().copied())?;
     let max_byte_length = get_max_byte_length_option(vm, args.get(1).copied())?;
-    if let Some(max_len) = max_byte_length
-        && max_len < byte_len
-    {
-        return Err(EcmaError::RangeError(
-            "maxByteLength must be >= byteLength".into(),
-        ));
+    if let Some(max_len) = max_byte_length {
+        if max_len < byte_len {
+            return Err(EcmaError::RangeError(
+                "maxByteLength must be >= byteLength".into(),
+            ));
+        }
+        if (max_len as u64) > MAX_BUFFER_BYTE_LENGTH {
+            return Err(EcmaError::RangeError(
+                "Array buffer allocation failed".into(),
+            ));
+        }
     }
     vm.heap
         .check_budget(byte_len.saturating_add(32))
@@ -1666,7 +1689,7 @@ fn construct_typed_array(
                 };
                 let ta_handle = alloc_backed_typed_array(vm, kind, src_len)?;
                 for i in 0..src_len {
-                    if let Some(v) = typed_array_get(&vm.heap, h, i) {
+                    if let Some(v) = typed_array_get_mut(&mut vm.heap, h, i) {
                         write_element_value(vm, ta_handle, i, v)?;
                     }
                 }
@@ -2178,7 +2201,10 @@ fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
             }
             HeapKind::String => {
                 if let Some(s) = vm.heap.as_str(val) {
-                    let t = s.trim();
+                    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+                    if t.is_empty() {
+                        return Ok(0.0);
+                    }
                     if let Some(bits) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
                         if !bits.is_empty() && bits.bytes().all(|b| b == b'0' || b == b'1') {
                             let mut acc = 0.0_f64;
@@ -2214,6 +2240,19 @@ fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
                             return Ok(acc);
                         }
                         return Ok(f64::NAN);
+                    }
+                    if t.len() != s.len() && s.contains('\u{FEFF}') {
+                        return Ok(match t {
+                            "Infinity" | "+Infinity" => f64::INFINITY,
+                            "-Infinity" => f64::NEG_INFINITY,
+                            _ if t.bytes().all(|b| {
+                                b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')
+                            }) =>
+                            {
+                                t.parse::<f64>().unwrap_or(f64::NAN)
+                            }
+                            _ => f64::NAN,
+                        });
                     }
                 }
             }

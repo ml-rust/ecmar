@@ -402,6 +402,16 @@ impl DecimalInput {
         dec
     }
 
+    fn from_i128(n: i128) -> Self {
+        if n == 0 {
+            return Self::zero(false);
+        }
+        let s = n.unsigned_abs().to_string();
+        let digits = s.bytes().map(|b| b - b'0').collect::<Vec<u8>>();
+        let exp = (digits.len() as i32) - 1;
+        Self::from_parts(n < 0, digits, exp)
+    }
+
     fn from_js_str(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() {
@@ -905,6 +915,28 @@ fn format_number_parts_dec(
                 } else if dec.exp >= 6 {
                     dec.exp -= 6;
                     suffix_unit = Some(("\u{00a0}", "Mio."));
+                }
+            } else if cfg.lang == "en" && cfg.region.as_deref() == Some("IN") {
+                if is_compact_long {
+                    if dec.exp >= 7 {
+                        dec.exp -= 7;
+                        suffix_unit = Some((" ", "crore"));
+                    } else if dec.exp >= 5 {
+                        dec.exp -= 5;
+                        suffix_unit = Some((" ", "lakh"));
+                    } else if dec.exp >= 3 {
+                        dec.exp -= 3;
+                        suffix_unit = Some((" ", "thousand"));
+                    }
+                } else if dec.exp >= 7 {
+                    dec.exp -= 7;
+                    suffix_unit = Some(("", "Cr"));
+                } else if dec.exp >= 5 {
+                    dec.exp -= 5;
+                    suffix_unit = Some(("", "L"));
+                } else if dec.exp >= 3 {
+                    dec.exp -= 3;
+                    suffix_unit = Some(("", "K"));
                 }
             } else if is_compact_long {
                 if dec.exp >= 12 {
@@ -1909,7 +1941,14 @@ fn to_intl_decimal_input(vm: &mut Vm, arg: JsValue) -> EcmaResult<DecimalInput> 
     {
         return Ok(dec);
     }
-    Ok(DecimalInput::from_f64(vm.to_number_checked(arg)?))
+    if let Some(n) = vm.heap.as_bigint(arg) {
+        return Ok(DecimalInput::from_i128(n));
+    }
+    let num = vm.to_numeric_checked(arg)?;
+    if let Some(n) = vm.heap.as_bigint(num) {
+        return Ok(DecimalInput::from_i128(n));
+    }
+    Ok(DecimalInput::from_f64(vm.to_number(num)))
 }
 
 fn nf_format(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2945,9 +2984,13 @@ fn format_datetime_parts(
                 }
             };
             if let Some(ws) = wd_style {
+                const WEEKDAYS_SHORT_DE: [&str; 7] =
+                    ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."];
+                let is_de = cfg.locale.split('-').next() == Some("de");
                 let label = match ws {
                     "long" => WEEKDAYS_LONG[wd as usize % 7],
                     "narrow" => &WEEKDAYS_SHORT[wd as usize % 7][..1],
+                    _ if is_de => WEEKDAYS_SHORT_DE[wd as usize % 7],
                     _ => WEEKDAYS_SHORT[wd as usize % 7],
                 };
                 parts.push(("weekday", label.to_owned()));
@@ -3081,7 +3124,12 @@ fn format_datetime_parts(
             if let Some(fsd) = cfg.fractional_second_digits {
                 let full = format!("{ms:03}");
                 let frac = &full[..fsd.min(3)];
-                parts.push(("literal", ".".to_owned()));
+                let dec_sep = if cfg.numbering_system == "arab" {
+                    "\u{066b}"
+                } else {
+                    "."
+                };
+                parts.push(("literal", dec_sep.to_owned()));
                 parts.push(("fractionalSecond", frac.to_owned()));
             }
             emitted_time_num = true;
@@ -3123,6 +3171,24 @@ fn format_datetime_parts(
             "timeZoneName",
             format_time_zone_name(&cfg.time_zone, cfg.tz_offset_min, tzn),
         ));
+    }
+
+    if cfg.numbering_system != "latn" {
+        for (kind, value) in &mut parts {
+            if matches!(
+                *kind,
+                "year"
+                    | "relatedYear"
+                    | "month"
+                    | "day"
+                    | "hour"
+                    | "minute"
+                    | "second"
+                    | "fractionalSecond"
+            ) {
+                *value = transliterate_digits(value, &cfg.numbering_system);
+            }
+        }
     }
 
     Ok(parts)
@@ -3422,7 +3488,11 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             (None, Some(ln)) => ln,
             (None, None) => {
                 loc.numbering_system = None;
-                "latn".to_owned()
+                if loc.language == "ar" && loc.region.as_deref() == Some("EG") {
+                    "arab".to_owned()
+                } else {
+                    "latn".to_owned()
+                }
             }
         };
         let has_hour_component = time_style.is_some() || hour.is_some();

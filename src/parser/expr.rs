@@ -257,6 +257,11 @@ impl Parser {
                 return Ok(());
             }
             Expr::Assign { target, .. } => return self.validate_assign_target(target),
+            Expr::Conditional { .. } | Expr::Yield { .. } => {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
             _ => {}
         }
         if !self.is_strict {
@@ -318,6 +323,7 @@ impl Parser {
             && self.eat(&TokenKind::Arrow)
         {
             let saved = self.save_ctx();
+            self.allow_in = true;
             self.in_async = is_async;
             self.in_async_params = false;
             self.in_generator = false;
@@ -366,7 +372,7 @@ impl Parser {
         if !self.eat(&TokenKind::Question) {
             return Ok(cond);
         }
-        let then_expr = self.parse_assign_expr()?;
+        let then_expr = self.with_allow_in(true, |p| p.parse_assign_expr())?;
         self.expect(&TokenKind::Colon)?;
         let else_expr = self.parse_assign_expr()?;
         Ok(Expr::Conditional {
@@ -421,6 +427,7 @@ impl Parser {
         ) || (matches!(self.peek(), TokenKind::Await)
             && (self.in_async || self.is_module));
         let mut left = if min_bp <= 14
+            && self.allow_in
             && matches!(self.peek_at(1), TokenKind::In)
             && let TokenKind::PrivateIdent(name) = self.peek().clone()
         {
@@ -437,7 +444,7 @@ impl Parser {
         let mut saw_logical = false;
         let mut saw_nullish = false;
         while let Some((l_bp, r_bp, op)) = Self::binary_bp(self.peek()) {
-            if l_bp < min_bp {
+            if l_bp < min_bp || (op == BinOp::In && !self.allow_in) {
                 break;
             }
             if op == BinOp::Pow && left_is_unary {
@@ -737,7 +744,7 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.advance();
-                    let index = self.parse_expr()?;
+                    let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Index {
                         object: Box::new(expr),
@@ -758,7 +765,7 @@ impl Parser {
                     self.advance();
                     if matches!(self.peek(), TokenKind::LBracket) {
                         self.advance();
-                        let index = self.parse_expr()?;
+                        let index = self.with_allow_in(true, |p| p.parse_expr())?;
                         self.expect(&TokenKind::RBracket)?;
                         expr = Expr::Index {
                             object: Box::new(expr),
@@ -819,7 +826,7 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.advance();
-                    let index = self.parse_expr()?;
+                    let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Index {
                         object: Box::new(expr),
@@ -835,17 +842,20 @@ impl Parser {
 
     fn parse_arg_list(&mut self) -> EcmaResult<Vec<CallArg>> {
         self.expect(&TokenKind::LParen)?;
-        let mut args = Vec::new();
-        while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
-            if self.eat(&TokenKind::Ellipsis) {
-                args.push(CallArg::Spread(self.parse_assign_expr()?));
-            } else {
-                args.push(CallArg::Value(self.parse_assign_expr()?));
+        let args = self.with_allow_in(true, |p| {
+            let mut args = Vec::new();
+            while !matches!(p.peek(), TokenKind::RParen | TokenKind::Eof) {
+                if p.eat(&TokenKind::Ellipsis) {
+                    args.push(CallArg::Spread(p.parse_assign_expr()?));
+                } else {
+                    args.push(CallArg::Value(p.parse_assign_expr()?));
+                }
+                if !p.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+            Ok(args)
+        })?;
         self.expect(&TokenKind::RParen)?;
         Ok(args)
     }
@@ -1034,6 +1044,7 @@ impl Parser {
                 Ok(Expr::Ident("of".into()))
             }
             TokenKind::Static => {
+                self.validate_ident_ref("static")?;
                 self.advance();
                 Ok(Expr::Ident("static".into()))
             }
@@ -1043,7 +1054,7 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
-                let expr = self.parse_expr()?;
+                let expr = self.with_allow_in(true, |p| p.parse_expr())?;
                 self.expect(&TokenKind::RParen)?;
                 Ok(expr)
             }
@@ -1078,7 +1089,7 @@ impl Parser {
         let mut raw_parts = vec![head_raw];
         let mut exprs = Vec::new();
         loop {
-            exprs.push(self.parse_expr()?);
+            exprs.push(self.with_allow_in(true, |p| p.parse_expr())?);
             match self.advance() {
                 TokenKind::TemplateMiddle { cooked, raw } => {
                     parts.push(cooked);
@@ -1120,39 +1131,45 @@ impl Parser {
 
     fn parse_array_literal(&mut self) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LBracket)?;
-        let mut elems = Vec::new();
-        while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
-            if self.eat(&TokenKind::Comma) {
-                elems.push(ArrayElem::Hole);
-                continue;
+        let elems = self.with_allow_in(true, |p| {
+            let mut elems = Vec::new();
+            while !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                if p.eat(&TokenKind::Comma) {
+                    elems.push(ArrayElem::Hole);
+                    continue;
+                }
+                if p.eat(&TokenKind::Ellipsis) {
+                    elems.push(ArrayElem::Spread(p.parse_assign_expr()?));
+                } else {
+                    elems.push(ArrayElem::Value(p.parse_assign_expr()?));
+                }
+                if !p.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            if self.eat(&TokenKind::Ellipsis) {
-                elems.push(ArrayElem::Spread(self.parse_assign_expr()?));
-            } else {
-                elems.push(ArrayElem::Value(self.parse_assign_expr()?));
-            }
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+            Ok(elems)
+        })?;
         self.expect(&TokenKind::RBracket)?;
         Ok(Expr::Array(elems))
     }
 
     fn parse_object_literal(&mut self) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LBrace)?;
-        let mut props = Vec::new();
         let mut proto_data_count: u8 = 0;
-        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-            if self.eat(&TokenKind::Ellipsis) {
-                props.push(ObjectProp::Spread(self.parse_assign_expr()?));
-            } else {
-                props.push(self.parse_object_prop(&mut proto_data_count)?);
+        let props = self.with_allow_in(true, |p| {
+            let mut props = Vec::new();
+            while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                if p.eat(&TokenKind::Ellipsis) {
+                    props.push(ObjectProp::Spread(p.parse_assign_expr()?));
+                } else {
+                    props.push(p.parse_object_prop(&mut proto_data_count)?);
+                }
+                if !p.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+            Ok(props)
+        })?;
         self.expect(&TokenKind::RBrace)?;
         if proto_data_count > 1 {
             let mut look = 0usize;
@@ -1218,6 +1235,7 @@ impl Parser {
 
         if let Some(is_setter) = accessor_is_setter {
             let saved = self.save_ctx();
+            self.allow_in = true;
             self.in_async = false;
             self.in_async_params = false;
             self.in_static_block = false;
@@ -1264,6 +1282,7 @@ impl Parser {
 
         if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
             let saved = self.save_ctx();
+            self.allow_in = true;
             self.in_async = is_async;
             self.in_async_params = is_async;
             self.in_static_block = false;
@@ -1330,11 +1349,6 @@ impl Parser {
             }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
-            if self.is_strict && Self::is_strict_future_reserved(&name) {
-                return Err(EcmaError::SyntaxError(format!(
-                    "Unexpected strict mode reserved word '{name}'"
-                )));
-            }
             let default = self.parse_assign_expr()?;
             Ok(ObjectProp::KeyValue {
                 key,
@@ -1348,11 +1362,6 @@ impl Parser {
         } else {
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
-            if self.is_strict && Self::is_strict_future_reserved(&name) {
-                return Err(EcmaError::SyntaxError(format!(
-                    "Unexpected strict mode reserved word '{name}'"
-                )));
-            }
             Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Ident(name),
@@ -1468,21 +1477,6 @@ impl Parser {
             }
         }
         false
-    }
-
-    fn is_strict_future_reserved(name: &str) -> bool {
-        matches!(
-            name,
-            "implements"
-                | "interface"
-                | "let"
-                | "package"
-                | "private"
-                | "protected"
-                | "public"
-                | "static"
-                | "yield"
-        )
     }
 }
 

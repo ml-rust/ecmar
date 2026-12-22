@@ -2743,6 +2743,20 @@ impl Vm {
                     return Ok(());
                 }
                 let bag = self.resolve_prop_target(handle)?;
+                if !self.heap.is_extensible(bag)
+                    && self
+                        .heap
+                        .get_own_property(bag, &name, &self.shapes)
+                        .is_none()
+                {
+                    if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot add property {name}, object is not extensible{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
                 Ok(())
             }
@@ -3835,6 +3849,12 @@ impl Vm {
 
     /// Deletes own property `key` from `obj`, dispatching `Proxy` `deleteProperty` trap if applicable.
     pub(crate) fn delete_property(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<bool> {
+        if obj.is_null() || obj.is_undefined() {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot convert undefined or null to object{}",
+                self.format_stack_suffix()
+            )));
+        }
         let Some(h) = obj.as_handle() else {
             return Ok(true);
         };
