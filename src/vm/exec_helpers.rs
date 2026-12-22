@@ -1670,15 +1670,15 @@ impl Vm {
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
+        let osr_tier_up_threshold = if is_large_fn { 8 } else { 1 };
         let compiled = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
-            let needs_tier_up = !is_large_fn
-                && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
-                    !entry.disabled
-                        && entry.compiled.is_some()
-                        && !entry.optimized
-                        && entry.fast_execs >= 1
-                });
+            let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && !entry.optimized
+                    && entry.fast_execs >= osr_tier_up_threshold
+            });
             let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -1805,13 +1805,12 @@ impl Vm {
             compiled
         } else {
             let key = (proto_id, target);
-            let needs_tier_up = !is_large_fn
-                && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
-                    !entry.disabled
-                        && entry.compiled.is_some()
-                        && !entry.optimized
-                        && entry.fast_execs >= 1
-                });
+            let needs_tier_up = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+                !entry.disabled
+                    && entry.compiled.is_some()
+                    && !entry.optimized
+                    && entry.fast_execs >= osr_tier_up_threshold
+            });
             let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && entry.compiled.is_some()
@@ -2133,14 +2132,13 @@ impl Vm {
                 entry.compiled_ic_epoch != proto_ic_epoch && entry.recompile_count < max_recompiles;
             let tier_up = !entry.optimized && {
                 let proto = self.protos.get(idx);
-                let is_large_fn = proto.is_some_and(|p| p.reg_count > 64 || p.code.len() > 512);
                 let has_loop = proto.is_some_and(|p| {
                     p.code
                         .iter()
                         .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
                 });
                 let tier_up_threshold = if has_loop {
-                    if is_large_fn { 16 } else { 2 }
+                    if is_large_fn { 8 } else { 2 }
                 } else {
                     512
                 };
@@ -2151,7 +2149,11 @@ impl Vm {
             if !needs_recompile {
                 return;
             }
-            let optimize = !is_large_fn;
+            let optimize = if is_large_fn {
+                tier_up || entry.optimized
+            } else {
+                true
+            };
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
@@ -2172,15 +2174,14 @@ impl Vm {
                 self.stats.native_jit_compilations += 1;
             }
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
-                if let Some(new_fn) = recompiled {
-                    if let Some(old_fn) = entry.compiled.replace(new_fn)
-                        && self.jit_frames_len > 0
-                    {
-                        self.jit_retired_code.push(old_fn);
-                    }
-                    if optimize {
-                        entry.optimized = true;
-                    }
+                if let Some(new_fn) = recompiled
+                    && let Some(old_fn) = entry.compiled.replace(new_fn)
+                    && self.jit_frames_len > 0
+                {
+                    self.jit_retired_code.push(old_fn);
+                }
+                if optimize {
+                    entry.optimized = true;
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
                 entry.recompile_count = entry.recompile_count.saturating_add(1);
@@ -2301,7 +2302,7 @@ impl Vm {
                                 })
                             });
                             let tier_up_threshold = if has_loop {
-                                if is_large_fn { 16 } else { 2 }
+                                if is_large_fn { 8 } else { 2 }
                             } else {
                                 512
                             };
@@ -5018,6 +5019,118 @@ mod jit_deopt_tests {
         assert_eq!(v.as_number(), Some(expected as f64));
         let lex = realm.eval("g.call({ k: 999 }, 5)")?;
         assert_eq!(lex.as_number(), Some(15.0));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_large_fn_adaptive_tier2_selective_ssa_and_bounded_recompiles() -> EcmaResult<()> {
+        let mut src = String::from("function largeHot(n) {\n");
+        for i in 0..70 {
+            src.push_str(&format!("  let v{i} = {i};\n"));
+        }
+        src.push_str(
+            "  let acc = 0;\n\
+               for (let i = 0; i < n; i++) {\n\
+                 acc = (acc + i + v0 + v1 + v2 + v69) | 0;\n\
+                 v0 = (v0 + 1) | 0;\n\
+               }\n\
+               return acc;\n\
+             }\n\
+             function runLarge() {\n\
+               let total = 0;\n\
+               for (let k = 0; k < 20; k++) {\n\
+                 total = (total + largeHot(120)) | 0;\n\
+               }\n\
+               return total;\n\
+             }\n\
+             runLarge()",
+        );
+
+        let mut interp = crate::Realm::new()?;
+        interp.vm_mut().hot_threshold = u32::MAX;
+        let expected = interp.eval(&src)?;
+
+        let mut jit = crate::Realm::new()?;
+        let got = jit.eval(&src)?;
+        assert_eq!(got.as_number(), expected.as_number());
+
+        #[cfg(feature = "jit")]
+        {
+            let vm = jit.vm();
+            let large_entry = vm.jit_table.iter().enumerate().find_map(|(idx, slot)| {
+                let proto = vm.protos.get(idx)?;
+                if proto.reg_count > 64 || proto.code.len() > 512 {
+                    slot.as_ref()
+                } else {
+                    None
+                }
+            });
+            if let Some(entry) = large_entry {
+                assert!(entry.optimized, "large hot fn should promote to Tier-2");
+                assert!(
+                    entry.recompile_count <= 2,
+                    "large hot fn recompile_count exceeded bound: {}",
+                    entry.recompile_count
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jit_arrow_inliner_differential_arguments_exceptions_and_proto() -> EcmaResult<()> {
+        let script = "
+            const thrower = (x) => {
+                if (x === 37) throw new Error('boom');
+                return (x * 2 + 1) | 0;
+            };
+            function testExc() {
+                let sum = 0;
+                for (let i = 0; i < 60; i++) {
+                    try {
+                        sum = (sum + thrower(i)) | 0;
+                    } catch (e) {
+                        sum = (sum + 1000) | 0;
+                    }
+                }
+                return sum;
+            }
+            function testArgs(a, b) {
+                const arrow = (x) => arguments.length + arguments[0] + x;
+                let acc = 0;
+                for (let i = 0; i < 60; i++) {
+                    acc = (acc + arrow(i)) | 0;
+                }
+                return acc;
+            }
+            function testProtoSetter() {
+                const o = {};
+                let side = 0;
+                Object.defineProperty(Object.prototype, '__w13_prop', {
+                    configurable: true,
+                    set(v) { side = (side + v) | 0; }
+                });
+                const setter = (x) => { o.__w13_prop = x; return x; };
+                let acc = 0;
+                for (let i = 0; i < 60; i++) {
+                    acc = (acc + setter(i)) | 0;
+                }
+                delete Object.prototype.__w13_prop;
+                return (acc + side) | 0;
+            }
+            let r1 = testExc();
+            let r2 = testArgs(10, 20);
+            let r3 = testProtoSetter();
+            [r1, r2, r3].join(',')
+        ";
+
+        let mut interp = crate::Realm::new()?;
+        interp.vm_mut().hot_threshold = u32::MAX;
+        let expected = interp.eval(script)?;
+
+        let mut jit = crate::Realm::new()?;
+        let got = jit.eval(script)?;
+        assert_eq!(jit.format_value(got), interp.format_value(expected));
         Ok(())
     }
 }

@@ -817,7 +817,7 @@ struct IrState<'a> {
     ptr_ty: types::Type,
     ctx_ptr: Value,
     helpers_ptr: Value,
-    val_vars: Vec<Variable>,
+    val_vars: Vec<Option<Variable>>,
     i32_vars: Vec<Option<Variable>>,
     f64_vars: Vec<Option<Variable>>,
     active_i32_mask: Cell<u64>,
@@ -1048,15 +1048,19 @@ impl<'a> IrState<'a> {
         self.active_no_overflow_inc_mask.get()
     }
 
+    #[inline]
+    fn val_var(&self, reg: usize) -> Option<Variable> {
+        self.val_vars.get(reg).copied().flatten()
+    }
+
     fn box_active_modified_to_val_vars(&self, builder: &mut FunctionBuilder<'_>) {
         let mut mi = self.active_mod_i32_mask.get();
         while mi != 0 {
             let r = mi.trailing_zeros() as usize;
             mi &= mi - 1;
-            if let (Some(i32_var), Some(&val_var)) = (
-                self.i32_vars.get(r).copied().flatten(),
-                self.val_vars.get(r),
-            ) {
+            if let (Some(i32_var), Some(val_var)) =
+                (self.i32_vars.get(r).copied().flatten(), self.val_var(r))
+            {
                 let iv = builder.use_var(i32_var);
                 let boxed = self.box_i32(builder, iv);
                 builder.def_var(val_var, boxed);
@@ -1066,10 +1070,9 @@ impl<'a> IrState<'a> {
         while mf != 0 {
             let r = mf.trailing_zeros() as usize;
             mf &= mf - 1;
-            if let (Some(f64_var), Some(&val_var)) = (
-                self.f64_vars.get(r).copied().flatten(),
-                self.val_vars.get(r),
-            ) {
+            if let (Some(f64_var), Some(val_var)) =
+                (self.f64_vars.get(r).copied().flatten(), self.val_var(r))
+            {
                 let fv = builder.use_var(f64_var);
                 let boxed = self.box_f64_or_smi(builder, fv);
                 builder.def_var(val_var, boxed);
@@ -1078,7 +1081,7 @@ impl<'a> IrState<'a> {
     }
 
     fn get_local_f64(&self, reg: u16) -> Option<Value> {
-        if self.val_vars.is_empty()
+        if self.val_var(reg as usize).is_none()
             || (reg as usize) >= 64
             || self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
         {
@@ -1089,7 +1092,7 @@ impl<'a> IrState<'a> {
 
     fn set_local_f64(&self, reg: u16, fv: Value) {
         self.invalidate_local_ta_reg(reg);
-        if !self.val_vars.is_empty()
+        if self.val_var(reg as usize).is_some()
             && (reg as usize) < 64
             && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
             && self.active_f64_var(reg).is_none()
@@ -1102,7 +1105,7 @@ impl<'a> IrState<'a> {
     }
 
     fn set_local_f64_clean(&self, reg: u16, fv: Value) {
-        if !self.val_vars.is_empty()
+        if self.val_var(reg as usize).is_some()
             && (reg as usize) < 64
             && !self.boxed_mask.get(reg as usize).copied().unwrap_or(true)
             && self.active_f64_var(reg).is_none()
@@ -1139,7 +1142,7 @@ impl<'a> IrState<'a> {
             let r = dirty.trailing_zeros() as usize;
             dirty &= dirty - 1;
             if let Some(fv) = self.local_f64[r].get()
-                && let Some(&var) = self.val_vars.get(r)
+                && let Some(var) = self.val_var(r)
             {
                 let boxed = self.box_f64(builder, fv);
                 builder.def_var(var, boxed);
@@ -1166,7 +1169,7 @@ impl<'a> IrState<'a> {
         } else if let Some(f64_var) = self.active_f64_var(reg) {
             let fv = builder.use_var(f64_var);
             Some(self.box_f64_or_smi(builder, fv))
-        } else if let Some(&var) = self.val_vars.get(idx) {
+        } else if let Some(var) = self.val_var(idx) {
             if let Some(fv) = self.get_local_f64(reg)
                 && (self.local_f64_dirty.get() & (1u64 << reg)) != 0
             {
@@ -1220,7 +1223,7 @@ impl<'a> IrState<'a> {
             builder.def_var(i32_var, iv);
         } else if let Some(f64_var) = self.active_f64_var(reg) {
             self.unbox_number_to_var(builder, val, f64_var, pc);
-        } else if let Some(&var) = self.val_vars.get(idx) {
+        } else if let Some(var) = self.val_var(idx) {
             builder.def_var(var, val);
         } else {
             let regs_ptr = builder.ins().load(
@@ -1249,7 +1252,10 @@ impl<'a> IrState<'a> {
         let active_i32 = self.active_i32_mask.get();
         let active_f64 = self.active_f64_mask.get();
         let local_f64_dirty = self.local_f64_dirty.get();
-        for (r, &var) in self.val_vars.iter().enumerate() {
+        for (r, &maybe_var) in self.val_vars.iter().enumerate() {
+            let Some(var) = maybe_var else {
+                continue;
+            };
             if (mask & (1u64 << r)) != 0 && !self.boxed_mask.get(r).copied().unwrap_or(false) {
                 let val = if (active_i32 & (1u64 << r)) != 0
                     && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
@@ -1989,11 +1995,57 @@ fn build_ir<'a>(
 
     let is_large_fn = reg_count > 64 || proto.code.len() > 512;
     let use_mem_regs = is_large_fn || !optimize;
-    let ssa_reg_count = if use_mem_regs { 0 } else { reg_count };
-    let mut val_vars = Vec::with_capacity(ssa_reg_count);
-    for _ in 0..ssa_reg_count {
-        val_vars.push(builder.declare_var(types::I64));
-    }
+    let val_vars: Vec<Option<Variable>> = if !optimize {
+        Vec::new()
+    } else if !is_large_fn {
+        (0..reg_count)
+            .map(|_| Some(builder.declare_var(types::I64)))
+            .collect()
+    } else {
+        // Selective 16-reg SSA for large Tier-2 functions: promote the top 16
+        // unboxed registers (< 64 so u64 masks stay exact) by static loop read+write count.
+        let mut counts = [0u32; 64];
+        let mut in_loop = vec![false; proto.code.len()];
+        let mut has_loop = false;
+        for (pc, op) in proto.code.iter().enumerate() {
+            if let OpCode::LoopBack { target } = *op {
+                let start = (target as usize).min(pc);
+                for flag in in_loop.iter_mut().take(pc + 1).skip(start) {
+                    *flag = true;
+                }
+                has_loop = true;
+            }
+        }
+        for (pc, op) in proto.code.iter().enumerate() {
+            if has_loop && !in_loop[pc] {
+                continue;
+            }
+            let (uses, defs) = op_use_def(*op, u64::MAX);
+            let mut m = uses | defs;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if r < reg_count && !boxed_mask.get(r).copied().unwrap_or(true) {
+                    counts[r] = counts[r].saturating_add(1);
+                }
+            }
+        }
+        let mut ranked: Vec<(usize, u32)> = counts
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, c)| c > 0)
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(16);
+        let mut vars = vec![None; reg_count.min(64)];
+        for (r, _) in ranked {
+            if let Some(slot) = vars.get_mut(r) {
+                *slot = Some(builder.declare_var(types::I64));
+            }
+        }
+        vars
+    };
     let live_at = compute_liveness(&proto.code, reg_count);
     let ir_analysis = ir::analyze(
         proto,
@@ -2152,7 +2204,10 @@ fn build_ir<'a>(
     );
     builder.def_var(slot_gen_ptr_var, sg_ptr_init);
 
-    for (r, &var) in val_vars.iter().enumerate() {
+    for (r, &maybe_var) in val_vars.iter().enumerate() {
+        let Some(var) = maybe_var else {
+            continue;
+        };
         if osr_entry.is_some() || r < proto.param_count as usize {
             let val = builder.ins().load(
                 types::I64,
@@ -2360,8 +2415,10 @@ fn build_ir<'a>(
             let Some(i32_var) = state.i32_vars.get(r).copied().flatten() else {
                 continue;
             };
-            if (tloop.guard_i32_mask & (1u64 << r)) != 0 {
-                let val = builder.use_var(state.val_vars[r]);
+            if (tloop.guard_i32_mask & (1u64 << r)) != 0
+                && let Some(val_var) = state.val_var(r)
+            {
+                let val = builder.use_var(val_var);
                 let is_i = state.is_int(builder, val);
                 let ok_blk = builder.create_block();
                 let deopt_blk = builder.create_block();
@@ -2383,8 +2440,10 @@ fn build_ir<'a>(
             let Some(f64_var) = state.f64_vars.get(r).copied().flatten() else {
                 continue;
             };
-            if (tloop.guard_f64_mask & (1u64 << r)) != 0 {
-                let val = builder.use_var(state.val_vars[r]);
+            if (tloop.guard_f64_mask & (1u64 << r)) != 0
+                && let Some(val_var) = state.val_var(r)
+            {
+                let val = builder.use_var(val_var);
                 state.unbox_number_to_var(builder, val, f64_var, tloop.header as u32);
             } else {
                 let zero_f = builder.ins().f64const(0.0);
@@ -2411,7 +2470,7 @@ fn build_ir<'a>(
                                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, b, 0);
                         (b, non_neg)
                     } else {
-                        let bound_v = builder.use_var(state.val_vars[bound_reg as usize]);
+                        let bound_v = builder.use_var(state.val_var(bound_reg as usize)?);
                         let is_i = state.is_int(builder, bound_v);
                         let b = builder.ins().ireduce(types::I32, bound_v);
                         let non_neg =
@@ -2428,7 +2487,10 @@ fn build_ir<'a>(
             };
             for (hta, &(_, _, ptr_var, len_var, _)) in tloop.hoisted_tas.iter().zip(ta_vars.iter())
             {
-                let val = builder.use_var(state.val_vars[hta.reg as usize]);
+                let Some(val_var) = state.val_var(hta.reg as usize) else {
+                    continue;
+                };
+                let val = builder.use_var(val_var);
                 let shift_32 = builder.ins().iconst(types::I64, 32);
                 let prefix = builder.ins().ushr(val, shift_32);
                 let want_ta = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
@@ -2940,7 +3002,8 @@ fn emit_op(
         }
         OpCode::Move { dst, src } => {
             if let Some(fv) = state.get_local_f64(src)
-                && !state.val_vars.is_empty()
+                && state.val_var(src as usize).is_some()
+                && state.val_var(dst as usize).is_some()
                 && (dst as usize) < 64
                 && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true)
                 && state.active_f64_var(dst).is_none()
@@ -6067,7 +6130,7 @@ fn emit_get_index(
         let use_local_f64 = (ta_tag == FAST_META_TA_F32 || ta_tag == FAST_META_TA_F64)
             && state.active_f64_var(dst).is_none()
             && state.active_i32_var(dst).is_none()
-            && !state.val_vars.is_empty()
+            && state.val_var(dst as usize).is_some()
             && (dst as usize) < 64
             && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
         let hit_block = builder.create_block();
@@ -6185,7 +6248,7 @@ fn emit_get_index(
             let prev_f64 = state.local_f64[dst as usize].get();
             let prev_dirty = state.local_f64_dirty.get();
             state.clear_local_f64_reg(dst);
-            if let Some(&var) = state.val_vars.get(dst as usize) {
+            if let Some(var) = state.val_var(dst as usize) {
                 builder.def_var(var, slow_val);
             }
             state.jump_deopt(builder, pc + 1);
@@ -6247,7 +6310,7 @@ fn emit_get_index(
         && (emit_f32 || emit_f64)
         && state.active_f64_var(dst).is_none()
         && state.active_i32_var(dst).is_none()
-        && !state.val_vars.is_empty()
+        && state.val_var(dst as usize).is_some()
         && (dst as usize) < 64
         && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true);
 
@@ -6548,7 +6611,7 @@ fn emit_get_index(
         let prev_f64 = state.local_f64[dst as usize].get();
         let prev_dirty = state.local_f64_dirty.get();
         state.clear_local_f64_reg(dst);
-        if let Some(&var) = state.val_vars.get(dst as usize) {
+        if let Some(var) = state.val_var(dst as usize) {
             builder.def_var(var, slow_val);
         }
         state.jump_deopt(builder, pc + 1);
@@ -9497,7 +9560,7 @@ fn emit_arith(
         let a_i32 = state.active_i32_var(a_reg);
         let b_i32 = state.active_i32_var(b_reg);
         let dst_f64 = state.active_f64_var(dst);
-        let can_local_f64 = !state.val_vars.is_empty()
+        let can_local_f64 = state.val_var(dst as usize).is_some()
             && (dst as usize) < 64
             && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true)
             && state.active_i32_var(dst).is_none();
