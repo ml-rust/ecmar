@@ -22,11 +22,16 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
         vm.alloc_builtin(function_ctor)?
     };
     if let Some(fn_proto) = vm.function_proto {
-        if let Some(nid) = func_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => Some(id.0),
-            _ => None,
-        }) {
-            vm.set_native_prop(nid, "prototype", JsValue::from_handle(fn_proto))?;
+        if let Some(fh) = func_ctor.as_handle() {
+            let bag = vm.resolve_prop_target(fh)?;
+            let proto_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+            let _ = vm.heap.define_property(
+                bag,
+                "prototype",
+                JsValue::from_handle(fn_proto),
+                proto_desc,
+                &mut vm.shapes,
+            )?;
         }
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm.heap.define_property(
@@ -379,5 +384,14 @@ fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         validate_strict_params(&params)?;
     }
     let source = format!("(function({params}) {{\n{body}\n}})");
-    vm.eval_source(&source)
+    let func = vm.eval_source(&source)?;
+    if let Some(fh) = func.as_handle() {
+        let bag = vm.resolve_prop_target(fh)?;
+        let name_val = vm.heap.alloc_string("anonymous")?;
+        let name_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, name_desc, &mut vm.shapes)?;
+    }
+    Ok(func)
 }

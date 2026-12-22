@@ -1690,7 +1690,7 @@ fn check_callable(val: JsValue, label: &str) -> EcmaResult<Option<JsValue>> {
 
 fn has_desc_prop(vm: &Vm, desc_val: JsValue, desc_h: Handle, key: &str) -> bool {
     match desc_h.kind() {
-        HeapKind::Array => {
+        HeapKind::Array | HeapKind::RegExp | HeapKind::Promise | HeapKind::TypedArray => {
             if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&desc_h).copied()
                 && vm.heap.get_own_property(bag, key, &vm.shapes).is_some()
             {
@@ -1726,11 +1726,39 @@ fn get_desc_prop(
     }
 }
 
+fn array_existing_element_desc(
+    vm: &Vm,
+    arr_h: Handle,
+    idx: u32,
+) -> Option<(JsValue, PropertyDescriptor)> {
+    let HeapObject::Array(a) = vm.heap.get(arr_h)? else {
+        return None;
+    };
+    let elem = a.get(idx as usize).copied()?;
+    if elem.is_empty() {
+        return None;
+    }
+    Some((
+        elem,
+        PropertyDescriptor::data(PropertyAttributes::new(true, true, true)),
+    ))
+}
+
 fn apply_define_property(
     vm: &mut Vm,
     target: Handle,
     key: &str,
     desc_val: JsValue,
+) -> EcmaResult<()> {
+    apply_define_property_with_array(vm, target, key, desc_val, None)
+}
+
+fn apply_define_property_with_array(
+    vm: &mut Vm,
+    target: Handle,
+    key: &str,
+    desc_val: JsValue,
+    array_elem: Option<(Handle, u32)>,
 ) -> EcmaResult<()> {
     let Some(desc_h) = desc_val.as_handle().filter(|h| is_object_like_handle(*h)) else {
         return Err(EcmaError::TypeError(
@@ -1738,7 +1766,12 @@ fn apply_define_property(
         ));
     };
 
-    let existing = vm.heap.get_property_descriptor(target, key, &vm.shapes);
+    let existing = vm
+        .heap
+        .get_property_descriptor(target, key, &vm.shapes)
+        .or_else(|| {
+            array_elem.and_then(|(arr_h, idx)| array_existing_element_desc(vm, arr_h, idx))
+        });
     let own_enumerable = get_desc_prop(vm, desc_val, desc_h, "enumerable")?;
     let own_configurable = get_desc_prop(vm, desc_val, desc_h, "configurable")?;
     let own_value = get_desc_prop(vm, desc_val, desc_h, "value")?;
@@ -1955,6 +1988,13 @@ fn apply_define_property(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
+        if let Some((arr_h, idx)) = array_elem
+            && let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
+            && let Some(slot) = a.get_mut(idx as usize)
+        {
+            *slot = value;
+            vm.heap.write_barrier(arr_h.index() as usize);
+        }
     }
     if key == "name" {
         let _ = vm
@@ -2319,7 +2359,7 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
                     "Cannot define property on array with non-writable length".into(),
                 ));
             }
-            apply_define_property(vm, target_h, &key, desc)?;
+            apply_define_property_with_array(vm, target_h, &key, desc, Some((arr_h, idx)))?;
             if idx >= old_len {
                 set_array_backing_length(vm, arr_h, idx as usize + 1)?;
             }
@@ -2682,7 +2722,7 @@ fn get_own_descriptor_for(
                         | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
                     ) => Ok(Some((
                         JsValue::from_handle(*prototype),
-                        PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                        PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
                     ))),
                     _ => Ok(None),
                 },
@@ -2882,37 +2922,51 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    if let Some(target_h) = target_h
-        && let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h))
-    {
-        let keys = vm.own_keys(props);
-        for key in keys {
-            let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
-                continue;
-            };
-            if !desc.attrs.enumerable {
-                continue;
-            }
-            let desc_val = vm.get_property(props, &key)?;
-            if let Some(ah) = array_h
-                && key == "length"
-            {
-                apply_array_set_length(vm, ah, desc_val)?;
-            } else if let Some(ah) = array_h
-                && let Some(idx) = parse_array_index_str(&key)
-            {
-                let (old_len, writable) = get_array_length_and_writable(vm, ah);
-                if idx >= old_len && !writable {
-                    return Err(EcmaError::TypeError(
-                        "Cannot define property on array with non-writable length".into(),
-                    ));
+    if let Some(target_h) = target_h {
+        if let Some(props_h) = props.as_handle()
+            && props_h.kind() == HeapKind::String
+            && vm.heap.get_string(props_h).is_some_and(|s| !s.is_empty())
+        {
+            return Err(EcmaError::TypeError(
+                "Property description must be an object".into(),
+            ));
+        }
+        if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
+            let keys = vm.own_keys(props);
+            for key in keys {
+                let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
+                    continue;
+                };
+                if !desc.attrs.enumerable {
+                    continue;
                 }
-                apply_define_property(vm, target_h, &key, desc_val)?;
-                if idx >= old_len {
-                    set_array_backing_length(vm, ah, idx as usize + 1)?;
+                let desc_val = vm.get_property(props, &key)?;
+                if let Some(ah) = array_h
+                    && key == "length"
+                {
+                    apply_array_set_length(vm, ah, desc_val)?;
+                } else if let Some(ah) = array_h
+                    && let Some(idx) = parse_array_index_str(&key)
+                {
+                    let (old_len, writable) = get_array_length_and_writable(vm, ah);
+                    if idx >= old_len && !writable {
+                        return Err(EcmaError::TypeError(
+                            "Cannot define property on array with non-writable length".into(),
+                        ));
+                    }
+                    apply_define_property_with_array(
+                        vm,
+                        target_h,
+                        &key,
+                        desc_val,
+                        Some((ah, idx)),
+                    )?;
+                    if idx >= old_len {
+                        set_array_backing_length(vm, ah, idx as usize + 1)?;
+                    }
+                } else {
+                    apply_define_property(vm, target_h, &key, desc_val)?;
                 }
-            } else {
-                apply_define_property(vm, target_h, &key, desc_val)?;
             }
         }
     }
@@ -3433,6 +3487,14 @@ fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 "Cannot convert undefined or null to object".into(),
             ));
         }
+        if let Some(props_h) = props.as_handle()
+            && props_h.kind() == HeapKind::String
+            && vm.heap.get_string(props_h).is_some_and(|s| !s.is_empty())
+        {
+            return Err(EcmaError::TypeError(
+                "Property description must be an object".into(),
+            ));
+        }
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
             let keys = vm.own_keys(props);
             for key in keys {
@@ -3485,18 +3547,18 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
             return Ok(target);
         }
         let current = match vm.heap.get(th) {
-            Some(HeapObject::Object(o)) => Some((o.proto, o.frozen)),
+            Some(HeapObject::Object(o)) => Some((o.proto, o.frozen || !o.extensible)),
             Some(HeapObject::Function(f)) => Some((f.proto, false)),
             Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
             _ => None,
         };
-        if let Some((cur_proto, frozen)) = current {
+        if let Some((cur_proto, non_extensible)) = current {
             if cur_proto == proto {
                 return Ok(target);
             }
-            if frozen {
+            if non_extensible {
                 return Err(EcmaError::TypeError(
-                    "Cannot change prototype of frozen object".into(),
+                    "Cannot change prototype of non-extensible object".into(),
                 ));
             }
             let mut walk = proto;

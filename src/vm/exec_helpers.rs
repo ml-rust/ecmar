@@ -983,6 +983,22 @@ impl Vm {
             return crate::builtins::proxy_construct(self, ch, args, new_target.unwrap_or(ctor));
         }
         if ch.kind() == HeapKind::NativeFn {
+            if let Some(HeapObject::NativeFn(id)) = self.heap.get(ch)
+                && let Some(NativeCallable::Bound {
+                    target, bound_args, ..
+                }) = self.natives.get(id.0 as usize)
+            {
+                let target = *target;
+                let mut combined_args = Vec::with_capacity(bound_args.len() + args.len());
+                combined_args.extend_from_slice(bound_args);
+                combined_args.extend_from_slice(args);
+                let effective_nt = if new_target == Some(ctor) || new_target.is_none() {
+                    Some(target)
+                } else {
+                    new_target
+                };
+                return self.exec_new_with_target(target, &combined_args, effective_nt);
+            }
             let ctor_proto = match self.heap.get(ch) {
                 Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
                     Some(

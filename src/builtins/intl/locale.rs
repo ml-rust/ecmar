@@ -54,6 +54,8 @@ pub(crate) struct ParsedLocale {
     pub(crate) numbering_system: Option<String>,
     pub(crate) numeric: Option<bool>,
     pub(crate) case_first: Option<String>,
+    pub(crate) region_override: Option<String>,
+    pub(crate) subdivision: Option<String>,
 }
 
 impl ParsedLocale {
@@ -187,6 +189,8 @@ fn likely_subtags(
         "vi" => (Some("Latn"), Some("VN")),
         "tr" => (Some("Latn"), Some("TR")),
         "sv" => (Some("Latn"), Some("SE")),
+        "fa" => (Some("Arab"), Some("IR")),
+        "fil" => (Some("Latn"), Some("PH")),
         _ => (None, None),
     }
 }
@@ -300,6 +304,8 @@ pub(crate) fn parse_bcp47(raw: &str) -> EcmaResult<ParsedLocale> {
         numbering_system: None,
         numeric: None,
         case_first: None,
+        region_override: None,
+        subdivision: None,
     };
 
     let mut seen_singletons: Vec<u8> = Vec::new();
@@ -407,6 +413,16 @@ fn apply_u_ext(locale: &mut ParsedLocale, key: &str, val: Option<&str>) {
                 Some("false") => Some(false),
                 _ => Some(true),
             };
+        }
+        "rg" => {
+            locale.region_override = val
+                .filter(|v| v.len() >= 2 && v.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic))
+                .map(|v| v[..2].to_ascii_uppercase());
+        }
+        "sd" => {
+            locale.subdivision = val
+                .filter(|v| v.len() >= 2 && v.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic))
+                .map(|v| v[..2].to_ascii_uppercase());
         }
         _ => {}
     }
@@ -719,9 +735,9 @@ fn locale_get_collations(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         return string_array(vm, &[col]);
     }
     let list: &[&str] = match loc.language.as_str() {
-        "zh" => &["pinyin", "stroke", "zhuyin", "unihan", "big5han", "gb2312"],
-        "de" => &["phonebk", "emoji", "eor"],
-        "es" => &["trad", "emoji", "eor"],
+        "zh" => &["big5han", "gb2312", "pinyin", "stroke", "unihan", "zhuyin"],
+        "de" => &["emoji", "eor", "phonebk"],
+        "es" => &["emoji", "eor", "trad"],
         _ => &["emoji", "eor"],
     };
     string_array(vm, list)
@@ -749,7 +765,13 @@ fn locale_get_numbering_systems(
     if let Some(nu) = loc.numbering_system.as_deref() {
         return string_array(vm, &[nu]);
     }
-    string_array(vm, &["latn"])
+    let list: &[&str] = match (loc.language.as_str(), loc.region.as_deref()) {
+        ("ar", Some("SA")) => &["arab"],
+        ("ar", _) => &["latn", "arab"],
+        ("hi", _) => &["latn", "deva"],
+        _ => &["latn"],
+    };
+    string_array(vm, list)
 }
 
 fn script_text_direction(script: &str) -> Option<&'static str> {
@@ -757,8 +779,11 @@ fn script_text_direction(script: &str) -> Option<&'static str> {
         "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Rohg" | "Samr" | "Mand" => {
             Some("rtl")
         }
-        "Zzzz" | "Zyyy" | "Zinh" => None,
-        _ => Some("ltr"),
+        "Latn" | "Cyrl" | "Grek" | "Hans" | "Hant" | "Jpan" | "Kore" | "Thai" | "Deva" | "Beng"
+        | "Guru" | "Gujr" | "Orya" | "Taml" | "Telu" | "Knda" | "Mlym" | "Sinh" | "Mymr"
+        | "Khmr" | "Laoo" | "Tibt" | "Armn" | "Geor" | "Ethi" | "Copt" | "Cher" | "Cans"
+        | "Zxxx" => Some("ltr"),
+        _ => None,
     }
 }
 
@@ -784,10 +809,10 @@ fn locale_get_time_zones(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
     };
     let zones: &[&str] = match region {
         "US" => &[
-            "America/New_York",
             "America/Chicago",
             "America/Denver",
             "America/Los_Angeles",
+            "America/New_York",
         ],
         "GB" => &["Europe/London"],
         "DE" => &["Europe/Berlin"],
@@ -816,11 +841,36 @@ fn locale_get_first_day_of_week(
 
 fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let loc = extract_locale(vm, this)?;
-    let region = loc.region.clone().or_else(|| loc.maximized().region);
-    let first_day: i32 = match region.as_deref() {
-        Some("US" | "CA" | "JP" | "BR" | "IL" | "SA" | "EG") => 7,
+    let region = loc
+        .region_override
+        .clone()
+        .or_else(|| loc.region.clone())
+        .or_else(|| loc.subdivision.clone())
+        .or_else(|| loc.maximized().region);
+    let fw_day: Option<i32> = match loc.first_day_of_week.as_deref() {
+        Some("mon") => Some(1),
+        Some("tue") => Some(2),
+        Some("wed") => Some(3),
+        Some("thu") => Some(4),
+        Some("fri") => Some(5),
+        Some("sat") => Some(6),
+        Some("sun") => Some(7),
+        _ => None,
+    };
+    let first_day: i32 = fw_day.unwrap_or(match region.as_deref() {
+        Some("US" | "CA" | "JP" | "BR" | "IL" | "SA" | "EG" | "IN" | "PH") => 7,
         Some("AE" | "AF" | "BH" | "IQ" | "IR" | "KW" | "OM" | "QA") => 6,
         _ => 1,
+    });
+    let weekend_days: Vec<JsValue> = match region.as_deref() {
+        Some(
+            "AF" | "AE" | "BH" | "DZ" | "EG" | "IQ" | "JO" | "KW" | "LY" | "OM" | "QA" | "SA"
+            | "SD" | "SY" | "YE",
+        ) => {
+            vec![JsValue::from_int(4), JsValue::from_int(5)]
+        }
+        Some("IR") => vec![JsValue::from_int(5)],
+        _ => vec![JsValue::from_int(6), JsValue::from_int(7)],
     };
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let _ = vm.heap.set_property(
@@ -829,17 +879,12 @@ fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         JsValue::from_int(first_day),
         &mut vm.shapes,
     )?;
-    let weekend = vm
-        .heap
-        .alloc_array(vec![JsValue::from_int(6), JsValue::from_int(7)])?;
+    let weekend = vm.heap.alloc_array(weekend_days)?;
     let _ = vm.heap.set_property(
         obj,
         "weekend",
         JsValue::from_handle(weekend),
         &mut vm.shapes,
     )?;
-    let _ = vm
-        .heap
-        .set_property(obj, "minimalDays", JsValue::from_int(1), &mut vm.shapes)?;
     Ok(JsValue::from_handle(obj))
 }

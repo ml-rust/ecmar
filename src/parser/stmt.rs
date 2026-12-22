@@ -358,7 +358,19 @@ impl Parser {
         let mut escaped_directive_indices = Vec::new();
         while !self.is_eof() {
             let start_pos = self.pos;
-            let mut stmt = self.parse_stmt()?;
+            let mut stmt = if is_module {
+                match self.peek() {
+                    TokenKind::Import
+                        if !matches!(self.peek_at(1), TokenKind::Dot | TokenKind::LParen) =>
+                    {
+                        self.parse_import_decl()?
+                    }
+                    TokenKind::Export => self.parse_export_decl()?,
+                    _ => self.parse_stmt()?,
+                }
+            } else {
+                self.parse_stmt()?
+            };
             self.process_directive_stmt(
                 start_pos,
                 &mut stmt,
@@ -546,10 +558,6 @@ impl Parser {
             TokenKind::Let => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
-            TokenKind::Import if !matches!(self.peek_at(1), TokenKind::Dot | TokenKind::LParen) => {
-                self.parse_import_decl()
-            }
-            TokenKind::Export => self.parse_export_decl(),
             TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
             TokenKind::Async
                 if matches!(self.peek_at(1), TokenKind::Function)
@@ -1598,8 +1606,14 @@ impl Parser {
         }
         self.expect(&TokenKind::LBrace)?;
         let mut import_type = None;
+        let mut seen_keys = HashSet::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             let key = self.expect_property_name()?;
+            if !seen_keys.insert(key.clone()) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Duplicate import attribute key '{key}'"
+                )));
+            }
             self.expect(&TokenKind::Colon)?;
             let val = self.expect_string_lit()?;
             if key == "type" {
@@ -1631,7 +1645,9 @@ impl Parser {
         let mut namespace_binding = None;
         let mut named = Vec::new();
         if matches!(self.peek(), TokenKind::Ident(_)) {
-            default_binding = Some(self.expect_ident()?);
+            let name = self.expect_ident()?;
+            self.validate_binding_name(&name)?;
+            default_binding = Some(name);
             if self.eat(&TokenKind::Comma) {
                 self.parse_import_clause_tail(&mut namespace_binding, &mut named)?;
             }
@@ -1658,7 +1674,9 @@ impl Parser {
     ) -> EcmaResult<()> {
         if self.eat(&TokenKind::Star) {
             self.expect_contextual("as")?;
-            *namespace_binding = Some(self.expect_ident()?);
+            let name = self.expect_ident()?;
+            self.validate_binding_name(&name)?;
+            *namespace_binding = Some(name);
             return Ok(());
         }
         self.expect(&TokenKind::LBrace)?;
@@ -1669,6 +1687,7 @@ impl Parser {
             } else {
                 imported.clone()
             };
+            self.validate_binding_name(&local)?;
             named.push(ImportSpec { imported, local });
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -1716,7 +1735,11 @@ impl Parser {
         }
         if self.eat(&TokenKind::LBrace) {
             let mut specs = Vec::new();
+            let mut local_was_string = false;
             while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                if matches!(self.peek(), TokenKind::String(_)) {
+                    local_was_string = true;
+                }
                 let local = self.expect_property_name()?;
                 let exported = if self.eat_contextual("as") {
                     self.expect_property_name()?
@@ -1736,6 +1759,11 @@ impl Parser {
             } else {
                 (None, None)
             };
+            if source.is_none() && local_was_string {
+                return Err(EcmaError::SyntaxError(
+                    "A string literal cannot be used as a local export binding".into(),
+                ));
+            }
             self.eat_semi()?;
             return Ok(Stmt::Export(ExportDecl::Named {
                 specs,
@@ -2185,37 +2213,95 @@ where
 
 fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
     let mut exported = HashSet::new();
-    let mut add = |name: String| -> EcmaResult<()> {
+    let mut add_export = |name: String| -> EcmaResult<()> {
         if !exported.insert(name.clone()) {
             return Err(EcmaError::SyntaxError(format!("Duplicate export '{name}'")));
         }
         Ok(())
     };
+    let mut lex_names = HashSet::new();
+    let mut plain_funcs = HashSet::new();
+    let mut var_names = Vec::new();
+    let mut buf = Vec::new();
+    let mut local_export_refs = Vec::new();
+
     for stmt in body {
-        let Stmt::Export(decl) = stmt else {
-            continue;
-        };
-        match decl {
-            ExportDecl::Default(_) => add("default".into())?,
-            ExportDecl::All {
-                namespace: Some(ns),
-                ..
-            } => add(ns.clone())?,
-            ExportDecl::All {
-                namespace: None, ..
-            } => {}
-            ExportDecl::Named { specs, .. } => {
-                for spec in specs {
-                    add(spec.exported.clone())?;
+        match stmt {
+            Stmt::Import(imp) => {
+                if let Some(def) = &imp.default_binding {
+                    add_strict_lexical(def.clone(), &mut lex_names, &plain_funcs)?;
+                }
+                if let Some(ns) = &imp.namespace_binding {
+                    add_strict_lexical(ns.clone(), &mut lex_names, &plain_funcs)?;
+                }
+                for spec in &imp.named {
+                    add_strict_lexical(spec.local.clone(), &mut lex_names, &plain_funcs)?;
                 }
             }
-            ExportDecl::Decl(inner) => {
-                let mut names = Vec::new();
-                collect_stmt_bound_names(inner, &mut names);
-                for name in names {
-                    add(name)?;
+            Stmt::Export(decl) => match decl {
+                ExportDecl::Default(expr) => {
+                    add_export("default".into())?;
+                    match expr.as_ref() {
+                        Expr::Function(f) => {
+                            if let Some(name) = &f.name {
+                                add_strict_lexical(name.clone(), &mut lex_names, &plain_funcs)?;
+                            }
+                        }
+                        Expr::Class(c) => {
+                            if let Some(name) = &c.name {
+                                add_strict_lexical(name.clone(), &mut lex_names, &plain_funcs)?;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                ExportDecl::All {
+                    namespace: Some(ns),
+                    ..
+                } => add_export(ns.clone())?,
+                ExportDecl::All {
+                    namespace: None, ..
+                } => {}
+                ExportDecl::Named { specs, source, .. } => {
+                    for spec in specs {
+                        add_export(spec.exported.clone())?;
+                        if source.is_none() {
+                            local_export_refs.push(spec.local.as_str());
+                        }
+                    }
+                }
+                ExportDecl::Decl(inner) => {
+                    collect_lexical_names(inner, true, &mut lex_names, &mut plain_funcs, &mut buf)?;
+                    collect_var_declared_names(inner, &mut var_names);
+                    let mut names = Vec::new();
+                    collect_stmt_bound_names(inner, &mut names);
+                    for name in names {
+                        add_export(name)?;
+                    }
+                }
+            },
+            other => {
+                collect_lexical_names(other, true, &mut lex_names, &mut plain_funcs, &mut buf)?;
+                collect_var_declared_names(other, &mut var_names);
             }
+        }
+    }
+
+    let mut var_set = HashSet::new();
+    for name in var_names {
+        if lex_names.contains(&name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+        var_set.insert(name);
+    }
+
+    for local in local_export_refs {
+        if !lex_names.contains(local) && !var_set.contains(local) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Export '{local}' is not defined"
+            )));
         }
     }
     Ok(())

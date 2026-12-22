@@ -2825,27 +2825,65 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         let out = vm.heap.alloc_array(removed)?;
         return Ok(JsValue::from_handle(out));
     }
-    let (opt_h, mut elems) = read_array_like(vm, this)?;
-    let len = elems.len();
+    let (opt_h, len) = if let Some(h) = array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        (Some(h), len)
+    } else {
+        require_object_like(this)?;
+        let len = to_length(vm, this)?;
+        (None, len)
+    };
     let start = match args.first() {
         Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
         _ => 0,
     };
-    let del_count = match args.get(1) {
-        None => len.saturating_sub(start),
-        Some(v) => {
-            let n = to_integer_or_infinity(vm, *v)?;
-            if n <= 0.0 || n.is_nan() {
+    let (insert_count, del_count) = match args.len() {
+        0 => (0, 0),
+        1 => (0, len.saturating_sub(start)),
+        _ => {
+            let n = to_integer_or_infinity(vm, args[1])?;
+            let dc = if n <= 0.0 || n.is_nan() {
                 0
             } else {
                 (n.trunc() as usize).min(len.saturating_sub(start))
-            }
+            };
+            (args.len() - 2, dc)
         }
     };
+    if (len as u128) + (insert_count as u128) - (del_count as u128) > MAX_SAFE_LENGTH as u128 {
+        return Err(EcmaError::TypeError("Invalid array length".into()));
+    }
     let species = array_species_create(vm, this, del_count)?;
+    if species.is_none() && del_count > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let mut elems = if let Some(h) = opt_h {
+        match vm.heap.get(h) {
+            Some(HeapObject::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        let clamped = len.min(65_535);
+        let mut out = Vec::with_capacity(clamped.min(1024));
+        for i in 0..clamped {
+            let key = Vm::number_to_value(i as f64);
+            if has_array_like_index(vm, this, i) {
+                out.push(vm.get_index(this, key)?);
+            } else {
+                out.push(JsValue::empty());
+            }
+        }
+        out
+    };
+    let clamped_len = elems.len();
+    let clamped_start = start.min(clamped_len);
+    let clamped_del = del_count.min(clamped_len.saturating_sub(clamped_start));
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     let removed: Vec<JsValue> = elems
-        .splice(start..start + del_count, items.iter().copied())
+        .splice(
+            clamped_start..clamped_start + clamped_del,
+            items.iter().copied(),
+        )
         .collect();
     if let Some(h) = opt_h {
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
@@ -2853,10 +2891,10 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         }
     } else {
         let new_len = elems.len();
-        for (i, val) in elems.iter().enumerate().skip(start) {
+        for (i, val) in elems.iter().enumerate().skip(clamped_start) {
             write_array_like_slot(vm, this, i, *val)?;
         }
-        for i in new_len..len {
+        for i in new_len..clamped_len {
             let _ = vm.delete_property(this, JsValue::from_int(i as i32))?;
         }
         vm.set_property(this, "length", JsValue::from_int(new_len as i32))?;
@@ -3049,11 +3087,16 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             "Array.prototype.sort comparator must be a function or undefined".into(),
         ));
     }
-    let (opt_h, mut elems) = if let Some(h) = dense_array_handle(vm, this) {
+    let (opt_h, mut elems, write_via_ops) = if let Some(h) = dense_array_handle(vm, this) {
+        let len = dense_array_len(vm, h).unwrap_or(0);
+        if len <= 1 {
+            return Ok(this);
+        }
         let mut elems = match vm.heap.get(h) {
             Some(HeapObject::Array(a)) => a.clone(),
             _ => Vec::new(),
         };
+        let mut had_proto_hole = false;
         if elems.iter().any(|v| v.is_empty()) {
             let mark = vm.save_roots();
             vm.push_root(this);
@@ -3068,6 +3111,7 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                     if slot.is_empty()
                         && let Some(val) = read_array_hole(vm, this, i)?
                     {
+                        had_proto_hole = true;
                         vm.push_root(val);
                         *slot = val;
                     }
@@ -3077,10 +3121,14 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             vm.restore_roots(mark);
             res?;
         }
-        (Some(h), elems)
+        (Some(h), elems, had_proto_hole)
     } else {
         require_object_like(this)?;
-        let len = to_length(vm, this)?.min(65_535);
+        let len = to_length(vm, this)?;
+        if len <= 1 {
+            return Ok(this);
+        }
+        let len = len.min(65_535);
         let mut elems = Vec::with_capacity(len.min(1024));
         for i in 0..len {
             let key = Vm::number_to_value(i as f64);
@@ -3090,10 +3138,10 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 elems.push(JsValue::empty());
             }
         }
-        (None, elems)
+        (None, elems, true)
     };
     sort_elements(vm, &mut elems, cmp)?;
-    if let Some(h) = opt_h {
+    if !write_via_ops && let Some(h) = opt_h {
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             *a = elems;
         }

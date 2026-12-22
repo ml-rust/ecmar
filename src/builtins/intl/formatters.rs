@@ -50,6 +50,7 @@ struct NumberFormatData {
     use_grouping: bool,
     notation: String,
     sign_display: String,
+    bound_format: Option<JsValue>,
 }
 
 impl HostData for NumberFormatData {
@@ -58,6 +59,11 @@ impl HostData for NumberFormatData {
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(f) = self.bound_format {
+            visitor(f);
+        }
     }
 }
 
@@ -506,16 +512,21 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 use_grouping,
                 notation,
                 sign_display,
+                bound_format: None,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
     })?;
 
+    let format_getter = vm.alloc_builtin(nf_format_getter)?;
+    set_fn_meta(vm, format_getter, "get format", 0)?;
+    let getter_attrs = PropertyAttributes::new(false, false, true);
+    vm.define_accessor(proto, "format", Some(format_getter), None, getter_attrs)?;
+
     attach_methods_meta(
         vm,
         proto,
         &[
-            ("format", nf_format, 1),
             ("formatToParts", nf_format_to_parts, 1),
             ("formatRange", nf_format_range, 2),
             ("formatRangeToParts", nf_format_range_to_parts, 2),
@@ -525,7 +536,38 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
     Ok(())
 }
 
+fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.NumberFormat receiver".into(),
+        ));
+    };
+    let cached = vm
+        .heap
+        .host_data::<NumberFormatData>(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected Intl.NumberFormat receiver".into()))?
+        .bound_format;
+    if let Some(f) = cached {
+        return Ok(f);
+    }
+    let target = vm.alloc_builtin(nf_format)?;
+    let id = NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::Bound {
+        target,
+        this_arg: this,
+        bound_args: Vec::new(),
+    });
+    let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    let bound = JsValue::from_handle(bh);
+    set_fn_meta(vm, bound, "", 1)?;
+    if let Some(data) = vm.heap.host_data_mut::<NumberFormatData>(h) {
+        data.bound_format = Some(bound);
+    }
+    Ok(bound)
+}
+
 fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = nf_data(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -533,8 +575,8 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "formatRange requires start and end arguments".into(),
         ));
     }
-    let start = vm.to_number(start_arg);
-    let end = vm.to_number(end_arg);
+    let start = vm.to_number_checked(start_arg)?;
+    let end = vm.to_number_checked(end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in formatRange".into(),
@@ -559,6 +601,7 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = nf_data(vm, this)?;
     let start_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -566,8 +609,8 @@ fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             "formatRangeToParts requires start and end arguments".into(),
         ));
     }
-    let start = vm.to_number(start_arg);
-    let end = vm.to_number(end_arg);
+    let start = vm.to_number_checked(start_arg)?;
+    let end = vm.to_number_checked(end_arg)?;
     if start.is_nan() || end.is_nan() {
         return Err(EcmaError::RangeError(
             "Invalid number in formatRangeToParts".into(),
@@ -743,6 +786,7 @@ struct DateTimeFormatData {
     second: Option<String>,
     hour_cycle: Option<String>,
     hour12: bool,
+    bound_format: Option<JsValue>,
 }
 
 fn canonicalize_calendar(cal: &str) -> &str {
@@ -820,6 +864,11 @@ impl HostData for DateTimeFormatData {
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(f) = self.bound_format {
+            visitor(f);
+        }
     }
 }
 
@@ -906,6 +955,7 @@ const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sa
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DateTimeInputKind {
+    Date,
     Instant,
     PlainDateTime,
     PlainDate,
@@ -980,7 +1030,7 @@ fn format_datetime_parts(
     input: &DateTimeInput,
 ) -> EcmaResult<Vec<(&'static str, String)>> {
     let adjusted = match input.kind {
-        DateTimeInputKind::Instant => {
+        DateTimeInputKind::Date | DateTimeInputKind::Instant => {
             if !input.ms.is_finite() || input.ms.abs() > 8.64e15 {
                 return Err(EcmaError::RangeError("Invalid time value".into()));
             }
@@ -1039,7 +1089,7 @@ fn format_datetime_parts(
     };
 
     let (allow_y, allow_m, allow_d, allow_wd, allow_time) = match input.kind {
-        DateTimeInputKind::Instant | DateTimeInputKind::PlainDateTime => {
+        DateTimeInputKind::Date | DateTimeInputKind::Instant | DateTimeInputKind::PlainDateTime => {
             (true, true, true, true, true)
         }
         DateTimeInputKind::PlainDate => (true, true, true, true, false),
@@ -1060,7 +1110,8 @@ fn format_datetime_parts(
         )
     } else {
         match input.kind {
-            DateTimeInputKind::Instant
+            DateTimeInputKind::Date
+            | DateTimeInputKind::Instant
             | DateTimeInputKind::PlainDateTime
             | DateTimeInputKind::PlainDate => (
                 None,
@@ -1285,8 +1336,10 @@ fn format_datetime_parts(
         }
     }
 
-    if input.kind == DateTimeInputKind::Instant
-        && let Some(tzn) = cfg.time_zone_name.as_deref()
+    if matches!(
+        input.kind,
+        DateTimeInputKind::Date | DateTimeInputKind::Instant
+    ) && let Some(tzn) = cfg.time_zone_name.as_deref()
     {
         if !parts.is_empty() {
             let sep = if has_time { " " } else { ", " };
@@ -1301,17 +1354,17 @@ fn format_datetime_parts(
     Ok(parts)
 }
 
-fn extract_datetime_input(vm: &Vm, val: JsValue) -> EcmaResult<DateTimeInput> {
+fn extract_datetime_input(vm: &mut Vm, val: JsValue) -> EcmaResult<DateTimeInput> {
     if val.is_undefined() {
         return Ok(DateTimeInput {
-            kind: DateTimeInputKind::Instant,
+            kind: DateTimeInputKind::Date,
             ms: now_ms(),
         });
     }
     if let Some(h) = val.as_handle() {
         if let Some(d) = vm.heap.host_data::<DateData>(h) {
             return Ok(DateTimeInput {
-                kind: DateTimeInputKind::Instant,
+                kind: DateTimeInputKind::Date,
                 ms: d.0,
             });
         }
@@ -1366,8 +1419,8 @@ fn extract_datetime_input(vm: &Vm, val: JsValue) -> EcmaResult<DateTimeInput> {
         }
     }
     Ok(DateTimeInput {
-        kind: DateTimeInputKind::Instant,
-        ms: vm.to_number(val),
+        kind: DateTimeInputKind::Date,
+        ms: vm.to_number_checked(val)?,
     })
 }
 
@@ -1502,6 +1555,7 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             second,
             hour_cycle,
             hour12,
+            bound_format: None,
         };
         let obj = ctor_instance(vm, this, proto)?;
         vm.heap.set_host_data(obj, Box::new(data))?;
@@ -1527,7 +1581,19 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
 }
 
 fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = dtf_data(vm, this)?;
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.DateTimeFormat receiver".into(),
+        ));
+    };
+    let cached = vm
+        .heap
+        .host_data::<DateTimeFormatData>(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected Intl.DateTimeFormat receiver".into()))?
+        .bound_format;
+    if let Some(f) = cached {
+        return Ok(f);
+    }
     let target = vm.alloc_builtin(dtf_format)?;
     let id = NativeFnId(vm.natives.len() as u32);
     vm.natives.push(NativeCallable::Bound {
@@ -1535,9 +1601,13 @@ fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         this_arg: this,
         bound_args: Vec::new(),
     });
-    let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
-    set_fn_meta(vm, JsValue::from_handle(h), "", 1)?;
-    Ok(JsValue::from_handle(h))
+    let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    let bound = JsValue::from_handle(bh);
+    set_fn_meta(vm, bound, "", 1)?;
+    if let Some(data) = vm.heap.host_data_mut::<DateTimeFormatData>(h) {
+        data.bound_format = Some(bound);
+    }
+    Ok(bound)
 }
 
 fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1551,6 +1621,11 @@ fn dtf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     }
     let in1 = extract_datetime_input(vm, start_arg)?;
     let in2 = extract_datetime_input(vm, end_arg)?;
+    if in1.kind != in2.kind {
+        return Err(EcmaError::TypeError(
+            "formatRange arguments must have the same type".into(),
+        ));
+    }
     let cfg = dtf_data(vm, this)?;
     let p1 = format_datetime_parts(cfg, &in1)?;
     let p2 = format_datetime_parts(cfg, &in2)?;
@@ -1580,6 +1655,11 @@ fn dtf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     }
     let in1 = extract_datetime_input(vm, start_arg)?;
     let in2 = extract_datetime_input(vm, end_arg)?;
+    if in1.kind != in2.kind {
+        return Err(EcmaError::TypeError(
+            "formatRangeToParts arguments must have the same type".into(),
+        ));
+    }
     let cfg = dtf_data(vm, this)?;
     let p1 = format_datetime_parts(cfg, &in1)?;
     let p2 = format_datetime_parts(cfg, &in2)?;
@@ -1748,6 +1828,7 @@ struct CollatorData {
     numeric: bool,
     ignore_punctuation: bool,
     case_first: String,
+    bound_compare: Option<JsValue>,
 }
 
 impl HostData for CollatorData {
@@ -1756,6 +1837,11 @@ impl HostData for CollatorData {
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(f) = self.bound_compare {
+            visitor(f);
+        }
     }
 }
 
@@ -1936,6 +2022,7 @@ fn install_collator(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResu
                 numeric,
                 ignore_punctuation,
                 case_first,
+                bound_compare: None,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -1960,10 +2047,13 @@ fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
             "Expected Intl.Collator receiver".into(),
         ));
     };
-    if vm.heap.host_data::<CollatorData>(h).is_none() {
-        return Err(EcmaError::TypeError(
-            "Expected Intl.Collator receiver".into(),
-        ));
+    let cached = vm
+        .heap
+        .host_data::<CollatorData>(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected Intl.Collator receiver".into()))?
+        .bound_compare;
+    if let Some(f) = cached {
+        return Ok(f);
     }
     let target = vm.alloc_builtin(collator_compare)?;
     let id = NativeFnId(vm.natives.len() as u32);
@@ -1973,8 +2063,12 @@ fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
         bound_args: Vec::new(),
     });
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
-    set_fn_meta(vm, JsValue::from_handle(bh), "", 2)?;
-    Ok(JsValue::from_handle(bh))
+    let bound = JsValue::from_handle(bh);
+    set_fn_meta(vm, bound, "", 2)?;
+    if let Some(data) = vm.heap.host_data_mut::<CollatorData>(h) {
+        data.bound_compare = Some(bound);
+    }
+    Ok(bound)
 }
 
 fn collator_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -489,6 +489,9 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
 
 fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
+    if parsed.unicode_sets {
+        validate_unicode_sets_char_classes(source)?;
+    }
     if has_u_or_v {
         validate_unicode_char_class_ranges(source, parsed.unicode_sets)?;
     }
@@ -2455,6 +2458,161 @@ fn consume_class_atom(chars: &[char], i: usize) -> Option<(usize, bool)> {
     }
 }
 
+fn is_class_set_reserved_double_punctuator(ch: char) -> bool {
+    matches!(
+        ch,
+        '&' | '!'
+            | '#'
+            | '$'
+            | '%'
+            | '*'
+            | '+'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '^'
+            | '`'
+            | '~'
+    )
+}
+
+/// Validates ES2024 `unicodeSets` (`v` flag) character class syntax:
+/// rejects unescaped `ClassSetSyntaxCharacter` (`(`, `)`, `{`, `}`, `/`, `|`, lone `-`),
+/// unclosed nested classes, and `ClassSetReservedDoublePunctuator` pairs (except binary
+/// `&&` / `--` between two class set operands).
+fn validate_unicode_sets_char_classes(pattern: &str) -> EcmaResult<()> {
+    if !pattern.contains('[') {
+        return Ok(());
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i = if i + 1 < chars.len() { i + 2 } else { i + 1 };
+            }
+            '[' => {
+                validate_unicode_sets_class_body(&chars, &mut i)?;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult<()> {
+    *i += 1; // consume '['
+    if *i < chars.len() && chars[*i] == '^' {
+        *i += 1;
+    }
+    let mut has_operand = false;
+    let mut mode: Option<char> = None; // Some('&') or Some('-')
+    let mut expect_operand = false;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        match ch {
+            ']' => {
+                if expect_operand {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: incomplete class set operation".into(),
+                    ));
+                }
+                *i += 1;
+                return Ok(());
+            }
+            '(' | ')' | '{' | '}' | '/' | '|' => {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Invalid RegExp: unescaped '{ch}' in character class with v flag"
+                )));
+            }
+            '[' => {
+                validate_unicode_sets_class_body(chars, i)?;
+                has_operand = true;
+                expect_operand = false;
+            }
+            '\\' => {
+                let Some((next, _is_cc)) = consume_class_atom(chars, *i) else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: unterminated escape in character class".into(),
+                    ));
+                };
+                *i = next;
+                has_operand = true;
+                expect_operand = false;
+            }
+            '-' => {
+                if chars.get(*i + 1) == Some(&'-') {
+                    if !has_operand
+                        || expect_operand
+                        || mode == Some('&')
+                        || chars.get(*i + 2) == Some(&'-')
+                    {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid '--' in character class with v flag".into(),
+                        ));
+                    }
+                    mode = Some('-');
+                    expect_operand = true;
+                    *i += 2;
+                } else {
+                    if !has_operand || expect_operand || mode.is_some() {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid '-' in character class with v flag".into(),
+                        ));
+                    }
+                    *i += 1;
+                    let Some((after_second, second_is_cc)) = consume_class_atom(chars, *i) else {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid character class range".into(),
+                        ));
+                    };
+                    if second_is_cc {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid character class range".into(),
+                        ));
+                    }
+                    *i = after_second;
+                    has_operand = true;
+                    expect_operand = false;
+                }
+            }
+            '&' if chars.get(*i + 1) == Some(&'&') => {
+                if !has_operand
+                    || expect_operand
+                    || mode == Some('-')
+                    || chars.get(*i + 2) == Some(&'&')
+                {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid RegExp: invalid '&&' in character class with v flag".into(),
+                    ));
+                }
+                mode = Some('&');
+                expect_operand = true;
+                *i += 2;
+            }
+            _ => {
+                if is_class_set_reserved_double_punctuator(ch) && chars.get(*i + 1) == Some(&ch) {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Invalid RegExp: invalid double punctuator '{ch}{ch}' in character class with v flag"
+                    )));
+                }
+                *i += 1;
+                has_operand = true;
+                expect_operand = false;
+            }
+        }
+    }
+    Err(EcmaError::SyntaxError(
+        "Invalid RegExp: unterminated character class".into(),
+    ))
+}
+
 /// Validates that no character class range in Unicode (`u`/`v`) mode uses a
 /// character class escape (`\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\p{...}`, `\P{...}`)
 /// as either endpoint.
@@ -2583,6 +2741,8 @@ fn preprocess_annex_b_backrefs(pattern: &str, has_u_or_v: bool) -> Cow<'_, str> 
     }
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut changed = false;
+    let mut closed_captures = 0usize;
+    let mut open_groups: Vec<bool> = Vec::new();
     in_class = false;
     i = 0;
     while i < chars.len() {
@@ -2635,8 +2795,15 @@ fn preprocess_annex_b_backrefs(pattern: &str, has_u_or_v: bool) -> Cow<'_, str> 
                         .saturating_add((d as u32 - '0' as u32) as usize);
                 }
                 if dec_val >= 1 && dec_val <= capture_count {
-                    for &c in &chars[i..j] {
-                        out.push(c);
+                    if dec_val > closed_captures {
+                        // Forward reference to a capturing group that has not yet
+                        // been defined always matches the empty string in JS.
+                        out.push_str("(?:)");
+                        changed = true;
+                    } else {
+                        for &c in &chars[i..j] {
+                            out.push(c);
+                        }
                     }
                     i = j;
                 } else if let Some((byte, len)) = try_octal_class_escape(&chars, i) {
@@ -2657,6 +2824,23 @@ fn preprocess_annex_b_backrefs(pattern: &str, has_u_or_v: bool) -> Cow<'_, str> 
         } else if ch == '[' {
             in_class = true;
             out.push('[');
+            i += 1;
+        } else if ch == '(' {
+            let next = chars.get(i + 1).copied();
+            let is_capturing = match next {
+                Some('?') => {
+                    chars.get(i + 2) == Some(&'<') && !matches!(chars.get(i + 3), Some('=' | '!'))
+                }
+                _ => true,
+            };
+            open_groups.push(is_capturing);
+            out.push('(');
+            i += 1;
+        } else if ch == ')' {
+            if open_groups.pop() == Some(true) {
+                closed_captures += 1;
+            }
+            out.push(')');
             i += 1;
         } else {
             out.push(ch);
