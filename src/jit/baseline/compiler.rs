@@ -1740,35 +1740,6 @@ mod x86_64_impl {
             self.a.patch_rel32(j_end, end_pos);
         }
 
-        fn emit_smi_binary(
-            &mut self,
-            pc: u32,
-            dst: u16,
-            a_reg: u16,
-            b_reg: u16,
-            emit_op: impl FnOnce(&mut X64Asm) -> Option<usize>,
-        ) {
-            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
-            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
-            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
-            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
-            let ovf = emit_op(&mut self.a);
-            self.emit_store_smi_rax(dst);
-            let j_done = self.a.jmp_rel32();
-
-            let slow_pos = self.a.pos();
-            self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s2, slow_pos);
-            if let Some(o) = ovf {
-                self.a.patch_rel32(o, slow_pos);
-            }
-            self.emit_single_op(pc);
-
-            let done_pos = self.a.pos();
-            self.a.patch_rel32(j_done, done_pos);
-        }
-
         fn emit_smi_binary_f64(
             &mut self,
             pc: u32,
@@ -1875,25 +1846,6 @@ mod x86_64_impl {
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
             }
-            self.emit_single_op(pc);
-
-            let done_pos = self.a.pos();
-            self.a.patch_rel32(j_done, done_pos);
-        }
-
-        fn emit_smi_cmp(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, cond: Cond) {
-            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
-            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
-            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
-            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
-            self.a.cmp_rr32(Reg::Rax, Reg::Rcx);
-            self.emit_store_bool(dst, cond);
-            let j_done = self.a.jmp_rel32();
-
-            let slow_pos = self.a.pos();
-            self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s2, slow_pos);
             self.emit_single_op(pc);
 
             let done_pos = self.a.pos();
@@ -2532,7 +2484,7 @@ mod x86_64_impl {
                     e.exit_ok_patches.push(j);
                 }
                 OpCode::IncLocal { dst } => e.emit_inc_local(pc, dst),
-                OpCode::Add { dst, a, b } => {
+                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                     e.emit_smi_binary_f64(
                         pc,
                         dst,
@@ -2544,12 +2496,6 @@ mod x86_64_impl {
                         },
                         |asm| asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
                     );
-                }
-                OpCode::AddInt { dst, a, b } => {
-                    e.emit_smi_binary(pc, dst, a, b, |asm| {
-                        asm.add_rr32(Reg::Rax, Reg::Rcx);
-                        Some(asm.jcc_rel32(Cond::O))
-                    });
                 }
                 OpCode::Sub { dst, a, b } => {
                     e.emit_smi_binary_f64(
@@ -2581,10 +2527,7 @@ mod x86_64_impl {
                         asm.xor_rr32(Reg::Rax, Reg::Rcx);
                     });
                 }
-                OpCode::LessInt { dst, a, b } => {
-                    e.emit_smi_cmp(pc, dst, a, b, Cond::L);
-                }
-                OpCode::Lt { dst, a, b } => {
+                OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
                     e.emit_smi_cmp_f64(pc, dst, a, b, Cond::L, Cond::B);
                 }
                 OpCode::LtEq { dst, a, b } => {
