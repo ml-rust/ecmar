@@ -3196,4 +3196,35 @@ mod tests {
             .expect("eval default params");
         assert_eq!(ok.as_bool(), Some(true));
     }
+
+    #[test]
+    fn destructuring_clears_tdz_per_binding_for_later_defaults() {
+        let mut realm = Realm::new().expect("create realm");
+        let val = realm
+            .eval(
+                r#"
+                const r1 = (function(o) {
+                    const { margin = 0, marginTop = margin, marginRight = marginTop + 5 } = o;
+                    return margin + ',' + marginTop + ',' + marginRight;
+                })({});
+                const r2 = (function(arr) {
+                    let [a = 10, b = a * 2] = arr;
+                    return a + ',' + b;
+                })([]);
+                let selfRefThrew = false;
+                try {
+                    (function(o) {
+                        const { a = a } = o;
+                        return a;
+                    })({});
+                } catch (e) {
+                    selfRefThrew = e instanceof ReferenceError;
+                }
+                const { topA = 7, topB = topA + 1 } = {};
+                r1 + '|' + r2 + '|' + selfRefThrew + '|' + topB
+                "#,
+            )
+            .expect("eval destructuring tdz");
+        assert_eq!(realm.format_value(val), "0,0,5|10,20|true|8");
+    }
 }

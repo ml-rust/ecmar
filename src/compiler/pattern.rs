@@ -32,12 +32,19 @@ impl Compiler {
         name: &str,
         val_reg: u16,
     ) -> EcmaResult<()> {
+        let is_lexical = matches!(
+            kind,
+            VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+        );
         if self.cur()?.is_script {
             let name_idx = self.cur_mut()?.add_string_const(name)?;
             self.cur_mut()?.emit(OpCode::SetGlobal {
                 name_idx,
                 src: val_reg,
             });
+            if is_lexical {
+                self.clear_script_tdz(name);
+            }
             Ok(())
         } else {
             let local_reg = if kind == VarKind::Var {
@@ -60,6 +67,9 @@ impl Compiler {
                     dst: local_reg,
                     src: val_reg,
                 });
+            }
+            if is_lexical {
+                self.set_local_tdz(local_reg, false);
             }
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(name, local_reg)?;
