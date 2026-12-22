@@ -4046,7 +4046,7 @@ impl Vm {
         }
         if !self.sync_jit && !has_loop {
             let work = u64::from(proto_hotness).saturating_mul((code_len as u64).max(1));
-            let work_target = u64::from(self.jit_loop_free_threshold.max(64)).saturating_mul(64);
+            let work_target = u64::from(self.jit_loop_free_threshold.max(64)).saturating_mul(16);
             if work < work_target {
                 return;
             }

@@ -770,9 +770,10 @@ impl Vm {
             return jit_loop_free_threshold;
         }
         let ops = (code_len as u64).max(1);
-        let work_target = u64::from(jit_loop_free_threshold.max(64)).saturating_mul(64);
+        let floor = u64::from(jit_loop_free_threshold);
+        let work_target = u64::from(jit_loop_free_threshold.max(64)).saturating_mul(16);
         let calls = work_target.div_ceil(ops);
-        u32::try_from(calls.clamp(32, 4_096)).unwrap_or(4_096)
+        u32::try_from(calls.clamp(floor.min(4_096), 4_096)).unwrap_or(4_096)
     }
 
     #[cfg(feature = "jit")]
