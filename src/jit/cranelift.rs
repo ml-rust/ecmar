@@ -12310,7 +12310,7 @@ mod tests {
 
         // Fast path: Float32Array(16) executes straight-line and returns 28.0.
         let ok_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[mat16]);
-        assert_eq!(ok_out, JitOutcome::Value(JsValue::from_number(28.0).to_bits()));
+        assert_eq!(ok_out, JitOutcome::Value(JsValue::from_f64(28.0).to_bits()));
 
         // OOB path: Float32Array(4) bails out cleanly at pc 3 (len <= 12).
         let oob_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[short4]);
