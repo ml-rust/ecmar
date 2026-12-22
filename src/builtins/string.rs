@@ -760,15 +760,16 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         }
         let rep_cow = value_as_cow(vm, rep_arg);
         let (out, cache_update) = {
-            let cached_hit = if !global && !sticky {
-                vm.lookup_regex_exec_cache(&regex, receiver_handle, 0)
-            } else {
-                None
-            };
             let s = vm
                 .heap
                 .as_str(this)
                 .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            let cached_hit = if !global && !sticky {
+                vm.lookup_regex_exec_cache(&regex, receiver_handle, 0)
+                    .or_else(|| vm.lookup_regexp_results_cache(&regex, &s, 0))
+            } else {
+                None
+            };
             replace_with_regex_plain(
                 &s,
                 &regex,
@@ -780,6 +781,12 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             )?
         };
         if let Some((matched, spans)) = cache_update {
+            if !global
+                && !sticky
+                && let Some(s) = vm.heap.flatten_string(receiver_handle).map(str::to_owned)
+            {
+                vm.store_regexp_results_cache(&regex, &s, 0, matched, spans.clone());
+            }
             vm.store_regex_exec_cache(regex, receiver_handle, 0, matched, spans);
         }
         return match out {

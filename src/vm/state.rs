@@ -284,6 +284,57 @@ pub(crate) struct RegexExecCache {
     pub(crate) spans: Option<Vec<OptCaptureSpan>>,
 }
 
+/// Entry in the V8-style 256-slot content-keyed `RegExpResultsCache`.
+#[derive(Debug, Clone)]
+pub(crate) struct RegExpResultCacheEntry {
+    pub(crate) regex: std::sync::Arc<regexr::Regex>,
+    pub(crate) input: String,
+    pub(crate) start_byte: usize,
+    pub(crate) matched: bool,
+    pub(crate) spans: Option<Vec<OptCaptureSpan>>,
+}
+
+#[inline]
+fn regexp_cache_slot(
+    regex: &std::sync::Arc<regexr::Regex>,
+    input: &str,
+    start_byte: usize,
+) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h ^= std::sync::Arc::as_ptr(regex) as usize as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= start_byte as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    for &b in input.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h ^ (h >> 16)) as usize & 255
+}
+
+/// Looks up a 256-slot content-keyed `RegExpResultsCache` slice for `(regex, input, start_byte)`.
+#[inline]
+pub(crate) fn lookup_regexp_results_cache_slice<'a>(
+    cache: &'a [Option<RegExpResultCacheEntry>],
+    regex: &std::sync::Arc<regexr::Regex>,
+    input: &str,
+    start_byte: usize,
+) -> Option<(bool, Option<&'a [OptCaptureSpan]>)> {
+    if cache.is_empty() || input.len() > 128 {
+        return None;
+    }
+    let slot = regexp_cache_slot(regex, input, start_byte);
+    let entry = cache.get(slot)?.as_ref()?;
+    if std::sync::Arc::ptr_eq(&entry.regex, regex)
+        && entry.start_byte == start_byte
+        && entry.input == input
+    {
+        Some((entry.matched, entry.spans.as_deref()))
+    } else {
+        None
+    }
+}
+
 /// `#[repr(C)]` entry in the epoch-gated `GetGlobal` inline cache.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -433,6 +484,8 @@ pub struct Vm {
     pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Single-entry weak cache of the most recent regex match/capture result (cleared on GC).
     pub(crate) regex_exec_cache: Option<RegexExecCache>,
+    /// Lazy 256-slot content-keyed `RegExpResultsCache` (V8-style; empty until first insert).
+    pub(crate) regexp_results_cache: Vec<Option<RegExpResultCacheEntry>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
     /// Saved `async` function frames awaiting pending promises.
@@ -611,6 +664,7 @@ impl Vm {
             regexp_match_bag_shape: None,
             regex_cache: FxHashMap::default(),
             regex_exec_cache: None,
+            regexp_results_cache: Vec::new(),
             pending_exception: None,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
@@ -805,6 +859,55 @@ impl Vm {
             matched,
             spans,
         });
+    }
+
+    /// Looks up the 256-slot content-keyed `RegExpResultsCache` for `(regex, input, start_byte)`.
+    #[inline]
+    pub(crate) fn lookup_regexp_results_cache(
+        &self,
+        regex: &std::sync::Arc<regexr::Regex>,
+        input: &str,
+        start_byte: usize,
+    ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
+        lookup_regexp_results_cache_slice(&self.regexp_results_cache, regex, input, start_byte)
+    }
+
+    /// Inserts or updates a slot in the lazy 256-slot content-keyed `RegExpResultsCache`.
+    /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
+    #[inline]
+    pub(crate) fn store_regexp_results_cache(
+        &mut self,
+        regex: &std::sync::Arc<regexr::Regex>,
+        input: &str,
+        start_byte: usize,
+        matched: bool,
+        spans: Option<Vec<OptCaptureSpan>>,
+    ) {
+        if input.len() > 128 {
+            return;
+        }
+        if self.regexp_results_cache.is_empty() {
+            self.regexp_results_cache.resize_with(256, || None);
+        }
+        let slot = regexp_cache_slot(regex, input, start_byte);
+        if let Some(existing) = self.regexp_results_cache.get(slot).and_then(|o| o.as_ref())
+            && std::sync::Arc::ptr_eq(&existing.regex, regex)
+            && existing.start_byte == start_byte
+            && existing.input == input
+            && spans.is_none()
+            && existing.spans.is_some()
+        {
+            return;
+        }
+        if let Some(cell) = self.regexp_results_cache.get_mut(slot) {
+            *cell = Some(RegExpResultCacheEntry {
+                regex: std::sync::Arc::clone(regex),
+                input: input.to_owned(),
+                start_byte,
+                matched,
+                spans,
+            });
+        }
     }
 
     /// Returns the cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
@@ -1073,6 +1176,7 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, bag);
+                self.heap.write_barrier(obj.index() as usize);
                 self.array_props_len = self.array_props.len() as u64;
                 Ok(bag)
             }
@@ -1597,9 +1701,6 @@ impl Vm {
         for proto in self.native_protos.values() {
             roots.push(JsValue::from_handle(*proto));
         }
-        for bag in self.array_props.values() {
-            roots.push(JsValue::from_handle(*bag));
-        }
         for tpl in self.template_cache.values() {
             roots.push(JsValue::from_handle(*tpl));
         }
@@ -1671,9 +1772,9 @@ impl Vm {
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
         self.gather_gc_roots(&mut roots, Some(&mut root_upvalues));
-        let (reclaimed, pending_finalizers) = self
-            .heap
-            .collect_garbage_with_finalizers(&roots, &root_upvalues);
+        let (reclaimed, pending_finalizers) =
+            self.heap
+                .collect_garbage_with_finalizers(&roots, &root_upvalues, &self.array_props);
         roots.clear();
         root_upvalues.clear();
         self.gc_roots_scratch = roots;
@@ -1687,7 +1788,7 @@ impl Vm {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, None);
-            let reclaimed = self.heap.collect_minor_garbage(&roots);
+            let reclaimed = self.heap.collect_minor_garbage(&roots, &self.array_props);
             roots.clear();
             self.gc_roots_scratch = roots;
             self.finish_gc_sweep(Vec::new());

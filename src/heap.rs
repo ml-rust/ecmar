@@ -3215,7 +3215,8 @@ impl Heap {
     ///
     /// Returns the number of heap bytes reclaimed.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
-        self.collect_garbage_with_finalizers(roots, &[]).0
+        self.collect_garbage_with_finalizers(roots, &[], &FxHashMap::default())
+            .0
     }
 
     /// Runs tracing mark-sweep collection, clears dead weak references, and returns
@@ -3224,6 +3225,7 @@ impl Heap {
         &mut self,
         roots: &[JsValue],
         root_upvalues: &[UpvalueId],
+        array_props: &FxHashMap<Handle, Handle>,
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         self.marks.fill(false);
         self.upvalue_marks.fill(false);
@@ -3250,6 +3252,7 @@ impl Heap {
             &mut weak_sets,
             &mut weak_refs,
             &mut finalizers,
+            array_props,
         );
 
         // Ephemeron fixed-point: for every reachable WeakMap, mark values whose keys are marked.
@@ -3300,6 +3303,7 @@ impl Heap {
                 &mut weak_sets,
                 &mut weak_refs,
                 &mut finalizers,
+                array_props,
             );
             if weak_maps.len() > prev_len {
                 weak_map_active.resize(weak_maps.len(), true);
@@ -3449,7 +3453,11 @@ impl Heap {
     /// and `remembered_set`. Survivors are promoted to `GEN_OLD` and dead young slots reclaimed.
     ///
     /// Returns the number of heap bytes reclaimed.
-    pub(crate) fn collect_minor_garbage(&mut self, roots: &[JsValue]) -> usize {
+    pub(crate) fn collect_minor_garbage(
+        &mut self,
+        roots: &[JsValue],
+        array_props: &FxHashMap<Handle, Handle>,
+    ) -> usize {
         if !self.can_minor_collect() {
             return 0;
         }
@@ -3500,6 +3508,12 @@ impl Heap {
                         }
                     }
                 }
+                if !array_props.is_empty()
+                    && matches!(obj, HeapObject::Array(_))
+                    && let Some(&bag) = array_props.get(&Handle::new(HeapKind::Array, old_idx_u32))
+                {
+                    trace_buf.push(bag);
+                }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
                     if self.slot_gen.get(i) == Some(&GEN_YOUNG)
@@ -3527,6 +3541,12 @@ impl Heap {
                             trace_buf.push(h);
                         }
                     }
+                }
+                if !array_props.is_empty()
+                    && matches!(obj, HeapObject::Array(_))
+                    && let Some(&bag) = array_props.get(&Handle::new(HeapKind::Array, idx as u32))
+                {
+                    trace_buf.push(bag);
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -3598,6 +3618,7 @@ impl Heap {
         weak_sets: &mut Vec<Handle>,
         weak_refs: &mut Vec<Handle>,
         finalizers: &mut Vec<Handle>,
+        array_props: &FxHashMap<Handle, Handle>,
     ) {
         while let Some(handle) = worklist.pop() {
             let idx = handle.index() as usize;
@@ -3634,6 +3655,20 @@ impl Heap {
                                 }
                             }
                         }
+                    }
+                    HeapObject::Array(_) => {
+                        if !array_props.is_empty()
+                            && let Some(&bag) = array_props.get(&handle)
+                        {
+                            worklist.push(bag);
+                        }
+                        Self::trace_object(
+                            obj,
+                            inline_row,
+                            &self.upvalues,
+                            &mut self.upvalue_marks,
+                            worklist,
+                        );
                     }
                     _ => {
                         Self::trace_object(
@@ -4170,7 +4205,8 @@ mod tests {
 
         let before = heap.live_bytes();
         // Run Minor GC with only `old_obj` in roots.
-        let reclaimed = heap.collect_minor_garbage(&[JsValue::from_handle(old_obj)]);
+        let reclaimed =
+            heap.collect_minor_garbage(&[JsValue::from_handle(old_obj)], &FxHashMap::default());
         assert!(reclaimed > 0);
         assert!(heap.minor_gc_runs() > 0);
         assert!(heap.live_bytes() < before);

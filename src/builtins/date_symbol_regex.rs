@@ -763,7 +763,17 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         if input.len() > MAX_INPUT_BYTES {
             TestOutcome::TooLong
         } else if !stateful {
-            let cache_hit = cached_test.and_then(|(sb, matched, _)| (sb == 0).then_some(matched));
+            let cache_hit = cached_test
+                .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
+                .or_else(|| {
+                    crate::vm::lookup_regexp_results_cache_slice(
+                        &vm.regexp_results_cache,
+                        &regex,
+                        input,
+                        0,
+                    )
+                    .map(|(matched, _)| matched)
+                });
             match cache_hit {
                 Some(true) => TestOutcome::Match {
                     start_byte: 0,
@@ -889,6 +899,9 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched)) = cache_update
                 && let Some(ih) = str_handle
             {
+                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                    vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
+                }
                 vm.store_regex_exec_cache(regex, ih, start_byte, matched, None);
             }
             if reset_last_index {
@@ -904,6 +917,9 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((cache_start, matched)) = cache_update
                 && let Some(ih) = str_handle
             {
+                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                    vm.store_regexp_results_cache(&regex, &s, cache_start, matched, None);
+                }
                 vm.store_regex_exec_cache(Arc::clone(&regex), ih, cache_start, matched, None);
             }
             let input_val = if is_str_handle {
@@ -1048,21 +1064,35 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             } else {
                 0
             };
-            let cache_hit = str_handle.and_then(|ih| {
-                let c = vm.regex_exec_cache.as_ref()?;
-                if std::sync::Arc::ptr_eq(&c.regex, &regex)
-                    && c.input == ih
-                    && c.start_byte == start
-                {
-                    if !c.matched {
+            let cache_hit = str_handle
+                .and_then(|ih| {
+                    let c = vm.regex_exec_cache.as_ref()?;
+                    if std::sync::Arc::ptr_eq(&c.regex, &regex)
+                        && c.input == ih
+                        && c.start_byte == start
+                    {
+                        if !c.matched {
+                            Some(None)
+                        } else {
+                            c.spans.as_deref().map(|s| Some(s.to_vec()))
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let (matched, spans) = crate::vm::lookup_regexp_results_cache_slice(
+                        &vm.regexp_results_cache,
+                        &regex,
+                        input,
+                        start,
+                    )?;
+                    if !matched {
                         Some(None)
                     } else {
-                        c.spans.as_deref().map(|s| Some(s.to_vec()))
+                        spans.map(|s| Some(s.to_vec()))
                     }
-                } else {
-                    None
-                }
-            });
+                });
             let advance = |abs_start: usize, abs_end: usize| {
                 let next_byte = if abs_start == abs_end && global {
                     if abs_end == input_byte_len {
@@ -1208,6 +1238,9 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched, cached_spans)) = cache_update
                 && let Some(ih) = str_handle
             {
+                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                    vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
+                }
                 vm.store_regex_exec_cache(regex, ih, start_byte, matched, cached_spans);
             }
             if stateful {
@@ -1234,6 +1267,15 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             if let Some((start_byte, matched, cached_spans)) = cache_update
                 && let Some(ih) = str_handle
             {
+                if let Some(s) = vm.heap.flatten_string(ih).map(str::to_owned) {
+                    vm.store_regexp_results_cache(
+                        &regex,
+                        &s,
+                        start_byte,
+                        matched,
+                        cached_spans.clone(),
+                    );
+                }
                 vm.store_regex_exec_cache(
                     Arc::clone(&regex),
                     ih,
@@ -1317,6 +1359,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         [index_val, input_val, JsValue::undefined()],
     )?;
     vm.array_props.insert(arr, bag_h);
+    vm.heap.write_barrier(arr.index() as usize);
     vm.array_props_len = vm.array_props.len() as u64;
     Ok(arr_val)
 }
@@ -1648,5 +1691,77 @@ mod tests {
             )
             .expect("eval after gc");
         assert_eq!(realm.format_value(after_gc), "true");
+    }
+
+    #[test]
+    fn regexp_results_cache_fresh_handles_and_proto_invalidation() -> crate::EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let res = realm.eval(
+            r#"
+                const re = /(\w+)-(\d+)/;
+                let ok = true;
+                for (let i = 0; i < 8; i++) {
+                    const fresh = "item" + "-" + "42";
+                    if (!re.test(fresh)) ok = false;
+                    const m = re.exec(fresh);
+                    if (!m || m[1] !== "item" || m[2] !== "42") ok = false;
+                    if (RegExp.$1 !== "item" || RegExp.$2 !== "42") ok = false;
+                    if (fresh.replace(re, "$2:$1") !== "42:item") ok = false;
+                }
+                const miss = "nope";
+                if (re.test(miss)) ok = false;
+                if (re.exec(miss) !== null) ok = false;
+                if (miss.replace(re, "x") !== "nope") ok = false;
+
+                // Stateful /g and /y must respect lastIndex
+                const g = /a/g;
+                const s = "aba";
+                if (!g.test(s) || g.lastIndex !== 1) ok = false;
+                if (!g.test(s) || g.lastIndex !== 3) ok = false;
+                if (g.test(s) || g.lastIndex !== 0) ok = false;
+
+                const y = /b/y;
+                y.lastIndex = 1;
+                if (!y.test(s) || y.lastIndex !== 2) ok = false;
+                if (y.test(s) || y.lastIndex !== 0) ok = false;
+
+                // Monkey-patching RegExp.prototype[Symbol.replace] invalidates cached clean flag
+                const orig = RegExp.prototype[Symbol.replace];
+                RegExp.prototype[Symbol.replace] = function() { return "patched"; };
+                if ("item-42".replace(re, "$1") !== "patched") ok = false;
+                RegExp.prototype[Symbol.replace] = orig;
+                ok;
+                "#,
+        )?;
+        assert_eq!(realm.format_value(res), "true");
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_exec_dead_match_bags_die_in_minor_gc() -> crate::EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(crate::VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..crate::VmConfig::default()
+        })?;
+        let res = realm.eval(
+            r#"
+                const re = /(\w+)-(\d+)/;
+                const kept = re.exec("keep-99");
+                for (let i = 0; i < 5000; i++) {
+                    re.exec("item-" + (i & 255));
+                }
+                kept.index === 0
+                    && kept.input === "keep-99"
+                    && kept[1] === "keep"
+                    && kept[2] === "99";
+                "#,
+        )?;
+        assert_eq!(realm.format_value(res), "true");
+        assert!(
+            realm.vm().array_props.len() < 600,
+            "expected dead re.exec() bags to be collected, got {}",
+            realm.vm().array_props.len()
+        );
+        Ok(())
     }
 }
