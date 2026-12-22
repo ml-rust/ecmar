@@ -129,7 +129,9 @@ impl Parser {
         loop {
             match self.peek_at(offset) {
                 TokenKind::While | TokenKind::Do | TokenKind::For => return true,
-                TokenKind::Ident(_) if matches!(self.peek_at(offset + 1), TokenKind::Colon) => {
+                TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
+                    if matches!(self.peek_at(offset + 1), TokenKind::Colon) =>
+                {
                     offset += 2;
                 }
                 _ => return false,
@@ -734,8 +736,19 @@ impl Parser {
             TokenKind::For => self.parse_for(),
             TokenKind::Try => self.parse_try(),
             TokenKind::With => self.parse_with(),
-            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Colon) => {
-                let label = self.expect_ident()?;
+            TokenKind::Ident(s) if s == "debugger" => {
+                self.advance();
+                self.eat_semi()?;
+                Ok(Stmt::Empty)
+            }
+            TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
+                if matches!(self.peek_at(1), TokenKind::Colon) =>
+            {
+                let label = match self.advance() {
+                    TokenKind::Ident(s) => s,
+                    TokenKind::Await => "await".into(),
+                    _ => "yield".into(),
+                };
                 self.validate_ident_ref(&label)?;
                 if self.active_labels.iter().any(|(l, _)| l == &label) {
                     return Err(EcmaError::SyntaxError(format!(
@@ -1582,7 +1595,14 @@ impl Parser {
         let init_expr = self.parse_expr()?;
         let lhs_end = self.pos;
         if self.eat(&TokenKind::Of) {
-            if !is_await && matches!(&init_expr, Expr::Ident(name) if name == "async") {
+            if !is_await
+                && matches!(&init_expr, Expr::Ident(name) if name == "async")
+                && lhs_end == lhs_start + 1
+                && matches!(
+                    self.tokens.get(lhs_start).map(|t| &t.kind),
+                    Some(TokenKind::Async)
+                )
+            {
                 return Err(EcmaError::SyntaxError(
                     "The left-hand side of a for-of loop may not start with 'async'".into(),
                 ));

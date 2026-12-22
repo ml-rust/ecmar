@@ -2298,6 +2298,7 @@ const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sa
 enum DateTimeInputKind {
     Date,
     Instant,
+    ZonedDateTime,
     PlainDateTime,
     PlainDate,
     PlainTime,
@@ -2622,6 +2623,11 @@ fn format_datetime_parts(
     input: &DateTimeInput,
 ) -> EcmaResult<Vec<(&'static str, String)>> {
     let adjusted = match input.kind {
+        DateTimeInputKind::ZonedDateTime => {
+            return Err(EcmaError::TypeError(
+                "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat".into(),
+            ));
+        }
         DateTimeInputKind::Date | DateTimeInputKind::Instant => {
             if !input.ms.is_finite() || input.ms.abs() > 8.64e15 {
                 return Err(EcmaError::RangeError("Invalid time value".into()));
@@ -2681,9 +2687,10 @@ fn format_datetime_parts(
     };
 
     let (allow_y, allow_m, allow_d, allow_wd, allow_time) = match input.kind {
-        DateTimeInputKind::Date | DateTimeInputKind::Instant | DateTimeInputKind::PlainDateTime => {
-            (true, true, true, true, true)
-        }
+        DateTimeInputKind::Date
+        | DateTimeInputKind::Instant
+        | DateTimeInputKind::ZonedDateTime
+        | DateTimeInputKind::PlainDateTime => (true, true, true, true, true),
         DateTimeInputKind::PlainDate => (true, true, true, true, false),
         DateTimeInputKind::PlainTime => (false, false, false, false, true),
         DateTimeInputKind::PlainYearMonth => (true, true, false, false, false),
@@ -2702,17 +2709,18 @@ fn format_datetime_parts(
         )
     } else {
         match input.kind {
-            DateTimeInputKind::Date | DateTimeInputKind::Instant | DateTimeInputKind::PlainDate => {
-                (
-                    None,
-                    Some("numeric"),
-                    Some("numeric"),
-                    Some("numeric"),
-                    None,
-                    None,
-                    None,
-                )
-            }
+            DateTimeInputKind::Date
+            | DateTimeInputKind::Instant
+            | DateTimeInputKind::ZonedDateTime
+            | DateTimeInputKind::PlainDate => (
+                None,
+                Some("numeric"),
+                Some("numeric"),
+                Some("numeric"),
+                None,
+                None,
+                None,
+            ),
             DateTimeInputKind::PlainDateTime => (
                 None,
                 Some("numeric"),
@@ -3070,10 +3078,11 @@ fn extract_datetime_input(vm: &mut Vm, val: JsValue) -> EcmaResult<DateTimeInput
                 ms: d.0,
             });
         }
-        if vm.heap.host_data::<TemporalZonedDateTimeData>(h).is_some() {
-            return Err(EcmaError::TypeError(
-                "Temporal.ZonedDateTime cannot be formatted with Intl.DateTimeFormat".into(),
-            ));
+        if let Some(zdt) = vm.heap.host_data::<TemporalZonedDateTimeData>(h) {
+            return Ok(DateTimeInput {
+                kind: DateTimeInputKind::ZonedDateTime,
+                ms: zdt.epoch_ns.div_euclid(1_000_000) as f64,
+            });
         }
         if let Some(inst) = vm.heap.host_data::<TemporalInstantData>(h) {
             return Ok(DateTimeInput {

@@ -488,6 +488,8 @@ impl Parser {
                     | TokenKind::RBracket
                     | TokenKind::Comma
                     | TokenKind::Colon
+                    | TokenKind::TemplateMiddle { .. }
+                    | TokenKind::TemplateTail { .. }
                     | TokenKind::Eof
             ) {
             if delegate {
@@ -843,6 +845,7 @@ impl Parser {
             TokenKind::Ident(s) => Ok(s),
             TokenKind::String(s) => Ok(s),
             TokenKind::Number(n) => Ok(n.to_string()),
+            TokenKind::BigInt(n) => Ok(n.to_string()),
             TokenKind::True => Ok("true".into()),
             TokenKind::False => Ok("false".into()),
             TokenKind::Null => Ok("null".into()),
@@ -1129,22 +1132,36 @@ impl Parser {
     fn parse_object_literal(&mut self) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LBrace)?;
         let mut props = Vec::new();
-        let mut seen_proto_data = false;
+        let mut proto_data_count: u8 = 0;
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Ellipsis) {
                 props.push(ObjectProp::Spread(self.parse_assign_expr()?));
             } else {
-                props.push(self.parse_object_prop(&mut seen_proto_data)?);
+                props.push(self.parse_object_prop(&mut proto_data_count)?);
             }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RBrace)?;
+        if proto_data_count > 1 {
+            let mut look = 0usize;
+            while matches!(self.peek_at(look), TokenKind::RParen) {
+                look += 1;
+            }
+            if !matches!(
+                self.peek_at(look),
+                TokenKind::Eq | TokenKind::Of | TokenKind::In
+            ) {
+                return Err(EcmaError::SyntaxError(
+                    "Duplicate __proto__ fields are not allowed in object literals".into(),
+                ));
+            }
+        }
         Ok(Expr::Object(props))
     }
 
-    fn parse_object_prop(&mut self, seen_proto_data: &mut bool) -> EcmaResult<ObjectProp> {
+    fn parse_object_prop(&mut self, proto_data_count: &mut u8) -> EcmaResult<ObjectProp> {
         let is_non_modifier_next = |tok: &TokenKind| {
             matches!(
                 tok,
@@ -1285,12 +1302,7 @@ impl Parser {
 
         if self.eat(&TokenKind::Colon) {
             if matches!(&fn_name, Some(n) if n == "__proto__") {
-                if *seen_proto_data {
-                    return Err(EcmaError::SyntaxError(
-                        "Duplicate __proto__ fields are not allowed in object literals".into(),
-                    ));
-                }
-                *seen_proto_data = true;
+                *proto_data_count = proto_data_count.saturating_add(1);
             }
             let value = self.parse_assign_expr()?;
             Ok(ObjectProp::KeyValue {

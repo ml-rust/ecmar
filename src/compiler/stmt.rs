@@ -463,6 +463,32 @@ impl Compiler {
             crate::ast::ExportDecl::Default(expr) => match &**expr {
                 Expr::Function(f) if f.name.is_some() => {
                     self.compile_func_stmt(f)?;
+                    if let Some(ns_global) = self.module_ns_global.clone()
+                        && let Some(name) = f.name.as_deref()
+                        && self.exported_bindings.get(name).map(String::as_str) != Some("default")
+                        && let Some((reg, _)) = self.lookup_local_in_scope(name)
+                    {
+                        self.emit_set_module_export(&ns_global, "default", reg)?;
+                    }
+                    Ok(())
+                }
+                Expr::Class(c) if c.name.is_some() => {
+                    let class_name = c.name.clone().unwrap_or_default();
+                    let reg = match self.lookup_local_in_scope(&class_name) {
+                        Some((existing, _)) => existing,
+                        None => self.declare_local(&class_name, false)?,
+                    };
+                    self.compile_class_value_with_binding(c, reg, None, None)?;
+                    self.set_local_tdz(reg, false);
+                    if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
+                        self.sync_module_export_if_needed(&class_name, reg)?;
+                    }
+                    if let Some(ns_global) = self.module_ns_global.clone()
+                        && self.exported_bindings.get(&class_name).map(String::as_str)
+                            != Some("default")
+                    {
+                        self.emit_set_module_export(&ns_global, "default", reg)?;
+                    }
                     Ok(())
                 }
                 _ => self.with_saved_regs(|c| {
@@ -2500,12 +2526,24 @@ impl Compiler {
             cond: cond_reg,
             target: 0,
         });
-        self.compile_stmt(then_branch)?;
+        if matches!(then_branch, Stmt::Function(_)) {
+            self.push_scope()?;
+            self.compile_stmt(then_branch)?;
+            self.pop_scope()?;
+        } else {
+            self.compile_stmt(then_branch)?;
+        }
         if let Some(els) = else_branch {
             let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let else_start = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_else, else_start);
-            self.compile_stmt(els)?;
+            if matches!(els, Stmt::Function(_)) {
+                self.push_scope()?;
+                self.compile_stmt(els)?;
+                self.pop_scope()?;
+            } else {
+                self.compile_stmt(els)?;
+            }
             let end = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_end, end);
         } else {

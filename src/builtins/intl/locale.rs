@@ -1189,7 +1189,27 @@ fn locale_get_calendars(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     if let Some(cal) = loc.calendar.as_deref() {
         return string_array(vm, &[cal]);
     }
-    string_array(vm, &["gregory"])
+    let eff_region = loc
+        .region_override
+        .as_deref()
+        .or(loc.region.as_deref())
+        .or(loc.subdivision.as_deref())
+        .or_else(|| likely_subtags(&loc.language, None, None).1);
+    let list: &[&str] = match eff_region {
+        Some("TH") => &["buddhist", "gregory"],
+        Some("IR" | "AF") => &[
+            "persian",
+            "gregory",
+            "islamic",
+            "islamic-civil",
+            "islamic-tbla",
+        ],
+        Some("JP") => &["gregory", "japanese"],
+        Some("SA") => &["islamic-umalqura", "islamic-rgsa", "gregory"],
+        Some("IL") => &["hebrew", "gregory"],
+        _ => &["gregory"],
+    };
+    string_array(vm, list)
 }
 
 fn locale_get_collations(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

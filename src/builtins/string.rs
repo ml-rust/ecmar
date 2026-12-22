@@ -459,7 +459,7 @@ fn str_raw(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 ///
 /// Returns `this` unchanged when it is already a `HeapKind::String`.
 #[inline]
-fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsValue> {
+pub(crate) fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsValue> {
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),

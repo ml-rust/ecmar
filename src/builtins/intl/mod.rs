@@ -459,9 +459,6 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             continue;
         }
         let elem = vm.get_prop_ic(arg, &key, u32::MAX, 0)?;
-        if elem.is_undefined() {
-            continue;
-        }
         let tag = coerce_locale_tag(vm, elem)?;
         if !out.contains(&tag) {
             out.push(tag);

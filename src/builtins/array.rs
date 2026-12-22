@@ -1608,13 +1608,6 @@ fn read_array_like(vm: &mut Vm, this: JsValue) -> EcmaResult<(Option<Handle>, Ve
     read_array_like_impl(vm, this, false)
 }
 
-fn read_array_like_checked_u32(
-    vm: &mut Vm,
-    this: JsValue,
-) -> EcmaResult<(Option<Handle>, Vec<JsValue>)> {
-    read_array_like_impl(vm, this, true)
-}
-
 fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) -> EcmaResult<()> {
     let key = JsValue::from_int(idx as i32);
     if val.is_empty() {
@@ -2029,11 +2022,15 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = array_handle(vm, this) {
-        let first_is_hole = matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Array(elems)) if elems.first().is_some_and(|v| v.is_empty())
-        );
-        if !first_is_hole {
+        let needs_slow = match vm.heap.get(h) {
+            Some(HeapObject::Array(elems)) => {
+                elems.first().is_some_and(|v| v.is_empty())
+                    || (elems.iter().any(|v| v.is_empty())
+                        && array_proto_has_index_in_range(vm, 0, elems.len()))
+            }
+            _ => false,
+        };
+        if !needs_slow {
             if is_array_frozen_or_length_non_writable(vm, h) {
                 return Err(EcmaError::TypeError(
                     "Cannot modify a non-extensible or frozen array".into(),
@@ -2570,7 +2567,7 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         };
         let count = end.saturating_sub(start);
         let species = array_species_create(vm, this, count)?;
-        let sliced = if start < end {
+        let mut sliced = if start < end {
             match vm.heap.get(h) {
                 Some(HeapObject::Array(elems)) => elems[start..end].to_vec(),
                 _ => Vec::new(),
@@ -2578,6 +2575,15 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         } else {
             Vec::new()
         };
+        if sliced.iter().any(|v| v.is_empty()) && array_proto_has_index_in_range(vm, start, end) {
+            for (offset, slot) in sliced.iter_mut().enumerate() {
+                if slot.is_empty()
+                    && let Some(v) = read_array_hole(vm, this, start + offset)?
+                {
+                    *slot = v;
+                }
+            }
+        }
         if let Some(target) = species {
             return finish_species_array(vm, target, sliced, true);
         }
@@ -2630,17 +2636,22 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (arr_h, elems) = read_array_like(vm, this)?;
+    let this = to_object_value(vm, this)?;
+    let len = to_length(vm, this)?.min(65_535);
     let sep = match args.first().filter(|v| !v.is_undefined()) {
         Some(v) => vm.to_js_string(*v)?,
         None => ",".into(),
     };
-    let mut parts = Vec::with_capacity(elems.len());
-    for (i, e) in elems.iter().enumerate() {
-        let val = if e.is_empty() && arr_h.is_some() {
-            read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined)
+    let mut parts = Vec::with_capacity(len.min(1024));
+    for i in 0..len {
+        let val = if let Some(h) = array_handle(vm, this) {
+            match dense_array_slot(vm, h, i) {
+                Some(v) if !v.is_empty() => v,
+                _ => read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined),
+            }
         } else {
-            *e
+            let key = Vm::number_to_value(i as f64);
+            vm.get_index(this, key)?
         };
         if val.is_nullish() || val.is_empty() {
             parts.push(String::new());
@@ -3650,7 +3661,32 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "Array.prototype.toSorted comparator must be a function or undefined".into(),
         ));
     }
-    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
+    let this = to_object_value(vm, this)?;
+    let raw_len = to_length(vm, this)?;
+    if raw_len > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let len = raw_len.min(65_535);
+    let mut elems = Vec::with_capacity(len.min(1024));
+    let mark = vm.save_roots();
+    vm.push_root(this);
+    if let Some(cmp_fn) = cmp {
+        vm.push_root(cmp_fn);
+    }
+    for i in 0..len {
+        let key = Vm::number_to_value(i as f64);
+        match vm.get_index(this, key) {
+            Ok(v) => {
+                vm.push_root(v);
+                elems.push(v);
+            }
+            Err(err) => {
+                vm.restore_roots(mark);
+                return Err(err);
+            }
+        }
+    }
+    vm.restore_roots(mark);
     sort_elements(vm, &mut elems, cmp)?;
     let out = vm.heap.alloc_array(elems)?;
     Ok(JsValue::from_handle(out))
@@ -3669,7 +3705,7 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
             return Ok(this);
         }
     }
-    require_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     let middle = len / 2;
     for lower in 0..middle {
@@ -3747,9 +3783,14 @@ fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 }
 
 fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_, mut elems) = read_array_like_checked_u32(vm, this)?;
+    let this = to_object_value(vm, this)?;
+    let raw_len = to_length(vm, this)?;
+    if raw_len > u32::MAX as usize {
+        return Err(EcmaError::RangeError("Invalid array length".into()));
+    }
+    let len = raw_len.min(65_535);
     let raw = to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
-    let ilen = elems.len() as isize;
+    let ilen = len as isize;
     let i = raw.trunc() as isize;
     let idx = if i < 0 { ilen + i } else { i };
     if idx < 0 || idx >= ilen {
@@ -3757,15 +3798,20 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     }
     let idx = idx as usize;
     let value = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let mut elems = Vec::with_capacity(len.min(1024));
     let mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(value);
-    for (k, slot) in elems.iter_mut().enumerate() {
+    for k in 0..len {
         if k == idx {
-            *slot = value;
-        } else if slot.is_empty() {
-            match vm.get_property(this, &k.to_string()) {
-                Ok(v) => *slot = v,
+            elems.push(value);
+        } else {
+            let key = Vm::number_to_value(k as f64);
+            match vm.get_index(this, key) {
+                Ok(v) => {
+                    vm.push_root(v);
+                    elems.push(v);
+                }
                 Err(err) => {
                     vm.restore_roots(mark);
                     return Err(err);
@@ -3839,6 +3885,11 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         for item in std::iter::once(this_obj).chain(args.iter().copied()) {
             if is_concat_spreadable(vm, item)? {
                 let len = to_length(vm, item)?;
+                if (out.len().saturating_add(len) as f64) > MAX_SAFE_LENGTH {
+                    return Err(EcmaError::TypeError(
+                        "Array length exceeds safe integer limit".into(),
+                    ));
+                }
                 for k in 0..len {
                     if has_array_like_index(vm, item, k) {
                         let key = Vm::number_to_value(k as f64);
@@ -4034,7 +4085,7 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    require_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     let target = resolve_idx(
         to_integer_or_infinity(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?,

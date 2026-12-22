@@ -1080,6 +1080,11 @@ impl Vm {
                     } else {
                         self.globals.insert(name.to_owned(), val);
                     }
+                    if let Some(gt) = self.global_this.as_handle()
+                        && self.heap.get_own_property(gt, name, &self.shapes).is_some()
+                    {
+                        let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
+                    }
                     self.bump_global_epoch();
                     Ok(None)
                 }
@@ -2531,7 +2536,15 @@ impl Vm {
                 } else if is_strict && frame_idx > 0 {
                     return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
                 } else {
-                    self.globals.insert(name, val);
+                    self.globals.insert(name.clone(), val);
+                }
+                if let Some(gt) = self.global_this.as_handle()
+                    && self
+                        .heap
+                        .get_own_property(gt, &name, &self.shapes)
+                        .is_some()
+                {
+                    let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
                 }
                 self.bump_global_epoch();
             }

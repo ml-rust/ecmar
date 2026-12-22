@@ -322,41 +322,61 @@ fn ab_is_view(_vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 /// Installs `ArrayBuffer` (with resizable support) and `SharedArrayBuffer`.
 pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
+    let proto_fn_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let tag_desc = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(false, false, true),
+    );
+    let tag_key = vm
+        .globals
+        .get("Symbol")
+        .copied()
+        .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
+        .filter(|sym| {
+            sym.as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        })
+        .map(|sym| vm.to_property_key(sym).into_owned());
+
     let ab_proto = vm.heap.alloc_object(vm.object_proto)?;
     let resize_fn = vm.alloc_builtin(ab_resize)?;
     set_fn_meta(vm, resize_fn, "resize", 1)?;
-    let _ = vm
-        .heap
-        .set_property(ab_proto, "resize", resize_fn, &mut vm.shapes)?;
+    let _ =
+        vm.heap
+            .define_property(ab_proto, "resize", resize_fn, proto_fn_desc, &mut vm.shapes)?;
     let slice_fn = vm.alloc_builtin(ab_slice)?;
     set_fn_meta(vm, slice_fn, "slice", 2)?;
     let _ = vm
         .heap
-        .set_property(ab_proto, "slice", slice_fn, &mut vm.shapes)?;
+        .define_property(ab_proto, "slice", slice_fn, proto_fn_desc, &mut vm.shapes)?;
     let transfer_fn = vm.alloc_builtin(ab_transfer)?;
     set_fn_meta(vm, transfer_fn, "transfer", 0)?;
-    let _ = vm
-        .heap
-        .set_property(ab_proto, "transfer", transfer_fn, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        ab_proto,
+        "transfer",
+        transfer_fn,
+        proto_fn_desc,
+        &mut vm.shapes,
+    )?;
     let transfer_fixed_fn = vm.alloc_builtin(ab_transfer_to_fixed_length)?;
     set_fn_meta(vm, transfer_fixed_fn, "transferToFixedLength", 0)?;
-    let _ = vm.heap.set_property(
+    let _ = vm.heap.define_property(
         ab_proto,
         "transferToFixedLength",
         transfer_fixed_fn,
+        proto_fn_desc,
         &mut vm.shapes,
     )?;
     let transfer_immutable_fn = vm.alloc_builtin(ab_transfer_to_immutable)?;
     set_fn_meta(vm, transfer_immutable_fn, "transferToImmutable", 0)?;
-    let _ = vm.heap.set_property(
+    let _ = vm.heap.define_property(
         ab_proto,
         "transferToImmutable",
         transfer_immutable_fn,
+        proto_fn_desc,
         &mut vm.shapes,
     )?;
-    let proto_fn_desc = crate::property::PropertyDescriptor::data(
-        crate::property::PropertyAttributes::new(true, false, true),
-    );
     let slice_immutable_fn = vm.alloc_builtin(ab_slice_to_immutable)?;
     set_fn_meta(vm, slice_immutable_fn, "sliceToImmutable", 2)?;
     let _ = vm.heap.define_property(
@@ -379,6 +399,15 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(ab_ctor_id))?);
     set_fn_meta(vm, ctor, "ArrayBuffer", 1)?;
+    let _ =
+        vm.heap
+            .define_property(ab_proto, "constructor", ctor, proto_fn_desc, &mut vm.shapes)?;
+    if let Some(tk) = &tag_key {
+        let ab_tag = vm.heap.alloc_string("ArrayBuffer")?;
+        let _ = vm
+            .heap
+            .define_property(ab_proto, tk, ab_tag, tag_desc, &mut vm.shapes)?;
+    }
     let is_view_fn = vm.alloc_builtin(ab_is_view)?;
     set_fn_meta(vm, is_view_fn, "isView", 1)?;
     if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
@@ -403,11 +432,15 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         proto_fn_desc,
         &mut vm.shapes,
     )?;
-    let sab_slice_fn = vm.alloc_builtin(ab_slice)?;
+    let sab_slice_fn = vm.alloc_builtin(sab_slice)?;
     set_fn_meta(vm, sab_slice_fn, "slice", 2)?;
-    let _ = vm
-        .heap
-        .set_property(sab_proto, "slice", sab_slice_fn, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        sab_proto,
+        "slice",
+        sab_slice_fn,
+        proto_fn_desc,
+        &mut vm.shapes,
+    )?;
     install_getter(vm, sab_proto, "byteLength", sab_get_byte_length)?;
     install_getter(vm, sab_proto, "maxByteLength", sab_get_max_byte_length)?;
     install_getter(vm, sab_proto, "growable", sab_get_growable)?;
@@ -419,6 +452,19 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     });
     let sab_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(sab_ctor_id))?);
     set_fn_meta(vm, sab_ctor, "SharedArrayBuffer", 1)?;
+    let _ = vm.heap.define_property(
+        sab_proto,
+        "constructor",
+        sab_ctor,
+        proto_fn_desc,
+        &mut vm.shapes,
+    )?;
+    if let Some(tk) = &tag_key {
+        let sab_tag = vm.heap.alloc_string("SharedArrayBuffer")?;
+        let _ = vm
+            .heap
+            .define_property(sab_proto, tk, sab_tag, tag_desc, &mut vm.shapes)?;
+    }
     if let Some(nid) = sab_ctor.as_handle().and_then(|h| match vm.heap.get(h) {
         Some(HeapObject::NativeFn(id)) => Some(id.0),
         _ => None,
@@ -966,16 +1012,12 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
     };
-    let new_len = parse_byte_length(vm, args.first().copied())?;
-    let (old_len, max_opt) = match vm.heap.get(h) {
+    let max_opt = match vm.heap.get(h) {
         Some(HeapObject::ArrayBuffer(b)) => {
-            if b.detached {
-                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-            }
             if b.immutable {
                 return Err(EcmaError::TypeError("ArrayBuffer is immutable".into()));
             }
-            (b.data.len(), b.max_byte_length)
+            b.max_byte_length
         }
         _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
     };
@@ -983,6 +1025,16 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return Err(EcmaError::TypeError(
             "Cannot resize a fixed-length ArrayBuffer".into(),
         ));
+    };
+    let new_len = parse_byte_length(vm, args.first().copied())?;
+    let old_len = match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => {
+            if b.detached {
+                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+            }
+            b.data.len()
+        }
+        _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
     };
     if new_len > max_len {
         return Err(EcmaError::RangeError(
@@ -1012,6 +1064,15 @@ fn ab_transfer_impl(
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
     };
+    let initial_len = match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(b)) => b.data.len(),
+        _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
+    };
+    let new_len = match args.first().copied() {
+        None => initial_len,
+        Some(v) if v.is_undefined() => initial_len,
+        Some(v) => parse_byte_length(vm, Some(v))?,
+    };
     let (old_len, old_max) = match vm.heap.get(h) {
         Some(HeapObject::ArrayBuffer(b)) => {
             if b.detached {
@@ -1023,11 +1084,6 @@ fn ab_transfer_impl(
             (b.data.len(), b.max_byte_length)
         }
         _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
-    };
-    let new_len = match args.first().copied() {
-        None => old_len,
-        Some(v) if v.is_undefined() => old_len,
-        Some(v) => parse_byte_length(vm, Some(v))?,
     };
     let new_max = if preserve_max {
         old_max.map(|m| m.max(new_len))
@@ -1204,29 +1260,25 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into()));
     };
-    let (byte_len, is_shared) = match vm.heap.get(h) {
+    let byte_len = match vm.heap.get(h) {
         Some(HeapObject::ArrayBuffer(b)) => {
             if b.detached {
                 return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
             }
-            (b.data.len(), false)
+            b.data.len()
         }
-        Some(HeapObject::SharedArrayBuffer(b)) => (b.len(), true),
         _ => return Err(EcmaError::TypeError("Expected ArrayBuffer receiver".into())),
     };
-    let start = args
-        .first()
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
-        .unwrap_or(0);
-    let end = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| resolve_rel_idx(vm.to_number(*v), byte_len))
-        .unwrap_or(byte_len);
+    let start = match args.first().copied() {
+        Some(v) => resolve_rel_idx(to_integer_or_infinity(vm, v)?, byte_len),
+        None => 0,
+    };
+    let end = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => resolve_rel_idx(to_integer_or_infinity(vm, v)?, byte_len),
+        _ => byte_len,
+    };
     let new_len = end.saturating_sub(start);
-    if !is_shared
-        && let Ok(ctor_val) = vm.get_property(this, "constructor")
+    if let Ok(ctor_val) = vm.get_property(this, "constructor")
         && !ctor_val.is_undefined()
     {
         if !ctor_val.as_handle().is_some_and(|ch| {
@@ -1324,6 +1376,120 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             detached: false,
             immutable: false,
         })))?;
+    Ok(JsValue::from_handle(out))
+}
+
+fn sab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Expected SharedArrayBuffer receiver".into(),
+        ));
+    };
+    let byte_len = match vm.heap.get(h) {
+        Some(HeapObject::SharedArrayBuffer(b)) => b.len(),
+        _ => {
+            return Err(EcmaError::TypeError(
+                "Expected SharedArrayBuffer receiver".into(),
+            ));
+        }
+    };
+    let start = match args.first().copied() {
+        Some(v) => resolve_rel_idx(to_integer_or_infinity(vm, v)?, byte_len),
+        None => 0,
+    };
+    let end = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => resolve_rel_idx(to_integer_or_infinity(vm, v)?, byte_len),
+        _ => byte_len,
+    };
+    let new_len = end.saturating_sub(start);
+    let ctor_val = vm.get_property(this, "constructor")?;
+    if !ctor_val.is_undefined() {
+        if !ctor_val.as_handle().is_some_and(|ch| {
+            !matches!(
+                ch.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) {
+            return Err(EcmaError::TypeError(
+                "SharedArrayBuffer constructor is not an object".into(),
+            ));
+        }
+        let species = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
+            && species_sym
+                .as_handle()
+                .is_some_and(|sh| sh.kind() == HeapKind::Symbol)
+        {
+            let species_key = vm.to_property_key(species_sym).into_owned();
+            vm.get_property(ctor_val, &species_key)?
+        } else {
+            JsValue::undefined()
+        };
+        if !species.is_nullish() {
+            if !species.as_handle().is_some_and(|sh| {
+                !matches!(
+                    sh.kind(),
+                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                )
+            }) {
+                return Err(EcmaError::TypeError(
+                    "Species constructor is not a constructor".into(),
+                ));
+            }
+            let new_val =
+                vm.exec_new_with_target(species, &[JsValue::from_f64(new_len as f64)], None)?;
+            let Some(new_h) = new_val.as_handle() else {
+                return Err(EcmaError::TypeError(
+                    "Species constructor did not return a SharedArrayBuffer".into(),
+                ));
+            };
+            if new_h == h {
+                return Err(EcmaError::TypeError(
+                    "Species constructor returned same SharedArrayBuffer".into(),
+                ));
+            }
+            match vm.heap.get(new_h) {
+                Some(HeapObject::SharedArrayBuffer(b)) => {
+                    if b.len() < new_len {
+                        return Err(EcmaError::TypeError(
+                            "Species SharedArrayBuffer is too small".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(EcmaError::TypeError(
+                        "Species constructor did not return a SharedArrayBuffer".into(),
+                    ));
+                }
+            }
+            let copied = vm
+                .heap
+                .buffer_bytes_synced(h)
+                .and_then(|src| src.get(start..start + new_len))
+                .map(|s| s.to_vec());
+            if let Some(bytes) = copied
+                && let Some(HeapObject::SharedArrayBuffer(dst)) = vm.heap.get_mut(new_h)
+                && let Some(out_slice) = dst.get_mut(..bytes.len())
+            {
+                out_slice.copy_from_slice(&bytes);
+            }
+            return Ok(new_val);
+        }
+    }
+    vm.heap
+        .check_budget(new_len.saturating_add(32))
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(new_len)
+        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    if let Some(src) = vm.heap.buffer_bytes_synced(h)
+        && let Some(slice) = src.get(start..start + new_len)
+    {
+        data.extend_from_slice(slice);
+    } else {
+        data.resize(new_len, 0);
+    }
+    let out = vm.heap.alloc(HeapObject::SharedArrayBuffer(data))?;
     Ok(JsValue::from_handle(out))
 }
 
@@ -1990,6 +2156,31 @@ fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
                 return Err(EcmaError::TypeError(
                     "Cannot convert a BigInt value to a number".into(),
                 ));
+            }
+            HeapKind::String => {
+                if let Some(s) = vm.heap.as_str(val) {
+                    let t = s.trim();
+                    if let Some(bits) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+                        if !bits.is_empty() && bits.bytes().all(|b| b == b'0' || b == b'1') {
+                            let mut acc = 0.0_f64;
+                            for b in bits.bytes() {
+                                acc = acc * 2.0 + f64::from(b - b'0');
+                            }
+                            return Ok(acc);
+                        }
+                        return Ok(f64::NAN);
+                    }
+                    if let Some(oct) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+                        if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                            let mut acc = 0.0_f64;
+                            for b in oct.bytes() {
+                                acc = acc * 8.0 + f64::from(b - b'0');
+                            }
+                            return Ok(acc);
+                        }
+                        return Ok(f64::NAN);
+                    }
+                }
             }
             _ => {}
         }

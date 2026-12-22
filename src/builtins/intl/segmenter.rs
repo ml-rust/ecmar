@@ -1015,11 +1015,130 @@ fn get_opt_fractional_digits(vm: &mut Vm, options: JsValue) -> EcmaResult<Option
     Ok(Some(n.trunc() as usize))
 }
 
+fn parse_iso_duration_str(raw: &str) -> EcmaResult<([i128; 10], bool)> {
+    let err = || EcmaError::RangeError("Invalid ISO 8601 duration string".into());
+    let mut s = raw;
+    let mut neg = false;
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('\u{2212}')) {
+        neg = true;
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest;
+    }
+    s = s
+        .strip_prefix('P')
+        .or_else(|| s.strip_prefix('p'))
+        .ok_or_else(err)?;
+    if s.is_empty() {
+        return Err(err());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_time = false;
+    let mut vals = [0i128; 10];
+    let mut any = false;
+    let mut date_rank = 0u8;
+    let mut time_rank = 0u8;
+    let mut saw_frac = false;
+    while i < bytes.len() {
+        if bytes[i] == b'T' || bytes[i] == b't' {
+            if in_time {
+                return Err(err());
+            }
+            in_time = true;
+            i += 1;
+            if i == bytes.len() {
+                return Err(err());
+            }
+            continue;
+        }
+        if saw_frac {
+            return Err(err());
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i >= bytes.len() {
+            return Err(err());
+        }
+        let int_part: i128 = s[start..i].parse().map_err(|_| err())?;
+        let mut frac_ns: i128 = 0;
+        if bytes[i] == b'.' || bytes[i] == b',' {
+            if !in_time {
+                return Err(err());
+            }
+            i += 1;
+            let fstart = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let flen = i - fstart;
+            if flen == 0 || flen > 9 || i >= bytes.len() {
+                return Err(err());
+            }
+            let frac_val: i128 = s[fstart..i].parse().map_err(|_| err())?;
+            frac_ns = frac_val * 10i128.pow((9 - flen) as u32);
+            saw_frac = true;
+        }
+        let unit = bytes[i].to_ascii_uppercase();
+        i += 1;
+        any = true;
+        let signed = if neg { -int_part } else { int_part };
+        if !in_time {
+            let (idx, rank) = match unit {
+                b'Y' => (0, 1),
+                b'M' => (1, 2),
+                b'W' => (2, 3),
+                b'D' => (3, 4),
+                _ => return Err(err()),
+            };
+            if rank <= date_rank {
+                return Err(err());
+            }
+            date_rank = rank;
+            vals[idx] = signed;
+        } else {
+            let (idx, rank, scale) = match unit {
+                b'H' => (4, 1, 3_600i128),
+                b'M' => (5, 2, 60i128),
+                b'S' => (6, 3, 1i128),
+                _ => return Err(err()),
+            };
+            if rank <= time_rank {
+                return Err(err());
+            }
+            time_rank = rank;
+            vals[idx] = signed;
+            if frac_ns != 0 {
+                let mut rem = frac_ns * scale;
+                let extra_s = rem / 1_000_000_000;
+                rem %= 1_000_000_000;
+                if extra_s != 0 {
+                    vals[6] = vals[6]
+                        .checked_add(if neg { -extra_s } else { extra_s })
+                        .ok_or_else(err)?;
+                }
+                let ms = rem / 1_000_000;
+                rem %= 1_000_000;
+                let us = rem / 1_000;
+                let ns = rem % 1_000;
+                vals[7] = if neg { -ms } else { ms };
+                vals[8] = if neg { -us } else { us };
+                vals[9] = if neg { -ns } else { ns };
+            }
+        }
+    }
+    if !any {
+        return Err(err());
+    }
+    let has_nonzero = vals.iter().any(|&v| v != 0);
+    Ok((vals, neg && has_nonzero))
+}
+
 fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10], bool)> {
-    if duration.is_string() {
-        return Err(EcmaError::RangeError(
-            "Invalid ISO 8601 duration string".into(),
-        ));
+    if let Some(s) = vm.heap.as_str(duration) {
+        return parse_iso_duration_str(&s);
     }
     let is_obj = duration.as_handle().is_some_and(|h| {
         matches!(

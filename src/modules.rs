@@ -1151,7 +1151,19 @@ impl Vm {
                             }
                         }
                     }
-                    ExportDecl::Default(_) => {}
+                    ExportDecl::Default(expr) => match &**expr {
+                        crate::ast::Expr::Function(f) => {
+                            if let Some(name) = &f.name {
+                                exported_bindings.insert(name.clone(), "default".into());
+                            }
+                        }
+                        crate::ast::Expr::Class(c) => {
+                            if let Some(name) = &c.name {
+                                exported_bindings.insert(name.clone(), "default".into());
+                            }
+                        }
+                        _ => {}
+                    },
                 },
                 _ => {}
             }

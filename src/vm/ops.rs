@@ -1708,6 +1708,15 @@ impl Vm {
                     }
                     handle = self.effective_builtin_proto(h, self.array_proto);
                 }
+                Some(HeapObject::RegExp(_)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && let Some(found) = self.find_own_accessor_setter(bag, name)
+                    {
+                        return found;
+                    }
+                    handle = self.effective_builtin_proto(h, self.regexp_proto);
+                }
                 Some(HeapObject::TypedArray(ta)) => {
                     if self.array_props_len > 0
                         && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
@@ -2010,6 +2019,23 @@ impl Vm {
                         }
                         own_data_bag = Some(bag);
                     }
+                }
+                if own_data_bag.is_none()
+                    && name != "lastIndex"
+                    && let Some(setter_opt) = self.find_accessor_setter(
+                        self.effective_builtin_proto(handle, self.regexp_proto),
+                        name,
+                    )
+                {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 if name == "lastIndex" {
                     let int_idx = val
@@ -3764,11 +3790,26 @@ impl Vm {
             }
             HeapKind::Object => {
                 let k = self.to_property_key(key).into_owned();
-                let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
-                if deleted
-                    && matches!(self.heap.get(h), Some(HeapObject::Object(o)) if o.is_prototype)
+                let is_global_this = Some(h) == self.global_this.as_handle();
+                if is_global_this
+                    && self.heap.get_own_property(h, &k, &self.shapes).is_none()
+                    && self.globals.contains_key(&k)
                 {
-                    self.bump_proto_epoch();
+                    if matches!(k.as_str(), "NaN" | "Infinity" | "undefined") {
+                        return Ok(false);
+                    }
+                    self.globals.remove(&k);
+                    self.bump_global_epoch();
+                    return Ok(true);
+                }
+                let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
+                if deleted {
+                    if is_global_this && self.globals.remove(&k).is_some() {
+                        self.bump_global_epoch();
+                    }
+                    if matches!(self.heap.get(h), Some(HeapObject::Object(o)) if o.is_prototype) {
+                        self.bump_proto_epoch();
+                    }
                 }
                 Ok(deleted)
             }

@@ -824,15 +824,36 @@ fn parse_tz_offset_ns_simple(t: &str) -> EcmaResult<i128> {
             return Err(EcmaError::RangeError(format!("Invalid time zone: {t}")));
         }
     }
-    // Accept any IANA-like identifier as UTC in Phase 1.
-    if !t.is_empty()
-        && (t.contains('/')
-            || t.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-    {
+    // Accept syntactically valid IANA-like identifiers as UTC in Phase 1.
+    if is_valid_iana_tz_name(t) {
         return Ok(0);
     }
     Err(EcmaError::RangeError(format!("Invalid time zone: {t}")))
+}
+
+/// Validates syntactic RFC 9557 / Temporal `TimeZoneIANAName` grammar.
+fn is_valid_iana_tz_name(t: &str) -> bool {
+    if t.is_empty() {
+        return false;
+    }
+    for comp in t.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+        let mut bytes = comp.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'.' || first == b'_') {
+            return false;
+        }
+        if !bytes
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'+')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Formats an offset in nanoseconds as `±HH:MM` (or `±HH:MM:SS` if seconds are non-zero).
@@ -5822,12 +5843,101 @@ fn to_plain_month_day_data_with_overflow(
         return Err(EcmaError::TypeError("Invalid PlainMonthDay value".into()));
     }
     let calendar = resolve_calendar_property(vm, val)?;
-    let mv_present = !vm.get_property(val, "month")?.is_undefined();
+    let mv = vm.get_property(val, "month")?;
+    let mv_present = !mv.is_undefined();
     let cal_year = if calendar != ISO_CALENDAR && mv_present {
         Some(resolve_year_from_bag(vm, val, &calendar)?)
     } else {
         None
     };
+    if let Some(tz) = lunisolar_tz_hours(&calendar) {
+        let month_opt = if mv.is_undefined() {
+            None
+        } else {
+            let m = req_i32(vm, mv)?;
+            if m < 1 {
+                return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+            }
+            let max_m = cal_months_in_year(&calendar, cal_year.unwrap_or(1972));
+            if m > i32::from(max_m) {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {m}")));
+                }
+                Some(max_m)
+            } else {
+                Some(m as u8)
+            }
+        };
+        let mc_opt = opt_prop_month_code(vm, val)?;
+        let dv = vm.get_property(val, "day")?;
+        if dv.is_undefined() {
+            return Err(EcmaError::TypeError("Missing day property".into()));
+        }
+        let target_mc = match (month_opt, mc_opt) {
+            (None, None) => {
+                return Err(EcmaError::TypeError(
+                    "Missing month or monthCode property".into(),
+                ));
+            }
+            (Some(m), None) => lunisolar_month_code(cal_year.unwrap_or(1972), m, tz),
+            (None, Some(mc)) => {
+                let m_num = match mc.as_bytes() {
+                    [b'M', d1, d2] | [b'M', d1, d2, b'L']
+                        if d1.is_ascii_digit() && d2.is_ascii_digit() =>
+                    {
+                        (d1 - b'0') * 10 + (d2 - b'0')
+                    }
+                    _ => return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}"))),
+                };
+                if !(1..=12).contains(&m_num) {
+                    return Err(EcmaError::RangeError(format!("Invalid monthCode: {mc}")));
+                }
+                mc
+            }
+            (Some(m), Some(mc)) => {
+                let cy = cal_year.unwrap_or(1972);
+                let mc_m = parse_month_code_for_calendar(&mc, &calendar, Some(cy), overflow)?;
+                if m != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({m}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                mc
+            }
+        };
+        let raw_day = req_i32(vm, dv)?;
+        if raw_day < 1 {
+            return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+        }
+        let day = if raw_day > 30 {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+            }
+            30u8
+        } else {
+            raw_day as u8
+        };
+        for y in (1873..=1972).rev() {
+            let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
+            for m in 1..=n_months {
+                if lunisolar_month_code(y, m, tz) == target_mc && day <= lens[usize::from(m - 1)] {
+                    let ep = lunisolar_to_epoch_days(y, m, day, tz);
+                    let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                    if iso_y <= 1972 {
+                        return Ok(TemporalPlainMonthDayData {
+                            month: iso_m,
+                            day: iso_d,
+                            ref_year: iso_y,
+                            calendar,
+                        });
+                    }
+                }
+            }
+        }
+        return Err(EcmaError::RangeError(format!(
+            "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
+        )));
+    }
     let month_res =
         resolve_month_from_bag_for_calendar(vm, val, &calendar, cal_year, overflow, None);
     if let Err(e @ EcmaError::TypeError(_)) = month_res {
@@ -5904,6 +6014,14 @@ fn to_zoned_date_time_data_with_offset(
             EcmaError::RangeError("ZonedDateTime string must include [TimeZone]".into())
         })?;
         let (time_zone, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
+        if matches!(offset_opt, "prefer" | "reject") {
+            let ep = epoch_days_from_ymd(date.year, date.month, date.day);
+            if !(-100_000_000..=100_000_000).contains(&ep) {
+                return Err(EcmaError::RangeError(
+                    "ZonedDateTime wall-clock time is outside the representable range".into(),
+                ));
+            }
+        }
         if offset_opt == "reject" {
             validate_offset_matches_tz_annotation(&s)?;
         }
@@ -6608,15 +6726,26 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "round", 1, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let opt = arg(args, 0);
-        let mut rel_date: Option<TemporalPlainDateData> = None;
-        if !opt.is_undefined() && vm.heap.as_str(opt).is_none() {
+        let (smallest, largest, r_inc, r_mode, rel_date) = if opt.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Options argument is required for round".into(),
+            ));
+        } else if let Some(s) = vm.heap.as_str(opt) {
+            (Some(s.into_owned()), None, 1, "halfExpand", None)
+        } else {
             ensure_options_object(opt)?;
+            let largest = opt_prop_str(vm, opt, "largestUnit")?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
-            if !rel_v.is_undefined() {
-                rel_date = Some(to_relative_to_date_data(vm, rel_v)?);
-            }
-        }
-        let (smallest, largest, r_inc, r_mode) = parse_round_options(vm, opt)?;
+            let rel_date = if rel_v.is_undefined() {
+                None
+            } else {
+                Some(to_relative_to_date_data(vm, rel_v)?)
+            };
+            let inc = parse_rounding_increment(vm, opt)?;
+            let mode = parse_rounding_mode(vm, opt)?;
+            let smallest = opt_prop_str(vm, opt, "smallestUnit")?;
+            (smallest, largest, inc, mode, rel_date)
+        };
         if smallest.is_none() && largest.is_none() {
             return Err(EcmaError::RangeError(
                 "smallestUnit or largestUnit is required".into(),
@@ -8851,13 +8980,24 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         vm.heap.alloc_string(c)
     })?;
     define_getter(vm, proto, "monthCode", |vm, t, _| {
-        let m = get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?.month;
-        vm.heap.alloc_string(format!("M{m:02}"))
+        let md = get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?;
+        let mc = if let Some(tz) = lunisolar_tz_hours(&md.calendar) {
+            let days = epoch_days_from_ymd(md.ref_year, md.month, md.day);
+            let (cy, cm, _) = epoch_days_to_lunisolar(days, tz);
+            lunisolar_month_code(cy, cm, tz)
+        } else {
+            format!("M{:02}", md.month)
+        };
+        vm.heap.alloc_string(mc)
     })?;
     define_getter(vm, proto, "day", |vm, t, _| {
-        Ok(JsValue::from_int(i32::from(
-            get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?.day,
-        )))
+        let md = get_host::<TemporalPlainMonthDayData>(vm, t, "Temporal.PlainMonthDay")?;
+        if let Some(tz) = lunisolar_tz_hours(&md.calendar) {
+            let days = epoch_days_from_ymd(md.ref_year, md.month, md.day);
+            let (_, _, cd) = epoch_days_to_lunisolar(days, tz);
+            return Ok(JsValue::from_int(i32::from(cd)));
+        }
+        Ok(JsValue::from_int(i32::from(md.day)))
     })?;
 
     define_method(vm, proto, "with", 1, |vm, this, args| {
@@ -8878,7 +9018,10 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let a = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
         let b = to_plain_month_day_data(vm, arg(args, 0))?;
         Ok(JsValue::from_bool(
-            a.month == b.month && a.day == b.day && a.calendar == b.calendar,
+            a.ref_year == b.ref_year
+                && a.month == b.month
+                && a.day == b.day
+                && a.calendar == b.calendar,
         ))
     })?;
     define_method(vm, proto, "toPlainDate", 1, |vm, this, args| {

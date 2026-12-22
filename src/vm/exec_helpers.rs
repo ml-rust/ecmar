@@ -1463,6 +1463,11 @@ impl Vm {
     ) -> EcmaResult<Option<FrameExit>> {
         let val = self.read_reg(frame_idx, src);
         let Some(h) = val.as_handle() else {
+            if self.is_async_yield_star_await(frame_idx) {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
             self.write_reg(frame_idx, dst, val);
             return Ok(None);
         };
@@ -1504,6 +1509,11 @@ impl Vm {
                 }
             }
         } else {
+            if self.is_async_yield_star_await(frame_idx) {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
             self.write_reg(frame_idx, dst, val);
             return Ok(None);
         };
@@ -1516,6 +1526,11 @@ impl Vm {
         };
         match state {
             PromiseState::Fulfilled(v) => {
+                if self.is_async_yield_star_await(frame_idx) && !Self::is_js_object(v) {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                }
                 self.write_reg(frame_idx, dst, v);
                 Ok(None)
             }
@@ -1614,7 +1629,28 @@ impl Vm {
             let gen_handle = cont.generator;
             let frame_idx = self.push_frame_with_regs(cont.frame, &cont.regs)?;
             if is_fulfill {
-                self.write_reg(frame_idx, cont.dst, value);
+                if self.is_async_yield_star_await(frame_idx) && !Self::is_js_object(value) {
+                    let err = EcmaError::TypeError("Iterator result is not an object".into());
+                    let err_val = self.error_to_js_value(&err)?;
+                    self.pending_exception = Some(err_val);
+                    let handled = match self.handle_exception(frame_idx, &err) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            self.pop_frame();
+                            return Err(e);
+                        }
+                    };
+                    if !handled {
+                        self.pop_frame();
+                        if let Some(gh) = gen_handle {
+                            self.complete_generator(gh);
+                        }
+                        self.reject_promise(cont.result_promise, err_val);
+                        return Ok(());
+                    }
+                } else {
+                    self.write_reg(frame_idx, cont.dst, value);
+                }
             } else {
                 self.pending_exception = Some(value);
                 let err = EcmaError::Thrown(
@@ -1701,6 +1737,50 @@ impl Vm {
                 HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
             )
         })
+    }
+
+    fn is_async_yield_star_await(&self, frame_idx: usize) -> bool {
+        let frame = &self.frames[frame_idx];
+        frame.ip >= 2
+            && self
+                .protos
+                .get(frame.proto_id as usize)
+                .and_then(|p| Self::match_yield_star_at_loop_start(&p.code, frame.ip - 2))
+                .is_some_and(|s| s.is_async)
+    }
+
+    fn is_yield_star_get_iterator(&self, frame_idx: usize) -> bool {
+        let frame = &self.frames[frame_idx];
+        let Some(p) = self.protos.get(frame.proto_id as usize) else {
+            return false;
+        };
+        let ip = frame.ip;
+        matches!(
+            p.code.get(ip),
+            Some(crate::bytecode::OpCode::LoadUndef { .. })
+        ) && Self::match_yield_star_at_loop_start(&p.code, ip + 1).is_some()
+    }
+
+    fn wrap_yield_star_iter(&mut self, iter: JsValue) -> EcmaResult<JsValue> {
+        if !Self::is_js_object(iter) {
+            return Err(EcmaError::TypeError("Iterator is not an object".into()));
+        }
+        let root_mark = self.save_roots();
+        self.push_root(iter);
+        let res = (|| -> EcmaResult<JsValue> {
+            let next_fn = self.get_prop_ic(iter, "next", u32::MAX, 0)?;
+            self.push_root(next_fn);
+            let wrapper = self.heap.alloc_object(None)?;
+            let _ =
+                self.heap
+                    .set_property(wrapper, "__ecmar_iter_inner", iter, &mut self.shapes)?;
+            let _ =
+                self.heap
+                    .set_property(wrapper, "__ecmar_iter_next", next_fn, &mut self.shapes)?;
+            Ok(JsValue::from_handle(wrapper))
+        })();
+        self.restore_roots(root_mark);
+        res
     }
 
     /// Detects a `yield*` loop emitted by the compiler starting at `ls`.
@@ -1800,11 +1880,18 @@ impl Vm {
         if (site.yield_pc as usize) + 1 != g.ip {
             return None;
         }
-        let iter_val = g
+        let raw_iter = g
             .regs
             .get(site.iter_reg as usize)
             .copied()
             .unwrap_or_else(JsValue::undefined);
+        let iter_val = raw_iter
+            .as_handle()
+            .and_then(|ih| {
+                self.heap
+                    .get_own_property(ih, "__ecmar_iter_inner", &self.shapes)
+            })
+            .unwrap_or(raw_iter);
         Some((site, iter_val))
     }
 
@@ -2032,6 +2119,7 @@ impl Vm {
         is_async: bool,
     ) -> EcmaResult<()> {
         let val = self.read_reg(frame_idx, src);
+        let is_ys = self.is_yield_star_get_iterator(frame_idx);
         let Some(h) = val.as_handle() else {
             return Err(EcmaError::TypeError("Value is not iterable".into()));
         };
@@ -2054,6 +2142,11 @@ impl Vm {
             }
             HeapKind::Object | HeapKind::Proxy => {
                 if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
+                    let iter = if is_ys {
+                        self.wrap_yield_star_iter(iter)?
+                    } else {
+                        iter
+                    };
                     self.write_reg(frame_idx, dst, iter);
                     return Ok(());
                 }
@@ -2063,7 +2156,12 @@ impl Vm {
                         .get_own_property(h, "next", &self.shapes)
                         .is_some()
                 {
-                    self.write_reg(frame_idx, dst, val);
+                    let iter = if is_ys {
+                        self.wrap_yield_star_iter(val)?
+                    } else {
+                        val
+                    };
+                    self.write_reg(frame_idx, dst, iter);
                     return Ok(());
                 }
                 Err(EcmaError::TypeError("Object is not iterable".into()))
@@ -2072,6 +2170,11 @@ impl Vm {
                 if h.kind() == HeapKind::Array {
                     if is_async {
                         if let Some(iter) = self.lookup_symbol_iterator(val, true)? {
+                            let iter = if is_ys {
+                                self.wrap_yield_star_iter(iter)?
+                            } else {
+                                iter
+                            };
                             self.write_reg(frame_idx, dst, iter);
                             return Ok(());
                         }
@@ -2113,6 +2216,11 @@ impl Vm {
                                     ));
                                 }
                                 let iter = self.call_value(method, val, &[])?;
+                                let iter = if is_ys {
+                                    self.wrap_yield_star_iter(iter)?
+                                } else {
+                                    iter
+                                };
                                 self.write_reg(frame_idx, dst, iter);
                                 return Ok(());
                             }
@@ -2134,6 +2242,11 @@ impl Vm {
             }
             _ => {
                 if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
+                    let iter = if is_ys {
+                        self.wrap_yield_star_iter(iter)?
+                    } else {
+                        iter
+                    };
                     self.write_reg(frame_idx, dst, iter);
                     return Ok(());
                 }
@@ -2174,6 +2287,22 @@ impl Vm {
         if ih.kind() == HeapKind::Iterator {
             let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
             let step = self.call_value(next_fn, iter_v, &[input])?;
+            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+        }
+        if let Some(inner) = self
+            .heap
+            .get_own_property(ih, "__ecmar_iter_inner", &self.shapes)
+        {
+            let next_fn = self
+                .heap
+                .get_own_property(ih, "__ecmar_iter_next", &self.shapes)
+                .unwrap_or_else(JsValue::undefined);
+            if !Self::is_callable_value(next_fn) {
+                return Err(EcmaError::TypeError(
+                    "Iterator next is not a function".into(),
+                ));
+            }
+            let step = self.call_value(next_fn, inner, &[input])?;
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         if let Some(src_v) = self

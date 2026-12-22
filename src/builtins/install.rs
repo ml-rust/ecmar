@@ -148,10 +148,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     Ok(())
 }
 
-fn ensure_builtin_fn_meta(vm: &mut Vm, name: &str, length: i32) -> EcmaResult<()> {
-    let Some(val) = vm.globals.get(name).copied() else {
-        return Ok(());
-    };
+fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
     let Some(h) = val.as_handle() else {
         return Ok(());
     };
@@ -183,8 +180,21 @@ fn ensure_builtin_fn_meta(vm: &mut Vm, name: &str, length: i32) -> EcmaResult<()
     Ok(())
 }
 
+fn ensure_builtin_fn_meta(vm: &mut Vm, name: &str, length: i32) -> EcmaResult<()> {
+    let Some(val) = vm.globals.get(name).copied() else {
+        return Ok(());
+    };
+    set_native_fn_meta(vm, val, name, length)
+}
+
 fn symbol_iterator_this(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = iterator::make_iterator_handle(vm, this)?;
+    Ok(JsValue::from_handle(h))
+}
+
+fn string_symbol_iterator(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let str_val = string::require_string_this(vm, this)?;
+    let h = iterator::make_iterator_handle(vm, str_val)?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -212,7 +222,15 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
         };
         let method = match alias.and_then(|name| vm.heap.get_own_property(p, name, &vm.shapes)) {
             Some(existing) => existing,
-            None => vm.alloc_builtin(symbol_iterator_this)?,
+            None => {
+                let func = if Some(p) == vm.string_proto {
+                    vm.alloc_builtin(string_symbol_iterator)?
+                } else {
+                    vm.alloc_builtin(symbol_iterator_this)?
+                };
+                set_native_fn_meta(vm, func, "[Symbol.iterator]", 0)?;
+                func
+            }
         };
         let _ = vm
             .heap
