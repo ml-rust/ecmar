@@ -15,7 +15,7 @@ For possible security issues, [report privately](SECURITY.md) and leave sensitiv
 ## Find the right part of the code
 
 - For a script that fails to parse, start with the [parser](src/parser/).
-- For an unexpected value, follow the [calculation walkthrough](docs/architecture.md) from source to execution.
+- For an unexpected value, follow the [execution guide](docs/architecture.md) from source to execution.
 - For a missing Promise callback, compare your code with [the browser example](examples/browser_turn.rs).
 - For a documentation fix, run the instructions from the perspective of a new reader. The [GitHub introduction](README.md) and [crate overview](CRATE.md) serve different audiences.
 
@@ -39,6 +39,14 @@ To exercise the optional JavaScript compiler, repeat the checks with the `jit` f
 cargo clippy --locked --all-targets --features jit -- -D warnings
 cargo test --locked --features jit
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --features jit
+```
+
+## Run the language tests
+
+The local cases run without a separate Test262 checkout. Use this command to see the individual discrepancies and totals.
+
+```sh
+cargo test --locked --release --test test262 test262_embedded_conformance_suite -- --exact --nocapture
 ```
 
 ## Send a pull request

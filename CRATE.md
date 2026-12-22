@@ -1,59 +1,43 @@
-# ecmar · Embeddable JavaScript engine for Rust
+# ecmar
 
-Run ECMAScript inside a Rust application. ecmar combines a register-based bytecode interpreter with an optional Cranelift JIT. It is being developed for the [browsr.live](https://browsr.live) browser.
+ecmar is an independent JavaScript engine written in Rust for the upcoming [browsr](https://browsr.live) browser. Rust applications can embed the same engine without installing a browser or Node.js.
 
-## Evaluate JavaScript from Rust
+The engine runs scripts in your application's process. Your application chooses which functions JavaScript can call, where modules come from and when Promise callbacks run.
 
-Add `ecmar` to your Rust application with `cargo add ecmar` when using a published release. For a local checkout, use `cargo add --path ../ecmar` from a neighboring project.
-
-Put the following in `src/main.rs` and run `cargo run`. A `Realm` keeps JavaScript variables between calls, so the second line of JavaScript can read the point created by the first.
+## Evaluate JavaScript
 
 ```rust
 use ecmar::{EcmaResult, Realm};
 
 fn main() -> EcmaResult<()> {
-    let mut realm = Realm::new()?;
-    realm.eval("const point = { x: 41 }")?;
-    let answer = realm.eval("point.x + 1")?;
-    println!("Answer: {}", realm.format_value(answer));
+    let mut js = Realm::new()?;
+    js.eval("let count = 0; function next() { return ++count; }")?;
+    assert_eq!(js.eval("next()")?.as_number(), Some(1.0));
+    assert_eq!(js.eval("next()")?.as_number(), Some(2.0));
     Ok(())
 }
 ```
 
-The program prints `Answer: 42`. If you want to calculate with the result in Rust, `answer.as_number()` returns `Some(42.0)`. A string like `"42"` would return `None`.
+A `Realm` keeps its variables and functions between calls. Create a separate realm for independent state.
 
-## Let a script call Rust
+## Rust API
 
-A photo viewer can tell JavaScript how much space it has. The application supplies the width and the script decides how many columns to use.
+| Task | API |
+| --- | --- |
+| Run a script | `Realm::eval` |
+| Register a Rust callback | `Realm::register_host_fn` |
+| Load ES modules | `Realm::set_module_loader` and `Realm::eval_module` |
+| Run pending Promise callbacks | `Realm::drain_microtasks` |
+| Read captured console messages | `Realm::console_output` |
+| Set execution and memory limits | `Realm::with_config` and `VmConfig` |
+| Read compilation and collection counters | `Realm::stats` |
 
-```rust
-use ecmar::{EcmaResult, JsValue, Realm};
+## Build features
 
-fn main() -> EcmaResult<()> {
-    let width = 640;
-    let mut page = Realm::new()?;
-    page.register_host_fn(
-        "pageWidth",
-        Box::new(move |_, _| Ok(JsValue::from_int(width))),
-    )?;
-    let columns = page.eval("Math.max(1, Math.floor((pageWidth() + 16) / 256))")?;
-    assert_eq!(columns.as_number(), Some(2.0));
-    Ok(())
-}
-```
+The default interpreter runs JavaScript bytecode. The optional `jit` feature enables native compilation through Cranelift. Both builds enable native compilation for regular expressions through `regexr`.
 
-The calculation fits two 240-pixel photos and a 16-pixel gap. The [gallery example](https://github.com/ml-rust/ecmar/blob/main/examples/gallery.rs) compares two window sizes.
+**Experimental.** ECMAScript support is incomplete. A realm shares the host process. Read the [security guide](https://github.com/ml-rust/ecmar/blob/main/SECURITY.md) before running untrusted scripts.
 
-## Choose what your application controls
-
-- Register only the functions your script needs. The host supplies browser services and file access.
-- Call `Realm::drain_microtasks` when the host is ready to run queued Promise jobs.
-- Set `VmConfig` fuel and tracked heap limits to budget script execution.
-
-The default build targets Rust 1.95 and enables just-in-time compilation for regular expressions through `regexr`. The optional `jit` feature lets Cranelift compile frequently used JavaScript to machine code and requires Rust 1.97 or later with the current lockfile.
-
-**Experimental.** ECMAScript support is incomplete. Execution limits alone cannot isolate untrusted scripts. Review the [security policy](https://github.com/ml-rust/ecmar/blob/main/SECURITY.md) before embedding.
-
-[Embedding guide](https://github.com/ml-rust/ecmar/blob/main/docs/embedding.md) · [Examples](https://github.com/ml-rust/ecmar/tree/main/examples) · [Conformance](https://github.com/ml-rust/ecmar/blob/main/docs/conformance.md) · [Benchmarks](https://github.com/ml-rust/ecmar/blob/main/docs/performance.md)
+[Embedding guide](https://github.com/ml-rust/ecmar/blob/main/docs/embedding.md) · [Examples](https://github.com/ml-rust/ecmar/tree/main/examples) · [Compatibility](https://github.com/ml-rust/ecmar/blob/main/docs/conformance.md) · [Apache License 2.0](https://github.com/ml-rust/ecmar/blob/main/LICENSE)
 
 <sub>ecmar is an independent project and is not affiliated with or endorsed by Ecma International.</sub>

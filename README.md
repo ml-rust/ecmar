@@ -1,119 +1,106 @@
-![ecmar — JavaScript, engineered in Rust.](docs/assets/ecmar.svg)
+![ecmar — An independent JavaScript engine for the web](docs/assets/ecmar.svg)
 
-# ecmar · A JavaScript engine in Rust
+<p align="center">
+  <a href="#inside-ecmar">Inside ecmar</a> ·
+  <a href="#ecmar-and-browsr">browsr</a> ·
+  <a href="#try-ecmar">Try ecmar</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-**Run JavaScript inside your Rust application.** Give a script a value from Rust, let it make a decision, and use the answer in your program. You can do all three without starting Node.js or opening a browser.
+# ecmar
 
-We're building ecmar for the upcoming [browsr.live](https://browsr.live) browser. A browser knows how wide a page is, which button someone clicked, and when the next frame is due. A page brings its own JavaScript. The interesting part is how the two work together.
+Chrome has [V8](https://v8.dev/). Safari has [JavaScriptCore](https://docs.webkit.org/Deep%20Dive/JSC/JavaScriptCore.html). Firefox has [SpiderMonkey](https://spidermonkey.dev/).
 
-[Run a script](#run-a-script) · [Use ecmar in Rust](#use-ecmar-in-rust) · [Explore the engine](docs/architecture.md) · [Check compatibility](docs/conformance.md)
+**ecmar is an independent JavaScript engine for the web.** Developed alongside the upcoming [browsr](https://browsr.live) browser, it aims to become a credible alternative to the engines that power today’s browsers.
 
-> **Experimental.** Start with scripts you trust. JavaScript support is incomplete, and a script runs inside your application's process. Read the [security guide](SECURITY.md) before accepting code from other people.
+## Why another JavaScript engine?
 
-## Run a script
+There are dozens of browsers to choose from, yet many run JavaScript on the same engine. A new browser can change how you use the web. A new engine can change how the web runs.
 
-Suppose you have 14 photos and want to know how many rows the gallery needs. With a recent stable Rust toolchain and Git installed, try this from a terminal.
+That choice shapes how quickly a page becomes interactive, how smoothly an application responds, and how much memory a tab occupies. A phone opening a news article and a laptop running a web editor for hours place very different demands on the same engine.
+
+ecmar’s goal is to start quickly, keep memory use low and sustain the speed that demanding web applications need. The challenge is to do all three while running the JavaScript that websites already ship.
+
+There’s another reason to keep JavaScript engines independent. If every browser inherits the same bug, websites can start to depend on it. Implementing the [language standard](https://tc39.es/ecma262/) independently helps uncover those assumptions and keeps the web portable.
+
+## Inside ecmar
+
+ecmar implements JavaScript in Rust, from parsing source code to managing memory. It runs independently of V8, JavaScriptCore and SpiderMonkey.
+
+| Design | What it does |
+| --- | --- |
+| Bytecode interpreter | Starts running a script without waiting for native compilation. |
+| Tiered compilation | Optimizes frequently used code. The optional just-in-time compiler uses Cranelift to generate machine code. |
+| Object shapes and inline caches | Reuses property locations when scripts repeatedly access objects with the same layout. |
+| Garbage collection | Reclaims memory when a script can no longer reach an object. |
+| Execution limits | Lets the host interrupt long-running scripts and limit tracked heap allocations. |
+
+[Explore the engine architecture](docs/architecture.md)
+
+## ecmar and browsr
+
+[browsr](https://browsr.live) is the first browser ecmar targets. The engine runs JavaScript. The browser supplies the document, handles input and draws the page.
+
+The two meet in familiar web code.
+
+```js
+const status = document.querySelector("#status");
+Promise.resolve("Ready").then(message => {
+    status.textContent = message;
+});
+```
+
+In the [document example](examples/document.rs), that assignment changes text held by Rust. The example implements one selector and a text property. It shows how a browser can expose its own objects to JavaScript.
+
+**Current status.** ecmar runs standalone scripts and supports features including ES modules, classes, promises, async functions and typed arrays. ECMAScript support is incomplete. Running entire websites in browsr remains a development goal.
+
+[Browser integration](docs/browser.md) · [JavaScript compatibility](docs/conformance.md)
+
+## Try ecmar
+
+With Git and Rust installed, run the document example from source.
 
 ```sh
 git clone https://github.com/ml-rust/ecmar.git
 cd ecmar
-cargo run --locked --example run_file -- examples/gallery.js
+cargo run --quiet --locked --example document
 ```
-
-Cargo builds the engine on the first run. The [gallery script](examples/gallery.js) fits four photos across a 1024-pixel page, allowing a 16-pixel gap between photos. The last row has two photos.
 
 ```text
-Columns 4
-Result: 4
+Before: Loading
+After: Ready
 ```
 
-Those two fours mean different things. JavaScript printed the number of columns with `console.log`. Rust printed the value of the last expression, the number of rows.
-
-**Try changing the width.** Set `pageWidth` to `640` in [gallery.js](examples/gallery.js) and rerun the last command. You'll get two columns and seven rows. At widths below one photo, the script keeps one column so the page can shrink the image to fit.
-
-To try your own JavaScript, replace `examples/gallery.js` with the path to a trusted script. The [file runner](examples/run_file.rs) reads one file, runs it, processes pending Promise callbacks after a successful evaluation and prints the result. Each invocation starts fresh.
-
-## Use ecmar in Rust
-
-If you already have a Rust project, [add ecmar as a local dependency](docs/embedding.md#add-ecmar-to-an-application). Here's a complete program that runs two pieces of JavaScript in the same environment.
-
-```rust
-use ecmar::{EcmaResult, Realm};
-
-fn main() -> EcmaResult<()> {
-    let mut page = Realm::new()?;
-    page.eval("const photos = 14;")?;
-    let rows = page.eval("Math.ceil(photos / 4)")?;
-    println!("Rows needed: {}", page.format_value(rows));
-    Ok(())
-}
-```
-
-A `Realm` is the JavaScript environment your application owns. The second call to `eval` remembers `photos` because it uses the same realm. Create another realm when a different document should start with its own variables.
-
-### Let JavaScript ask Rust for the width
-
-Editing a file every time a window changes size would get old quickly. In [the Rust gallery example](examples/gallery.rs), the application supplies a function called `pageWidth`. The same JavaScript can now run against two different windows.
+### Run a JavaScript file
 
 ```sh
-cargo run --locked --example gallery
+cargo run --quiet --locked --example run_file -- examples/counter.js
 ```
 
-```text
-1024px needs 4 rows
-640px needs 7 rows
-```
+Replace `examples/counter.js` with the path to your script. The standalone runner provides JavaScript without the browser or Node.js APIs. Use trusted scripts. See [Security](SECURITY.md) for isolation requirements.
 
-The [embedding guide](docs/embedding.md) shows how to register that function, read a number back into Rust, handle errors and stop a loop that runs too long.
+### Embed ecmar in an application
 
-## What happens when a page schedules work?
+ecmar also works as a standalone Rust library. Applications can expose native functions, load modules and control when Promise callbacks run.
 
-A script can ask for the width now and use it later. Which line appears first here?
+[Embedding guide](docs/embedding.md) · [Rust examples](examples/)
 
-```js
-Promise.resolve(viewportWidth()).then(w => console.log("width", w));
-console.log("script finished");
-```
+## Documentation
 
-Run `cargo run --locked --example browser_turn` to find out.
-
-```text
-script finished
-width 1280
-```
-
-The width is available immediately. The function inside `.then(...)` waits until Rust asks ecmar to run queued callbacks. That gives the browser a place to finish the current script before handling follow-up work.
-
-![Rust supplies the width during evaluation. After the script finishes, Rust runs the queued callback that prints the width.](docs/assets/turn.svg)
-
-The [browser walkthrough](docs/browser.md) explains where the width comes from, how the host captures console messages and what should happen if someone navigates away.
-
-## Is ecmar a fit for my project?
-
-| What you want to do | Where to start |
+| Guide | Topics |
 | --- | --- |
-| Experiment with JavaScript expressions or run a small script | Try [the file runner](examples/run_file.rs). It accepts plain scripts without a package manager. |
-| Add scripting to a Rust tool | [Expose a Rust function](docs/embedding.md#let-javascript-call-rust) and decide which application data a script can read. |
-| Run code that uses `document`, timers or network requests | Your application supplies those services. The [browser example](examples/browser_turn.rs) simulates one browser function. |
-| Load JavaScript modules | Use the [module loader interface](docs/embedding.md#load-modules) to choose how imports resolve and where source code comes from. |
-| Run an existing Node.js application | Check its dependencies first. ecmar does not provide Node's filesystem, package loader or process APIs. |
-| Run other people's code | Read about [isolation and resource limits](SECURITY.md). A separate realm still shares the Rust process. |
+| [Architecture](docs/architecture.md) | From JavaScript source to bytecode and machine code |
+| [Browser integration](docs/browser.md) | Document objects, events and Promise callbacks |
+| [Embedding](docs/embedding.md) | Installation, Rust APIs and execution limits |
+| [Compatibility](docs/conformance.md) | ECMAScript behavior and Test262 |
+| [Performance](docs/performance.md) | Profiling and comparing workloads |
 
-## How the engine works
+## Contributing
 
-JavaScript follows a language standard called ECMAScript. ecmar reads your source and translates it into small instructions called **bytecode**. By default an interpreter runs those instructions. When the same operations repeat, the engine can reuse information it learned on earlier runs, such as where an object stores its width.
+Contributions are welcome across the engine, from language support to native compilation. If a script behaves differently in ecmar, [share a small example](https://github.com/ml-rust/ecmar/issues/new) with the expected result.
 
-The optional **just-in-time compiler** (JIT) uses Cranelift to turn frequently executed JavaScript into native machine code. Whether that pays off depends on how often your application repeats the work.
-
-- [Follow a calculation through the engine](docs/architecture.md) to see how ecmar stores values and reuses earlier decisions.
-- [Check a language feature](docs/conformance.md) with a small script and learn what the automated tests cover.
-- [Measure a workload](docs/performance.md) to compare first runs and repeated calls against Node.js and V8.
-
-## Get involved
-
-Found a script that behaves differently in another engine? A short example, the result you expected and the result you saw are enough to start a conversation. The [contribution guide](CONTRIBUTING.md) explains how to reproduce a problem and run the test suite.
-
-[Apache License 2.0](LICENSE) · [Code of conduct](CODE_OF_CONDUCT.md) · [Report a security issue privately](SECURITY.md)
+[Contribution guide](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Apache License 2.0](LICENSE)
 
 ---
 

@@ -1,108 +1,124 @@
-# Add JavaScript to a Rust application
+# Embed JavaScript in Rust
 
-Imagine a photo viewer that lets a designer change how a gallery lays out its photos. Rust knows the window width. The designer can change a JavaScript formula without rebuilding the viewer. We'll pass the width into JavaScript, read the answer as a Rust number and decide what to do when a script fails.
+Rust applications use `Realm` to run scripts and retain JavaScript state between calls.
 
-## Add ecmar to an application
+## Installation
 
-Start in the directory containing your ecmar checkout. These commands create a new application beside it.
+Clone the repository beside your Rust project. From the project directory, register the local dependency.
 
 ```sh
-cargo new photo-viewer
-cd photo-viewer
+git clone https://github.com/ml-rust/ecmar.git ../ecmar
 cargo add --path ../ecmar
 ```
 
-If you already have an application, run only the last command from that project, adjusting the path to your checkout. Cargo records the path in your application's `Cargo.toml`. Anyone building the project will need the library at that location.
+If you already have a checkout, use its path in the second command. Run the example commands below from the ecmar checkout.
 
-## Let JavaScript call Rust
+| Build | Rust toolchain | JavaScript execution |
+| --- | --- | --- |
+| Default | Rust 1.95 or later | Bytecode interpreter |
+| `jit` feature | Rust 1.97 or later with the repository lockfile | Native compilation on supported systems |
 
-Replace `src/main.rs` in the new application with this program.
+Both builds enable native compilation for regular expressions through `regexr`.
 
-```rust
-use ecmar::{JsValue, Realm};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let width = 640;
-    let mut page = Realm::new()?;
-    page.register_host_fn(
-        "pageWidth",
-        Box::new(move |_, _| Ok(JsValue::from_int(width))),
-    )?;
-
-    let result = page.eval("Math.max(1, Math.floor((pageWidth() + 16) / 256))")?;
-    match result.as_number() {
-        Some(columns) => println!("Columns: {columns}"),
-        None => println!("Expected a number, got {}", page.format_value(result)),
-    }
-    Ok(())
-}
-```
-
-Run `cargo run`. You should see `Columns: 2`. Change `width` to `1024` and the same calculation returns four.
-
-The calculation reserves 240 pixels per photo and 16 pixels between neighbors. Dividing by 256 counts one gap too many at the end of the row, so the formula adds 16 pixels back first. Rounding down keeps partial photos out of the count.
-
-The Rust program is the **host**. It chooses the name `pageWidth` and supplies the code that runs when JavaScript calls it. The two underscores stand for the engine and the list of arguments. This function needs neither. The closure captures a copy of the width, so it always returns the same value for this window.
-
-For a function that accepts input, check that the argument exists and has the expected type. For example, use `args.first().and_then(|value| value.as_number())` and return `EcmaError::TypeError` for a missing or nonnumeric argument. Decide separately whether zero, negative numbers or infinity make sense for your application.
-
-## Keep the script in a file
-
-In the example above, replace the line starting with `let result` with these two lines.
-
-```rust,ignore
-let source = std::fs::read_to_string("layout.js")?;
-let result = page.eval(&source)?;
-```
-
-Create `layout.js` next to the application's `Cargo.toml`.
-
-```js
-const photoWidth = 240;
-const gap = 16;
-Math.max(1, Math.floor((pageWidth() + gap) / (photoWidth + gap)));
-```
-
-Run the application from the project directory. Change the photo width to 320 and run again. At 640 pixels, the second photo now needs an extra 16 pixels for the gap, so the answer becomes one. For an application that reports file and script errors separately, see [the file runner](../examples/run_file.rs).
-
-## Choose what to keep between calls
-
-A realm remembers global declarations. Evaluate setup code once, then call a function repeatedly with different inputs. This avoids declaring the same constant each time.
+## Evaluate a script
 
 ```rust
 use ecmar::{EcmaResult, Realm};
 
 fn main() -> EcmaResult<()> {
-    let mut page = Realm::new()?;
-    page.eval("function rows(count) { return Math.ceil(count / 4); }")?;
-    assert_eq!(page.eval("rows(14)")?.as_number(), Some(4.0));
-    assert_eq!(page.eval("rows(20)")?.as_number(), Some(5.0));
+    let mut js = Realm::new()?;
+    js.eval("const config = JSON.parse('{\"enabled\":true}')")?;
+    let enabled = js.eval("config.enabled")?;
+    assert_eq!(enabled.as_bool(), Some(true));
     Ok(())
 }
 ```
 
-Use `as_number()` and `as_bool()` when your application needs a specific type. Use `format_value` for human-readable output. A string containing `"4"` and the number `4` can look identical when printed.
+Each call to `eval` runs a script in the same environment. The second script can read `config` because the first declared it there.
 
-JavaScript objects belong to their original realm. Copy the data you need into Rust values before switching realms. If you build native objects that retain JavaScript references, attach their data with `set_host_data` and tell the collector about those references through [HostData::trace](../src/property.rs). Keeping a copy of an object handle in a Rust closure alone cannot keep the object alive.
+| Result | Rust API | Behavior |
+| --- | --- | --- |
+| Number | `value.as_number()` | Returns `Some(f64)` for JavaScript numbers. |
+| Boolean | `value.as_bool()` | Returns `Some(true)` or `Some(false)` for Booleans. |
+| Display text | `js.format_value(value)` | Formats the value for output. |
+| Console messages | `js.console_output()` | Returns messages captured across calls in this realm. |
+
+The typed accessors return `None` for other types. For example, `as_number()` distinguishes the number `42` from the string `"42"`.
+
+## Register a Rust callback
+
+The host is the Rust application that embeds ecmar. A host function receives the engine and the arguments from JavaScript.
+
+```rust
+use ecmar::{EcmaError, EcmaResult, JsValue, Realm};
+
+fn main() -> EcmaResult<()> {
+    let mut js = Realm::new()?;
+    js.register_host_fn("supportsVersion", Box::new(|_, args| {
+        let version = args.first()
+            .and_then(|value| value.as_number())
+            .ok_or_else(|| EcmaError::TypeError("Expected a version number".into()))?;
+        Ok(JsValue::from_bool(version == 1.0))
+    }))?;
+    assert_eq!(js.eval("supportsVersion(1)")?.as_bool(), Some(true));
+    assert!(js.eval("supportsVersion('1')").is_err());
+    Ok(())
+}
+```
+
+The callback checks the argument before using it. A missing argument or a string raises a JavaScript error. Register each function in every realm that needs it.
 
 ## Load modules
 
-Use `eval` for an ordinary script. For a file with `import` or `export`, use `eval_module`. Its result is an object containing the module's exports.
+```sh
+cargo run --quiet --locked --example modules
+```
 
-For example, if `app/main.js` imports `./layout.js`, your application decides where to find that file. Implement [ModuleLoader](../src/modules.rs) and install it with `set_module_loader`. The engine asks `resolve` to turn the import and its referring file into one identifier, then asks `load` for the source. An application that ships two scripts can serve both from a fixed map and reject every other name. The loader runs synchronously, so a slow read delays the script.
+The [module example](../examples/modules.rs) prints `ecmar`. It serves the imported module from memory.
 
-## Handle an error or a runaway loop
+```js
+import { name } from './version.js';
+console.log(name);
+```
 
-Run `cargo run --locked --example fuel` from the ecmar checkout. The [example](../examples/fuel.rs) gives a long loop a small allowance and prints `Script exhausted its budget` when it runs out.
+1. Rust registers a `ModuleLoader` with `set_module_loader`.
+2. Rust calls `eval_module` with the entry name `main.js` and its source.
+3. The engine calls `resolve` with the import path and the importing module's name.
+4. The loader maps `./version.js` to `version.js`. Its `load` function returns the source for that identifier.
+5. The engine runs the module and returns its exports as a namespace object.
 
-| What you observe | What to check |
+The [loader interface](../src/modules.rs) runs synchronously. For network imports, fetch approved sources before evaluation and serve them from a local cache.
+
+## Object lifetime
+
+JavaScript objects belong to one realm. Copy primitive data into Rust before passing it to another realm.
+
+A Rust closure that stores a JavaScript handle does not keep the referenced object alive. For native objects, attach data with `set_host_data`. Report stored JavaScript references through [HostData::trace](../src/property.rs) so the garbage collector can find them.
+
+## Execution limits
+
+```sh
+cargo run --quiet --locked --example fuel
+```
+
+The [fuel example](../examples/fuel.rs) prints `Script exhausted its budget`. It assigns a small work budget to a loop.
+
+| Control | What it limits |
 | --- | --- |
-| A syntax error | Inspect the source passed to `eval`. If it contains imports, use the module API. |
-| A function name is unknown | Register the function in the same realm before evaluating the script. |
-| A console message is missing | Read `console_output()`. For Promise callbacks, [run pending jobs](browser.md) first. |
-| The script runs too long | Set `VmConfig::fuel` for a work budget or use `set_watchdog` to check a deadline. A blocking Rust function needs its own cancellation mechanism. |
-| The engine reports `OutOfMemory` | Check `live_bytes()` and `max_heap_bytes()`. The configured allowance is added after the built-in objects are created. It covers tracked heap usage, only part of the process's memory. |
+| `VmConfig::fuel` | Work such as function calls and loop repetitions. Fuel has no fixed conversion to time. |
+| `Realm::set_watchdog` | The host checks a deadline when the engine calls the watchdog. Blocking callbacks need separate cancellation. |
+| `VmConfig::max_heap_bytes` | Tracked heap allocations above the cost of built-in objects. Check total process memory separately. |
+| `VmConfig::max_call_depth` | Nested JavaScript calls. Deep recursion can also exhaust the native thread stack. |
 
-A budget counts work such as calls and loop repetitions. It has no fixed conversion to milliseconds. Restoring fuel with `set_fuel` lets you start another evaluation. It cannot resume the one that stopped.
+## Errors
 
-Changes a script made before an error may survive. If a half-finished operation would be harmful, collect proposed changes in Rust and apply them only after the script and any required callbacks succeed. See the [security guide](../SECURITY.md) for the limits of this approach.
+| Input | Why it stops | What to do |
+| --- | --- | --- |
+| Script with static imports | `eval` expects a classic script. | Use `eval_module` and install a loader. |
+| Unknown function name | The realm lacks the requested binding. | Check the registered name and the realm. |
+| Long loop | The engine returns `FuelExhausted`. | Check the loop and assign a budget for the next call with `set_fuel`. |
+| Allocation over the configured limit | The engine returns `OutOfMemory`. | Compare `live_bytes()` with `max_heap_bytes()`. |
+
+An error can leave earlier changes in place. Restoring fuel cannot resume an interrupted script. For independent retries, create a new realm and account for any changes the script made through Rust callbacks.
+
+See [Promise callbacks](browser.md) for asynchronous work and [Security](../SECURITY.md) for process isolation.

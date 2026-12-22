@@ -1,58 +1,94 @@
-# Measuring ecmar performance
+# Benchmark JavaScript execution
 
-If your application runs a short script once per document, start with the **fresh** column. If it repeatedly calls the same function, look at **warm**. Both are measurements of JavaScript work. Neither includes loading a web page, laying it out or drawing it.
+The Rust benchmark runs JavaScript workloads in ecmar. The comparison script runs shared workloads in Node.js using V8.
 
-## Try one comparison
+Run the commands from the ecmar checkout in a Unix shell. The Rust benchmark requires Cargo. Only the comparison script requires Node.js.
 
-You need Cargo and Node.js. The first command builds an optimized copy of the benchmark program. The second runs a single workload in ecmar and V8, the JavaScript engine in Node.js.
+## Compare the interpreter and JIT
 
-```sh
-cargo build --locked --release --example perf_bench
-node scripts/bench_vs_v8.mjs --bin "${CARGO_TARGET_DIR:-target}/release/examples/perf_bench" --filter B01 --no-jit --no-jsc --no-lumen
-```
-
-These commands use a Unix shell. If you set a custom build directory in Cargo's configuration, substitute the actual executable path after `--bin`.
-
-Read the checksum first. It summarizes the answer the script returned. If engines disagree, investigate the result before comparing speed. When the results agree, lower elapsed time is better. A ratio of 2 means ecmar took twice as long as V8 for that case.
-
-## Run the full comparison
-
-```sh
-cargo build --locked --release --example perf_bench
-bench="${CARGO_TARGET_DIR:-target}/release/examples/perf_bench"
-node scripts/bench_vs_v8.mjs --bin "$bench" --no-jit --no-jsc --no-lumen
-```
-
-To see whether compiling JavaScript to machine code helps, rebuild with the just-in-time compiler (JIT) and enable it in the benchmark. Check the compilation and execution counters before attributing timing changes to generated code.
+Run both modes with the same release executable.
 
 ```sh
 cargo build --locked --release --features jit --example perf_bench
 bench="${CARGO_TARGET_DIR:-target}/release/examples/perf_bench"
+node scripts/bench_vs_v8.mjs --bin "$bench" --no-jit --no-jsc --no-lumen
 node scripts/bench_vs_v8.mjs --bin "$bench" --jit --no-jsc --no-lumen
-"$bench" --jit --warm --profile --filter B01
 ```
 
-Add `--sync-jit` to measure synchronous compilation separately. Both tools accept `--filter` with an ID or name substring. Keep the full output, exit code, commit, tool versions, CPU and flags. Discard runs with errors or mismatches. Repeat runs on an idle host and inspect individual cases before drawing conclusions.
+## Browser workload
 
-## How to read a past run
+B25 measures the cost of repeatedly creating JavaScript environments and calling Rust functions.
 
-All [24 shared checksums](interpreter-v8.txt) agreed in a single interpreter run during development based on a98c750. The host ran Linux x64 on an AMD EPYC 9V45 with rustc 1.100.1, Node 22.24.0 and V8 12.4.254.21-node.57. V8 used its default optimization settings.
+```sh
+cargo run --locked --release --example perf_bench -- --no-jit --filter B25
+```
 
-| Sum of medians for B01–B24 | ecmar without JIT | V8 | ecmar time / V8 time |
-| --- | ---: | ---: | ---: |
-| Fresh | 440.681 ms | 107.673 ms | 4.1× |
-| Warm | 445.417 ms | 16.703 ms | 26.7× |
+Each sample creates 20 realms. Rust registers functions that simulate document queries and changes to elements. JavaScript calls those functions during the timed run.
 
-Each row sums per-workload medians from five timed samples after one untimed execution. Longer cases have more influence. The host was shared and CPU frequency and competing work were uncontrolled. These numbers describe synthetic workloads only. They provide no estimate of browser page latency, native JIT speed or a regression threshold.
+The reported time includes realm creation, function registration and script execution. The functions perform arithmetic instead of accessing a document. The measurement excludes layout and painting. B25 has no V8 counterpart in the comparison script.
 
-## Timing boundaries
+## Compare a JavaScript loop with V8
 
-- Fresh runs create a new realm or context outside the timer, then time source evaluation including the initial call. V8 can reuse cached code within the process.
-- Warm runs reuse state. ecmar evaluates `run();` each time while V8 calls a function directly. The difference in dispatch overhead matters for short cases.
-- The Rust example additionally runs B25, a test that includes creating 20 realms and registering host functions in both modes. It has no Node counterpart and is excluded from the table.
-- Rust reports the final measured sample's counters, cumulative within a reused realm. B25 aggregates counters and reports peak live bytes across its realms. Live bytes measure engine accounting, independent of the memory the operating system reports for the whole process.
-- Rust and JavaScript maintain separate workload definitions. Review both when changing a case. Matching checksums verify the observed return value only.
+Build the release executable and run B01.
 
-## Other engines
+```sh
+cargo build --locked --release --example perf_bench
+bench="${CARGO_TARGET_DIR:-target}/release/examples/perf_bench"
+node scripts/bench_vs_v8.mjs --bin "$bench" --filter B01 --no-jit --no-jsc --no-lumen
+```
 
-Use `--lumen /path/to/lumen-cli` in place of `--no-lumen` or `--jsc /path/to/jsc` in place of `--no-jsc` with compatible standalone shells. Record their exact revisions and check for unsupported workloads before comparing totals. The observation above covers only ecmar and Node.js.
+If Cargo uses a custom target directory, set `bench` to the executable there.
+
+| Column | Interpretation |
+| --- | --- |
+| Checksum | The script's numeric result. Check mismatches before comparing times. |
+| Fresh | Evaluation in a new environment. The timer excludes environment creation for shared workloads. |
+| Warm | Repeated calls in the same environment. |
+| Ratio | ecmar time divided by V8 time. A value of 2 means ecmar took twice as long. |
+
+Each case runs once before timing. The table reports the median of five timed samples. V8 can reuse compiled code across contexts in one process.
+
+Warm runs include different call overheads. ecmar evaluates `run();` for each sample. V8 calls the function directly. This difference matters most for short calls.
+
+## Inspect a running script
+
+The [inspection example](../examples/inspect.rs) reports how the engine ran a script. Without a file argument, it runs the same loop in both builds.
+
+```sh
+cargo run --quiet --locked --example inspect
+cargo run --quiet --locked --features jit --example inspect
+```
+
+| Counter | What it tells you |
+| --- | --- |
+| Bytecode instructions | Work the interpreter performed. Native processor instructions do not count here. |
+| Tier 1 compilations | Functions that reached optimized bytecode. |
+| Native compilations | Functions the JIT compiled to machine code. |
+| Native executions | How often the engine entered native code. A compiled function can remain unused. |
+| Garbage collections | Completed collection cycles. |
+| Tracked heap bytes | Memory the engine accounts for at the end of the run. Total process memory includes other allocations. |
+
+To inspect an individual script, pass its path after `--`.
+
+```sh
+cargo run --quiet --locked --features jit --example inspect -- examples/counter.js
+```
+
+A lower bytecode count can mean the processor ran more native code. Compare elapsed times separately.
+
+## Benchmark options
+
+| Option | Effect |
+| --- | --- |
+| `--filter B01` | Select workloads by identifier or part of a name. Omit the filter for the full suite. |
+| `--no-jit` | Run JavaScript through the interpreter. |
+| `--jit` | Request native execution in a build with the `jit` feature. |
+| `--sync-jit` | Compile synchronously instead of using background compilation. |
+| `--profile` | Print execution counters in the Rust benchmark. |
+| `--lumen /path/to/lumen-cli` | Supply a compatible Lumen executable to the Node.js script. |
+| `--jsc /path/to/jsc` | Supply a JavaScriptCore shell to the Node.js script. |
+| `--no-lumen`, `--no-jsc` | Disable automatic discovery of the corresponding shells. |
+
+For reproducible comparisons, record the engine revisions, hardware, build features and command. Keep the individual results. Long workloads contribute more to the total than short ones.
+
+[Workload definitions](../examples/perf_bench.rs) · [Comparison script](../scripts/bench_vs_v8.mjs)

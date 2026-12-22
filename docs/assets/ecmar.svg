@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="title">
-<title id="title">ecmar — JavaScript, engineered in Rust.</title>
+<title id="title">ecmar — An independent JavaScript engine for the web.</title>
 <defs>
 <radialGradient id="bg" cx="80%" cy="54%" r="65%"><stop stop-color="#38203e"/><stop offset="1" stop-color="#100f19"/></radialGradient>
 <linearGradient id="ink" x2=".7" y2="1"><stop stop-color="#ffebb4"/><stop offset=".32" stop-color="#ff7848"/><stop offset=".62" stop-color="#ff405d"/><stop offset="1" stop-color="#9072ff"/></linearGradient>
@@ -8,7 +8,7 @@
 <g transform="translate(70 110) scale(1.12)" stroke="#fff8eb" stroke-width="20" fill="none">
 <path d="M10 52H88C88 -5 9 -5 9 53C9 94 52 109 82 82 M193 29A42 42 0 1 0 193 78 M219 11V96 M219 46C219 1 276 1 276 46V96 M276 46C276 1 338 1 338 46V96 M447 11V96 M447 54A40 41 0 1 0 367 54A40 41 0 1 0 447 54 M480 11V96 M480 56Q480 16 521 18"/>
 </g>
-<text x="74" y="294" font-family="DejaVu Sans,sans-serif" font-size="31" letter-spacing="-.8" fill="#e0ddeb">JavaScript, engineered in Rust.</text>
+<text x="74" y="294" font-family="DejaVu Sans,sans-serif" font-size="26" letter-spacing="-.8" fill="#e0ddeb">An independent JavaScript engine for the web.</text>
 <g transform="translate(925 186) scale(.84) rotate(-32)" stroke="url(#ink)" stroke-width="2.3" fill="#16101f">
 <ellipse transform="translate(186.00 0.00) rotate(38.00)" rx="107" ry="49"/>
 <ellipse transform="translate(185.72 5.41) rotate(39.57)" rx="107" ry="49"/>

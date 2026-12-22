@@ -1,62 +1,63 @@
-# What happens when Rust runs JavaScript?
+# Inside ecmar
 
-Follow one line from a script to the number your Rust application receives.
+ecmar implements JavaScript from source text to machine code. Its interpreter can start a script as soon as the compiler produces bytecode. For frequently used code, the engine can spend more time on compilation to reduce the cost of later calls.
 
-```js
-const photo = { width: 240 };
-photo.width + 16;
+## From source to execution
+
+```mermaid
+flowchart LR
+    source[JavaScript] --> parser[Parser]
+    parser --> compiler[Bytecode compiler]
+    compiler --> vm[Interpreter]
+    vm --> opt[Optimized bytecode]
+    vm -. Optional JIT .-> native[Native code]
+    native -. Fallback .-> vm
 ```
 
-The answer is 256. Getting there involves two different kinds of work. First the engine figures out what the source means. Then it executes the instructions, using the values available at that moment.
+The [parser](../src/parser/) determines how expressions and statements fit together. The [compiler](../src/compiler/) turns that structure into [bytecode](../src/bytecode.rs), a sequence of instructions for the interpreter.
 
-## From text to instructions
+Each function call has its own numbered storage slots, called registers. A register can hold a number on one call and a string on the next. That flexibility affects which shortcuts the engine can take.
 
-When Rust calls [Realm::eval](../src/runtime.rs), the [lexer](../src/lexer.rs) splits the text into pieces such as the name `photo`, the dot and the name `width`. The [parser](../src/parser/) groups those pieces into a tree that describes the calculation. In this case, reading a property comes before adding 16.
+## How the engine learns from repeated calls
 
-The [compiler](../src/compiler/) turns that tree into a compact sequence of instructions called [bytecode](../src/bytecode.rs). Think of the following as a pencil-and-paper trace. The real instruction names and storage locations can vary.
-
-| Step | Work | Value available afterward |
-| --- | --- | --- |
-| 1 | Create an object and give it a width | A reference to the photo |
-| 2 | Read the photo's width | 240 |
-| 3 | Add the gap | 256 |
-| 4 | Return the last expression to Rust | A JavaScript number |
-
-The [interpreter](../src/vm/exec.rs) follows the instructions. It keeps intermediate results in numbered slots called registers. These are storage locations managed by the engine. A JavaScript register can hold a different kind of value the next time the same function runs.
-
-## Why the kind of value matters
-
-Change the width from `240` to `"240"`. The same addition now produces the string `"24016"`. A page that reads numbers from form fields can run into exactly this surprise.
-
-ecmar stores each [JavaScript value](../src/value.rs) in 64 bits. Some bit patterns that a floating-point number can spare are used to distinguish values such as booleans, small integers and references to objects. This technique is called *NaN boxing*. An object can contain thousands of properties because only its reference needs to fit in the slot.
-
-## Reading the same property many times
-
-Now imagine adding the widths of a thousand photos. Many of the objects were probably created with the same properties in the same order.
+Consider a function that reads a property and adds one.
 
 ```js
-const photos = [{ width: 240, height: 160 }, { width: 320, height: 200 }];
-let total = 0;
-for (const photo of photos) {
-    total += photo.width;
+function increment(item) {
+    return item.value + 1;
 }
-total;
+
+increment({ value: 41 });   // 42
+increment({ value: 99 });   // 100
+increment({ value: "9" });  // "91"
 ```
 
-An object [shape](../src/shape.rs) describes where its properties live. Two photos can share a shape even if their widths differ. At the line that reads `photo.width`, the engine can remember a shape and the position of the width within it. This short record is an [inline cache](../src/ic.rs).
+The first two calls suggest two shortcuts. The third shows why the engine must check each assumption separately.
 
-On the next photo, the engine checks the shape before reusing the position. It still reads the new value, so the result here is 560. If the next object has a different layout, the engine can look up the property again.
+**Property location.** Objects with the same layout can share a [shape](../src/shape.rs). At the read of `item.value`, an [inline cache](../src/ic.rs) remembers the shape and the property's location. If the shape matches, the engine reads the current value directly. It can reuse that location even when the value changes.
 
-## When does compilation help?
+**Addition.** When both operands are integers, [optimized bytecode](../src/tier1.rs) can use an integer instruction. The third call supplies a string. JavaScript requires concatenation here, so the engine needs the general addition operation.
 
-Finding a faster way to run a loop costs time. For a small calculation that runs once, that cost can outweigh the savings. For a loop that processes the same kind of data repeatedly, the savings can add up.
+These decisions happen at individual operations. A property lookup can still take its shortcut when the addition cannot.
 
-[Tier 1](../src/tier1.rs) is a second version of the bytecode that can use instructions tailored to common operations such as adding integers. The engine retains a general path for inputs that don't fit those assumptions, such as the string width above.
+## When native compilation pays off
 
-With the optional [Cranelift JIT](../src/jit/), ecmar can also generate instructions for the processor itself. This is called just-in-time compilation. The [benchmark guide](performance.md) explains how to tell whether native code actually ran.
+The interpreter runs bytecode directly. The optional just-in-time compiler (JIT) uses [Cranelift](../src/jit/) to produce instructions for the processor.
 
-## What happens to the photos afterward?
+Compilation takes time. A short script can finish before it recovers that cost. A loop can reuse the same compiled code thousands of times within one call. This is why ecmar tracks repeated loops as well as function calls.
 
-The [garbage collector](../src/heap.rs) reclaims storage for objects that the program can no longer reach. A global array can keep its photos alive across calls to `eval`. A pending Promise callback can also keep an object alive if it still needs that object.
+The interpreter also provides a fallback. If native code encounters a value it cannot handle, execution can continue in the interpreter.
 
-Rust extensions that retain JavaScript objects need to make those references visible to the collector. See [keeping values between calls](embedding.md#choose-what-to-keep-between-calls) before storing a handle in a native object.
+## What stays in memory
+
+Each [JavaScript value](../src/value.rs) fits in 64 bits. ecmar uses spare floating-point bit patterns to represent values such as Booleans and object references. This technique is called *NaN boxing*. The objects themselves live on the heap.
+
+A function can return while its local variables remain in use. In the [counter example](../examples/counter.js), each returned function keeps its own count between calls. A pending Promise callback can likewise keep a document object alive after a script finishes.
+
+The [garbage collector](../src/heap.rs) follows references from live values and reclaims objects it can no longer reach. Rust extensions that retain JavaScript objects must expose those references to the collector. See [object lifetime](embedding.md#object-lifetime).
+
+## Explore further
+
+- [Inspect a running script](performance.md#inspect-a-running-script) to see which execution paths it used.
+- [Browser integration](browser.md) explains how JavaScript properties connect to native objects.
+- [Embedding in Rust](embedding.md) covers realms, callbacks and resource limits.

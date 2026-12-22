@@ -42,8 +42,10 @@ jobs:
       - if: matrix.rust == 'stable' && matrix.flags == ''
         name: Check the public walkthroughs
         run: |
-          test "$(cargo run --quiet --locked --example run_file -- examples/gallery.js)" = "$(printf 'Columns 4\nResult: 4')"
-          test "$(cargo run --quiet --locked --example gallery)" = "$(printf '1024px needs 4 rows\n640px needs 7 rows')"
+          test "$(cargo run --quiet --locked --example run_file -- examples/counter.js)" = "$(printf '1 2 1\nResult: 3')"
+          test "$(cargo run --quiet --locked --example modules)" = "ecmar"
+          cargo run --locked --example document
+          cargo run --locked --example inspect
           cargo run --locked --example browser_turn
           cargo run --locked --example fuel
       - if: matrix.rust == 'stable' && matrix.flags == ''

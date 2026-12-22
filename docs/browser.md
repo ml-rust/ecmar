@@ -1,16 +1,68 @@
-# How a browser and JavaScript share a page
+# JavaScript in browsr
 
-When a script asks how wide the page is, where does the answer come from? The browser measures the space available for content, called the **viewport**. The JavaScript engine knows how to call a function and work with the number it returns. A small piece of Rust connects them.
+ecmar is the JavaScript engine under development for [browsr](https://browsr.live). The browser owns the page. ecmar runs the scripts that read and change it.
 
-The [browser example](../examples/browser_turn.rs) uses a fixed width so you can follow the exchange without installing a browser. The integration with [browsr.live](https://browsr.live) is under development.
+That distinction explains why a script can run in ecmar while the website that contains it still needs a browser.
 
-## Watch a page read its width
+| ecmar | Browser |
+| --- | --- |
+| Evaluates JavaScript expressions and calls functions | Parses HTML and maintains the document tree |
+| Exposes native functions and properties to scripts | Connects those properties to elements, styles and layout |
+| Queues Promise callbacks | Schedules events and decides when to process the queue |
+| Manages JavaScript object lifetimes | Manages documents, navigation and access across origins |
 
-From the ecmar checkout, run `cargo run --locked --example browser_turn`. The Rust program registers a function called `viewportWidth` and evaluates this script.
+## How a script changes the page
+
+The [document example](../examples/document.rs) exposes a single element to JavaScript. Its text lives in Rust. The [script](../examples/document.js) uses familiar browser syntax to change it.
+
+```js
+const status = document.querySelector("#status");
+Promise.resolve("Ready").then(message => {
+    status.textContent = message;
+});
+```
+
+The example implements one selector and one property. It runs without an HTML parser or rendering engine.
+
+```sh
+cargo run --quiet --locked --example document
+```
+
+```text
+Before: Loading
+After: Ready
+```
+
+The assignment to `textContent` looks like an ordinary JavaScript write. Rust registered a setter for that property, so the write calls Rust and changes the underlying string. In a browser, the corresponding operation changes a document node. The browser decides when to draw the updated page.
+
+## Why object identity matters
+
+A page can look up an element several times. Code that stores state on the element expects each lookup to return the same JavaScript object.
+
+```js
+const first = document.querySelector("#status");
+first.pending = true;
+
+const second = document.querySelector("#status");
+first === second;  // true
+second.pending;    // true
+```
+
+Creating a fresh wrapper on every lookup loses the `pending` property, even if both wrappers refer to the same node. The example keeps one object for `#status`. A full browser needs to preserve that relationship across the document tree.
+
+## When Promise callbacks run
+
+A Promise can already have a result while its callback still waits in the queue. The [viewport example](../examples/browser_turn.rs) makes the order visible.
 
 ```js
 Promise.resolve(viewportWidth()).then(w => console.log("width", w));
 console.log("script finished");
+```
+
+![Rust supplies the width immediately. The script finishes before Rust runs the queued Promise callback.](assets/turn.svg)
+
+```sh
+cargo run --quiet --locked --example browser_turn
 ```
 
 ```text
@@ -18,34 +70,14 @@ script finished
 width 1280
 ```
 
-![Rust supplies the width during evaluation, then calls drain_microtasks after the script prints its first message.](assets/turn.svg)
+The script calls `viewportWidth()` immediately. Rust supplies the width before the first console message. The function passed to `.then()` runs later, when Rust calls `drain_microtasks()`.
 
-1. **Read the width.** JavaScript calls Rust immediately. The example returns 1280.
-2. **Arrange follow-up work.** A Promise represents a result that may arrive later. Even though this one already has its answer, JavaScript queues the function passed to `.then`. This small piece of deferred work is called a *microtask*.
-3. **Finish the script.** The next line logs `script finished`. When `eval` returns, the example checks that the engine has captured exactly one message.
-4. **Run the queue.** Rust calls `drain_microtasks()`. The queued function prints the width. Rust then reads both messages through `console_output()` and prints them in order.
+A *microtask* is a queued job such as a Promise callback. Draining the queue can run jobs added by earlier callbacks. It does not advance timers or wait for network responses.
 
-Try moving the width lookup inside the callback.
+## What changes on navigation
 
-```js
-Promise.resolve().then(() => console.log("width", viewportWidth()));
-console.log("script finished");
-```
+A network request can finish after the browser replaces the document that started it. The browser needs to identify the original document before delivering the response. Otherwise a callback from one page could run against another page's state.
 
-The example prints the same number because its width is fixed. In a host that changes the width between evaluation and the callback, the first version remembers the earlier measurement. The second asks for the latest one.
+Separate JavaScript environments keep global variables independent. The browser remains responsible for origin checks and [process isolation](../SECURITY.md).
 
-## Where the rest of the browser comes from
-
-A page usually reads `window.innerWidth` and changes elements through `document`. These objects are supplied by a browser. The example registers just one function so you can see exactly what the application contributes.
-
-A browser keeps a tree of page elements called the **Document Object Model** (DOM). To expose an element to JavaScript, the host can create a JavaScript object that refers to the corresponding tree node. Two lookups of the same element should produce the same object while the script can still observe it. Otherwise an equality check could fail or a property saved during the first lookup could disappear.
-
-For a Rust implementation, `define_accessor` lets a property read call a Rust function. A host can store a node identifier with `set_embedder_slot`, verify that the object belongs to the document on each read, and then look up the node. The [embedding guide](embedding.md#choose-what-to-keep-between-calls) explains how to keep references alive.
-
-## When someone follows a link
-
-Imagine a request for a photo caption completes just after the user opens another album. Delivering the old callback to the new page could put the wrong caption under a photo.
-
-One approach is to give each document its own realm and tag pending requests with the document's identity. When a response arrives, the browser checks that the request still belongs to the active document before delivering it. The browser also controls which network requests are allowed and when to draw the next frame.
-
-Draining the Promise queue runs work that is already waiting. It doesn't wait for a network response or advance a timer. A callback can also queue another callback, so include this work in the page's execution budget. For pages from unknown sources, the host needs [process isolation](../SECURITY.md) as well.
+[Embedding API](embedding.md) · [JavaScript compatibility](conformance.md)

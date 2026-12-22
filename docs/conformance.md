@@ -1,52 +1,38 @@
-# Will my JavaScript run in ecmar?
+# ECMAScript compatibility
 
-Start with the smallest part of your script that matters to your application. A calculator might depend on rounding. A page might depend on the order of Promise callbacks. Testing that behavior directly tells you more about your use case than a single compatibility percentage.
+ecmar runs JavaScript independently of a browser. Language tests cover syntax and behavior defined by [ECMAScript](https://tc39.es/ecma262/). Browser tests also need a document, events and other web APIs.
 
-## Check a language feature
+## Language features
 
-Save this example as `scope.js` in the ecmar checkout.
+| Feature | Example or test |
+| --- | --- |
+| Closures and independent state | [Two counters](../examples/counter.js) |
+| ES modules | [Imports from memory](../examples/modules.rs) |
+| Promise callbacks | [Browser scheduling](browser.md) |
+| Typed arrays and numeric loops | [Typed array implementation](../src/builtins/typed_array.rs) |
+| Classes, generators and built-in objects | [Integration tests](../tests/all.rs) |
 
-```js
-let width = 640;
-{
-    let width = 320;
-    console.log("inside", width);
-}
-console.log("outside", width);
-```
+## Which environment does a script need?
 
-Run `cargo run --locked --example run_file -- scope.js`. If you have Node.js installed, compare the two console messages with `node scope.js`. The ecmar example also prints the final expression's value.
+A script can use standard JavaScript and still depend on a particular runtime.
 
-JavaScript gives each `let` declaration its own scope. The inner width should be 320 and the outer width should remain 640. The inner name temporarily hiding the outer one is called *shadowing*. If both lines print 320, the engine has incorrectly changed the outer value.
+| Script dependency | Where it comes from |
+| --- | --- |
+| Arrays, promises and regular expressions | JavaScript engine |
+| `document`, browser events and layout | Browser |
+| Module paths and source files | Application's module loader |
+| Node.js packages and built-in modules | A compatible runtime |
 
-The [local test suite](../tests/test262.rs) exercises this case under `language/statements/let-const-block-scope`. It reports a specific known failure separately, so a successful Cargo test run alone doesn't tell you whether this case passed. Run the following command to see the details for your checkout.
+If a script fails on a missing global, check which environment supplies it. The [browser guide](browser.md) shows how to expose an application function.
 
-```sh
-cargo test --locked --release --test test262 test262_embedded_conformance_suite -- --exact --nocapture
-```
+For example, the standalone runner can evaluate a Promise. A script that calls `fetch()` also needs a host that supplies network access. Calling `drain_microtasks()` processes pending Promise callbacks without providing that network service.
 
-## Check what the script expects from its surroundings
+## Known language differences
 
-If a script works in a browser but fails in ecmar, look at the first failing line. A missing `document` means the script expects a browser to supply page elements. A missing `require` may mean it expects Node.js module loading. A missing Promise message may mean your application still needs to [run queued callbacks](browser.md).
+Block-scoped declarations have a known limitation. A nested `let` can incorrectly overwrite an outer binding with the same name. See `language/statements/let-const-block-scope` in the [local suite](../tests/test262.rs).
 
-When reporting a language difference, include the smallest script that shows it, both outputs, the engine versions and whether you enabled the `jit` feature. The [contribution guide](../CONTRIBUTING.md) explains where to send it.
+## Test262
 
-## What Test262 measures
+[Test262](https://github.com/tc39/test262) is the upstream ECMAScript test suite. The [bundled cases](../tests/test262.rs) cover a small selection of language behavior. Their pass rate does not measure full Test262 coverage.
 
-ECMAScript is the standard behind JavaScript. [Test262](https://github.com/tc39/test262) is a collection of small programs that check behavior specified by that standard. The cases bundled with ecmar are a small local selection in the same style. Their results describe only those cases.
-
-If you're comparing engines, record the upstream revision, the set of files attempted, any skipped cases and how each file ran. Two percentages based on different sets of tests can be misleading.
-
-### Run the external tests
-
-Set `TEST262_DIR` to a trusted checkout containing the upstream `test/` directory. Run these commands from the ecmar repository.
-
-```sh
-export TEST262_DIR=/path/to/test262
-git -C "$TEST262_DIR" rev-parse HEAD
-cargo test --locked --release --test test262 test262_external_suite -- --ignored --exact --nocapture
-```
-
-The runner prints totals by directory and details for up to 20 failures. It skips files ending in `_FIXTURE.js`, which provide inputs to other tests. Missing files, an empty suite or failed cases cause the command to fail. Each test gets a fresh JavaScript environment, but the tests share a process and have no per-file timeout. A crash or hang can interrupt the run.
-
-Treat the output as a diagnostic. The runner reads only part of each test's instructions. It supplies its own assertion helpers, omits requested helper files and runs ordinary scripts once instead of testing both strict and non-strict modes. It can also miss the distinction between an error while parsing and one during execution. These differences can produce false successes and failures.
+For instructions, see [Run the language tests](../CONTRIBUTING.md#run-the-language-tests). For a difference between engines, [report a minimal script](../CONTRIBUTING.md#share-a-script-that-behaves-unexpectedly) with both outputs.
