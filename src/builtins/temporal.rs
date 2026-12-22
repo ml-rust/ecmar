@@ -3044,14 +3044,20 @@ fn difference_calendar_date(
                 years = i64::from(by - ay);
                 // Adjust if adding `years` overshoots `b` in direction `sign`.
                 while years != 0 {
-                    let probe = add_date_duration(
+                    let probe = match add_date_duration(
                         a,
                         &TemporalDurationData {
                             years: years as f64,
                             ..Default::default()
                         },
                         "constrain",
-                    )?;
+                    ) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            years -= sign;
+                            continue;
+                        }
+                    };
                     let pd = epoch_days_from_ymd(probe.year, probe.month, probe.day);
                     if (b_days - pd) * sign < 0 {
                         years -= sign;
@@ -3060,14 +3066,18 @@ fn difference_calendar_date(
                     }
                 }
             }
-            let mid_y = add_date_duration(
-                a,
-                &TemporalDurationData {
-                    years: years as f64,
-                    ..Default::default()
-                },
-                "constrain",
-            )?;
+            let mid_y = if years == 0 {
+                a.clone()
+            } else {
+                add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: years as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?
+            };
             let (_, _, ad) = iso_to_cal_ymd(&a.calendar, a.year, a.month, a.day);
             let (_, _, bd) = iso_to_cal_ymd(&a.calendar, b.year, b.month, b.day);
             let (my, mm, _) = iso_to_cal_ymd(&a.calendar, mid_y.year, mid_y.month, mid_y.day);
@@ -3092,7 +3102,7 @@ fn difference_calendar_date(
             let overshoots = |pd: i64| (b_days - pd) * sign < 0 || (pd == b_days && day_diff < 0);
             // Pull back if overshooting `b`.
             while months != 0 {
-                let probe = add_date_duration(
+                let probe = match add_date_duration(
                     a,
                     &TemporalDurationData {
                         years: years as f64,
@@ -3100,7 +3110,13 @@ fn difference_calendar_date(
                         ..Default::default()
                     },
                     "constrain",
-                )?;
+                ) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        months -= sign;
+                        continue;
+                    }
+                };
                 let pd = epoch_days_from_ymd(probe.year, probe.month, probe.day);
                 if overshoots(pd) {
                     months -= sign;
@@ -3111,7 +3127,7 @@ fn difference_calendar_date(
             // Step forward if we stopped early (e.g. non-Gregorian estimate).
             loop {
                 let next_m = months + sign;
-                let probe = add_date_duration(
+                let probe = match add_date_duration(
                     a,
                     &TemporalDurationData {
                         years: years as f64,
@@ -3119,7 +3135,10 @@ fn difference_calendar_date(
                         ..Default::default()
                     },
                     "constrain",
-                )?;
+                ) {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
                 let pd = epoch_days_from_ymd(probe.year, probe.month, probe.day);
                 if !overshoots(pd) {
                     months = next_m;
@@ -3127,15 +3146,19 @@ fn difference_calendar_date(
                     break;
                 }
             }
-            let mid_m = add_date_duration(
-                a,
-                &TemporalDurationData {
-                    years: years as f64,
-                    months: months as f64,
-                    ..Default::default()
-                },
-                "constrain",
-            )?;
+            let mid_m = if years == 0 && months == 0 {
+                a.clone()
+            } else {
+                add_date_duration(
+                    a,
+                    &TemporalDurationData {
+                        years: years as f64,
+                        months: months as f64,
+                        ..Default::default()
+                    },
+                    "constrain",
+                )?
+            };
             let rem_days = b_days - epoch_days_from_ymd(mid_m.year, mid_m.month, mid_m.day);
             Ok(TemporalDurationData {
                 years: signed_f64(years),
@@ -4140,6 +4163,17 @@ fn opt_prop_month_code(vm: &mut Vm, obj: JsValue) -> EcmaResult<Option<String>> 
     }
     if let Some(s) = vm.heap.as_str(v) {
         return Ok(Some(s.into_owned()));
+    }
+    if v.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    }) {
+        let prim = vm.to_primitive_hint(v, "string")?;
+        if let Some(s) = vm.heap.as_str(prim) {
+            return Ok(Some(s.into_owned()));
+        }
     }
     Err(EcmaError::TypeError("monthCode must be a string".into()))
 }
@@ -6052,10 +6086,11 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
         }
         let month_opt = opt_prop_f64(vm, like, "month")?;
         let mc_opt = opt_prop_month_code(vm, like)?;
+        let max_m = i32::from(cal_months_in_year(&d.calendar, d.year));
         match (month_opt, mc_opt) {
             (Some(m), Some(mc)) => {
                 let mi = m.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
+                if mi < 1 || (mi > max_m && overflow == "reject") {
                     return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                 }
                 let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
@@ -6064,14 +6099,14 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
                         "month ({mi}) and monthCode ({mc}) do not match"
                     )));
                 }
-                d.month = mi.min(12) as u8;
+                d.month = mi.min(max_m) as u8;
             }
             (Some(m), None) => {
                 let mi = m.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
+                if mi < 1 || (mi > max_m && overflow == "reject") {
                     return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
                 }
-                d.month = mi.min(12) as u8;
+                d.month = mi.min(max_m) as u8;
             }
             (None, Some(mc)) => {
                 d.month = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
@@ -6632,63 +6667,121 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
         let like = arg(args, 0);
         let overflow = parse_overflow(vm, arg(args, 1))?;
-        if let Some(v) = opt_prop_f64(vm, like, "year")? {
-            dt.date.year = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
-        }
-        let month_opt = opt_prop_f64(vm, like, "month")?;
-        let mc_opt = opt_prop_month_code(vm, like)?;
-        match (month_opt, mc_opt) {
-            (Some(v), Some(mc)) => {
-                let mi = v.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
-                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        if is_arithmetic_calendar(&dt.date.calendar) {
+            let (mut cy, mut cm, mut cd) =
+                iso_to_cal_ymd(&dt.date.calendar, dt.date.year, dt.date.month, dt.date.day);
+            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+                cy = v.trunc() as i32;
+            }
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
+            let max_m = i32::from(cal_months_in_year(&dt.date.calendar, cy));
+            match (month_opt, mc_opt) {
+                (Some(v), Some(mc)) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m =
+                        parse_month_code_for_calendar(&mc, &dt.date.calendar, Some(cy), overflow)?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    cm = mi.min(max_m) as u8;
                 }
-                let mc_m = parse_month_code_for_calendar(
-                    &mc,
-                    &dt.date.calendar,
-                    Some(dt.date.year),
-                    overflow,
-                )?;
-                if mi as u8 != mc_m {
+                (Some(v), None) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    cm = mi.min(max_m) as u8;
+                }
+                (None, Some(mc)) => {
+                    cm = parse_month_code_for_calendar(&mc, &dt.date.calendar, Some(cy), overflow)?;
+                }
+                (None, None) => {}
+            }
+            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                let di = v.trunc() as i32;
+                if di < 1 {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+                }
+                cd = di.min(255) as u8;
+            }
+            let max_d = cal_days_in_month(&dt.date.calendar, cy, cm);
+            if cd > max_d {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {cd}")));
+                }
+                cd = max_d;
+            }
+            let (y, m, day) = cal_to_iso_ymd(&dt.date.calendar, cy, cm, cd);
+            validate_iso_date(y, m, day)?;
+            dt.date.year = y;
+            dt.date.month = m;
+            dt.date.day = day;
+        } else {
+            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+                dt.date.year = iso_year_from_calendar_year(&dt.date.calendar, v.trunc() as i32);
+            }
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
+            let max_m = i32::from(cal_months_in_year(&dt.date.calendar, dt.date.year));
+            match (month_opt, mc_opt) {
+                (Some(v), Some(mc)) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m = parse_month_code_for_calendar(
+                        &mc,
+                        &dt.date.calendar,
+                        Some(dt.date.year),
+                        overflow,
+                    )?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    dt.date.month = mi.min(max_m) as u8;
+                }
+                (Some(v), None) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    dt.date.month = mi.min(max_m) as u8;
+                }
+                (None, Some(mc)) => {
+                    dt.date.month = parse_month_code_for_calendar(
+                        &mc,
+                        &dt.date.calendar,
+                        Some(dt.date.year),
+                        overflow,
+                    )?;
+                }
+                (None, None) => {}
+            }
+            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                let di = v.trunc() as i32;
+                if di < 1 {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+                }
+                dt.date.day = di.min(255) as u8;
+            }
+            let max_d = days_in_month(dt.date.year, dt.date.month);
+            if dt.date.day > max_d {
+                if overflow == "reject" {
                     return Err(EcmaError::RangeError(format!(
-                        "month ({mi}) and monthCode ({mc}) do not match"
+                        "Invalid day: {}",
+                        dt.date.day
                     )));
                 }
-                dt.date.month = mi.min(12) as u8;
+                dt.date.day = max_d;
             }
-            (Some(v), None) => {
-                let mi = v.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
-                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
-                }
-                dt.date.month = mi.min(12) as u8;
-            }
-            (None, Some(mc)) => {
-                dt.date.month = parse_month_code_for_calendar(
-                    &mc,
-                    &dt.date.calendar,
-                    Some(dt.date.year),
-                    overflow,
-                )?;
-            }
-            (None, None) => {}
-        }
-        if let Some(v) = opt_prop_f64(vm, like, "day")? {
-            let di = v.trunc() as i32;
-            if di < 1 {
-                return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
-            }
-            dt.date.day = di.min(255) as u8;
-        }
-        let max_d = days_in_month(dt.date.year, dt.date.month);
-        if dt.date.day > max_d {
-            if overflow == "reject" {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid day: {}",
-                    dt.date.day
-                )));
-            }
-            dt.date.day = max_d;
         }
         if let Some(v) = opt_prop_f64(vm, like, "hour")? {
             dt.time.hour = v.trunc() as u8;
@@ -7087,16 +7180,81 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
         }
         reject_temporal_like_calendar_tz(vm, like)?;
         let overflow = parse_overflow(vm, arg(args, 1))?;
-        if let Some(y) = opt_prop_f64(vm, like, "year")? {
-            ym.year = y.trunc() as i32;
-        }
-        if let Some(m) = opt_prop_f64(vm, like, "month")? {
-            let mi = m.trunc() as i32;
-            let max_m = i32::from(cal_months_in_year(&ym.calendar, ym.year));
-            if mi < 1 || (mi > max_m && overflow == "reject") {
-                return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        if is_arithmetic_calendar(&ym.calendar) {
+            let (mut cy, mut cm, _) = iso_to_cal_ymd(&ym.calendar, ym.year, ym.month, ym.ref_day);
+            if let Some(y) = opt_prop_f64(vm, like, "year")? {
+                cy = y.trunc() as i32;
             }
-            ym.month = mi.min(max_m) as u8;
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
+            let max_m = i32::from(cal_months_in_year(&ym.calendar, cy));
+            match (month_opt, mc_opt) {
+                (Some(m), Some(mc)) => {
+                    let mi = m.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m =
+                        parse_month_code_for_calendar(&mc, &ym.calendar, Some(cy), overflow)?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    cm = mi.min(max_m) as u8;
+                }
+                (Some(m), None) => {
+                    let mi = m.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    cm = mi.min(max_m) as u8;
+                }
+                (None, Some(mc)) => {
+                    cm = parse_month_code_for_calendar(&mc, &ym.calendar, Some(cy), overflow)?;
+                }
+                (None, None) => {}
+            }
+            let (y, m, d) = cal_to_iso_ymd(&ym.calendar, cy, cm, 1);
+            ym.year = y;
+            ym.month = m;
+            ym.ref_day = d;
+            validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
+            return alloc_with_data(vm, "PlainYearMonth", ym);
+        }
+        if let Some(y) = opt_prop_f64(vm, like, "year")? {
+            ym.year = iso_year_from_calendar_year(&ym.calendar, y.trunc() as i32);
+        }
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
+        let max_m = i32::from(cal_months_in_year(&ym.calendar, ym.year));
+        match (month_opt, mc_opt) {
+            (Some(m), Some(mc)) => {
+                let mi = m.trunc() as i32;
+                if mi < 1 || (mi > max_m && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                let mc_m =
+                    parse_month_code_for_calendar(&mc, &ym.calendar, Some(ym.year), overflow)?;
+                if mi as u8 != mc_m {
+                    return Err(EcmaError::RangeError(format!(
+                        "month ({mi}) and monthCode ({mc}) do not match"
+                    )));
+                }
+                ym.month = mi.min(max_m) as u8;
+            }
+            (Some(m), None) => {
+                let mi = m.trunc() as i32;
+                if mi < 1 || (mi > max_m && overflow == "reject") {
+                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                }
+                ym.month = mi.min(max_m) as u8;
+            }
+            (None, Some(mc)) => {
+                ym.month =
+                    parse_month_code_for_calendar(&mc, &ym.calendar, Some(ym.year), overflow)?;
+            }
+            (None, None) => {}
         }
         validate_iso_year_month(ym.year, ym.month, ym.ref_day)?;
         alloc_with_data(vm, "PlainYearMonth", ym)
@@ -7695,55 +7853,117 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let _ = parse_offset_option(vm, opts)?;
         let overflow = parse_overflow(vm, opts)?;
         let mut any_defined = false;
-        if let Some(v) = opt_prop_f64(vm, like, "year")? {
-            any_defined = true;
-            d.year = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
-        }
-        let month_opt = opt_prop_f64(vm, like, "month")?;
-        let mc_opt = opt_prop_month_code(vm, like)?;
-        if month_opt.is_some() || mc_opt.is_some() {
-            any_defined = true;
-        }
-        match (month_opt, mc_opt) {
-            (Some(v), Some(mc)) => {
-                let mi = v.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
-                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+        if is_arithmetic_calendar(&d.calendar) {
+            let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
+            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+                any_defined = true;
+                cy = v.trunc() as i32;
+            }
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
+            if month_opt.is_some() || mc_opt.is_some() {
+                any_defined = true;
+            }
+            let max_m = i32::from(cal_months_in_year(&d.calendar, cy));
+            match (month_opt, mc_opt) {
+                (Some(v), Some(mc)) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    cm = mi.min(max_m) as u8;
                 }
-                let mc_m = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
-                if mi as u8 != mc_m {
-                    return Err(EcmaError::RangeError(format!(
-                        "month ({mi}) and monthCode ({mc}) do not match"
-                    )));
+                (Some(v), None) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    cm = mi.min(max_m) as u8;
                 }
-                d.month = mi.min(12) as u8;
-            }
-            (Some(v), None) => {
-                let mi = v.trunc() as i32;
-                if mi < 1 || (mi > 12 && overflow == "reject") {
-                    return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                (None, Some(mc)) => {
+                    cm = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
                 }
-                d.month = mi.min(12) as u8;
+                (None, None) => {}
             }
-            (None, Some(mc)) => {
-                d.month = parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                any_defined = true;
+                let di = v.trunc() as i32;
+                if di < 1 {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+                }
+                cd = di.min(255) as u8;
             }
-            (None, None) => {}
-        }
-        if let Some(v) = opt_prop_f64(vm, like, "day")? {
-            any_defined = true;
-            let di = v.trunc() as i32;
-            if di < 1 {
-                return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+            let max_d = cal_days_in_month(&d.calendar, cy, cm);
+            if cd > max_d {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {cd}")));
+                }
+                cd = max_d;
             }
-            d.day = di.min(255) as u8;
-        }
-        let max_d = days_in_month(d.year, d.month);
-        if d.day > max_d {
-            if overflow == "reject" {
-                return Err(EcmaError::RangeError(format!("Invalid day: {}", d.day)));
+            let (y, m, day) = cal_to_iso_ymd(&d.calendar, cy, cm, cd);
+            d.year = y;
+            d.month = m;
+            d.day = day;
+        } else {
+            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+                any_defined = true;
+                d.year = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
             }
-            d.day = max_d;
+            let month_opt = opt_prop_f64(vm, like, "month")?;
+            let mc_opt = opt_prop_month_code(vm, like)?;
+            if month_opt.is_some() || mc_opt.is_some() {
+                any_defined = true;
+            }
+            let max_m = i32::from(cal_months_in_year(&d.calendar, d.year));
+            match (month_opt, mc_opt) {
+                (Some(v), Some(mc)) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    let mc_m =
+                        parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                    if mi as u8 != mc_m {
+                        return Err(EcmaError::RangeError(format!(
+                            "month ({mi}) and monthCode ({mc}) do not match"
+                        )));
+                    }
+                    d.month = mi.min(max_m) as u8;
+                }
+                (Some(v), None) => {
+                    let mi = v.trunc() as i32;
+                    if mi < 1 || (mi > max_m && overflow == "reject") {
+                        return Err(EcmaError::RangeError(format!("Invalid month: {mi}")));
+                    }
+                    d.month = mi.min(max_m) as u8;
+                }
+                (None, Some(mc)) => {
+                    d.month =
+                        parse_month_code_for_calendar(&mc, &d.calendar, Some(d.year), overflow)?;
+                }
+                (None, None) => {}
+            }
+            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+                any_defined = true;
+                let di = v.trunc() as i32;
+                if di < 1 {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+                }
+                d.day = di.min(255) as u8;
+            }
+            let max_d = days_in_month(d.year, d.month);
+            if d.day > max_d {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {}", d.day)));
+                }
+                d.day = max_d;
+            }
         }
         if let Some(v) = opt_prop_f64(vm, like, "hour")? {
             any_defined = true;

@@ -36,6 +36,8 @@ impl HostData for DisposableStackData {
 /// Internal slot data for `AsyncDisposableStack` instances.
 struct AsyncDisposableStackData {
     disposed: bool,
+    /// `true` when `use(null)` or `use(undefined)` was registered (ECMA-262 `DisposeResources`).
+    needs_await: bool,
     /// Same tuple layout as `DisposableStackData`.
     stack: Vec<(JsValue, JsValue, bool)>,
 }
@@ -216,6 +218,21 @@ fn alloc_promise_settled(vm: &mut Vm, state: PromiseState) -> EcmaResult<JsValue
     Ok(JsValue::from_handle(ph))
 }
 
+fn alloc_promise_settled_deferred(
+    vm: &mut Vm,
+    value: JsValue,
+    is_fulfill: bool,
+) -> EcmaResult<JsValue> {
+    let ph = vm.heap.alloc_promise()?;
+    vm.microtasks.push_back(crate::vm::Microtask::RunReaction {
+        result_promise: ph,
+        handler: None,
+        value,
+        is_fulfill,
+    });
+    Ok(JsValue::from_handle(ph))
+}
+
 fn get_sync_stack_handle(vm: &Vm, this: JsValue) -> EcmaResult<Handle> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError(
@@ -325,11 +342,13 @@ fn alloc_async_stack(
     vm: &mut Vm,
     proto: Handle,
     stack: Vec<(JsValue, JsValue, bool)>,
+    needs_await: bool,
 ) -> EcmaResult<Handle> {
     let h = vm.heap.alloc_object(Some(proto))?;
     if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
         o.host_data = Some(Box::new(AsyncDisposableStackData {
             disposed: false,
+            needs_await,
             stack,
         }));
     }
@@ -378,18 +397,29 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
     Ok(())
 }
 
-fn ds_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ctor = vm
-        .globals
-        .get("DisposableStack")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    let proto = vm
-        .get_property(ctor, "prototype")?
-        .as_handle()
-        .unwrap_or_else(|| vm.object_proto.unwrap_or(Handle::new(HeapKind::Object, 0)));
-    let h = alloc_sync_stack(vm, proto, Vec::new())?;
-    Ok(JsValue::from_handle(h))
+fn ds_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Err(EcmaError::TypeError(
+            "Constructor DisposableStack requires 'new'".into(),
+        ));
+    };
+    if this == vm.global_this {
+        return Err(EcmaError::TypeError(
+            "Constructor DisposableStack requires 'new'".into(),
+        ));
+    }
+    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
+        if o.host_data.is_some() {
+            return Err(EcmaError::TypeError(
+                "Constructor DisposableStack requires 'new'".into(),
+            ));
+        }
+        o.host_data = Some(Box::new(DisposableStackData {
+            disposed: false,
+            stack: Vec::new(),
+        }));
+    }
+    Ok(this)
 }
 
 fn ds_get_disposed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -595,18 +625,30 @@ fn install_async_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResu
     Ok(())
 }
 
-fn ads_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ctor = vm
-        .globals
-        .get("AsyncDisposableStack")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    let proto = vm
-        .get_property(ctor, "prototype")?
-        .as_handle()
-        .unwrap_or_else(|| vm.object_proto.unwrap_or(Handle::new(HeapKind::Object, 0)));
-    let h = alloc_async_stack(vm, proto, Vec::new())?;
-    Ok(JsValue::from_handle(h))
+fn ads_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+        return Err(EcmaError::TypeError(
+            "Constructor AsyncDisposableStack requires 'new'".into(),
+        ));
+    };
+    if this == vm.global_this {
+        return Err(EcmaError::TypeError(
+            "Constructor AsyncDisposableStack requires 'new'".into(),
+        ));
+    }
+    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h) {
+        if o.host_data.is_some() {
+            return Err(EcmaError::TypeError(
+                "Constructor AsyncDisposableStack requires 'new'".into(),
+            ));
+        }
+        o.host_data = Some(Box::new(AsyncDisposableStackData {
+            disposed: false,
+            needs_await: false,
+            stack: Vec::new(),
+        }));
+    }
+    Ok(this)
 }
 
 fn ads_get_disposed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -623,6 +665,14 @@ fn ads_use(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     }
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     if val.is_null() || val.is_undefined() {
+        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(h)
+            && let Some(data) = o
+                .host_data
+                .as_mut()
+                .and_then(|d| d.as_any_mut().downcast_mut::<AsyncDisposableStackData>())
+        {
+            data.needs_await = true;
+        }
         return Ok(val);
     }
     if !is_object_value(val) {
@@ -699,7 +749,7 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             return alloc_promise_settled(vm, PromiseState::Rejected(reason));
         }
     };
-    let entries = match vm.heap.get_mut(h) {
+    let (entries, needs_await) = match vm.heap.get_mut(h) {
         Some(HeapObject::Object(o)) => match o
             .host_data
             .as_mut()
@@ -713,7 +763,8 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
                     );
                 }
                 data.disposed = true;
-                std::mem::take(&mut data.stack)
+                let na = std::mem::take(&mut data.needs_await);
+                (std::mem::take(&mut data.stack), na)
             }
             None => {
                 return alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()));
@@ -724,6 +775,7 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         }
     };
     let mut current_error: Option<JsValue> = None;
+    let mut has_awaited = false;
     for (val, method, is_adopt) in entries.into_iter().rev() {
         let res = if is_adopt {
             vm.call_value(method, JsValue::undefined(), &[val])
@@ -734,12 +786,14 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             Ok(ret) => {
                 if let Some(rh) = ret.as_handle()
                     && let Some(HeapObject::Promise(p)) = vm.heap.get(rh)
-                    && let PromiseState::Rejected(reason) = p.state
                 {
-                    current_error = match current_error.take() {
-                        None => Some(reason),
-                        Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
-                    };
+                    has_awaited = true;
+                    if let PromiseState::Rejected(reason) = p.state {
+                        current_error = match current_error.take() {
+                            None => Some(reason),
+                            Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
+                        };
+                    }
                 }
             }
             Err(err) => {
@@ -747,7 +801,12 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             }
         }
     }
-    if let Some(err_val) = current_error {
+    if needs_await && !has_awaited {
+        match current_error {
+            Some(err_val) => alloc_promise_settled_deferred(vm, err_val, false),
+            None => alloc_promise_settled_deferred(vm, JsValue::undefined(), true),
+        }
+    } else if let Some(err_val) = current_error {
         alloc_promise_settled(vm, PromiseState::Rejected(err_val))
     } else {
         alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
@@ -756,7 +815,7 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 
 fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = get_async_stack_handle(vm, this)?;
-    let entries = match vm.heap.get_mut(h) {
+    let (entries, needs_await) = match vm.heap.get_mut(h) {
         Some(HeapObject::Object(o)) => match o
             .host_data
             .as_mut()
@@ -769,7 +828,8 @@ fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
                     ));
                 }
                 data.disposed = true;
-                std::mem::take(&mut data.stack)
+                let na = std::mem::take(&mut data.needs_await);
+                (std::mem::take(&mut data.stack), na)
             }
             None => {
                 return Err(EcmaError::TypeError(
@@ -792,6 +852,6 @@ fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
         .get_property(ctor, "prototype")?
         .as_handle()
         .unwrap_or_else(|| vm.object_proto.unwrap_or(h));
-    let new_h = alloc_async_stack(vm, proto, entries)?;
+    let new_h = alloc_async_stack(vm, proto, entries, needs_await)?;
     Ok(JsValue::from_handle(new_h))
 }

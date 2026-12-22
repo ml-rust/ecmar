@@ -325,13 +325,19 @@ impl Compiler {
             .cur_mut()?
             .emit(OpCode::LoadUndef { dst: result_reg });
 
+        let desugared_module = if program.is_module {
+            super::stmt::desugar_using_stmts(&program.body)
+        } else {
+            None
+        };
+        let prog_body: &[Stmt] = desugared_module.as_deref().unwrap_or(&program.body);
         if program.is_module {
-            compiler.predeclare_hoisted_vars(&program.body)?;
-            compiler.predeclare_bindings(&program.body)?;
+            compiler.predeclare_hoisted_vars(prog_body)?;
+            compiler.predeclare_bindings(prog_body)?;
         }
 
-        let len = program.body.len();
-        for stmt in &program.body {
+        let len = prog_body.len();
+        for stmt in prog_body {
             match stmt {
                 Stmt::Function(f) => compiler.compile_func_stmt(f)?,
                 Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
@@ -342,7 +348,7 @@ impl Compiler {
                 _ => {}
             }
         }
-        for (i, stmt) in program.body.iter().enumerate() {
+        for (i, stmt) in prog_body.iter().enumerate() {
             match stmt {
                 Stmt::Function(_) => continue,
                 Stmt::Export(crate::ast::ExportDecl::Decl(inner))
@@ -1150,7 +1156,11 @@ fn bind_lexical_decls_in_stmts<'a>(
     for stmt in stmts {
         match stmt {
             Stmt::VarDecl {
-                kind: crate::ast::VarKind::Let | crate::ast::VarKind::Const,
+                kind:
+                    crate::ast::VarKind::Let
+                    | crate::ast::VarKind::Const
+                    | crate::ast::VarKind::Using
+                    | crate::ast::VarKind::AwaitUsing,
                 pattern,
                 ..
             } => bind_pattern_names(pattern, bound, added),
@@ -1267,7 +1277,10 @@ fn collect_stmt_free_idents<'a>(
         } => {
             let mut added = Vec::new();
             if let Some(crate::ast::ForInit::Vars(
-                crate::ast::VarKind::Let | crate::ast::VarKind::Const,
+                crate::ast::VarKind::Let
+                | crate::ast::VarKind::Const
+                | crate::ast::VarKind::Using
+                | crate::ast::VarKind::AwaitUsing,
                 decls,
             )) = init
             {
@@ -1305,7 +1318,12 @@ fn collect_stmt_free_idents<'a>(
             let mut added = Vec::new();
             if matches!(
                 kind,
-                Some(crate::ast::VarKind::Let | crate::ast::VarKind::Const)
+                Some(
+                    crate::ast::VarKind::Let
+                        | crate::ast::VarKind::Const
+                        | crate::ast::VarKind::Using
+                        | crate::ast::VarKind::AwaitUsing
+                )
             ) {
                 bind_pattern_names(pattern, bound, &mut added);
             }
@@ -1325,7 +1343,12 @@ fn collect_stmt_free_idents<'a>(
             let mut added = Vec::new();
             if matches!(
                 kind,
-                Some(crate::ast::VarKind::Let | crate::ast::VarKind::Const)
+                Some(
+                    crate::ast::VarKind::Let
+                        | crate::ast::VarKind::Const
+                        | crate::ast::VarKind::Using
+                        | crate::ast::VarKind::AwaitUsing
+                )
             ) {
                 bind_pattern_names(pattern, bound, &mut added);
             }

@@ -1313,6 +1313,16 @@ fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
         };
         return end <= bytes.len();
     }
+    if let Some(h) = this.as_handle()
+        && vm.array_props_len > 0
+        && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+        && vm
+            .heap
+            .get_own_property(bag, &idx.to_string(), &vm.shapes)
+            .is_some()
+    {
+        return true;
+    }
     vm.has_property(this, Vm::number_to_value(idx as f64))
 }
 
@@ -1441,6 +1451,17 @@ fn create_data_property_or_throw(
         return Ok(());
     }
     if h.kind() == HeapKind::Array {
+        if vm.array_props_len > 0
+            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            && let Some((_, existing)) = vm.heap.get_property_descriptor(bag, &key, &vm.shapes)
+        {
+            if !existing.attrs.configurable {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot redefine property: {key}"
+                )));
+            }
+            vm.define_property(bag, &key, val, attrs)?;
+        }
         let mut grow_len = false;
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             if idx >= a.len() {
@@ -1558,6 +1579,7 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         }
     }
     require_mutable_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let mut len = to_length(vm, this)?;
     if len.saturating_add(args.len()) > MAX_SAFE_LENGTH as usize {
         return Err(EcmaError::TypeError("Invalid array length".into()));
@@ -1604,6 +1626,7 @@ fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
         }
     }
     require_mutable_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     if len == 0 {
         if let Some(h) = array_handle(vm, this)
@@ -1669,6 +1692,7 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
     }
     require_mutable_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     let arg_count = args.len();
     if len.saturating_add(arg_count) > 9_007_199_254_740_991 {
@@ -1735,6 +1759,7 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
         }
     }
     require_mutable_object_like(this)?;
+    let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     if len == 0 {
         if let Some(h) = array_handle(vm, this)

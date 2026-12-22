@@ -264,13 +264,35 @@ pub(crate) fn make_part(vm: &mut Vm, kind: &str, value: &str) -> EcmaResult<JsVa
     Ok(JsValue::from_handle(obj))
 }
 
-/// Checks an ECMA-402 options argument (`undefined` -> `false`, `null` -> `TypeError`).
-fn check_options_arg(options: JsValue) -> EcmaResult<bool> {
+const SUPPORTED_NUMBERING_SYSTEMS: &[&str] = &[
+    "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva",
+    "fullwide", "gong", "gonm", "gujr", "guru", "hanidec", "hmng", "hmnp", "java", "kali", "khmr",
+    "knda", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono",
+    "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mymr", "mymrshan", "mymrtlng", "newa",
+    "nkoo", "olck", "orya", "osma", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora",
+    "sund", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "vaii", "wara", "wcho",
+];
+
+pub(crate) fn is_supported_numbering_system(nu: &str) -> bool {
+    SUPPORTED_NUMBERING_SYSTEMS.contains(&nu)
+}
+
+/// Checks an ECMA-402 options argument per `GetOptionsObject` (`undefined` -> `false`,
+/// non-object -> `TypeError`).
+pub(crate) fn check_options_arg(options: JsValue) -> EcmaResult<bool> {
     if options.is_undefined() {
         return Ok(false);
     }
-    if options.is_null() {
-        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
+    let is_obj = options.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    });
+    if !is_obj {
+        return Err(EcmaError::TypeError(
+            "Options argument must be an object".into(),
+        ));
     }
     Ok(true)
 }

@@ -8,8 +8,8 @@ use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
 use super::{
-    attach_methods_meta, create_intl_ctor, get_opt_str, make_part, require_ctor_instance,
-    resolve_locale, set_fn_meta,
+    attach_methods_meta, check_options_arg, create_intl_ctor, get_opt_str,
+    is_supported_numbering_system, make_part, require_ctor_instance, resolve_locale, set_fn_meta,
 };
 
 /// Installs `Segmenter`, `ListFormat`, `DisplayNames`, and `DurationFormat`.
@@ -438,7 +438,19 @@ impl HostData for ListFormatData {
     }
 }
 
-fn list_connectors(kind: &str, style: &str) -> (&'static str, &'static str, &'static str) {
+fn list_connectors(
+    locale: &str,
+    kind: &str,
+    style: &str,
+) -> (&'static str, &'static str, &'static str) {
+    let lang = locale.split('-').next().unwrap_or("en");
+    if lang == "es" {
+        return match (kind, style) {
+            ("disjunction", _) => (", ", " o ", " o "),
+            ("unit", "narrow") => (" ", " ", " "),
+            _ => (", ", " y ", " y "),
+        };
+    }
     match (kind, style) {
         ("disjunction", _) => (", ", " or ", ", or "),
         ("unit", "narrow") => (" ", " ", " "),
@@ -451,7 +463,7 @@ fn list_connectors(kind: &str, style: &str) -> (&'static str, &'static str, &'st
 
 fn format_list_parts(cfg: &ListFormatData, items: &[String]) -> Vec<(&'static str, String)> {
     let mut parts = Vec::new();
-    let (mid, pair, end) = list_connectors(&cfg.kind, &cfg.style);
+    let (mid, pair, end) = list_connectors(&cfg.locale, &cfg.kind, &cfg.style);
     match items.len() {
         0 => {}
         1 => parts.push(("element", items[0].clone())),
@@ -521,6 +533,16 @@ fn install_list_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaR
     Ok(())
 }
 
+fn close_iterator_silent(vm: &mut Vm, iter_h: Handle) {
+    let iter_val = JsValue::from_handle(iter_h);
+    if let Ok(ret_fn) = vm.get_property(iter_val, "return")
+        && !ret_fn.is_undefined()
+        && !ret_fn.is_null()
+    {
+        let _ = vm.call_value(ret_fn, iter_val, &[]);
+    }
+}
+
 fn collect_list_strings(vm: &mut Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
     if arg.is_undefined() {
         return Ok(Vec::new());
@@ -533,6 +555,7 @@ fn collect_list_strings(vm: &mut Vm, arg: JsValue) -> EcmaResult<Vec<String>> {
         match next_iterator_value(vm, iter_h) {
             Ok(Some(v)) => {
                 let Some(s) = vm.heap.as_str(v) else {
+                    close_iterator_silent(vm, iter_h);
                     vm.restore_roots(root_mark);
                     return Err(EcmaError::TypeError(
                         "Iterable element is not a string".into(),
@@ -900,25 +923,9 @@ const DURATION_FIELDS: [(&str, &str, &str, &str, &str); 10] = [
     ("nanoseconds", "nanosecond", "nanoseconds", "ns", "ns"),
 ];
 
-const SUPPORTED_NUMBERING_SYSTEMS: &[&str] = &[
-    "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva",
-    "fullwide", "gong", "gonm", "gujr", "guru", "hanidec", "hmng", "hmnp", "java", "kali", "khmr",
-    "knda", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono",
-    "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mymr", "mymrshan", "mymrtlng", "newa",
-    "nkoo", "olck", "orya", "osma", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora",
-    "sund", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "vaii", "wara", "wcho",
-];
-
-fn is_supported_numbering_system(nu: &str) -> bool {
-    SUPPORTED_NUMBERING_SYSTEMS.contains(&nu)
-}
-
 fn get_opt_fractional_digits(vm: &mut Vm, options: JsValue) -> EcmaResult<Option<usize>> {
-    if options.is_undefined() {
+    if !check_options_arg(options)? {
         return Ok(None);
-    }
-    if options.is_null() {
-        return Err(EcmaError::TypeError("Cannot convert null to object".into()));
     }
     let val = vm.get_prop_ic(options, "fractionalDigits", u32::MAX, 0)?;
     if val.is_undefined() {
@@ -934,6 +941,11 @@ fn get_opt_fractional_digits(vm: &mut Vm, options: JsValue) -> EcmaResult<Option
 }
 
 fn read_duration_record(vm: &mut Vm, duration: JsValue) -> EcmaResult<([i128; 10], bool)> {
+    if duration.is_string() {
+        return Err(EcmaError::RangeError(
+            "Invalid ISO 8601 duration string".into(),
+        ));
+    }
     let is_obj = duration.as_handle().is_some_and(|h| {
         matches!(
             h.kind(),

@@ -323,10 +323,12 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     } else if cfg.style == "unit"
         && let Some(unit) = &cfg.unit
     {
-        parts.push(("literal", " ".to_owned()));
+        if cfg.unit_display != "narrow" {
+            parts.push(("literal", " ".to_owned()));
+        }
         parts.push((
             "unit",
-            unit_label(unit, &cfg.unit_display, &cfg.lang).to_owned(),
+            unit_label(unit, &cfg.unit_display, &cfg.lang, abs == 1.0).to_owned(),
         ));
     }
     if let Some(sfx) = currency_suffix {
@@ -339,11 +341,49 @@ fn format_number_parts(cfg: &NumberFormatData, raw: f64) -> Vec<(&'static str, S
     parts
 }
 
-fn unit_label<'a>(unit: &'a str, display: &str, lang: &str) -> &'a str {
+fn unit_label<'a>(unit: &'a str, display: &str, lang: &str, singular: bool) -> &'a str {
     if display == "long" && lang == "de" && unit == "kilometer-per-hour" {
         return "Kilometer pro Stunde";
     }
-    unit_short_label(unit)
+    match display {
+        "long" => match (unit, singular) {
+            ("year", true) => "year",
+            ("year", false) => "years",
+            ("month", true) => "month",
+            ("month", false) => "months",
+            ("week", true) => "week",
+            ("week", false) => "weeks",
+            ("day", true) => "day",
+            ("day", false) => "days",
+            ("hour", true) => "hour",
+            ("hour", false) => "hours",
+            ("minute", true) => "minute",
+            ("minute", false) => "minutes",
+            ("second", true) => "second",
+            ("second", false) => "seconds",
+            ("millisecond", true) => "millisecond",
+            ("millisecond", false) => "milliseconds",
+            ("microsecond", true) => "microsecond",
+            ("microsecond", false) => "microseconds",
+            ("nanosecond", true) => "nanosecond",
+            ("nanosecond", false) => "nanoseconds",
+            _ => unit_short_label(unit),
+        },
+        "narrow" => match unit {
+            "year" => "y",
+            "month" => "m",
+            "week" => "w",
+            "day" => "d",
+            "hour" => "h",
+            "minute" => "m",
+            "second" => "s",
+            "millisecond" => "ms",
+            "microsecond" => "\u{03bc}s",
+            "nanosecond" => "ns",
+            _ => unit_short_label(unit),
+        },
+        _ => unit_short_label(unit),
+    }
 }
 
 fn unit_short_label(unit: &str) -> &str {
@@ -357,10 +397,16 @@ fn unit_short_label(unit: &str) -> &str {
         "gram" => "g",
         "celsius" => "\u{00b0}C",
         "fahrenheit" => "\u{00b0}F",
+        "year" => "yr",
+        "month" => "mo",
+        "week" => "wk",
         "second" => "sec",
         "minute" => "min",
         "hour" => "hr",
         "day" => "day",
+        "millisecond" => "ms",
+        "microsecond" => "\u{03bc}s",
+        "nanosecond" => "ns",
         "liter" => "L",
         "milliliter" => "mL",
         "percent" => "%",
@@ -2466,6 +2512,7 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 struct RelativeTimeFormatData {
     locale: String,
+    numbering_system: String,
     numeric: String,
     style: String,
 }
@@ -2556,6 +2603,67 @@ fn rtf_unit_label(unit: &str, style: &str, singular: bool) -> &'static str {
     }
 }
 
+fn pl_plural_category(abs: f64) -> &'static str {
+    if abs.fract() != 0.0 {
+        return "other";
+    }
+    let n = abs as u64;
+    if n == 1 {
+        return "one";
+    }
+    let mod10 = n % 10;
+    let mod100 = n % 100;
+    if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+        "few"
+    } else {
+        "many"
+    }
+}
+
+fn rtf_unit_label_pl(unit: &str, style: &str, cat: &str) -> &'static str {
+    match (style, unit, cat) {
+        ("long", "second", "one") => "sekundę",
+        ("long", "second", "few") => "sekundy",
+        ("long", "second", _) => "sekund",
+        ("long", "minute", "one") => "minutę",
+        ("long", "minute", "few") => "minuty",
+        ("long", "minute", _) => "minut",
+        ("long", "hour", "one") => "godzinę",
+        ("long", "hour", "few") => "godziny",
+        ("long", "hour", _) => "godzin",
+        ("long", "day", "one") => "dzień",
+        ("long", "day", _) => "dni",
+        ("long", "week", "one") => "tydzień",
+        ("long", "week", "few") => "tygodnie",
+        ("long", "week", _) => "tygodni",
+        ("long", "month", "one") => "miesiąc",
+        ("long", "month", "few") => "miesiące",
+        ("long", "month", _) => "miesięcy",
+        ("long", "quarter", "one") => "kwartał",
+        ("long", "quarter", "few") => "kwartały",
+        ("long", "quarter", _) => "kwartałów",
+        ("long", "year", "one") => "rok",
+        ("long", "year", "few") => "lata",
+        ("long", "year", _) => "lat",
+        ("short", "second", _) => "sek.",
+        ("short", "minute", _) => "min",
+        ("short", "hour", _) => "godz.",
+        ("narrow", "second", _) => "s",
+        ("narrow", "minute", _) => "min",
+        ("narrow", "hour", _) => "g.",
+        (_, "day", "one") => "dzień",
+        (_, "day", _) => "dni",
+        (_, "week", "one") => "tydz.",
+        (_, "week", _) => "tyg.",
+        (_, "month", _) => "mies.",
+        (_, "quarter", _) => "kw.",
+        (_, "year", "one") => "rok",
+        (_, "year", "few") => "lata",
+        (_, "year", _) => "lat",
+        _ => "sek.",
+    }
+}
+
 fn format_rtf_parts(
     cfg: &RelativeTimeFormatData,
     value: f64,
@@ -2566,7 +2674,9 @@ fn format_rtf_parts(
             "Invalid unit argument '{unit_raw}' for RelativeTimeFormat"
         ))
     })?;
+    let lang = cfg.locale.split('-').next().unwrap_or("en");
     if cfg.numeric == "auto"
+        && lang != "pl"
         && value.fract() == 0.0
         && let Some(phrase) = rtf_auto_phrase(unit, value as i64)
     {
@@ -2582,31 +2692,44 @@ fn format_rtf_parts(
         Some((i, f)) => (i, Some(f)),
         None => (raw_num.as_str(), None),
     };
-    let (group_sep, dec_sep) =
-        number_separators(cfg.locale.split('-').next().unwrap_or("en"), None);
-    let singular = abs == 1.0;
-    let label = rtf_unit_label(unit, &cfg.style, singular);
-    let mut parts = Vec::new();
-    if !value.is_sign_negative() {
-        parts.push(("literal", "in ".to_owned()));
-    }
-    let grouped = group_int_digits(int_digits, group_sep);
-    let chunks: Vec<&str> = grouped.split(group_sep).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        if idx > 0 {
-            parts.push(("group", group_sep.to_owned()));
+    let (group_sep, dec_sep) = number_separators(lang, None);
+    let (prefix, label, suffix) = if lang == "pl" {
+        let cat = pl_plural_category(abs);
+        let lbl = rtf_unit_label_pl(unit, &cfg.style, cat);
+        if value.is_sign_negative() {
+            ("", lbl, " temu")
+        } else {
+            ("za ", lbl, "")
         }
-        parts.push(("integer", (*chunk).to_owned()));
+    } else {
+        let lbl = rtf_unit_label(unit, &cfg.style, abs == 1.0);
+        if value.is_sign_negative() {
+            ("", lbl, " ago")
+        } else {
+            ("in ", lbl, "")
+        }
+    };
+    let mut parts = Vec::new();
+    if !prefix.is_empty() {
+        parts.push(("literal", prefix.to_owned()));
+    }
+    if lang == "pl" && int_digits.len() <= 4 {
+        parts.push(("integer", int_digits.to_owned()));
+    } else {
+        let grouped = group_int_digits(int_digits, group_sep);
+        let chunks: Vec<&str> = grouped.split(group_sep).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx > 0 {
+                parts.push(("group", group_sep.to_owned()));
+            }
+            parts.push(("integer", (*chunk).to_owned()));
+        }
     }
     if let Some(frac) = frac_digits {
         parts.push(("decimal", dec_sep.to_owned()));
         parts.push(("fraction", frac.to_owned()));
     }
-    if value.is_sign_negative() {
-        parts.push(("literal", format!(" {label} ago")));
-    } else {
-        parts.push(("literal", format!(" {label}")));
-    }
+    parts.push(("literal", format!(" {label}{suffix}")));
     Ok(parts)
 }
 
@@ -2624,7 +2747,8 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
                 proto,
                 "RelativeTimeFormat",
             )?;
-            let loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+            let mut loc =
+                resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
             let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
             if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
                 && !matches!(lm.as_str(), "lookup" | "best fit")
@@ -2633,11 +2757,39 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
                     "Invalid localeMatcher value '{lm}'"
                 )));
             }
-            if let Some(nu) = get_opt_str(vm, opts, "numberingSystem")?
-                && !super::locale::is_valid_unicode_type(&nu)
+            let opt_nu = get_opt_str(vm, opts, "numberingSystem")?;
+            if let Some(nu) = &opt_nu
+                && !super::locale::is_valid_unicode_type(nu)
             {
                 return Err(EcmaError::RangeError(format!(
                     "Invalid numberingSystem value '{nu}'"
+                )));
+            }
+            let loc_nu_valid = loc
+                .numbering_system
+                .as_deref()
+                .filter(|nu| super::is_supported_numbering_system(nu))
+                .map(str::to_owned);
+            let opt_nu_valid = opt_nu
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .filter(|nu| super::is_supported_numbering_system(nu));
+            let numbering_system = match (opt_nu_valid, loc_nu_valid) {
+                (Some(on), Some(ln)) if on == ln => on,
+                (Some(on), _) => {
+                    loc.numbering_system = None;
+                    on
+                }
+                (None, Some(ln)) => ln,
+                (None, None) => {
+                    loc.numbering_system = None;
+                    "latn".to_owned()
+                }
+            };
+            let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
+            if !matches!(style.as_str(), "long" | "short" | "narrow") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid style value '{style}' for RelativeTimeFormat"
                 )));
             }
             let numeric = get_opt_str(vm, opts, "numeric")?.unwrap_or_else(|| "always".to_owned());
@@ -2646,16 +2798,11 @@ fn install_relative_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle)
                     "Invalid numeric value '{numeric}' for RelativeTimeFormat"
                 )));
             }
-            let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "long".to_owned());
-            if !matches!(style.as_str(), "long" | "short" | "narrow") {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid style value '{style}' for RelativeTimeFormat"
-                )));
-            }
             vm.heap.set_host_data(
                 obj,
                 Box::new(RelativeTimeFormatData {
                     locale: loc.to_tag(),
+                    numbering_system,
                     numeric,
                     style,
                 }),
@@ -2788,9 +2935,19 @@ fn rtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             "Expected Intl.RelativeTimeFormat receiver".into(),
         ));
     };
-    let (locale, numeric, style) = (d.locale.clone(), d.numeric.clone(), d.style.clone());
+    let (locale, style, numeric, numbering_system) = (
+        d.locale.clone(),
+        d.style.clone(),
+        d.numeric.clone(),
+        d.numbering_system.clone(),
+    );
     let obj = vm.heap.alloc_object(vm.object_proto)?;
-    for (k, v) in [("locale", locale), ("style", style), ("numeric", numeric)] {
+    for (k, v) in [
+        ("locale", locale),
+        ("style", style),
+        ("numeric", numeric),
+        ("numberingSystem", numbering_system),
+    ] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
     }

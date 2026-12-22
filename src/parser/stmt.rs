@@ -369,7 +369,13 @@ impl Parser {
                     _ => self.parse_stmt()?,
                 }
             } else {
-                self.parse_stmt()?
+                let s = self.parse_stmt()?;
+                if is_using_stmt(&s) {
+                    return Err(EcmaError::SyntaxError(
+                        "using declaration cannot appear at the top level of a script".into(),
+                    ));
+                }
+                s
             };
             self.process_directive_stmt(
                 start_pos,
@@ -499,11 +505,54 @@ impl Parser {
             .map_or(0, |t| t.span.line)
     }
 
+    fn is_unescaped_ident(&self, offset: usize, name: &str) -> bool {
+        match self.tokens.get(self.pos + offset) {
+            Some(t) => !t.has_escape && matches!(&t.kind, TokenKind::Ident(s) if s == name),
+            None => false,
+        }
+    }
+
+    fn is_using_binding_start(&self, offset: usize) -> bool {
+        matches!(
+            self.tokens.get(self.pos + offset).map(|t| &t.kind),
+            Some(
+                TokenKind::Ident(_)
+                    | TokenKind::Let
+                    | TokenKind::Of
+                    | TokenKind::Async
+                    | TokenKind::Static
+                    | TokenKind::Await
+                    | TokenKind::Yield
+            )
+        )
+    }
+
+    fn is_using_decl_ahead(&self) -> bool {
+        self.is_unescaped_ident(0, "using")
+            && self.peek_line_at(1) == self.current_line()
+            && self.is_using_binding_start(1)
+    }
+
+    fn is_await_using_decl_ahead(&self) -> bool {
+        (self.in_async || self.is_module)
+            && matches!(self.peek(), TokenKind::Await)
+            && self.tokens.get(self.pos).is_some_and(|t| !t.has_escape)
+            && self.peek_line_at(1) == self.current_line()
+            && self.is_unescaped_ident(1, "using")
+            && self.peek_line_at(2) == self.current_line()
+            && self.is_using_binding_start(2)
+    }
+
     pub(super) fn parse_stmt(&mut self) -> EcmaResult<Stmt> {
         self.with_depth(|p| p.parse_stmt_inner())
     }
 
     fn parse_substatement(&mut self, allow_sloppy_func: bool) -> EcmaResult<Stmt> {
+        if self.is_using_decl_ahead() || self.is_await_using_decl_ahead() {
+            return Err(EcmaError::SyntaxError(
+                "Lexical declaration cannot appear in a single-statement context".into(),
+            ));
+        }
         match self.peek() {
             TokenKind::Let | TokenKind::Const => {
                 return Err(EcmaError::SyntaxError(
@@ -558,6 +607,13 @@ impl Parser {
             TokenKind::Let => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
+            TokenKind::Await if self.is_await_using_decl_ahead() => {
+                self.advance();
+                self.parse_var_stmt(VarKind::AwaitUsing)
+            }
+            TokenKind::Ident(_) if self.is_using_decl_ahead() => {
+                self.parse_var_stmt(VarKind::Using)
+            }
             TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
             TokenKind::Async
                 if matches!(self.peek_at(1), TokenKind::Function)
@@ -707,12 +763,32 @@ impl Parser {
         let mut decls = Vec::new();
         loop {
             let pattern = self.parse_pattern()?;
+            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                match &pattern {
+                    Pattern::Ident(name) if name == "let" => {
+                        return Err(EcmaError::SyntaxError(
+                            "'let' is disallowed as a lexically bound name".into(),
+                        ));
+                    }
+                    Pattern::Ident(_) => {}
+                    _ => {
+                        return Err(EcmaError::SyntaxError(
+                            "Destructuring binding pattern is not allowed in using declaration"
+                                .into(),
+                        ));
+                    }
+                }
+            }
             self.validate_pattern_bindings(&pattern)?;
             let init = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_assign_expr()?)
             } else if kind == VarKind::Const {
                 return Err(EcmaError::SyntaxError(
                     "Missing initializer in const declaration".into(),
+                ));
+            } else if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                return Err(EcmaError::SyntaxError(
+                    "Missing initializer in using declaration".into(),
                 ));
             } else {
                 None
@@ -1172,7 +1248,14 @@ impl Parser {
                     self.peek(),
                     TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
                 ) {
-                    body.push(self.parse_stmt()?);
+                    let stmt = self.parse_stmt()?;
+                    if is_using_stmt(&stmt) {
+                        return Err(EcmaError::SyntaxError(
+                            "using declaration cannot appear directly in a switch case clause"
+                                .into(),
+                        ));
+                    }
+                    body.push(stmt);
                 }
                 cases.push(SwitchCase { test, body });
             }
@@ -1273,11 +1356,37 @@ impl Parser {
             TokenKind::Let => Some(VarKind::Let),
             TokenKind::Const => Some(VarKind::Const),
             TokenKind::Var => Some(VarKind::Var),
+            _ if self.is_await_using_decl_ahead() => {
+                self.advance();
+                Some(VarKind::AwaitUsing)
+            }
+            _ if self.is_using_decl_ahead()
+                && !(matches!(self.peek_at(1), TokenKind::Of)
+                    && matches!(self.peek_at(2), TokenKind::Of | TokenKind::In)) =>
+            {
+                Some(VarKind::Using)
+            }
             _ => None,
         };
         if let Some(var_kind) = kind {
             self.advance();
             let pattern = self.parse_pattern()?;
+            if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                match &pattern {
+                    Pattern::Ident(name) if name == "let" => {
+                        return Err(EcmaError::SyntaxError(
+                            "'let' is disallowed as a lexically bound name".into(),
+                        ));
+                    }
+                    Pattern::Ident(_) => {}
+                    _ => {
+                        return Err(EcmaError::SyntaxError(
+                            "Destructuring binding pattern is not allowed in using declaration"
+                                .into(),
+                        ));
+                    }
+                }
+            }
             self.validate_pattern_bindings(&pattern)?;
             if self.eat(&TokenKind::Of) {
                 let iterable = self.parse_expr()?;
@@ -1293,6 +1402,11 @@ impl Parser {
                 });
             }
             if self.eat(&TokenKind::In) {
+                if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                    return Err(EcmaError::SyntaxError(
+                        "using declaration is not allowed in for-in loop".into(),
+                    ));
+                }
                 let object = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
@@ -1311,18 +1425,42 @@ impl Parser {
                 return Err(EcmaError::SyntaxError(
                     "Missing initializer in const declaration".into(),
                 ));
+            } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                return Err(EcmaError::SyntaxError(
+                    "Missing initializer in using declaration".into(),
+                ));
             } else {
                 None
             };
             decls.push((pattern, first_init));
             while self.eat(&TokenKind::Comma) {
                 let next_pat = self.parse_pattern()?;
+                if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                    match &next_pat {
+                        Pattern::Ident(name) if name == "let" => {
+                            return Err(EcmaError::SyntaxError(
+                                "'let' is disallowed as a lexically bound name".into(),
+                            ));
+                        }
+                        Pattern::Ident(_) => {}
+                        _ => {
+                            return Err(EcmaError::SyntaxError(
+                                "Destructuring binding pattern is not allowed in using declaration"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
                 self.validate_pattern_bindings(&next_pat)?;
                 let next_init = if self.eat(&TokenKind::Eq) {
                     Some(self.parse_assign_expr()?)
                 } else if var_kind == VarKind::Const {
                     return Err(EcmaError::SyntaxError(
                         "Missing initializer in const declaration".into(),
+                    ));
+                } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
+                    return Err(EcmaError::SyntaxError(
+                        "Missing initializer in using declaration".into(),
                     ));
                 } else {
                     None
@@ -1465,7 +1603,10 @@ impl Parser {
         };
         let body = self.parse_loop_body()?;
         if let Some(ForInit::Vars(var_kind, decls)) = &init
-            && matches!(var_kind, VarKind::Let | VarKind::Const)
+            && matches!(
+                var_kind,
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+            )
         {
             let mut head_names = Vec::new();
             for (pat, _) in decls {
@@ -1904,12 +2045,26 @@ fn check_lex_head_names_vs_body(head_names: &[String], body: &Stmt) -> EcmaResul
     Ok(())
 }
 
+fn is_using_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Using | VarKind::AwaitUsing,
+            ..
+        } => true,
+        Stmt::VarDeclList(decls) => decls.iter().any(is_using_stmt),
+        _ => false,
+    }
+}
+
 fn check_for_head_lex_bindings(
     var_kind: VarKind,
     pattern: &Pattern,
     body: &Stmt,
 ) -> EcmaResult<()> {
-    if !matches!(var_kind, VarKind::Let | VarKind::Const) {
+    if !matches!(
+        var_kind,
+        VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+    ) {
         return Ok(());
     }
     let mut head_names = Vec::new();
@@ -1965,7 +2120,7 @@ fn collect_stmt_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
 fn collect_top_level_lex_names(stmt: &Stmt, out: &mut Vec<String>) {
     match stmt {
         Stmt::VarDecl {
-            kind: VarKind::Let | VarKind::Const,
+            kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             pattern,
             ..
         } => collect_pattern_bound_names(pattern, out),
@@ -2005,7 +2160,7 @@ fn collect_lexical_names(
 ) -> EcmaResult<()> {
     match stmt {
         Stmt::VarDecl {
-            kind: VarKind::Let | VarKind::Const,
+            kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             pattern,
             ..
         } => {
@@ -2131,14 +2286,14 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
     for stmt in body {
         match stmt {
             Stmt::VarDecl {
-                kind: VarKind::Let | VarKind::Const,
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 pattern,
                 ..
             } => collect_pattern_bound_names(pattern, &mut lex_names),
             Stmt::VarDeclList(decls) => {
                 for decl in decls {
                     if let Stmt::VarDecl {
-                        kind: VarKind::Let | VarKind::Const,
+                        kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                         pattern,
                         ..
                     } = decl

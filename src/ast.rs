@@ -18,6 +18,10 @@ pub enum VarKind {
     Const,
     /// `var`
     Var,
+    /// `using`
+    Using,
+    /// `await using`
+    AwaitUsing,
 }
 
 /// Binding destructuring pattern used in declarations, parameters, and loops.

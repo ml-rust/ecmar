@@ -11,6 +11,123 @@ use crate::compiler::scope::{
 };
 use crate::error::{EcmaError, EcmaResult};
 
+fn next_using_name() -> String {
+    static NEXT_USING_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_USING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("__ecmar_using_{id}")
+}
+
+fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut bool) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Using,
+            ..
+        } => *has_using = true,
+        Stmt::VarDecl {
+            kind: VarKind::AwaitUsing,
+            ..
+        } => {
+            *has_using = true;
+            *has_await_using = true;
+        }
+        Stmt::VarDeclList(decls) => {
+            for d in decls {
+                scan_using_decls(d, has_using, has_await_using);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Using | VarKind::AwaitUsing,
+            pattern,
+            init,
+        } => Stmt::VarDecl {
+            kind: VarKind::Const,
+            pattern: pattern.clone(),
+            init: Some(Expr::Call {
+                callee: Box::new(Expr::Member {
+                    object: Box::new(Expr::Ident(stack_name.into())),
+                    property: "use".into(),
+                    optional: false,
+                }),
+                args: vec![CallArg::Value(
+                    init.clone()
+                        .unwrap_or_else(|| Expr::Ident("undefined".into())),
+                )],
+                optional: false,
+            }),
+        },
+        Stmt::VarDeclList(decls) => Stmt::VarDeclList(
+            decls
+                .iter()
+                .map(|d| rewrite_using_stmt(d, stack_name))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Desugars direct `using` / `await using` declarations in `stmts` into a hidden
+/// `DisposableStack` / `AsyncDisposableStack` wrapped in `try { ... } finally { ... }`.
+/// Returns `None` when `stmts` contains no direct `using` or `await using` declarations.
+pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
+    let mut has_using = false;
+    let mut has_await_using = false;
+    for s in stmts {
+        scan_using_decls(s, &mut has_using, &mut has_await_using);
+    }
+    if !has_using {
+        return None;
+    }
+    let stack_name = next_using_name();
+    let ctor_name = if has_await_using {
+        "AsyncDisposableStack"
+    } else {
+        "DisposableStack"
+    };
+    let stack_decl = Stmt::VarDecl {
+        kind: VarKind::Const,
+        pattern: Pattern::Ident(stack_name.clone()),
+        init: Some(Expr::New {
+            callee: Box::new(Expr::Ident(ctor_name.into())),
+            args: Vec::new(),
+        }),
+    };
+    let rewritten: Vec<Stmt> = stmts
+        .iter()
+        .map(|s| rewrite_using_stmt(s, &stack_name))
+        .collect();
+    let dispose_call = Expr::Call {
+        callee: Box::new(Expr::Member {
+            object: Box::new(Expr::Ident(stack_name)),
+            property: if has_await_using {
+                "disposeAsync".into()
+            } else {
+                "dispose".into()
+            },
+            optional: false,
+        }),
+        args: Vec::new(),
+        optional: false,
+    };
+    let dispose_expr = if has_await_using {
+        Expr::Await(Box::new(dispose_call))
+    } else {
+        dispose_call
+    };
+    let try_stmt = Stmt::Try(TryStmt {
+        block: vec![Stmt::Block(rewritten)],
+        catch_param: None,
+        catch_body: None,
+        finally_body: Some(vec![Stmt::Expr(dispose_expr)]),
+    });
+    Some(vec![stack_decl, try_stmt])
+}
+
 impl Compiler {
     pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
         match stmt {
@@ -26,12 +143,20 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Block(stmts) => {
-                self.push_scope()?;
-                self.predeclare_bindings(stmts)?;
-                for s in stmts {
-                    self.compile_stmt(s)?;
+                if let Some(desugared) = desugar_using_stmts(stmts) {
+                    self.push_scope()?;
+                    for s in &desugared {
+                        self.compile_stmt(s)?;
+                    }
+                    self.pop_scope()
+                } else {
+                    self.push_scope()?;
+                    self.predeclare_bindings(stmts)?;
+                    for s in stmts {
+                        self.compile_stmt(s)?;
+                    }
+                    self.pop_scope()
                 }
-                self.pop_scope()
             }
             Stmt::VarDecl {
                 kind,
@@ -435,7 +560,10 @@ impl Compiler {
                     if *kind == VarKind::Var && self.cur()?.scope_depth > 0 {
                         continue;
                     }
-                    self.predeclare_pattern(pattern, *kind == VarKind::Const)?;
+                    self.predeclare_pattern(
+                        pattern,
+                        matches!(*kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                    )?;
                 }
                 Stmt::VarDeclList(decls) => {
                     self.predeclare_bindings(decls)?;
@@ -565,10 +693,21 @@ impl Compiler {
             } else {
                 match self.lookup_local_in_scope(name) {
                     Some((r, _)) => (r, true),
-                    None => (self.declare_local(name, kind == VarKind::Const)?, false),
+                    None => (
+                        self.declare_local(
+                            name,
+                            matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                        )?,
+                        false,
+                    ),
                 }
             };
-            if self.cur()?.closure_loop_depth > 0 && matches!(kind, VarKind::Let | VarKind::Const) {
+            if self.cur()?.closure_loop_depth > 0
+                && matches!(
+                    kind,
+                    VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                )
+            {
                 self.emit_box_local(reg)?;
             }
             if let Some(e) = init {
@@ -899,14 +1038,16 @@ impl Compiler {
             self.pop_scope()?;
         }
 
-        self.predeclare_hoisted_vars(&func.body)?;
-        self.predeclare_bindings(&func.body)?;
-        for stmt in &func.body {
+        let desugared_body = desugar_using_stmts(&func.body);
+        let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&func.body);
+        self.predeclare_hoisted_vars(body_stmts)?;
+        self.predeclare_bindings(body_stmts)?;
+        for stmt in body_stmts {
             if let Stmt::Function(f) = stmt {
                 self.compile_func_stmt(f)?;
             }
         }
-        for stmt in &func.body {
+        for stmt in body_stmts {
             if !matches!(stmt, Stmt::Function(_)) {
                 self.compile_stmt(stmt)?;
             }
@@ -1007,14 +1148,16 @@ impl Compiler {
             compiler.cur_mut()?.arguments_reg = Some(args_reg);
         }
 
-        compiler.predeclare_hoisted_vars(&lazy.body)?;
-        compiler.predeclare_bindings(&lazy.body)?;
-        for stmt in &lazy.body {
+        let desugared_body = desugar_using_stmts(&lazy.body);
+        let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&lazy.body);
+        compiler.predeclare_hoisted_vars(body_stmts)?;
+        compiler.predeclare_bindings(body_stmts)?;
+        for stmt in body_stmts {
             if let Stmt::Function(f) = stmt {
                 compiler.compile_func_stmt(f)?;
             }
         }
-        for stmt in &lazy.body {
+        for stmt in body_stmts {
             if !matches!(stmt, Stmt::Function(_)) {
                 compiler.compile_stmt(stmt)?;
             }
@@ -1490,6 +1633,23 @@ impl Compiler {
         update: Option<&crate::ast::Expr>,
         body: &Stmt,
     ) -> EcmaResult<()> {
+        if let Some(ForInit::Vars(k @ (VarKind::Using | VarKind::AwaitUsing), decls)) = init {
+            let mut block_stmts = Vec::with_capacity(decls.len() + 1);
+            for (pat, init_expr) in decls {
+                block_stmts.push(Stmt::VarDecl {
+                    kind: *k,
+                    pattern: pat.clone(),
+                    init: init_expr.clone(),
+                });
+            }
+            block_stmts.push(Stmt::For {
+                init: None,
+                cond: cond.cloned(),
+                update: update.cloned(),
+                body: Box::new(body.clone()),
+            });
+            return self.compile_stmt(&Stmt::Block(block_stmts));
+        }
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         self.push_scope()?;
         match init {
@@ -1507,20 +1667,24 @@ impl Compiler {
             None => {}
         }
 
-        let loop_let_regs: Vec<u16> =
-            if matches!(init, Some(ForInit::Vars(VarKind::Let | VarKind::Const, _)))
-                && !self.cur()?.is_script
-            {
-                let depth = self.cur()?.scope_depth;
-                self.cur()?
-                    .locals
-                    .iter()
-                    .filter(|l| l.depth == depth)
-                    .map(|l| l.reg)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let loop_let_regs: Vec<u16> = if matches!(
+            init,
+            Some(ForInit::Vars(
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                _
+            ))
+        ) && !self.cur()?.is_script
+        {
+            let depth = self.cur()?.scope_depth;
+            self.cur()?
+                .locals
+                .iter()
+                .filter(|l| l.depth == depth)
+                .map(|l| l.reg)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
@@ -1613,6 +1777,26 @@ impl Compiler {
         body: &Stmt,
         is_await: bool,
     ) -> EcmaResult<()> {
+        if let (Some(k @ (VarKind::Using | VarKind::AwaitUsing)), Pattern::Ident(name)) =
+            (kind, pattern)
+        {
+            let tmp_name = next_using_name();
+            let desugared_body = Stmt::Block(vec![
+                Stmt::VarDecl {
+                    kind: k,
+                    pattern: Pattern::Ident(name.clone()),
+                    init: Some(Expr::Ident(tmp_name.clone())),
+                },
+                body.clone(),
+            ]);
+            return self.compile_for_of(
+                Some(VarKind::Const),
+                &Pattern::Ident(tmp_name),
+                iterable,
+                &desugared_body,
+                is_await,
+            );
+        }
         let labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
         self.push_scope()?;
         let src_reg = self.alloc_temp()?;
@@ -1642,7 +1826,10 @@ impl Compiler {
                         Some(self.declare_local(name, false)?)
                     }
                 } else {
-                    Some(self.declare_local(name, k == VarKind::Const)?)
+                    Some(self.declare_local(
+                        name,
+                        matches!(k, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                    )?)
                 }
             } else {
                 None
@@ -1685,7 +1872,10 @@ impl Compiler {
 
         let val_reg = match item_reg {
             Some(r) => {
-                if matches!(kind, Some(VarKind::Let | VarKind::Const)) {
+                if matches!(
+                    kind,
+                    Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                ) {
                     self.emit_box_local(r)?;
                 }
                 r
@@ -1785,7 +1975,10 @@ impl Compiler {
                         Some(self.declare_local(name, false)?)
                     }
                 } else {
-                    Some(self.declare_local(name, k == VarKind::Const)?)
+                    Some(self.declare_local(
+                        name,
+                        matches!(k, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+                    )?)
                 }
             } else {
                 None
@@ -1817,7 +2010,10 @@ impl Compiler {
 
         let val_reg = match item_reg {
             Some(r) => {
-                if matches!(kind, Some(VarKind::Let | VarKind::Const)) {
+                if matches!(
+                    kind,
+                    Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                ) {
                     self.emit_box_local(r)?;
                 }
                 r

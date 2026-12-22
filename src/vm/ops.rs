@@ -88,6 +88,34 @@ fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     (format_js_number(n) == s).then_some(n)
 }
 
+/// Computes the current valid element length of a `TypedArray`, handling
+/// `auto_length`, detached buffers, and shrunk out-of-bounds views.
+fn typed_array_current_length(
+    heap: &crate::heap::Heap,
+    ta: crate::heap::JsTypedArray,
+) -> Option<usize> {
+    if matches!(
+        heap.get(ta.buffer),
+        Some(HeapObject::ArrayBuffer(b)) if b.detached
+    ) {
+        return None;
+    }
+    let buf_len = heap.buffer_bytes(ta.buffer).map(<[u8]>::len)?;
+    let width = ta.kind.byte_width();
+    if ta.auto_length {
+        if ta.byte_offset > buf_len {
+            return None;
+        }
+        return Some((buf_len - ta.byte_offset) / width);
+    }
+    let byte_len = ta.length.checked_mul(width)?;
+    let end = ta.byte_offset.checked_add(byte_len)?;
+    if end > buf_len {
+        return None;
+    }
+    Some(ta.length)
+}
+
 /// ES2024 §10.4.5.9 `IsValidIntegerIndex` for a `TypedArray`.
 /// Returns `Some(idx)` iff `n` is a non-negative integer (not `-0.0`) strictly less than
 /// the typed array's current valid length (returns `None` for detached or out-of-bounds views).
@@ -99,27 +127,7 @@ fn typed_array_valid_index(heap: &crate::heap::Heap, handle: Handle, n: f64) -> 
         HeapObject::TypedArray(ta) => *ta,
         _ => return None,
     };
-    if matches!(
-        heap.get(ta.buffer),
-        Some(HeapObject::ArrayBuffer(b)) if b.detached
-    ) {
-        return None;
-    }
-    let buf_len = heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
-    let width = ta.kind.byte_width();
-    let cur_len = if ta.auto_length {
-        if ta.byte_offset > buf_len {
-            return None;
-        }
-        (buf_len - ta.byte_offset) / width
-    } else {
-        let byte_len = ta.length.checked_mul(width)?;
-        let end = ta.byte_offset.checked_add(byte_len)?;
-        if end > buf_len {
-            return None;
-        }
-        ta.length
-    };
+    let cur_len = typed_array_current_length(heap, ta)?;
     if n >= cur_len as f64 {
         return None;
     }
@@ -902,31 +910,26 @@ impl Vm {
                 self.get_proto_property(self.data_view_proto.or(self.object_proto), obj, name)
             }
             HeapKind::TypedArray => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
                     let ta = *ta;
-                    if name == "length" || name == "byteLength" {
-                        let detached = matches!(
-                            self.heap.get(ta.buffer),
-                            Some(HeapObject::ArrayBuffer(b)) if b.detached
-                        );
-                        let buf_len = self.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
-                        let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-                        let oob = detached
-                            || ta
-                                .byte_offset
-                                .checked_add(byte_len)
-                                .is_none_or(|e| e > buf_len);
-                        let out = if oob {
-                            0
-                        } else if name == "length" {
-                            ta.length
+                    if name == "length" || name == "byteLength" || name == "byteOffset" {
+                        let cur_len = typed_array_current_length(&self.heap, ta);
+                        let out = if name == "length" {
+                            cur_len.unwrap_or(0)
+                        } else if name == "byteLength" {
+                            cur_len.map_or(0, |l| l * ta.kind.byte_width())
+                        } else if cur_len.is_some() {
+                            ta.byte_offset
                         } else {
-                            byte_len
+                            0
                         };
                         return Ok(Self::number_to_value(out as f64));
-                    }
-                    if name == "byteOffset" {
-                        return Ok(Self::number_to_value(ta.byte_offset as f64));
                     }
                     if name == "buffer" {
                         return Ok(JsValue::from_handle(ta.buffer));
@@ -942,12 +945,6 @@ impl Vm {
                         .unwrap_or_else(JsValue::undefined));
                     }
                     return Ok(JsValue::undefined());
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
-                {
-                    return Ok(val);
                 }
                 let ta_proto = match self.heap.get(handle) {
                     Some(HeapObject::TypedArray(ta)) => self
@@ -1714,18 +1711,39 @@ impl Vm {
             HeapKind::NativeFn => {
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
-                    if name == "prototype"
-                        && let Some(ph) = val.as_handle()
-                        && let Some(
-                            NativeCallable::HostCtor { prototype, .. }
-                            | NativeCallable::BuiltinCtor { prototype, .. },
-                        ) = self.natives.get_mut(nid as usize)
-                    {
-                        *prototype = ph;
-                        self.heap.mark_as_prototype(ph);
-                        return Ok(());
-                    }
                     let bag_opt = self.native_props.get(&nid).copied();
+                    if name == "prototype"
+                        && matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::HostCtor { .. }
+                                    | NativeCallable::BuiltinCtor { .. }
+                            )
+                        )
+                    {
+                        let proto_writable = bag_opt
+                            .and_then(|b| self.heap.get_property_descriptor(b, name, &self.shapes))
+                            .is_some_and(|(_, desc)| desc.attrs.writable);
+                        if !proto_writable {
+                            if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        if let Some(ph) = val.as_handle()
+                            && let Some(
+                                NativeCallable::HostCtor { prototype, .. }
+                                | NativeCallable::BuiltinCtor { prototype, .. },
+                            ) = self.natives.get_mut(nid as usize)
+                        {
+                            *prototype = ph;
+                            self.heap.mark_as_prototype(ph);
+                            return Ok(());
+                        }
+                    }
                     let native_proto = self
                         .native_protos
                         .get(&nid)
@@ -1902,41 +1920,30 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
-                    let ta = *ta;
-                    if name == "length" || name == "byteLength" {
-                        let detached = matches!(
-                            self.heap.get(ta.buffer),
-                            Some(HeapObject::ArrayBuffer(b)) if b.detached
-                        );
-                        let buf_len = self.heap.buffer_bytes(ta.buffer).map_or(0, <[u8]>::len);
-                        let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-                        let oob = detached
-                            || ta
-                                .byte_offset
-                                .checked_add(byte_len)
-                                .is_none_or(|e| e > buf_len);
-                        let out = if oob {
-                            0
-                        } else if name == "length" {
-                            ta.length
-                        } else {
-                            byte_len
-                        };
-                        return Ok(Self::number_to_value(out as f64));
-                    }
-                    if name == "byteOffset" {
-                        return Ok(Self::number_to_value(ta.byte_offset as f64));
-                    }
-                    if name == "buffer" {
-                        return Ok(JsValue::from_handle(ta.buffer));
-                    }
-                }
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                     && let Some(val) = self.read_bag_property(bag, &name, obj)?
                 {
                     return Ok(val);
+                }
+                if let Some(HeapObject::TypedArray(ta)) = self.heap.get(handle) {
+                    let ta = *ta;
+                    if name == "length" || name == "byteLength" || name == "byteOffset" {
+                        let cur_len = typed_array_current_length(&self.heap, ta);
+                        let out = if name == "length" {
+                            cur_len.unwrap_or(0)
+                        } else if name == "byteLength" {
+                            cur_len.map_or(0, |l| l * ta.kind.byte_width())
+                        } else if cur_len.is_some() {
+                            ta.byte_offset
+                        } else {
+                            0
+                        };
+                        return Ok(Self::number_to_value(out as f64));
+                    }
+                    if name == "buffer" {
+                        return Ok(JsValue::from_handle(ta.buffer));
+                    }
                 }
                 let ta_proto = match self.heap.get(handle) {
                     Some(HeapObject::TypedArray(ta)) => self

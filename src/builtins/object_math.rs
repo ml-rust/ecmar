@@ -2699,7 +2699,7 @@ fn get_own_descriptor_for(
             }
             Ok(None)
         }
-        HeapKind::Promise | HeapKind::TypedArray => {
+        HeapKind::RegExp | HeapKind::Promise | HeapKind::TypedArray => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
             {
@@ -2773,6 +2773,17 @@ fn get_own_descriptor_for(
             }) else {
                 return Ok(None);
             };
+            if key == "prototype"
+                && let Some(
+                    crate::vm::NativeCallable::HostCtor { prototype, .. }
+                    | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
+                ) = vm.natives.get(nid as usize)
+            {
+                return Ok(Some((
+                    JsValue::from_handle(*prototype),
+                    PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+                )));
+            }
             if let Some(bag) = vm.native_props.get(&nid).copied()
                 && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
             {
@@ -3070,36 +3081,58 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let items = crate::builtins::iterator::collect_iterable(vm, iterable)?;
+    let iter_h = crate::builtins::iterator::make_iterator_handle(vm, iterable)?;
     let out = vm.heap.alloc_object(vm.object_proto)?;
-    for entry in items {
-        let Some(eh) = entry.as_handle() else {
-            return Err(EcmaError::TypeError(
-                "Iterator value is not an entry object".into(),
-            ));
-        };
-        let (k, v) = match vm.heap.get(eh) {
-            Some(HeapObject::Array(a)) => (
-                a.first().copied().unwrap_or_else(JsValue::undefined),
-                a.get(1).copied().unwrap_or_else(JsValue::undefined),
-            ),
-            Some(HeapObject::Object(_)) => (
-                vm.heap
-                    .get_own_property(eh, "0", &vm.shapes)
-                    .unwrap_or_else(JsValue::undefined),
-                vm.heap
-                    .get_own_property(eh, "1", &vm.shapes)
-                    .unwrap_or_else(JsValue::undefined),
-            ),
-            _ => {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(iter_h));
+    vm.push_root(JsValue::from_handle(out));
+    let data_desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
+
+    let res: EcmaResult<()> = (|| {
+        while let Some(entry) = crate::builtins::iterator::next_iterator_value(vm, iter_h)? {
+            let Some(_eh) = entry.as_handle().filter(|h| is_object_like_handle(*h)) else {
+                close_iterator(vm, iter_h);
                 return Err(EcmaError::TypeError(
                     "Iterator value is not an entry object".into(),
                 ));
-            }
-        };
-        let key_str = vm.to_property_key(k).into_owned();
-        let _ = vm.heap.set_property(out, &key_str, v, &mut vm.shapes)?;
-    }
+            };
+            let entry_mark = vm.save_roots();
+            vm.push_root(entry);
+            let k = match vm.get_property(entry, "0") {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(entry_mark);
+                    close_iterator(vm, iter_h);
+                    return Err(e);
+                }
+            };
+            let v = match vm.get_property(entry, "1") {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(entry_mark);
+                    close_iterator(vm, iter_h);
+                    return Err(e);
+                }
+            };
+            vm.push_root(v);
+            let key_str = match to_property_key_throwing(vm, k) {
+                Ok(s) => s,
+                Err(e) => {
+                    vm.restore_roots(entry_mark);
+                    close_iterator(vm, iter_h);
+                    return Err(e);
+                }
+            };
+            let _ = vm
+                .heap
+                .define_property(out, &key_str, v, data_desc, &mut vm.shapes)?;
+            vm.restore_roots(entry_mark);
+        }
+        Ok(())
+    })();
+
+    vm.restore_roots(root_mark);
+    res?;
     Ok(JsValue::from_handle(out))
 }
 
