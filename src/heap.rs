@@ -1499,6 +1499,7 @@ pub struct Heap {
     minor_gc_runs: u64,
     has_weak_or_finalizer: bool,
     free_list: Vec<u32>,
+    free_array_vecs: Vec<Vec<JsValue>>,
     native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
     upvalues: Vec<Option<JsValue>>,
     upvalue_marks: Vec<bool>,
@@ -1517,7 +1518,7 @@ impl Default for Heap {
 impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
-        let minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
+        let minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 2 * 1024 * 1024);
         Self {
             slots: Vec::new(),
             inline_slots: Vec::new(),
@@ -1534,6 +1535,7 @@ impl Heap {
             minor_gc_runs: 0,
             has_weak_or_finalizer: false,
             free_list: Vec::new(),
+            free_array_vecs: Vec::new(),
             native_fn_roots: FxHashMap::default(),
             upvalues: Vec::new(),
             upvalue_marks: Vec::new(),
@@ -1931,7 +1933,7 @@ impl Heap {
     #[inline]
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
-        self.minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
+        self.minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 2 * 1024 * 1024);
     }
 
     /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
@@ -2496,6 +2498,21 @@ impl Heap {
         if self.fast_meta_enabled {
             self.refresh_fast_meta(handle);
         }
+    }
+
+    /// Returns a reusable small array backing vector with capacity at least `min_cap`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn take_reusable_array_vec(&mut self, min_cap: usize) -> Vec<JsValue> {
+        if min_cap <= 16
+            && let Some(mut v) = self.free_array_vecs.pop()
+        {
+            if v.capacity() < min_cap {
+                v.reserve(min_cap);
+            }
+            return v;
+        }
+        Vec::with_capacity(min_cap)
     }
 
     /// Allocates a dense array object.
@@ -3798,6 +3815,14 @@ impl Heap {
                     *g = GEN_YOUNG;
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
+                if self.free_array_vecs.len() < 64
+                    && let HeapObject::Array(mut elements) = obj
+                    && elements.capacity() >= 2
+                    && elements.capacity() <= 16
+                {
+                    elements.clear();
+                    self.free_array_vecs.push(elements);
+                }
                 if let Ok(i) = u32::try_from(idx) {
                     if !self.native_fn_roots.is_empty() {
                         self.native_fn_roots.remove(&i);
@@ -4013,6 +4038,14 @@ impl Heap {
                     *fm = FastSlotMeta::default();
                 }
                 reclaimed = reclaimed.saturating_add(obj.byte_size());
+                if self.free_array_vecs.len() < 64
+                    && let HeapObject::Array(mut elements) = obj
+                    && elements.capacity() >= 2
+                    && elements.capacity() <= 16
+                {
+                    elements.clear();
+                    self.free_array_vecs.push(elements);
+                }
                 if !self.native_fn_roots.is_empty() {
                     self.native_fn_roots.remove(&idx_u32);
                 }
@@ -4862,7 +4895,7 @@ mod tests {
     #[test]
     fn weak_map_does_not_trigger_major_gc_at_minor_threshold() -> EcmaResult<()> {
         let mut heap = Heap::new(16 * 1024 * 1024);
-        assert_eq!(heap.minor_gc_threshold, 512 * 1024);
+        assert_eq!(heap.minor_gc_threshold, 2 * 1024 * 1024);
         let _wm = heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
         assert!(heap.has_weak_or_finalizer);
 

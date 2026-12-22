@@ -465,13 +465,42 @@ pub(crate) struct LastRegexpHit {
 }
 
 /// Entry in the V8-style 256-slot content-keyed `RegExpResultsCache`.
+/// Stores keys up to 32 bytes and up to 8 capture spans inline with zero heap allocation.
 #[derive(Debug, Clone)]
 pub(crate) struct RegExpResultCacheEntry {
     pub(crate) regex: std::sync::Arc<regexr::Regex>,
-    pub(crate) input: String,
     pub(crate) start_byte: usize,
+    pub(crate) key_len: u8,
+    pub(crate) key_bytes: [u8; 32],
+    pub(crate) key_overflow: Option<Box<str>>,
     pub(crate) matched: bool,
-    pub(crate) spans: Option<Vec<OptCaptureSpan>>,
+    pub(crate) has_spans: bool,
+    pub(crate) spans_len: u8,
+    pub(crate) spans_inline: [OptCaptureSpan; 8],
+    pub(crate) spans_overflow: Option<Box<[OptCaptureSpan]>>,
+}
+
+impl RegExpResultCacheEntry {
+    #[inline]
+    fn key_eq(&self, input: &str) -> bool {
+        if let Some(overflow) = &self.key_overflow {
+            overflow.as_ref() == input
+        } else {
+            let len = self.key_len as usize;
+            len == input.len() && &self.key_bytes[..len] == input.as_bytes()
+        }
+    }
+
+    #[inline]
+    fn spans_slice(&self) -> Option<&[OptCaptureSpan]> {
+        if !self.has_spans {
+            None
+        } else if let Some(overflow) = &self.spans_overflow {
+            Some(overflow.as_ref())
+        } else {
+            Some(&self.spans_inline[..self.spans_len as usize])
+        }
+    }
 }
 
 #[inline]
@@ -507,9 +536,9 @@ pub(crate) fn lookup_regexp_results_cache_slice<'a>(
     let entry = cache.get(slot)?.as_ref()?;
     if std::sync::Arc::ptr_eq(&entry.regex, regex)
         && entry.start_byte == start_byte
-        && entry.input == input
+        && entry.key_eq(input)
     {
-        Some((entry.matched, entry.spans.as_deref()))
+        Some((entry.matched, entry.spans_slice()))
     } else {
         None
     }
@@ -1560,20 +1589,56 @@ impl Vm {
         if let Some(existing) = self.regexp_results_cache.get(slot).and_then(|o| o.as_ref())
             && std::sync::Arc::ptr_eq(&existing.regex, regex)
             && existing.start_byte == start_byte
-            && existing.input == input
+            && existing.key_eq(input)
             && spans.is_none()
-            && existing.spans.is_some()
+            && existing.has_spans
         {
             return;
         }
+        let (key_len, key_bytes, key_overflow) = if input.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..input.len()].copy_from_slice(input.as_bytes());
+            (input.len() as u8, buf, None)
+        } else {
+            (0u8, [0u8; 32], Some(input.into()))
+        };
+        let (has_spans, spans_len, spans_inline, spans_overflow) = match spans {
+            None => (false, 0u8, [None; 8], None),
+            Some(v) if v.len() <= 8 => {
+                let mut arr = [None; 8];
+                arr[..v.len()].copy_from_slice(&v);
+                (true, v.len() as u8, arr, None)
+            }
+            Some(v) => (true, 0u8, [None; 8], Some(v.into_boxed_slice())),
+        };
         if let Some(cell) = self.regexp_results_cache.get_mut(slot) {
-            *cell = Some(RegExpResultCacheEntry {
-                regex: std::sync::Arc::clone(regex),
-                input: input.to_owned(),
-                start_byte,
-                matched,
-                spans,
-            });
+            if let Some(entry) = cell.as_mut() {
+                if !std::sync::Arc::ptr_eq(&entry.regex, regex) {
+                    entry.regex = std::sync::Arc::clone(regex);
+                }
+                entry.start_byte = start_byte;
+                entry.key_len = key_len;
+                entry.key_bytes = key_bytes;
+                entry.key_overflow = key_overflow;
+                entry.matched = matched;
+                entry.has_spans = has_spans;
+                entry.spans_len = spans_len;
+                entry.spans_inline = spans_inline;
+                entry.spans_overflow = spans_overflow;
+            } else {
+                *cell = Some(RegExpResultCacheEntry {
+                    regex: std::sync::Arc::clone(regex),
+                    start_byte,
+                    key_len,
+                    key_bytes,
+                    key_overflow,
+                    matched,
+                    has_spans,
+                    spans_len,
+                    spans_inline,
+                    spans_overflow,
+                });
+            }
         }
     }
 

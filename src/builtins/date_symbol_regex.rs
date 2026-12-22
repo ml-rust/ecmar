@@ -6541,7 +6541,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             None
         };
         if let Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc)) = fast_hit {
-            let mut items = Vec::with_capacity(spans_len);
+            let mut items = vm.heap.take_reusable_array_vec(spans_len);
             for i in 0..spans_len {
                 let val = match spans[i] {
                     None => JsValue::undefined(),

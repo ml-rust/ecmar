@@ -2102,7 +2102,72 @@ pub extern "C" fn jit_string_replace(
     {
         return fallback;
     }
-    if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
+    if search_h.kind() == HeapKind::String {
+        if !vm.heap.should_collect() {
+            let inline_out = if let (
+                Some(HeapObject::String(s_obj)),
+                Some(HeapObject::String(needle_obj)),
+                Some(HeapObject::String(rep_obj)),
+            ) = (
+                vm.heap.get(str_h),
+                vm.heap.get(search_h),
+                vm.heap.get(repl_h),
+            ) {
+                if let (Some(s), Some(needle), Some(rep)) = (
+                    s_obj.as_flat_str(),
+                    needle_obj.as_flat_str(),
+                    rep_obj.as_flat_str(),
+                ) {
+                    if !rep.as_bytes().contains(&b'$') {
+                        match s.find(needle) {
+                            None => return str_bits,
+                            Some(pos) => {
+                                let new_len = s.len() - needle.len() + rep.len();
+                                if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
+                                    let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                                    let end_pos = pos + needle.len();
+                                    let r_len = rep.len();
+                                    buf[..pos].copy_from_slice(&s.as_bytes()[..pos]);
+                                    buf[pos..pos + r_len].copy_from_slice(rep.as_bytes());
+                                    buf[pos + r_len..new_len]
+                                        .copy_from_slice(&s.as_bytes()[end_pos..]);
+                                    Some((buf, new_len))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((buf, new_len)) = inline_out
+                && let Ok(out_str) = std::str::from_utf8(&buf[..new_len])
+            {
+                let (old_fm_ptr, old_fm_len) =
+                    unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                if let Ok(out_h) = vm.heap.alloc_str(out_str) {
+                    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                    if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                        let inline_slots_ptr = vm.heap.inline_slots_raw();
+                        let slot_gen_ptr = vm.heap.slot_gen_raw();
+                        unsafe {
+                            (*ctx).fast_meta_ptr = fm_ptr;
+                            (*ctx).fast_meta_len = fm_len;
+                            (*ctx).inline_slots_ptr = inline_slots_ptr;
+                            (*ctx).slot_gen_ptr = slot_gen_ptr;
+                        }
+                    }
+                    return JsValue::from_handle(out_h).to_bits();
+                }
+            }
+        }
+    } else if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
         return fallback;
     }
     let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };

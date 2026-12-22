@@ -136,6 +136,7 @@ mod x86_64_impl {
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
         FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FAST_META_TA_F32,
+        FAST_META_TA_I32,
         FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, LiveProtoIc};
@@ -938,7 +939,7 @@ mod x86_64_impl {
 
             self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
             self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
-            miss.push(self.a.jcc_rel32(Cond::Ne));
+            let j_check_i32 = self.a.jcc_rel32(Cond::Ne);
 
             self.a.mov_rr(Reg::R9, Reg::Rcx);
             self.a.mov_ri32(Reg::R10, u32::MAX);
@@ -958,6 +959,29 @@ mod x86_64_impl {
             self.emit_store_xmm_f64(dst, Xmm::Xmm0);
             let j_done_ta = self.a.jmp_rel32();
 
+            // Int32Array fast path.
+            let i32_pos = self.a.pos();
+            self.a.patch_rel32(j_check_i32, i32_pos);
+            self.a.cmp_ri32(Reg::R9, FAST_META_TA_I32 as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.shl_ri8(Reg::R9, 2);
+            self.a.add_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+            self.emit_store_smi_rax(dst);
+            let j_done_i32 = self.a.jmp_rel32();
+
             let slow_pos = self.a.pos();
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
@@ -976,6 +1000,7 @@ mod x86_64_impl {
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done_arr, done_pos);
             self.a.patch_rel32(j_done_ta, done_pos);
+            self.a.patch_rel32(j_done_i32, done_pos);
         }
 
         fn emit_set_index(&mut self, pc: u32, obj: u16, key: u16, val: u16) {
@@ -1033,7 +1058,7 @@ mod x86_64_impl {
 
             self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
             self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
-            miss.push(self.a.jcc_rel32(Cond::Ne));
+            let j_check_i32 = self.a.jcc_rel32(Cond::Ne);
 
             self.a.mov_rr(Reg::R9, Reg::Rcx);
             self.a.mov_ri32(Reg::R10, u32::MAX);
@@ -1054,6 +1079,31 @@ mod x86_64_impl {
             self.a.movss_mx(Reg::R11, 0, Xmm::Xmm0);
             let j_done_ta = self.a.jmp_rel32();
 
+            // Int32Array fast path (Smi values stored directly; others fall back to slow path).
+            let i32_pos = self.a.pos();
+            self.a.patch_rel32(j_check_i32, i32_pos);
+            self.a.cmp_ri32(Reg::R9, FAST_META_TA_I32 as i32);
+            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+            self.a.mov_rr(Reg::R9, Reg::Rcx);
+            self.a.mov_ri32(Reg::R10, u32::MAX);
+            self.a.and_rr(Reg::R9, Reg::R10);
+            self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+            self.a.cmp_rr32(Reg::R9, Reg::R10);
+            miss.push(self.a.jcc_rel32(Cond::Ae));
+
+            self.a.mov_rm(Reg::R11, Reg::Rdx, OFF_FM_DATA_PTR);
+            self.a.test_rr(Reg::R11, Reg::R11);
+            miss.push(self.a.jcc_rel32(Cond::E));
+            self.a.shl_ri8(Reg::R9, 2);
+            self.a.add_rr(Reg::R11, Reg::R9);
+
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(val));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            miss.push(self.emit_guard_smi(Reg::Rax, Reg::R10, Reg::R9));
+            self.a.mov_mr32(Reg::R11, 0, Reg::Rax);
+            let j_done_i32 = self.a.jmp_rel32();
+
             let slow_pos = self.a.pos();
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
@@ -1072,6 +1122,7 @@ mod x86_64_impl {
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done_arr, done_pos);
             self.a.patch_rel32(j_done_ta, done_pos);
+            self.a.patch_rel32(j_done_i32, done_pos);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1201,47 @@ mod x86_64_impl {
                     _ => {}
                 }
                 self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+                j_after_fast_host = Some(self.a.jmp_rel32());
+            } else if let Some(CallTarget::NativeBuiltin { id }) = call_target
+                && argc == 2
+                && matches!(id, BuiltinId::MathMin | BuiltinId::MathMax)
+            {
+                let b_off = (offset_of!(JitContext, builtin_fn_bits) + id.index() * 8) as i32;
+                self.a.mov_rm(Reg::Rcx, CTX, b_off);
+                self.a.test_rr(Reg::Rcx, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::E));
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.emit_load_number_xmm(base, Xmm::Xmm0, &mut miss);
+                self.emit_load_number_xmm(base + 1, Xmm::Xmm1, &mut miss);
+                self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                let j_nan = self.a.jcc_rel32(Cond::P);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
+                let pick_rhs_cond = match id {
+                    BuiltinId::MathMin => Cond::A,
+                    BuiltinId::MathMax => Cond::B,
+                    _ => Cond::A,
+                };
+                let j_pick_rhs = self.a.jcc_rel32(pick_rhs_cond);
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
+                let j_store = self.a.jmp_rel32();
+
+                let rhs_pos = self.a.pos();
+                self.a.patch_rel32(j_pick_rhs, rhs_pos);
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm1);
+                let j_store2 = self.a.jmp_rel32();
+
+                let nan_pos = self.a.pos();
+                self.a.patch_rel32(j_nan, nan_pos);
+                self.a.mov_ri64(Reg::Rax, CANONICAL_NAN);
+
+                let store_pos = self.a.pos();
+                self.a.patch_rel32(j_store, store_pos);
+                self.a.patch_rel32(j_store2, store_pos);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 j_after_fast_host = Some(self.a.jmp_rel32());
             } else if let Some(CallTarget::FastHost {
                 fast_id,
