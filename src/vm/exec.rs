@@ -503,7 +503,7 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let (jit_crossed, is_hot) = {
+        let (baseline_crossed, jit_crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
@@ -519,6 +519,12 @@ impl Vm {
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
             #[cfg(feature = "jit")]
+            let baseline_crossed = self.baseline_threshold > 0
+                && self.baseline_threshold < u32::MAX
+                && proto.hotness == self.baseline_threshold;
+            #[cfg(not(feature = "jit"))]
+            let baseline_crossed = false;
+            #[cfg(feature = "jit")]
             let target_jit_threshold = if proto.has_loop {
                 self.jit_threshold
             } else {
@@ -528,8 +534,16 @@ impl Vm {
             let jit_crossed = proto.hotness == target_jit_threshold;
             #[cfg(not(feature = "jit"))]
             let jit_crossed = false;
-            (jit_crossed, proto.hotness >= self.hot_threshold)
+            (
+                baseline_crossed,
+                jit_crossed,
+                proto.hotness >= self.hot_threshold,
+            )
         };
+        #[cfg(feature = "jit")]
+        if baseline_crossed {
+            self.maybe_compile_baseline_jit(proto_id);
+        }
         #[cfg(feature = "jit")]
         if jit_crossed {
             self.maybe_compile_native_jit(proto_id);
@@ -544,7 +558,7 @@ impl Vm {
             return false;
         }
         #[cfg(not(feature = "jit"))]
-        let _ = jit_crossed;
+        let _ = (baseline_crossed, jit_crossed);
         is_hot
     }
 
@@ -1609,7 +1623,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn handle_exception(
+    pub(crate) fn handle_exception(
         &mut self,
         frame_idx: usize,
         err: &EcmaError,

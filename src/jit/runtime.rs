@@ -1872,13 +1872,23 @@ pub extern "C" fn jit_to_int32(x: f64) -> i32 {
     crate::vm::f64_to_i32(x)
 }
 
+/// Single-op trampoline status: instruction succeeded and control falls through to `pc + 1`.
+pub const SINGLE_OP_OK: i32 = 0;
+
+/// Single-op trampoline status: control jumped or a `try_stack` handler caught an exception;
+/// caller must bail out to `ctx.resume_pc`.
+pub const SINGLE_OP_BAILOUT: i32 = 1;
+
+/// Single-op trampoline status: uncaught error recorded in `ctx.pending_error`.
+pub const SINGLE_OP_ERROR: i32 = 2;
+
 /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
 ///
 /// `ctx.regs_ptr` aliases `vm.reg_stack[reg_base..reg_base+reg_count]`, so no register copying is needed.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     if ctx.is_null() {
-        return 1;
+        return SINGLE_OP_ERROR;
     }
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
     let (saved_fuel, reg_base, reg_count, this_bits) = unsafe {
@@ -1889,7 +1899,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             (*ctx).this_bits,
         )
     };
-    with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
+    with_ctx_vm_rooted(ctx, SINGLE_OP_ERROR, |vm, frame_idx, proto_id| {
         if vm.heap.should_collect() {
             vm.collect_garbage_auto();
         }
@@ -1899,9 +1909,10 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             .and_then(|p| p.code.get(pc as usize))
             .copied()
         else {
-            return Ok(0);
+            return Ok(SINGLE_OP_OK);
         };
         let is_shadow = frame_idx == usize::MAX;
+        let next_pc = pc as usize + 1;
         let (exec_frame_idx, saved_jit_frames_len) = if is_shadow {
             let saved_len = vm.jit_frames_len;
             if saved_len > 0 {
@@ -1914,13 +1925,13 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
                 None,
                 JsValue::from_bits(this_bits),
             );
-            temp.ip = pc as usize + 1;
+            temp.ip = next_pc;
             let idx = vm.frames.len();
             vm.frames.push(temp);
             (idx, saved_len)
         } else {
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
-                frame.ip = pc as usize + 1;
+                frame.ip = next_pc;
             }
             (frame_idx, vm.jit_frames_len)
         };
@@ -1929,13 +1940,51 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         if is_shadow {
             vm.frames.pop();
             vm.jit_frames_len = saved_jit_frames_len;
+            // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
+            unsafe {
+                (*ctx).fuel = vm.fuel;
+            }
+            exec_res?;
+            return Ok(SINGLE_OP_OK);
         }
         // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
         unsafe {
             (*ctx).fuel = vm.fuel;
         }
-        exec_res?;
-        Ok(0)
+        match exec_res {
+            Ok(None) => {
+                let new_ip = vm.frames.get(frame_idx).map_or(next_pc, |f| f.ip);
+                if new_ip != next_pc {
+                    // SAFETY: `ctx` remains valid; report new interpreter resume PC.
+                    unsafe {
+                        (*ctx).resume_pc = new_ip as u32;
+                    }
+                    Ok(SINGLE_OP_BAILOUT)
+                } else {
+                    Ok(SINGLE_OP_OK)
+                }
+            }
+            Ok(Some(_)) => {
+                // SAFETY: `ctx` remains valid; re-execute at `pc` in the interpreter frame loop
+                // so `Return`/`Yield`/`Await` exits propagate cleanly.
+                unsafe {
+                    (*ctx).resume_pc = pc;
+                }
+                Ok(SINGLE_OP_BAILOUT)
+            }
+            Err(err) => match vm.handle_exception(frame_idx, &err) {
+                Ok(true) => {
+                    let catch_ip = vm.frames.get(frame_idx).map_or(next_pc, |f| f.ip);
+                    // SAFETY: `ctx` remains valid; report exception handler resume PC.
+                    unsafe {
+                        (*ctx).resume_pc = catch_ip as u32;
+                    }
+                    Ok(SINGLE_OP_BAILOUT)
+                }
+                Ok(false) => Err(err),
+                Err(handler_err) => Err(handler_err),
+            },
+        }
     })
 }
 

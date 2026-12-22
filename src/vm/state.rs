@@ -75,6 +75,8 @@ pub struct VmStats {
     pub jit_tier1_compiles: u64,
     /// Number of successful Tier-2 (optimized) JIT compilations.
     pub jit_tier2_compiles: u64,
+    /// Number of successful Sparkplug-style baseline JIT compilations.
+    pub jit_baseline_compiles: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
 }
@@ -87,6 +89,8 @@ pub struct VmConfig {
     pub fuel: u64,
     /// Hotness count required to promote a function to Tier-1.
     pub hot_threshold: u32,
+    /// Hotness count required to compile a function with the baseline JIT (`0` or `u32::MAX` disables).
+    pub baseline_threshold: u32,
     /// Hotness count required to JIT-compile a loop-free function (default: `DEFAULT_HOT_THRESHOLD * 16`).
     pub jit_loop_free_threshold: u32,
     /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
@@ -107,6 +111,7 @@ impl std::fmt::Debug for VmConfig {
             .field("max_heap_bytes", &self.max_heap_bytes)
             .field("fuel", &self.fuel)
             .field("hot_threshold", &self.hot_threshold)
+            .field("baseline_threshold", &self.baseline_threshold)
             .field("jit_loop_free_threshold", &self.jit_loop_free_threshold)
             .field(
                 "sync_tier2_budget_ns_per_sec",
@@ -126,6 +131,11 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
+            baseline_threshold: if cfg!(all(feature = "jit", target_arch = "x86_64")) {
+                8
+            } else {
+                u32::MAX
+            },
             jit_loop_free_threshold: DEFAULT_HOT_THRESHOLD * 16,
             sync_tier2_budget_ns_per_sec: 20_000_000,
             sync_jit: false,
@@ -410,6 +420,9 @@ pub struct Vm {
     pub fuel: u64,
     /// Tier-1 promotion threshold.
     pub hot_threshold: u32,
+    /// Baseline JIT compilation threshold (`0` or `u32::MAX` disables).
+    #[cfg(feature = "jit")]
+    pub(crate) baseline_threshold: u32,
     /// Native Cranelift JIT compilation threshold for loop-bearing functions.
     #[cfg(feature = "jit")]
     pub(crate) jit_threshold: u32,
@@ -611,11 +624,25 @@ pub(crate) const MAX_JIT_RECOMPILES: u8 = 2;
 #[cfg(feature = "jit")]
 pub(crate) const MAX_OSR_CACHE_ENTRIES: usize = 512;
 
+/// Compilation tier stored in a [`JitTableEntry`].
+#[cfg(feature = "jit")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JitCodeTier {
+    /// Sparkplug-style single-pass baseline emitter.
+    Baseline,
+    /// Cranelift `opt_level = "none"` (fast compile).
+    CraneliftFast,
+    /// Cranelift `opt_level = "speed"` (optimizing compile).
+    CraneliftSpeed,
+}
+
 /// Entry in `Vm::jit_table` tracking compiled native code and deoptimization state.
 #[cfg(feature = "jit")]
 pub(crate) struct JitTableEntry {
     /// Compiled native function, or `None` if ineligible or compilation failed.
     pub(crate) compiled: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Compilation tier that produced `compiled`.
+    pub(crate) tier: JitCodeTier,
     /// Number of bailouts recorded for this function.
     pub(crate) deopt_count: u8,
     /// Set to `true` once `deopt_count >= MAX_JIT_DEOPTS`.
@@ -626,7 +653,7 @@ pub(crate) struct JitTableEntry {
     pub(crate) recompile_count: u8,
     /// `true` once compiled with Tier-2 (`opt_level = "speed"`).
     pub(crate) optimized: bool,
-    /// Execution count under Tier-1 (`opt_level = "none"`).
+    /// Execution count under Baseline or Tier-1 (`opt_level = "none"`).
     pub(crate) fast_execs: u32,
 }
 
@@ -682,6 +709,8 @@ impl Vm {
             stats: VmStats::default(),
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
+            #[cfg(feature = "jit")]
+            baseline_threshold: config.baseline_threshold,
             #[cfg(feature = "jit")]
             jit_threshold: config.hot_threshold.saturating_mul(4),
             #[cfg(feature = "jit")]
@@ -1465,6 +1494,9 @@ impl Vm {
                         | OpCode::CloseLocal { .. }
                         | OpCode::MakeClosure { .. }
                         | OpCode::LoadNewTarget { .. }
+                        | OpCode::PushTry { .. }
+                        | OpCode::PopTry
+                        | OpCode::EndFinally { .. }
                 )
             });
         let fn_ptr = if eligible {

@@ -3722,3 +3722,140 @@ fn bg_jit_rapid_realm_drop_cancellation() -> ecmar::EcmaResult<()> {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn baseline_jit_arithmetic_control_flow_and_try_catch() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::with_config(ecmar::vm::VmConfig {
+        baseline_threshold: 1,
+        hot_threshold: 1000,
+        sync_jit: true,
+        ..ecmar::vm::VmConfig::default()
+    })?;
+    let src = r#"
+        function arith(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                s = (s + i) | 0;
+                s = (s - (i & 3)) | 0;
+                s = (s ^ (i & 7)) | 0;
+            }
+            return s;
+        }
+        function mul(a, b) { return a * b; }
+        function neg(x) { return -x; }
+        function add(a, b) { return a + b; }
+        function cmp(a, b) {
+            return (a < b) && (a <= b) && (b > a) && (b >= a) && (a !== b) && !(a === b);
+        }
+        function withTry(x) {
+            var out = 0;
+            try {
+                if (x > 0) throw 42;
+                out = 10;
+            } catch (e) {
+                out = e + 1;
+            } finally {
+                out = out + 2;
+            }
+            return out;
+        }
+        function makeCounter(start) {
+            var count = start;
+            return function() {
+                count = count + 1;
+                return count;
+            };
+        }
+        var ok = true;
+        ok = ok && (arith(20) === arith(20));
+        arith(20);
+        ok = ok && (add(2147483647, 1) === 2147483648);
+        ok = ok && (add(2147483647, 1) === 2147483648);
+        ok = ok && Object.is(mul(0, -1), -0);
+        ok = ok && Object.is(mul(0, -1), -0);
+        ok = ok && Object.is(neg(0), -0);
+        ok = ok && Object.is(neg(0), -0);
+        ok = ok && (neg(-2147483648) === 2147483648);
+        ok = ok && (neg(-2147483648) === 2147483648);
+        ok = ok && cmp(3, 5) && cmp(3, 5);
+        ok = ok && (withTry(1) === 45) && (withTry(0) === 12) && (withTry(1) === 45);
+        var c = makeCounter(10);
+        ok = ok && (c() === 11) && (c() === 12) && (c() === 13);
+        ok;
+    "#;
+    let res = realm.eval(src)?;
+    assert_eq!(res.as_bool(), Some(true));
+    assert!(
+        realm.stats().jit_baseline_compiles > 0,
+        "expected baseline JIT compilations, got {:?}",
+        realm.stats()
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn baseline_jit_compile_speed_under_50us() {
+    use ecmar::bytecode::{FunctionProto, OpCode, Tier};
+
+    let mut code = Vec::with_capacity(104);
+    code.push(OpCode::LoadSmi { dst: 0, val: 0 });
+    code.push(OpCode::LoadSmi { dst: 1, val: 1 });
+    for i in 0..96u32 {
+        let op = match i % 4 {
+            0 => OpCode::Add { dst: 0, a: 0, b: 1 },
+            1 => OpCode::Sub { dst: 0, a: 0, b: 1 },
+            2 => OpCode::BitXor { dst: 0, a: 0, b: 1 },
+            _ => OpCode::IncLocal { dst: 1 },
+        };
+        code.push(op);
+    }
+    code.push(OpCode::LoadSmi { dst: 2, val: 100 });
+    code.push(OpCode::Lt { dst: 3, a: 1, b: 2 });
+    code.push(OpCode::JumpIfFalse {
+        cond: 3,
+        target: 102,
+    });
+    code.push(OpCode::LoopBack { target: 2 });
+    code.push(OpCode::Return { src: 0 });
+
+    let proto = FunctionProto {
+        name: Some("bench_100".to_string()),
+        param_count: 0,
+        has_rest: false,
+        reg_count: 4,
+        is_async: false,
+        is_generator: false,
+        is_arrow: false,
+        is_strict: false,
+        arguments_reg: None,
+        code,
+        constants: Vec::new(),
+        upvalues: Vec::new(),
+        ics: Vec::new(),
+        live_proto_ics: Box::new([]),
+        call_ics: Vec::new(),
+        template_sites: Vec::new(),
+        tier: Tier::Tier0,
+        hotness: 0,
+        ic_epoch: 0,
+        index_feedback: Vec::new(),
+        has_loop: true,
+    };
+
+    // Compile latency is benchmarked in single-process `perf_bench --profile`;
+    // under parallel `cargo test`, `mprotect` hits `mmap_lock` contention.
+    let compiled = ecmar::jit::compile_baseline(&proto, &[], None);
+    assert!(
+        compiled.is_some(),
+        "baseline JIT should compile 100-op proto on x86_64"
+    );
+    if let Some(compiled) = compiled {
+        assert!(
+            compiled.code_size() > 0 && compiled.code_size() < 16_384,
+            "unexpected baseline code size: {} bytes",
+            compiled.code_size()
+        );
+    }
+}

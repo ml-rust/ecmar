@@ -993,6 +993,7 @@ fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
     acc.jit_compile_ns += s.jit_compile_ns;
     acc.jit_tier1_compiles += s.jit_tier1_compiles;
     acc.jit_tier2_compiles += s.jit_tier2_compiles;
+    acc.jit_baseline_compiles += s.jit_baseline_compiles;
     acc.jit_compile_failures += s.jit_compile_failures;
 }
 

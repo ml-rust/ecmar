@@ -2,7 +2,8 @@
 
 #[cfg(feature = "jit")]
 use super::state::{
-    JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES, OsrCacheEntry,
+    JitCodeTier, JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES,
+    OsrCacheEntry,
 };
 use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
@@ -1813,12 +1814,19 @@ impl Vm {
                         self.jit_table.resize_with(idx + 1, || None);
                     }
                     if let Some(slot) = self.jit_table.get_mut(idx) {
+                        let new_tier = if res.optimize {
+                            JitCodeTier::CraneliftSpeed
+                        } else {
+                            JitCodeTier::CraneliftFast
+                        };
                         if let Some(entry) = slot.as_mut() {
-                            if let Some(new_fn) = installed
-                                && let Some(old_fn) = entry.compiled.replace(new_fn)
-                                && self.jit_frames_len > 0
-                            {
-                                self.jit_retired_code.push(old_fn);
+                            if let Some(new_fn) = installed {
+                                if let Some(old_fn) = entry.compiled.replace(new_fn)
+                                    && self.jit_frames_len > 0
+                                {
+                                    self.jit_retired_code.push(old_fn);
+                                }
+                                entry.tier = new_tier;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -1828,6 +1836,7 @@ impl Vm {
                         } else {
                             *slot = Some(JitTableEntry {
                                 compiled: installed,
+                                tier: new_tier,
                                 deopt_count: 0,
                                 disabled: false,
                                 compiled_ic_epoch: res.ic_epoch,
@@ -2573,12 +2582,62 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn baseline_tier_up_threshold(has_loop: bool) -> u32 {
+        if has_loop { 16 } else { 256 }
+    }
+
+    #[cfg(feature = "jit")]
     fn tier_up_threshold(has_loop: bool, is_large_fn: bool) -> u32 {
         if has_loop {
             if is_large_fn { 8 } else { 4 }
         } else {
             512
         }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn maybe_compile_baseline_jit(&mut self, proto_id: u32) {
+        let idx = proto_id as usize;
+        if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
+            return;
+        }
+        let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
+            return;
+        };
+        let extra_boxed = self.collect_captured_local_regs(proto_id);
+        let Some(proto) = self.protos.get(idx) else {
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let compiled =
+            crate::jit::compile_baseline(proto, &extra_boxed, Some(&mut self.code_arena))
+                .map(std::sync::Arc::new);
+        self.stats.jit_compile_ns = self
+            .stats
+            .jit_compile_ns
+            .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let Some(compiled) = compiled else {
+            return;
+        };
+        self.heap.enable_fast_meta();
+        self.stats.native_jit_compilations += 1;
+        self.stats.jit_baseline_compiles += 1;
+        if self.jit_table.len() <= idx {
+            self.jit_table.resize_with(idx + 1, || None);
+        }
+        if let Some(slot) = self.jit_table.get_mut(idx) {
+            *slot = Some(JitTableEntry {
+                compiled: Some(compiled),
+                tier: JitCodeTier::Baseline,
+                deopt_count: 0,
+                disabled: false,
+                compiled_ic_epoch: proto_ic_epoch,
+                recompile_count: 0,
+                optimized: false,
+                fast_execs: 0,
+            });
+        }
+        self.update_direct_call_target(proto_id);
     }
 
     #[cfg(feature = "jit")]
@@ -2597,16 +2656,26 @@ impl Vm {
         let proto_epoch = self.proto_epoch;
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
-            let ic_stale =
-                entry.compiled_ic_epoch != proto_ic_epoch && entry.recompile_count < max_recompiles;
-            let tier_up = !entry.optimized
-                && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn);
+            let is_baseline = entry.tier == JitCodeTier::Baseline;
+            let ic_stale = !is_baseline
+                && entry.compiled_ic_epoch != proto_ic_epoch
+                && entry.recompile_count < max_recompiles;
+            let tier_up = if is_baseline {
+                entry.fast_execs >= Self::baseline_tier_up_threshold(has_loop)
+            } else {
+                !entry.optimized
+                    && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
+            };
             let needs_recompile =
                 !entry.disabled && entry.compiled.is_some() && (ic_stale || tier_up);
             if !needs_recompile {
                 return;
             }
-            let mut optimize = tier_up || entry.optimized;
+            let mut optimize = if is_baseline {
+                has_loop
+            } else {
+                tier_up || entry.optimized
+            };
             if self.sync_jit && optimize && !self.can_spend_sync_tier2_budget() {
                 if ic_stale {
                     optimize = false;
@@ -2665,6 +2734,11 @@ impl Vm {
                     {
                         self.jit_retired_code.push(old_fn);
                     }
+                    entry.tier = if optimize {
+                        JitCodeTier::CraneliftSpeed
+                    } else {
+                        JitCodeTier::CraneliftFast
+                    };
                     entry.optimized = optimize;
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
@@ -2727,6 +2801,11 @@ impl Vm {
         if let Some(slot) = self.jit_table.get_mut(idx) {
             *slot = Some(JitTableEntry {
                 compiled,
+                tier: if optimize {
+                    JitCodeTier::CraneliftSpeed
+                } else {
+                    JitCodeTier::CraneliftFast
+                },
                 deopt_count: 0,
                 disabled: false,
                 compiled_ic_epoch: proto_ic_epoch,
@@ -2800,19 +2879,23 @@ impl Vm {
             .get(proto_id as usize)
             .and_then(Option::as_ref)
             .is_some_and(|entry| {
-                !entry.disabled
-                    && entry.compiled.is_some()
-                    && ((entry.compiled_ic_epoch != proto_ic_epoch
+                if entry.disabled || entry.compiled.is_none() {
+                    return false;
+                }
+                let has_loop = proto.is_some_and(|p| p.has_loop);
+                if entry.tier == JitCodeTier::Baseline {
+                    entry.fast_execs >= Self::baseline_tier_up_threshold(has_loop)
+                } else {
+                    (entry.compiled_ic_epoch != proto_ic_epoch
                         && entry.recompile_count < max_recompiles)
-                        || (!entry.optimized && {
-                            let has_loop = proto.is_some_and(|p| p.has_loop);
-                            entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
-                        }))
+                        || (!entry.optimized
+                            && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn))
+                }
             });
         if needs_recompile {
             self.maybe_compile_native_jit(proto_id);
         }
-        let compiled = self
+        let (compiled, entry_tier) = self
             .jit_table
             .get_mut(proto_id as usize)
             .and_then(Option::as_mut)
@@ -2822,7 +2905,7 @@ impl Vm {
                 if !entry.optimized {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
-                Some(f)
+                Some((f, entry.tier))
             })?;
         let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
             if p.arguments_reg.is_some() {
@@ -2917,21 +3000,37 @@ impl Vm {
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
             crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
-            crate::jit::JitOutcome::Error { .. } => Err(ctx
-                .pending_error
-                .take()
-                .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
-            crate::jit::JitOutcome::Bailout { resume_pc } => {
-                let mut disable_direct = false;
-                if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
-                    entry.deopt_count = entry.deopt_count.saturating_add(1);
-                    if entry.deopt_count >= MAX_JIT_DEOPTS {
-                        entry.disabled = true;
-                        disable_direct = true;
-                    }
+            crate::jit::JitOutcome::Error { resume_pc } => {
+                let err = ctx
+                    .pending_error
+                    .take()
+                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+                if let Some(frame) = self.frames.get_mut(frame_idx) {
+                    frame.ip = resume_pc as usize;
                 }
-                if disable_direct {
-                    self.disable_direct_call_target(proto_id);
+                match self.handle_exception(frame_idx, &err) {
+                    Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
+                        FrameExit::Return(v) => v,
+                        FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+                        FrameExit::SuspendedYield { value, .. } => value,
+                    }),
+                    Ok(false) => Err(err),
+                    Err(handler_err) => Err(handler_err),
+                }
+            }
+            crate::jit::JitOutcome::Bailout { resume_pc } => {
+                if entry_tier != JitCodeTier::Baseline {
+                    let mut disable_direct = false;
+                    if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                        entry.deopt_count = entry.deopt_count.saturating_add(1);
+                        if entry.deopt_count >= MAX_JIT_DEOPTS {
+                            entry.disabled = true;
+                            disable_direct = true;
+                        }
+                    }
+                    if disable_direct {
+                        self.disable_direct_call_target(proto_id);
+                    }
                 }
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = resume_pc as usize;
@@ -3245,6 +3344,7 @@ mod jit_deopt_tests {
     fn sync_jit_cfg() -> VmConfig {
         VmConfig {
             sync_jit: true,
+            baseline_threshold: u32::MAX,
             ..VmConfig::default()
         }
     }

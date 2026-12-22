@@ -703,7 +703,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
     }
 }
 
-fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
+pub(crate) fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
     let mut set: HashSet<u16> = initial_boxed.iter().copied().collect();
     for op in &proto.code {
         if let OpCode::BoxLocal { reg } = *op {

@@ -1,6 +1,8 @@
 //! Optional Cranelift-backed native JIT compiler and W^X executable memory manager.
 
 #[cfg(feature = "jit")]
+pub mod baseline;
+#[cfg(feature = "jit")]
 pub mod bg;
 pub mod cranelift;
 pub mod exec_mem;
@@ -8,9 +10,13 @@ pub mod exec_mem;
 mod ir;
 pub mod runtime;
 
+#[cfg(feature = "jit")]
+pub use baseline::compile_baseline;
 pub use cranelift::{
     CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
     JIT_STATUS_OK_BOOL, JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF, JitCompiler, JitOutcome,
 };
 pub use exec_mem::{CodeArena, ExecMem, MAX_JIT_CODE_BYTES, probe_wx_support};
-pub use runtime::{DEFAULT_JIT_HELPERS, JitContext, JitHelpers};
+pub use runtime::{
+    DEFAULT_JIT_HELPERS, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_ERROR, SINGLE_OP_OK,
+};
