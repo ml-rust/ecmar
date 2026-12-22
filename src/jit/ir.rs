@@ -1603,6 +1603,7 @@ pub fn analyze(
         let mut reads_i32_ctx: u64 = 0;
         let mut reads_f64_ctx: u64 = 0;
         let mut reads_other_ctx: u64 = 0;
+        let mut loop_moves: Vec<(u16, u16)> = Vec::new();
 
         let mut pc = header;
         while pc <= back_pc {
@@ -1680,8 +1681,10 @@ pub fn analyze(
                 OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => {
                     reads_other_ctx |= reg_bit(val);
                 }
-                OpCode::Move { dst, src }
-                | OpCode::Not { dst, src }
+                OpCode::Move { dst, src } => {
+                    loop_moves.push((dst, src));
+                }
+                OpCode::Not { dst, src }
                 | OpCode::Typeof { dst, src }
                 | OpCode::GetPropIc { dst, obj: src, .. } => {
                     writes_other |= reg_bit(dst);
@@ -1786,6 +1789,79 @@ pub fn analyze(
                 }
             }
             pc += 1;
+        }
+
+        if !loop_moves.is_empty() {
+            let max_iters = loop_moves.len().min(8);
+            for _ in 0..max_iters {
+                let mut changed = false;
+                let writes_all = writes_i32 | writes_f64 | writes_other;
+                for &(dst, src) in &loop_moves {
+                    let dbit = reg_bit(dst);
+                    let sbit = reg_bit(src);
+                    if dbit == 0 || sbit == 0 {
+                        continue;
+                    }
+                    let src_pure_f64 = ((writes_f64 & sbit) != 0
+                        && ((writes_i32 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_f64_ctx & sbit) != 0
+                            && ((reads_i32_ctx | reads_other_ctx) & sbit) == 0);
+                    let src_pure_i32 = ((writes_i32 & sbit) != 0
+                        && ((writes_f64 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_i32_ctx & sbit) != 0
+                            && ((reads_f64_ctx | reads_other_ctx) & sbit) == 0);
+                    if src_pure_f64 {
+                        if (writes_f64 & dbit) == 0 || (reads_f64_ctx & sbit) == 0 {
+                            writes_f64 |= dbit;
+                            reads_f64_ctx |= sbit;
+                            changed = true;
+                        }
+                    } else if src_pure_i32
+                        && ((writes_i32 & dbit) == 0 || (reads_i32_ctx & sbit) == 0)
+                    {
+                        writes_i32 |= dbit;
+                        reads_i32_ctx |= sbit;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for _ in 0..max_iters {
+                let mut changed = false;
+                let writes_all = writes_i32 | writes_f64 | writes_other;
+                for &(dst, src) in &loop_moves {
+                    let dbit = reg_bit(dst);
+                    let sbit = reg_bit(src);
+                    let src_pure_f64 = ((writes_f64 & sbit) != 0
+                        && ((writes_i32 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_f64_ctx & sbit) != 0
+                            && ((reads_i32_ctx | reads_other_ctx) & sbit) == 0);
+                    let src_pure_i32 = ((writes_i32 & sbit) != 0
+                        && ((writes_f64 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_i32_ctx & sbit) != 0
+                            && ((reads_f64_ctx | reads_other_ctx) & sbit) == 0);
+                    let conflict = ((writes_i32 & writes_f64) & dbit) != 0
+                        || (writes_other & (dbit | sbit)) != 0;
+                    if (!src_pure_f64 && !src_pure_i32) || conflict {
+                        let prev_w = writes_other;
+                        let prev_r = reads_other_ctx;
+                        writes_other |= dbit;
+                        reads_other_ctx |= sbit;
+                        if writes_other != prev_w || reads_other_ctx != prev_r {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
 
         let writes_all = writes_i32 | writes_f64 | writes_other;

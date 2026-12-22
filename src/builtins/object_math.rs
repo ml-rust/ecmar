@@ -734,15 +734,16 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         && !tobj.is_prototype
                         && tobj.proto == op =>
                 {
-                    op.is_some_and(|p| {
-                        matches!(
-                            vm.heap.get(p),
-                            Some(HeapObject::Object(pobj))
-                                if pobj.descriptors.is_none()
-                                    && pobj.dict.is_none()
-                                    && pobj.proto.is_none()
-                        )
-                    })
+                    vm.is_virtual_alloc_proto_clean()
+                        || op.is_some_and(|p| {
+                            matches!(
+                                vm.heap.get(p),
+                                Some(HeapObject::Object(pobj))
+                                    if pobj.descriptors.is_none()
+                                        && pobj.dict.is_none()
+                                        && pobj.proto.is_none()
+                            )
+                        })
                 }
                 _ => false,
             }

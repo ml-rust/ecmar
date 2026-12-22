@@ -938,25 +938,18 @@ pub(crate) fn str_replace_plain(
         return Ok(this);
     }
     let replacement = value_as_cow(vm, rep_arg);
-    enum ReplaceOut {
-        None,
-        Inline([u8; crate::heap::INLINE_STR_MAX_BYTES], usize),
-        Heap(String),
-    }
     let out = {
         let (s, _) = receiver_str_info(vm, this)?;
         match s.find(needle.as_ref()) {
-            None => ReplaceOut::None,
+            None => None,
             Some(pos) => {
                 let new_len = s.len() - needle.len() + replacement.len();
                 if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$') {
-                    let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                    buf[..pos].copy_from_slice(&s.as_bytes()[..pos]);
-                    let rep_bytes = replacement.as_bytes();
-                    buf[pos..pos + rep_bytes.len()].copy_from_slice(rep_bytes);
-                    let tail = &s.as_bytes()[pos + needle.len()..];
-                    buf[pos + rep_bytes.len()..new_len].copy_from_slice(tail);
-                    ReplaceOut::Inline(buf, new_len)
+                    let mut buf = SmallStrBuf::new();
+                    buf.push_str(&s[..pos]);
+                    buf.push_str(replacement.as_ref());
+                    buf.push_str(&s[pos + needle.len()..]);
+                    Some(buf)
                 } else {
                     let mut buf = String::with_capacity(new_len);
                     buf.push_str(&s[..pos]);
@@ -970,20 +963,14 @@ pub(crate) fn str_replace_plain(
                         None,
                     );
                     buf.push_str(&s[pos + needle.len()..]);
-                    ReplaceOut::Heap(buf)
+                    Some(SmallStrBuf::Heap(buf))
                 }
             }
         }
     };
     match out {
-        ReplaceOut::Inline(buf, len) => {
-            let s = std::str::from_utf8(&buf[..len])
-                .map_err(|_| EcmaError::TypeError("Invalid UTF-8 string".into()))?;
-            let h = vm.heap.alloc_str(s)?;
-            Ok(JsValue::from_handle(h))
-        }
-        ReplaceOut::Heap(s) => vm.heap.alloc_string(s),
-        ReplaceOut::None => Ok(this),
+        Some(buf) => buf.alloc_in(&mut vm.heap),
+        None => Ok(this),
     }
 }
 

@@ -616,6 +616,21 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 if vm.heap.should_collect() {
                     vm.collect_garbage_auto();
                 }
+                if let Some(h) = obj.as_handle()
+                    && h.kind() == HeapKind::String
+                    && let Some(idx) = key.as_int()
+                    && idx >= 0
+                    && let Some(byte) = vm.heap.flatten_string_info(h).and_then(|(s, is_ascii)| {
+                        if is_ascii {
+                            s.as_bytes().get(idx as usize).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    && byte < 128
+                {
+                    return Ok(vm.get_or_alloc_ascii_char(byte)?.to_bits());
+                }
                 let val = vm.get_index(obj, key)?;
                 if let Some(h) = obj.as_handle()
                     && matches!(h.kind(), HeapKind::Object | HeapKind::Array)

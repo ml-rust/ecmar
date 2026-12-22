@@ -4648,6 +4648,57 @@ mod jit_deopt_tests {
     }
 
     #[test]
+    fn jit_typed_loop_move_keeps_f64_and_i32_unboxed() -> EcmaResult<()> {
+        let mut interp_realm = crate::Realm::with_config(VmConfig {
+            hot_threshold: u32::MAX,
+            ..VmConfig::default()
+        })?;
+        let mut jit_realm = crate::Realm::with_config(sync_jit_cfg())?;
+        if jit_realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let src = r#"
+            function b02Move(n) {
+                let x = 1.5;
+                let prev = 0.0;
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    prev = x;
+                    x = x * 1.000001 + 0.5 - (x * 0.0000005);
+                    acc = (acc + (x | 0)) | 0;
+                    let a = acc;
+                    acc = a;
+                }
+                return acc + prev;
+            }
+            b02Move(500);
+        "#;
+        let expected = interp_realm.eval(src)?;
+        let actual = jit_realm.eval(src)?;
+        assert_eq!(actual.as_number(), expected.as_number());
+        let vm = jit_realm.vm();
+        let any_deopt = vm
+            .osr_unboxed_cache
+            .values()
+            .chain(vm.osr_boxed_cache.values())
+            .any(|e| e.deopt_count > 0)
+            || vm
+                .jit_table
+                .iter()
+                .filter_map(Option::as_ref)
+                .any(|e| e.deopt_count > 0);
+        assert!(
+            !any_deopt,
+            "expected zero deopts for typed-loop Move f64/i32 propagation"
+        );
+        assert!(
+            jit_realm.stats().native_jit_compilations > 0,
+            "expected JIT compilation for b02Move"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn jit_escape_analysis_eliminates_local_object_and_array() -> EcmaResult<()> {
         let mut realm = crate::Realm::with_config(VmConfig {
             max_heap_bytes: 2 * 1024 * 1024,

@@ -3197,13 +3197,34 @@ fn emit_op(
             emit_new_array(builder, state, pc, dst, start, count)
         }
         OpCode::Move { dst, src } => {
-            if let Some(fv) = state.get_local_f64(src)
+            if let Some(dst_f64) = state.active_f64_var(dst) {
+                if let Some(src_f64) = state.active_f64_var(src) {
+                    let fv = builder.use_var(src_f64);
+                    builder.def_var(dst_f64, fv);
+                } else if let Some(fv) = state.get_local_f64(src) {
+                    builder.def_var(dst_f64, fv);
+                } else if let Some(src_i32) = state.active_i32_var(src) {
+                    let iv = builder.use_var(src_i32);
+                    let fv = builder.ins().fcvt_from_sint(types::F64, iv);
+                    builder.def_var(dst_f64, fv);
+                } else {
+                    let v = state.read_reg(builder, src, pc)?;
+                    state.unbox_number_to_var(builder, v, dst_f64, pc);
+                }
+            } else if let Some(dst_i32) = state.active_i32_var(dst) {
+                if let Some(src_i32) = state.active_i32_var(src) {
+                    let iv = builder.use_var(src_i32);
+                    builder.def_var(dst_i32, iv);
+                } else {
+                    let v = state.read_reg(builder, src, pc)?;
+                    let iv = state.unbox_to_i32_or_deopt(builder, v, pc);
+                    builder.def_var(dst_i32, iv);
+                }
+            } else if let Some(fv) = state.get_local_f64(src)
                 && state.val_var(src as usize).is_some()
                 && state.val_var(dst as usize).is_some()
                 && (dst as usize) < 64
                 && !state.boxed_mask.get(dst as usize).copied().unwrap_or(true)
-                && state.active_f64_var(dst).is_none()
-                && state.active_i32_var(dst).is_none()
             {
                 state.set_local_f64(dst, fv);
             } else {
