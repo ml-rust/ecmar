@@ -1540,6 +1540,52 @@ mod x86_64_impl {
             self.a.patch_rel32(j_f64_done, done_pos);
         }
 
+        fn emit_smi_binary_bit_f64(
+            &mut self,
+            pc: u32,
+            dst: u16,
+            a_reg: u16,
+            b_reg: u16,
+            emit_op: impl Fn(&mut X64Asm),
+        ) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
+            emit_op(&mut self.a);
+            self.emit_store_smi_rax(dst);
+            let j_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            self.a.patch_rel32(s2, f64_pos);
+            let mut f64_miss = Vec::new();
+            self.emit_unbox_reg_xmm(Reg::Rax, Xmm::Xmm0, &mut f64_miss);
+            self.emit_unbox_reg_xmm(Reg::Rcx, Xmm::Xmm1, &mut f64_miss);
+            self.a.cvttsd2si_r32x(Reg::Rax, Xmm::Xmm0);
+            self.a.cmp_ri32(Reg::Rax, i32::MIN);
+            let j_ovf_a = self.a.jcc_rel32(Cond::E);
+            self.a.cvttsd2si_r32x(Reg::Rcx, Xmm::Xmm1);
+            self.a.cmp_ri32(Reg::Rcx, i32::MIN);
+            let j_ovf_b = self.a.jcc_rel32(Cond::E);
+            emit_op(&mut self.a);
+            self.emit_store_smi_rax(dst);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.patch_rel32(j_ovf_a, slow_pos);
+            self.a.patch_rel32(j_ovf_b, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+        }
+
         fn emit_f64_div(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
             let mut miss = Vec::new();
             self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut miss);
@@ -2244,21 +2290,18 @@ mod x86_64_impl {
                 OpCode::Mul { dst, a, b } => e.emit_mul(pc, dst, a, b),
                 OpCode::Div { dst, a, b } => e.emit_f64_div(pc, dst, a, b),
                 OpCode::BitOr { dst, a, b } => {
-                    e.emit_smi_binary(pc, dst, a, b, |asm| {
+                    e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
                         asm.or_rr32(Reg::Rax, Reg::Rcx);
-                        None
                     });
                 }
                 OpCode::BitAnd { dst, a, b } => {
-                    e.emit_smi_binary(pc, dst, a, b, |asm| {
+                    e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
                         asm.and_rr32(Reg::Rax, Reg::Rcx);
-                        None
                     });
                 }
                 OpCode::BitXor { dst, a, b } => {
-                    e.emit_smi_binary(pc, dst, a, b, |asm| {
+                    e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
                         asm.xor_rr32(Reg::Rax, Reg::Rcx);
-                        None
                     });
                 }
                 OpCode::LessInt { dst, a, b } => {

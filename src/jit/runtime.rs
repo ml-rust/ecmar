@@ -2092,6 +2092,153 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     }
     let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
     let did_gc = vm.heap.should_collect();
+    if !did_gc {
+        let fast_hit = if let Some(HeapObject::RegExp(re)) = vm.heap.get(re_h)
+            && !re.global
+            && !re.sticky
+            && !re.flags.contains('d')
+            && !re.has_named_groups
+        {
+            let regex = &re.regex;
+            let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
+            if let Some(hit) = vm.last_regexp_hit
+                && hit.regex_ptr == regex_ptr
+                && hit.input == arg_h
+                && hit.start_byte == 0
+            {
+                if !hit.matched {
+                    return JsValue::null().to_bits();
+                }
+                if hit.has_spans
+                    && hit.spans_len > 0
+                    && let Some(HeapObject::String(js_s)) = vm.heap.get(arg_h)
+                    && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
+                    && let Some((m0_start, _m0_end)) = hit.spans[0]
+                {
+                    let input_byte_len = s.len();
+                    let spans_len = hit.spans_len as usize;
+                    let spans = hit.spans;
+                    let mut bufs = [[0u8; crate::heap::INLINE_STR_MAX_BYTES]; 8];
+                    let mut all_valid = true;
+                    for i in 0..spans_len {
+                        if let Some((start, end)) = spans[i] {
+                            if end > input_byte_len || start > end {
+                                all_valid = false;
+                                break;
+                            }
+                            if !(start == 0 && end == input_byte_len) {
+                                let len = end - start;
+                                if len <= crate::heap::INLINE_STR_MAX_BYTES {
+                                    bufs[i][..len].copy_from_slice(&s.as_bytes()[start..end]);
+                                }
+                            }
+                        }
+                    }
+                    if all_valid {
+                        let needs_lazy_match = !vm.last_regexp_match.as_ref().is_some_and(|m| {
+                            m.pending_regex.as_ref().is_some_and(|(r, sb)| {
+                                *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
+                            })
+                        });
+                        let regex_arc = if needs_lazy_match {
+                            Some(std::sync::Arc::clone(regex))
+                        } else {
+                            None
+                        };
+                        Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc)) = fast_hit {
+            let mut items = vm.heap.take_reusable_array_vec(spans_len);
+            let mut ok = true;
+            for i in 0..spans_len {
+                let val = match spans[i] {
+                    None => JsValue::undefined(),
+                    Some((start, end)) => {
+                        if start == 0 && end == input_byte_len {
+                            arg_val
+                        } else {
+                            let len = end - start;
+                            if len == 1 {
+                                match vm.get_or_alloc_ascii_char(bufs[i][0]) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else if len <= crate::heap::INLINE_STR_MAX_BYTES
+                                && let Ok(slice_str) = std::str::from_utf8(&bufs[i][..len])
+                            {
+                                match vm.heap.alloc_str(slice_str) {
+                                    Ok(h) => JsValue::from_handle(h),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                match vm.heap.alloc_sliced_string(arg_h, start, end) {
+                                    Ok(h) => JsValue::from_handle(h),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                items.push(val);
+            }
+            if ok && let Ok(arr_h) = vm.heap.alloc_array(items) {
+                vm.array_props.insert(
+                    arr_h,
+                    crate::vm::ArrayPropBag::RegExpMatch {
+                        index: u32::try_from(m0_start).unwrap_or(u32::MAX),
+                        input: arg_val,
+                        groups: JsValue::undefined(),
+                    },
+                );
+                vm.array_props_len = vm.array_props.len() as u64;
+                if let Some(re_arc) = regex_arc {
+                    vm.record_regexp_match_lazy(arg_h, re_arc, 0);
+                } else if let Some(m) = vm.last_regexp_match.as_mut() {
+                    m.input = arg_h;
+                }
+                let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                    let inline_slots_ptr = vm.heap.inline_slots_raw();
+                    let slot_gen_ptr = vm.heap.slot_gen_raw();
+                    let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+                    let rs_cap = vm.reg_stack.len();
+                    unsafe {
+                        (*ctx).fast_meta_ptr = fm_ptr;
+                        (*ctx).fast_meta_len = fm_len;
+                        (*ctx).inline_slots_ptr = inline_slots_ptr;
+                        (*ctx).slot_gen_ptr = slot_gen_ptr;
+                        (*ctx).reg_stack_base_ptr = rs_base;
+                        (*ctx).reg_stack_cap = rs_cap;
+                        let base = (*ctx).reg_base;
+                        if base <= rs_cap {
+                            (*ctx).regs_ptr = rs_base.add(base);
+                        }
+                    }
+                }
+                return JsValue::from_handle(arr_h).to_bits();
+            }
+        }
+    }
     let res = if did_gc {
         vm.with_temp_roots(&[re_val, arg_val], |vm| {
             vm.collect_garbage_auto();
@@ -2228,7 +2375,7 @@ pub extern "C" fn jit_string_replace(
         if !vm.heap.should_collect()
             && vm.regexp_proto_replace_epoch == vm.proto_epoch
             && !vm.regexp_proto_has_custom_replace
-            && (vm.array_props_len == 0 || !vm.array_props.contains_key(&search_h))
+            && (!vm.has_regexp_own_props || !vm.array_props.contains_key(&search_h))
             && let Some(HeapObject::RegExp(re)) = vm.heap.get(search_h)
             && !re.global
             && !re.sticky

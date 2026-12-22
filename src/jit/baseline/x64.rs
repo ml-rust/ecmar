@@ -494,6 +494,17 @@ impl X64Asm {
         self.emit_modrm(0b11, dst.idx(), src);
     }
 
+    /// `cvttsd2si dst_r32, src_xmm` (truncate `f64` to signed 32-bit int; returns `i32::MIN` on NaN/Inf/out-of-range).
+    pub fn cvttsd2si_r32x(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0xF2);
+        if dst.hi() != 0 {
+            self.emit_u8(0x40 | (dst.hi() << 2));
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | (dst.low() << 3) | (src.idx() & 7));
+    }
+
     /// `addsd dst, src` (scalar `f64` add).
     pub fn addsd(&mut self, dst: Xmm, src: Xmm) {
         self.emit_u8(0xF2);

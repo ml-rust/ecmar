@@ -708,6 +708,8 @@ pub struct Vm {
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
+    /// Whether any `HeapKind::RegExp` handle has an own-property bag in `array_props`.
+    pub(crate) has_regexp_own_props: bool,
     /// Per-instance custom `[[Prototype]]` for non-`Object` built-ins (`Array`, `RegExp`, `Map`, etc.).
     pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
@@ -996,6 +998,7 @@ impl Vm {
             native_protos: FxHashMap::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
+            has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
@@ -1960,6 +1963,9 @@ impl Vm {
                         self.restore_roots(saved);
                         let bag = bag?;
                         self.array_props.insert(obj, ArrayPropBag::Obj(bag));
+                        if obj.kind() == crate::value::HeapKind::RegExp {
+                            self.has_regexp_own_props = true;
+                        }
                         self.heap.write_barrier(obj.index() as usize);
                         return Ok(bag);
                     }
@@ -1967,6 +1973,9 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.array_props.insert(obj, ArrayPropBag::Obj(bag));
+                if obj.kind() == crate::value::HeapKind::RegExp {
+                    self.has_regexp_own_props = true;
+                }
                 self.heap.write_barrier(obj.index() as usize);
                 self.array_props_len = self.array_props.len() as u64;
                 Ok(bag)

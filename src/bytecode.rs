@@ -981,6 +981,7 @@ impl FunctionProto {
         let next = prev | bit;
         if next != prev {
             self.index_feedback[pc] = next;
+            self.ic_epoch = self.ic_epoch.wrapping_add(1);
             return true;
         }
         false
