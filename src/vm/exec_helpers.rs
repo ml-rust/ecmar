@@ -891,22 +891,19 @@ impl Vm {
                 if self.array_props_len > 0
                     && let Some(entry) = self.array_props.get(&handle)
                 {
-                    match entry {
-                        super::state::ArrayPropBag::Obj(bag) => {
-                            if self
-                                .heap
-                                .get_own_property(*bag, key, &self.shapes)
-                                .is_some()
-                            {
-                                return true;
-                            }
-                        }
-                        super::state::ArrayPropBag::RegExpMatch { .. } => {
-                            if matches!(key, "index" | "input" | "groups") {
-                                return true;
-                            }
-                        }
+                    let super::state::ArrayPropBag::Obj(bag) = entry;
+                    if self
+                        .heap
+                        .get_own_property(*bag, key, &self.shapes)
+                        .is_some()
+                    {
+                        return true;
                     }
+                }
+                if matches!(key, "index" | "input" | "groups")
+                    && self.get_regexp_match(handle).is_some()
+                {
+                    return true;
                 }
                 self.effective_builtin_proto(handle, self.array_proto)
             }

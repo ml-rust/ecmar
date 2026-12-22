@@ -3934,19 +3934,10 @@ impl Heap {
                 }
                 if !array_props.is_empty()
                     && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
-                    && let Some(&entry) = array_props.get(&Handle::new(obj.kind(), old_idx_u32))
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
+                        array_props.get(&Handle::new(obj.kind(), old_idx_u32))
                 {
-                    match entry {
-                        crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
-                        crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
-                            if let Some(h) = input.as_handle() {
-                                trace_buf.push(h);
-                            }
-                            if let Some(h) = groups.as_handle() {
-                                trace_buf.push(h);
-                            }
-                        }
-                    }
+                    trace_buf.push(bag);
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -3998,19 +3989,10 @@ impl Heap {
                 }
                 if !array_props.is_empty()
                     && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
-                    && let Some(&entry) = array_props.get(&Handle::new(obj.kind(), idx as u32))
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
+                        array_props.get(&Handle::new(obj.kind(), idx as u32))
                 {
-                    match entry {
-                        crate::vm::ArrayPropBag::Obj(bag) => trace_buf.push(bag),
-                        crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
-                            if let Some(h) = input.as_handle() {
-                                trace_buf.push(h);
-                            }
-                            if let Some(h) = groups.as_handle() {
-                                trace_buf.push(h);
-                            }
-                        }
-                    }
+                    trace_buf.push(bag);
                 }
                 for h in trace_buf.drain(..) {
                     let i = h.index() as usize;
@@ -4188,19 +4170,10 @@ impl Heap {
                     }
                     HeapObject::Array(_) | HeapObject::Promise(_) => {
                         if !array_props.is_empty()
-                            && let Some(&entry) = array_props.get(&handle)
+                            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
+                                array_props.get(&handle)
                         {
-                            match entry {
-                                crate::vm::ArrayPropBag::Obj(bag) => worklist.push(bag),
-                                crate::vm::ArrayPropBag::RegExpMatch { input, groups, .. } => {
-                                    if let Some(h) = input.as_handle() {
-                                        worklist.push(h);
-                                    }
-                                    if let Some(h) = groups.as_handle() {
-                                        worklist.push(h);
-                                    }
-                                }
-                            }
+                            worklist.push(bag);
                         }
                         if let HeapObject::Promise(p) = obj {
                             for r in &p.reactions {
