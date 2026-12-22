@@ -12204,7 +12204,7 @@ mod tests {
                     crate::heap::JsArrayBuffer {
                         data: bytes,
                         max_byte_length: None,
-                        dirty: false,
+                        dirty: true,
                         on_before_read: None,
                         detached: false,
                         immutable: false,
