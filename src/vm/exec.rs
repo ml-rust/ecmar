@@ -208,6 +208,15 @@ impl Vm {
                     let f = *f;
                     return f(self, this_val, args);
                 }
+                if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id) {
+                    let ctor = *ctor;
+                    let proto = *prototype;
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(proto));
+                    let r = ctor(self, this_val, args);
+                    self.restore_roots(root_mark);
+                    return r;
+                }
                 if let Some(NativeCallable::HostMethodFast { fast_id, .. }) = self.natives.get(id) {
                     let fid = *fast_id as usize;
                     if let Some(spec) = self.fast_hosts.get(fid)
@@ -288,6 +297,13 @@ impl Vm {
                         Err(EcmaError::TypeError("Unknown native function".into()))
                     }
                     NativeCallable::HostCtor { ctor, prototype } => {
+                        let root_mark = self.save_roots();
+                        self.push_root(JsValue::from_handle(*prototype));
+                        let r = ctor(self, this_val, args);
+                        self.restore_roots(root_mark);
+                        r
+                    }
+                    NativeCallable::BuiltinCtor { ctor, prototype } => {
                         let root_mark = self.save_roots();
                         self.push_root(JsValue::from_handle(*prototype));
                         let r = ctor(self, this_val, args);

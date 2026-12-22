@@ -954,8 +954,10 @@ impl Vm {
                 if let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) {
                     let nid = id.0;
                     if name == "prototype" {
-                        if let Some(NativeCallable::HostCtor { prototype, .. }) =
-                            self.natives.get(nid as usize)
+                        if let Some(
+                            NativeCallable::HostCtor { prototype, .. }
+                            | NativeCallable::BuiltinCtor { prototype, .. },
+                        ) = self.natives.get(nid as usize)
                         {
                             return Ok(JsValue::from_handle(*prototype));
                         }
@@ -1422,8 +1424,10 @@ impl Vm {
                     let nid = id.0;
                     if name == "prototype"
                         && let Some(ph) = val.as_handle()
-                        && let Some(NativeCallable::HostCtor { prototype, .. }) =
-                            self.natives.get_mut(nid as usize)
+                        && let Some(
+                            NativeCallable::HostCtor { prototype, .. }
+                            | NativeCallable::BuiltinCtor { prototype, .. },
+                        ) = self.natives.get_mut(nid as usize)
                     {
                         *prototype = ph;
                         self.heap.mark_as_prototype(ph);

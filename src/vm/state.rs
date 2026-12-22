@@ -284,6 +284,11 @@ pub(crate) enum NativeCallable {
         ctor: HostMethodFn,
         prototype: Handle,
     },
+    /// Stateless built-in constructor (`Copy` fn pointer, re-entrancy safe).
+    BuiltinCtor {
+        ctor: BuiltinFn,
+        prototype: Handle,
+    },
     Bound {
         target: JsValue,
         this_arg: JsValue,
@@ -2202,7 +2207,9 @@ impl Vm {
             // `HeapObject::NativeFn` slots, while mutable `HostCtor.prototype`,
             // `native_props`, and `native_protos` remain rooted until major GC.
             for native in &self.natives {
-                if let NativeCallable::HostCtor { prototype, .. } = native {
+                if let NativeCallable::HostCtor { prototype, .. }
+                | NativeCallable::BuiltinCtor { prototype, .. } = native
+                {
                     roots.push(JsValue::from_handle(*prototype));
                 }
             }
@@ -3521,6 +3528,36 @@ mod tests {
         let p_res = realm.eval("globalThis.__pRes")?;
         assert_eq!(ok, JsValue::from_bool(true));
         assert_eq!(p_res, JsValue::from_int(10));
+        Ok(())
+    }
+
+    #[test]
+    fn reentrant_promise_and_builtin_ctors_succeed() -> EcmaResult<()> {
+        let mut realm = crate::runtime::Realm::new()?;
+        realm.eval(
+            r#"
+            globalThis.__p1 = 0;
+            globalThis.__p2 = 0;
+            new Promise((resolve) => {
+                Promise.resolve(11).then(resolve);
+            }).then((v) => { globalThis.__p1 = v; });
+            new Promise((r1) => {
+                new Promise((r2) => r2(22)).then(r1);
+            }).then((v) => { globalThis.__p2 = v; });
+            globalThis.__d = new Date({ valueOf() { return new Date(1000).getTime(); } }).getTime();
+            globalThis.__n = new Number({ valueOf() { return Number(new Number(42)); } }).valueOf();
+            globalThis.__s = new String({ toString() { return String(new String("ok")); } }).toString();
+            "#,
+        )?;
+        realm.vm_mut().drain_microtasks()?;
+        assert_eq!(realm.eval("globalThis.__p1")?, JsValue::from_int(11));
+        assert_eq!(realm.eval("globalThis.__p2")?, JsValue::from_int(22));
+        assert_eq!(realm.eval("globalThis.__d")?.as_number(), Some(1000.0));
+        assert_eq!(realm.eval("globalThis.__n")?, JsValue::from_int(42));
+        assert_eq!(
+            realm.eval("globalThis.__s === 'ok'")?,
+            JsValue::from_bool(true)
+        );
         Ok(())
     }
 }

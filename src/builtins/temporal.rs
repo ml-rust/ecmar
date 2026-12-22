@@ -3338,8 +3338,8 @@ fn register_temporal_ctor(
     ctor_fn: BuiltinFn,
 ) -> EcmaResult<u32> {
     let id = NativeFnId(vm.natives.len() as u32);
-    vm.natives.push(NativeCallable::HostCtor {
-        ctor: Box::new(ctor_fn),
+    vm.natives.push(NativeCallable::BuiltinCtor {
+        ctor: ctor_fn,
         prototype: proto,
     });
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;

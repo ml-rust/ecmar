@@ -1693,7 +1693,10 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             if matches!(
                 vm.natives.get(id.0 as usize),
-                Some(crate::vm::NativeCallable::HostCtor { .. })
+                Some(
+                    crate::vm::NativeCallable::HostCtor { .. }
+                        | crate::vm::NativeCallable::BuiltinCtor { .. }
+                )
             ) && !keys.iter().any(|k| k == "prototype")
             {
                 keys.push("prototype".into());
@@ -1870,7 +1873,10 @@ fn get_own_descriptor_for(
                     )))
                 }
                 "prototype" => match vm.natives.get(nid as usize) {
-                    Some(crate::vm::NativeCallable::HostCtor { prototype, .. }) => Ok(Some((
+                    Some(
+                        crate::vm::NativeCallable::HostCtor { prototype, .. }
+                        | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
+                    ) => Ok(Some((
                         JsValue::from_handle(*prototype),
                         PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
                     ))),
@@ -2742,7 +2748,10 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
                         }),
                         "prototype" => matches!(
                             vm.natives.get(id.0 as usize),
-                            Some(crate::vm::NativeCallable::HostCtor { .. })
+                            Some(
+                                crate::vm::NativeCallable::HostCtor { .. }
+                                    | crate::vm::NativeCallable::BuiltinCtor { .. }
+                            )
                         ),
                         _ => false,
                     }

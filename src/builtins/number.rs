@@ -51,8 +51,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.natives.push(crate::vm::NativeCallable::HostCtor {
-        ctor: Box::new(number_ctor),
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: number_ctor,
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);

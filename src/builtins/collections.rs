@@ -213,8 +213,8 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     set_to_string_tag(vm, proto, "Promise")?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.natives.push(crate::vm::NativeCallable::HostCtor {
-        ctor: Box::new(promise_ctor),
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: promise_ctor,
         prototype: proto,
     });
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;

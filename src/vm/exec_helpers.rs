@@ -698,7 +698,10 @@ impl Vm {
                     if key == "prototype"
                         && matches!(
                             self.natives.get(nid as usize),
-                            Some(NativeCallable::HostCtor { .. })
+                            Some(
+                                NativeCallable::HostCtor { .. }
+                                    | NativeCallable::BuiltinCtor { .. }
+                            )
                         )
                     {
                         return true;
@@ -774,7 +777,10 @@ impl Vm {
         let target_proto = match self.heap.get(ch) {
             Some(HeapObject::Function(f)) => f.prototype,
             Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
-                Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
+                Some(
+                    NativeCallable::HostCtor { prototype, .. }
+                    | NativeCallable::BuiltinCtor { prototype, .. },
+                ) => Some(*prototype),
                 Some(NativeCallable::Builtin(_, _)) => self
                     .native_props
                     .get(&id.0)
@@ -979,7 +985,10 @@ impl Vm {
         if ch.kind() == HeapKind::NativeFn {
             let ctor_proto = match self.heap.get(ch) {
                 Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
-                    Some(NativeCallable::HostCtor { prototype, .. }) => Some(*prototype),
+                    Some(
+                        NativeCallable::HostCtor { prototype, .. }
+                        | NativeCallable::BuiltinCtor { prototype, .. },
+                    ) => Some(*prototype),
                     _ => None,
                 },
                 _ => None,

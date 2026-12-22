@@ -4091,7 +4091,10 @@ impl Heap {
                             }
                         }
                         match native_tables.natives.get(id.0 as usize) {
-                            Some(crate::vm::NativeCallable::HostCtor { prototype, .. }) => {
+                            Some(
+                                crate::vm::NativeCallable::HostCtor { prototype, .. }
+                                | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
+                            ) => {
                                 worklist.push(*prototype);
                             }
                             Some(crate::vm::NativeCallable::Bound {
