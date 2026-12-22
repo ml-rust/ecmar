@@ -968,7 +968,9 @@ impl Vm {
                 _ => None,
             };
             if let Some(proto) = ctor_proto {
-                let final_proto = if let Some(nt) = new_target {
+                let final_proto = if let Some(nt) = new_target
+                    && !nt.is_nullish()
+                {
                     self.get_property(nt, "prototype")?
                         .as_handle()
                         .filter(|h| h.kind() == HeapKind::Object)
@@ -1000,6 +1002,7 @@ impl Vm {
             }
             let out = self.call_value(ctor, JsValue::undefined(), args)?;
             if let Some(nt) = new_target
+                && !nt.is_nullish()
                 && nt != ctor
             {
                 let root_mark = self.save_roots();

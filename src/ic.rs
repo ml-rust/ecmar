@@ -335,10 +335,12 @@ pub enum BuiltinId {
     RegExpExec,
     /// `String.prototype.replace`
     StringReplace,
+    /// `RegExp.prototype[Symbol.replace]`
+    RegExpSymbolReplace,
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 17;
+pub const BUILTIN_ID_COUNT: usize = 18;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

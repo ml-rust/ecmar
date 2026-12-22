@@ -1369,24 +1369,43 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     ) {
         return None;
     }
-    if kind == HeapKind::RegExp
-        && vm.regexp_proto_replace_epoch == vm.proto_epoch
-        && !vm.regexp_proto_has_custom_replace
-    {
-        return None;
-    }
-    let key = vm.symbol_replace_key.clone()?;
     if kind == HeapKind::RegExp {
-        let has_custom = vm
-            .regexp_proto
-            .and_then(|proto| vm.get_property(JsValue::from_handle(proto), &key).ok())
-            .is_some_and(is_callable);
-        vm.regexp_proto_has_custom_replace = has_custom;
-        vm.regexp_proto_replace_epoch = vm.proto_epoch;
-        if !has_custom {
+        let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
+        if !has_own_props
+            && vm.regexp_proto_replace_epoch == vm.proto_epoch
+            && !vm.regexp_proto_has_custom_replace
+        {
             return None;
         }
+        let key = vm.symbol_replace_key.clone()?;
+        if vm.regexp_proto_replace_epoch != vm.proto_epoch {
+            let default_sym_replace =
+                vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolReplace.index()];
+            let default_exec = vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
+            let is_default = vm
+                .regexp_proto
+                .and_then(|proto| {
+                    let proto_val = JsValue::from_handle(proto);
+                    let sym_rep = vm.get_property(proto_val, &key).ok()?;
+                    let exec_fn = vm.get_property(proto_val, "exec").ok()?;
+                    Some(
+                        default_sym_replace != 0
+                            && sym_rep.to_bits() == default_sym_replace
+                            && default_exec != 0
+                            && exec_fn.to_bits() == default_exec,
+                    )
+                })
+                .unwrap_or(false);
+            vm.regexp_proto_has_custom_replace = !is_default;
+            vm.regexp_proto_replace_epoch = vm.proto_epoch;
+        }
+        if !has_own_props && !vm.regexp_proto_has_custom_replace {
+            return None;
+        }
+        let val = vm.get_property(search, &key).ok()?;
+        return if is_callable(val) { Some(val) } else { None };
     }
+    let key = vm.symbol_replace_key.clone()?;
     let val = vm.get_property(search, &key).ok()?;
     if is_callable(val) { Some(val) } else { None }
 }
@@ -1458,12 +1477,14 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
     let rep_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if !search.is_undefined() && !search.is_null() {
-        let skip_regexp = search
+        let is_regexp = search
             .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::RegExp)
-            && vm.regexp_proto_replace_epoch == vm.proto_epoch
-            && !vm.regexp_proto_has_custom_replace;
-        if !skip_regexp && let Some(replacer_fn) = lookup_symbol_method(vm, search, "replace")? {
+            .is_some_and(|h| h.kind() == HeapKind::RegExp);
+        if is_regexp {
+            if let Some(replacer_fn) = lookup_symbol_replace(vm, search) {
+                return vm.call_value(replacer_fn, search, &[this, rep_arg]);
+            }
+        } else if let Some(replacer_fn) = lookup_symbol_method(vm, search, "replace")? {
             return vm.call_value(replacer_fn, search, &[this, rep_arg]);
         }
     }
@@ -2682,5 +2703,64 @@ mod tests {
             [a, b, c].join("|")
         "#;
         assert_eq!(eval_str(src), "item:42|unchanged|hello::world");
+    }
+
+    #[test]
+    fn regexp_sticky_word_boundary_is_linear_and_exact() {
+        let src = r#"
+            const text = "foo bar baz ".repeat(500);
+            const re = /\b[a-z]+\b/y;
+            let count = 0;
+            let pos = 0;
+            while (pos < text.length) {
+                re.lastIndex = pos;
+                const m = re.exec(text);
+                if (m) {
+                    count++;
+                    pos = re.lastIndex;
+                } else {
+                    pos++;
+                }
+            }
+            const caretRe = /^abc/y;
+            caretRe.lastIndex = 3;
+            const caretAt3 = caretRe.test("xxxabc");
+            const multiRe = /^abc/my;
+            multiRe.lastIndex = 4;
+            const multiAt4 = multiRe.test("xxx\nabc");
+            const splitB = "a b".split(/\b/).join("|");
+            count + ":" + caretAt3 + ":" + multiAt4 + ":" + splitB
+        "#;
+        assert_eq!(eval_str(src), "1500:false:true:a| |b");
+    }
+
+    #[test]
+    fn string_replace_respects_regexp_proto_exec_override() {
+        let src = r#"
+            const origExec = RegExp.prototype.exec;
+            let calls = 0;
+            RegExp.prototype.exec = function(s) {
+                calls++;
+                return origExec.call(this, s);
+            };
+            const out = "item-42".replace(/([a-z]+)-(\d+)/, "$1:$2");
+            RegExp.prototype.exec = origExec;
+            out + ":" + calls
+        "#;
+        assert_eq!(eval_str(src), "item:42:1");
+    }
+
+    #[test]
+    fn host_ctor_with_undefined_new_target_does_not_throw() {
+        let mut realm = crate::Realm::new().expect("realm");
+        let vm = realm.vm_mut();
+        let _proto = vm
+            .register_constructor("TestHostElem", Box::new(|_vm, this, _args| Ok(this)))
+            .expect("register host ctor");
+        let ctor_val = vm.globals.get("TestHostElem").copied().expect("ctor");
+        let res = vm
+            .exec_new_with_target(ctor_val, &[], Some(crate::value::JsValue::undefined()))
+            .expect("construct with undefined new_target should succeed");
+        assert!(res.as_handle().is_some());
     }
 }

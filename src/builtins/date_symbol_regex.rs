@@ -189,6 +189,9 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             {
                 let key = vm.to_property_key(sym).into_owned();
                 let func = vm.alloc_builtin(fn_ptr)?;
+                if sym_name == "replace" {
+                    vm.tag_builtin(func, crate::ic::BuiltinId::RegExpSymbolReplace);
+                }
                 set_fn_meta(vm, func, fn_name, len)?;
                 let _ = vm
                     .heap
@@ -2289,6 +2292,109 @@ pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
 type CaptureSpan = (usize, usize);
 type CaptureGroupsResult = ([Option<CaptureSpan>; 10], Option<CaptureSpan>);
 
+/// How much prefix before `start` a regex pattern needs when matching at `start > 0`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftContextKind {
+    /// No left-context assertions (`^`, `\b`, `\B`, lookbehind): `&input[start..]` is exact.
+    None,
+    /// Uses `^`, `\b`, or `\B` (no lookbehind): 1 UTF-8 char before `start` is exact in O(1).
+    PrevChar,
+    /// Contains lookbehind `(?<=` or `(?<!`: must match against full `input`.
+    Full,
+}
+
+fn left_context_kind(pattern: &str) -> LeftContextKind {
+    if pattern.contains("(?<=") || pattern.contains("(?<!") {
+        return LeftContextKind::Full;
+    }
+    if pattern.contains('^') || pattern.contains("\\b") || pattern.contains("\\B") {
+        return LeftContextKind::PrevChar;
+    }
+    LeftContextKind::None
+}
+
+#[inline]
+fn prev_char_boundary(input: &str, start: usize) -> usize {
+    let mut i = start.saturating_sub(1);
+    while i > 0 && !input.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Searches `regex` in `input` starting at byte offset `start`, preserving left-context
+/// assertions (`^`, `\b`, `\B`, lookbehind) without O(N²) full-input re-scanning.
+fn find_from_offset(
+    regex: &regexr::Regex,
+    input: &str,
+    start: usize,
+    sticky: bool,
+) -> Result<Option<(usize, usize)>, ()> {
+    if start == 0 {
+        return regex
+            .try_find(input)
+            .map(|opt| opt.map(|m| (m.start(), m.end())))
+            .map_err(|_| ());
+    }
+    match left_context_kind(regex.as_str()) {
+        LeftContextKind::None => regex
+            .try_find(&input[start..])
+            .map(|opt| opt.map(|m| (start + m.start(), start + m.end())))
+            .map_err(|_| ()),
+        LeftContextKind::PrevChar => {
+            let base = prev_char_boundary(input, start);
+            let rel_start = start - base;
+            let slice = &input[base..];
+            Ok(regex
+                .find_iter(slice)
+                .take_while(|m| !sticky || m.start() <= rel_start)
+                .find(|m| m.start() >= rel_start)
+                .map(|m| (base + m.start(), base + m.end())))
+        }
+        LeftContextKind::Full => Ok(regex
+            .find_iter(input)
+            .take_while(|m| !sticky || m.start() <= start)
+            .find(|m| m.start() >= start)
+            .map(|m| (m.start(), m.end()))),
+    }
+}
+
+/// Captures `regex` in `input` starting at byte offset `start`, returning `(captures, slice_base)`
+/// so caller computes absolute offsets as `base + m.start()` / `base + m.end()`.
+fn captures_from_offset<'t>(
+    regex: &regexr::Regex,
+    input: &'t str,
+    start: usize,
+    sticky: bool,
+) -> Result<Option<(regexr::Captures<'t>, usize)>, ()> {
+    if start == 0 {
+        return regex
+            .try_captures(input)
+            .map(|opt| opt.map(|c| (c, 0)))
+            .map_err(|_| ());
+    }
+    match left_context_kind(regex.as_str()) {
+        LeftContextKind::None => regex
+            .try_captures(&input[start..])
+            .map(|opt| opt.map(|c| (c, start)))
+            .map_err(|_| ()),
+        LeftContextKind::PrevChar => {
+            let base = prev_char_boundary(input, start);
+            let rel_start = start - base;
+            let slice = &input[base..];
+            Ok(regex
+                .captures_iter(slice)
+                .take_while(|c| !sticky || c.get(0).is_some_and(|m| m.start() <= rel_start))
+                .find(|c| c.get(0).is_some_and(|m| m.start() >= rel_start))
+                .map(|c| (c, base)))
+        }
+        LeftContextKind::Full => Ok(regex
+            .captures_iter(input)
+            .take_while(|c| !sticky || c.get(0).is_some_and(|m| m.start() <= start))
+            .find(|c| c.get(0).is_some_and(|m| m.start() >= start))
+            .map(|c| (c, 0))),
+    }
+}
 fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> CaptureGroupsResult {
     let mut groups = [None; 10];
     for (slot, idx) in groups.iter_mut().zip(1..caps.len()) {
@@ -2456,16 +2562,7 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     cache_update: None,
                 },
                 None => {
-                    let found = if start == 0 {
-                        regex
-                            .try_find(input)
-                            .map(|opt| opt.map(|m| (m.start(), m.end())))
-                    } else {
-                        Ok(regex
-                            .find_iter(input)
-                            .find(|m| m.start() >= start)
-                            .map(|m| (m.start(), m.end())))
-                    };
+                    let found = find_from_offset(&regex, input, start, sticky);
                     match found {
                         Ok(Some((abs_start, abs_end))) if !sticky || abs_start == start => {
                             TestOutcome::Match {
@@ -2794,23 +2891,17 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     }
                 }
                 None => {
-                    let found = if start == 0 {
-                        regex.try_captures(input)
-                    } else {
-                        Ok(regex
-                            .captures_iter(input)
-                            .find(|c| c.get(0).is_some_and(|m| m.start() >= start)))
-                    };
+                    let found = captures_from_offset(&regex, input, start, sticky);
                     match found {
-                        Ok(Some(caps)) => {
+                        Ok(Some((caps, base))) => {
                             if let Some(m0) = caps.get(0) {
-                                if sticky && m0.start() != start {
+                                let abs_start = base + m0.start();
+                                if sticky && abs_start != start {
                                     ExecOutcome::NoMatch { cache_update: None }
                                 } else {
-                                    let abs_start = m0.start();
-                                    let abs_end = m0.end();
-                                    let (groups, last_paren) = capture_groups(&caps, 0);
-                                    let spans = collect_spans(&caps, 0);
+                                    let abs_end = base + m0.end();
+                                    let (groups, last_paren) = capture_groups(&caps, base);
+                                    let spans = collect_spans(&caps, base);
                                     let cache_update = if str_handle.is_some() {
                                         Some((start, true, Some(spans.as_slice().to_vec())))
                                     } else {

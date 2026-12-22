@@ -267,6 +267,10 @@ pub struct UpvalueId(pub u32);
 /// Maximum number of own properties in shape mode before converting to dictionary mode.
 pub const DICT_MODE_THRESHOLD: usize = 64;
 
+/// Maximum number of own properties in shape mode for prototype objects before converting to
+/// dictionary mode, preserving prototype-chain ICs and `FastSlotMeta` on built-in prototypes.
+pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
+
 /// Insertion-ordered dictionary storage for objects with many or dynamic properties.
 #[derive(Debug, Default)]
 pub struct DictProperties {
@@ -2811,7 +2815,13 @@ impl Heap {
             }
             return Ok(0);
         }
-        if slot_count >= DICT_MODE_THRESHOLD {
+        let dict_threshold = if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype)
+        {
+            PROTO_DICT_MODE_THRESHOLD
+        } else {
+            DICT_MODE_THRESHOLD
+        };
+        if slot_count >= dict_threshold {
             self.grow_accounting(VALUE_BYTES)?;
             let idx = handle.index() as usize;
             if self.fast_meta_enabled
@@ -3027,7 +3037,13 @@ impl Heap {
             }
             return Ok(0);
         }
-        if existing_slot.is_none() && slot_count >= DICT_MODE_THRESHOLD {
+        let dict_threshold = if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype)
+        {
+            PROTO_DICT_MODE_THRESHOLD
+        } else {
+            DICT_MODE_THRESHOLD
+        };
+        if existing_slot.is_none() && slot_count >= dict_threshold {
             self.grow_accounting(VALUE_BYTES)?;
             let idx = handle.index() as usize;
             if self.fast_meta_enabled
