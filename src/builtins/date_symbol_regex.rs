@@ -6399,11 +6399,19 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             };
             let cache_hit = str_handle
                 .and_then(|ih| {
-                    if let Some((matched, spans)) = vm.lookup_last_regexp_hit(&regex, ih, start) {
-                        return if !matched {
+                    if let Some(hit) = vm.last_regexp_hit.as_ref()
+                        && hit.regex_ptr == std::ptr::from_ref(regex.as_ref()) as usize
+                        && hit.input == ih
+                        && hit.start_byte == start
+                    {
+                        return if !hit.matched {
                             Some(None)
+                        } else if hit.has_spans {
+                            Some(Some(ExecSpans::from_slice(
+                                &hit.spans[..hit.spans_len as usize],
+                            )))
                         } else {
-                            spans.map(|s| Some(ExecSpans::from_slice(s)))
+                            None
                         };
                     }
                     let c = vm.regex_exec_cache.as_ref()?;
