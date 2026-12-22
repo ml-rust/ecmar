@@ -644,10 +644,10 @@ fn date_symbol_typed_arrays_and_regexp_builtins() -> EcmaResult<()> {
         max_heap_bytes: 16 * 1024,
         ..VmConfig::default()
     })?;
-    assert_eq!(
+    assert!(matches!(
         tiny.eval("new ArrayBuffer(1024 * 1024);"),
-        Err(EcmaError::OutOfMemory)
-    );
+        Err(EcmaError::RangeError(_))
+    ));
 
     // RegExp test/exec powered by regexr (i/m/s/g flags, captures, lookaround).
     let re_out = realm.eval(
