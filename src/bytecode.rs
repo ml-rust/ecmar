@@ -920,6 +920,8 @@ pub struct FunctionProto {
     pub ic_epoch: u32,
     /// Per-PC `GetIndex`/`SetIndex` receiver-kind bitmask (`IDX_FB_*`), lazily allocated.
     pub index_feedback: Vec<u8>,
+    /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
+    pub has_loop: bool,
 }
 
 impl FunctionProto {

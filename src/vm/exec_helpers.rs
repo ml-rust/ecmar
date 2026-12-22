@@ -2171,13 +2171,54 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn can_spend_sync_tier2_budget(&mut self) -> bool {
+        if self.sync_tier2_budget_ns_per_sec == u64::MAX {
+            return true;
+        }
+        if self.sync_tier2_budget_ns_per_sec == 0 {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        match self.tier2_window_start {
+            Some(start) if now.duration_since(start) < std::time::Duration::from_secs(1) => {}
+            _ => {
+                self.tier2_window_start = Some(now);
+                self.tier2_window_spent_ns = 0;
+            }
+        }
+        self.tier2_window_spent_ns < self.sync_tier2_budget_ns_per_sec
+    }
+
+    #[cfg(feature = "jit")]
+    fn record_sync_tier2_ns(&mut self, ns: u64) {
+        if self.sync_tier2_budget_ns_per_sec == u64::MAX {
+            return;
+        }
+        if self.tier2_window_start.is_none() {
+            self.tier2_window_start = Some(std::time::Instant::now());
+        }
+        self.tier2_window_spent_ns = self.tier2_window_spent_ns.saturating_add(ns);
+    }
+
+    #[cfg(feature = "jit")]
+    fn tier_up_threshold(has_loop: bool, is_large_fn: bool) -> u32 {
+        if has_loop {
+            if is_large_fn { 8 } else { 4 }
+        } else {
+            512
+        }
+    }
+
+    #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
-        let Some((proto_ic_epoch, is_large_fn)) = self
-            .protos
-            .get(idx)
-            .map(|p| (p.ic_epoch, p.code.len() > 512 || p.reg_count > 64))
-        else {
+        let Some((proto_ic_epoch, is_large_fn, has_loop)) = self.protos.get(idx).map(|p| {
+            (
+                p.ic_epoch,
+                p.code.len() > 512 || p.reg_count > 64,
+                p.has_loop,
+            )
+        }) else {
             return;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
@@ -2186,30 +2227,21 @@ impl Vm {
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
             let ic_stale =
                 entry.compiled_ic_epoch != proto_ic_epoch && entry.recompile_count < max_recompiles;
-            let tier_up = !entry.optimized && {
-                let proto = self.protos.get(idx);
-                let has_loop = proto.is_some_and(|p| {
-                    p.code
-                        .iter()
-                        .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }))
-                });
-                let tier_up_threshold = if has_loop {
-                    if is_large_fn { 8 } else { 2 }
-                } else {
-                    512
-                };
-                entry.fast_execs >= tier_up_threshold
-            };
+            let tier_up = !entry.optimized
+                && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn);
             let needs_recompile =
                 !entry.disabled && entry.compiled.is_some() && (ic_stale || tier_up);
             if !needs_recompile {
                 return;
             }
-            let optimize = if is_large_fn {
-                tier_up || entry.optimized
-            } else {
-                true
-            };
+            let mut optimize = tier_up || entry.optimized;
+            if optimize && !self.can_spend_sync_tier2_budget() {
+                if ic_stale {
+                    optimize = false;
+                } else {
+                    return;
+                }
+            }
             let extra_boxed = self.collect_captured_local_regs(proto_id);
             let t0 = std::time::Instant::now();
             let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
@@ -2226,10 +2258,11 @@ impl Vm {
                     .map(std::sync::Arc::new),
                 _ => None,
             };
-            self.stats.jit_compile_ns = self
-                .stats
-                .jit_compile_ns
-                .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(elapsed_ns);
+            if optimize {
+                self.record_sync_tier2_ns(elapsed_ns);
+            }
             if recompiled.is_some() {
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
@@ -2242,14 +2275,13 @@ impl Vm {
                 self.stats.jit_compile_failures += 1;
             }
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
-                if let Some(new_fn) = recompiled
-                    && let Some(old_fn) = entry.compiled.replace(new_fn)
-                    && self.jit_frames_len > 0
-                {
-                    self.jit_retired_code.push(old_fn);
-                }
-                if optimize {
-                    entry.optimized = true;
+                if let Some(new_fn) = recompiled {
+                    if let Some(old_fn) = entry.compiled.replace(new_fn)
+                        && self.jit_frames_len > 0
+                    {
+                        self.jit_retired_code.push(old_fn);
+                    }
+                    entry.optimized = optimize;
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
                 entry.recompile_count = entry.recompile_count.saturating_add(1);
@@ -2264,7 +2296,7 @@ impl Vm {
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
-        let optimize = !is_large_fn;
+        let optimize = false;
         let t0 = std::time::Instant::now();
         let compiled = compiler
             .compile_with_boxed(
@@ -2376,17 +2408,8 @@ impl Vm {
                     && ((entry.compiled_ic_epoch != proto_ic_epoch
                         && entry.recompile_count < max_recompiles)
                         || (!entry.optimized && {
-                            let has_loop = proto.is_some_and(|p| {
-                                p.code.iter().any(|op| {
-                                    matches!(op, crate::bytecode::OpCode::LoopBack { .. })
-                                })
-                            });
-                            let tier_up_threshold = if has_loop {
-                                if is_large_fn { 8 } else { 2 }
-                            } else {
-                                512
-                            };
-                            entry.fast_execs >= tier_up_threshold
+                            let has_loop = proto.is_some_and(|p| p.has_loop);
+                            entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn)
                         }))
             });
         if needs_recompile {
@@ -3977,10 +4000,10 @@ mod jit_deopt_tests {
                 }
                 return last;
             }
-            caller(150);
+            caller(300);
             "#,
         )?;
-        assert_eq!(vm.heap.as_str(val).as_deref(), Some("149"));
+        assert_eq!(vm.heap.as_str(val).as_deref(), Some("299"));
         let callee_proto_id = vm
             .protos
             .iter()

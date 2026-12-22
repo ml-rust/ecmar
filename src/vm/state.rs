@@ -87,6 +87,10 @@ pub struct VmConfig {
     pub fuel: u64,
     /// Hotness count required to promote a function to Tier-1.
     pub hot_threshold: u32,
+    /// Hotness count required to JIT-compile a loop-free function (default: `DEFAULT_HOT_THRESHOLD * 16`).
+    pub jit_loop_free_threshold: u32,
+    /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
+    pub sync_tier2_budget_ns_per_sec: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
@@ -99,6 +103,11 @@ impl std::fmt::Debug for VmConfig {
             .field("max_heap_bytes", &self.max_heap_bytes)
             .field("fuel", &self.fuel)
             .field("hot_threshold", &self.hot_threshold)
+            .field("jit_loop_free_threshold", &self.jit_loop_free_threshold)
+            .field(
+                "sync_tier2_budget_ns_per_sec",
+                &self.sync_tier2_budget_ns_per_sec,
+            )
             .field("max_call_depth", &self.max_call_depth)
             .field("has_watchdog", &self.watchdog.is_some())
             .finish()
@@ -111,6 +120,8 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
+            jit_loop_free_threshold: DEFAULT_HOT_THRESHOLD * 16,
+            sync_tier2_budget_ns_per_sec: 20_000_000,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             watchdog: None,
         }
@@ -391,9 +402,21 @@ pub struct Vm {
     pub fuel: u64,
     /// Tier-1 promotion threshold.
     pub hot_threshold: u32,
-    /// Native Cranelift JIT compilation threshold.
+    /// Native Cranelift JIT compilation threshold for loop-bearing functions.
     #[cfg(feature = "jit")]
     pub(crate) jit_threshold: u32,
+    /// Native Cranelift JIT compilation threshold for loop-free functions.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_loop_free_threshold: u32,
+    /// 1-second reset-window CPU time budget (ns/s) for speculative non-OSR Tier-2 compiles.
+    #[cfg(feature = "jit")]
+    pub(crate) sync_tier2_budget_ns_per_sec: u64,
+    /// Start of the current 1-second reset window for sync Tier-2 compilation budget.
+    #[cfg(feature = "jit")]
+    pub(crate) tier2_window_start: Option<std::time::Instant>,
+    /// Nanoseconds spent on speculative non-OSR Tier-2 compiles in the current window.
+    #[cfg(feature = "jit")]
+    pub(crate) tier2_window_spent_ns: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
     /// Optional wall-clock watchdog returning `true` when execution must abort.
@@ -623,6 +646,14 @@ impl Vm {
             hot_threshold: config.hot_threshold,
             #[cfg(feature = "jit")]
             jit_threshold: config.hot_threshold.saturating_mul(4),
+            #[cfg(feature = "jit")]
+            jit_loop_free_threshold: config.jit_loop_free_threshold.max(config.hot_threshold),
+            #[cfg(feature = "jit")]
+            sync_tier2_budget_ns_per_sec: config.sync_tier2_budget_ns_per_sec,
+            #[cfg(feature = "jit")]
+            tier2_window_start: None,
+            #[cfg(feature = "jit")]
+            tier2_window_spent_ns: 0,
             max_call_depth: config.max_call_depth,
             proxy_depth: 0,
             watchdog: config.watchdog,

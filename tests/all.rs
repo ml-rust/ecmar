@@ -3599,3 +3599,67 @@ fn jit_hoisted_closure_captures_destructured_param() -> EcmaResult<()> {
     assert_eq!(out.as_int(), Some(1216));
     Ok(())
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_loop_free_starts_at_tier1() -> EcmaResult<()> {
+    let cfg = VmConfig {
+        hot_threshold: 4,
+        jit_loop_free_threshold: 16,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    let out = realm.eval(
+        r#"
+            function addOne(x) {
+                return x + 1;
+            }
+            let sum = 0;
+            for (let i = 0; i < 32; i++) {
+                sum += addOne(i);
+            }
+            sum;
+        "#,
+    )?;
+    assert_eq!(out.as_int(), Some(528));
+    let stats = realm.stats();
+    assert!(
+        stats.jit_tier1_compiles > 0,
+        "expected Tier-1 compile for loop-free function, got {stats:?}"
+    );
+    assert_eq!(
+        stats.jit_tier2_compiles, 0,
+        "expected loop-free function to start at Tier-1, got {stats:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_zero_sync_tier2_budget_defers_tier_up() -> EcmaResult<()> {
+    let cfg = VmConfig {
+        hot_threshold: 2,
+        jit_loop_free_threshold: 8,
+        sync_tier2_budget_ns_per_sec: 0,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    realm.eval("function add(x) { return x + 1; }")?;
+    let mut total = 0i32;
+    for i in 0..600 {
+        let out = realm.eval(&format!("add({i})"))?;
+        total += out.as_int().unwrap_or(0);
+    }
+    assert_eq!(total, (0..600).map(|i| i + 1).sum::<i32>());
+    let stats = realm.stats();
+    assert!(
+        stats.jit_tier1_compiles > 0,
+        "expected Tier-1 compile under zero Tier-2 budget, got {stats:?}"
+    );
+    assert_eq!(
+        stats.jit_tier2_compiles, 0,
+        "expected zero Tier-2 compiles when sync_tier2_budget_ns_per_sec == 0, got {stats:?}"
+    );
+    assert_eq!(stats.jit_compile_failures, 0);
+    Ok(())
+}

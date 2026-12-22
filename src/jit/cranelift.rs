@@ -10454,6 +10454,7 @@ mod tests {
             hotness: 0,
             ic_epoch: 0,
             index_feedback: Vec::new(),
+            has_loop: false,
         }
     }
 

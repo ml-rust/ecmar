@@ -507,11 +507,23 @@ impl Vm {
             };
             proto.hotness = proto.hotness.saturating_add(1);
             let crossed = proto.hotness == self.hot_threshold;
-            if crossed && optimize_proto(proto, &captured_locals) {
-                self.stats.tier1_compilations += 1;
+            if crossed {
+                if optimize_proto(proto, &captured_locals) {
+                    self.stats.tier1_compilations += 1;
+                }
+                proto.has_loop = proto
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
             }
             #[cfg(feature = "jit")]
-            let jit_crossed = proto.hotness == self.jit_threshold;
+            let target_jit_threshold = if proto.has_loop {
+                self.jit_threshold
+            } else {
+                self.jit_loop_free_threshold
+            };
+            #[cfg(feature = "jit")]
+            let jit_crossed = proto.hotness == target_jit_threshold;
             #[cfg(not(feature = "jit"))]
             let jit_crossed = false;
             (jit_crossed, proto.hotness >= self.hot_threshold)
