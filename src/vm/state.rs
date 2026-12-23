@@ -1277,12 +1277,315 @@ impl Vm {
         })
     }
 
+    /// Collects simple `var` identifier declarations in `stmts` for strict-eval
+    /// block isolation. Returns `false` if any hoisted `var` uses a destructuring
+    /// pattern or loop-header binding that cannot be rewritten simply.
+    fn collect_simple_eval_vars(
+        stmts: &[crate::ast::Stmt],
+        var_names: &mut Vec<String>,
+        seen: &mut crate::fxhash::FxHashSet<String>,
+        has_top_fn: &mut bool,
+        is_top_level: bool,
+    ) -> bool {
+        use crate::ast::{ForInit, Pattern, Stmt, VarKind};
+        for stmt in stmts {
+            match stmt {
+                Stmt::Function(_) if is_top_level => *has_top_fn = true,
+                Stmt::VarDecl {
+                    kind: VarKind::Var,
+                    pattern,
+                    ..
+                } => match pattern {
+                    Pattern::Ident(name) => {
+                        if seen.insert(name.clone()) {
+                            var_names.push(name.clone());
+                        }
+                    }
+                    _ => return false,
+                },
+                Stmt::VarDeclList(decls) => {
+                    if !Self::collect_simple_eval_vars(
+                        decls,
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        is_top_level,
+                    ) {
+                        return false;
+                    }
+                }
+                Stmt::Block(body) => {
+                    if !Self::collect_simple_eval_vars(body, var_names, seen, has_top_fn, false) {
+                        return false;
+                    }
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    if !Self::collect_simple_eval_vars(
+                        std::slice::from_ref(then_branch.as_ref()),
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                    if let Some(els) = else_branch
+                        && !Self::collect_simple_eval_vars(
+                            std::slice::from_ref(els.as_ref()),
+                            var_names,
+                            seen,
+                            has_top_fn,
+                            false,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::Labeled { body, .. }
+                | Stmt::With { body, .. } => {
+                    if !Self::collect_simple_eval_vars(
+                        std::slice::from_ref(body.as_ref()),
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+                Stmt::For { init, body, .. } => {
+                    if matches!(init, Some(ForInit::Vars(VarKind::Var, _))) {
+                        return false;
+                    }
+                    if !Self::collect_simple_eval_vars(
+                        std::slice::from_ref(body.as_ref()),
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+                Stmt::ForIn { kind, body, .. } | Stmt::ForOf { kind, body, .. } => {
+                    if *kind == Some(VarKind::Var) {
+                        return false;
+                    }
+                    if !Self::collect_simple_eval_vars(
+                        std::slice::from_ref(body.as_ref()),
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+                Stmt::Switch { cases, .. } => {
+                    for case in cases {
+                        if !Self::collect_simple_eval_vars(
+                            &case.body, var_names, seen, has_top_fn, false,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                Stmt::Try(try_stmt) => {
+                    if !Self::collect_simple_eval_vars(
+                        &try_stmt.block,
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                    if let Some(catch_body) = &try_stmt.catch_body
+                        && !Self::collect_simple_eval_vars(
+                            catch_body, var_names, seen, has_top_fn, false,
+                        )
+                    {
+                        return false;
+                    }
+                    if let Some(finally_body) = &try_stmt.finally_body
+                        && !Self::collect_simple_eval_vars(
+                            finally_body,
+                            var_names,
+                            seen,
+                            has_top_fn,
+                            false,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Rewrites simple `var x [= init]` statements inside a strict-eval block
+    /// into assignments targeting the hoisted `let x;` bindings.
+    fn rewrite_simple_eval_vars(stmts: &mut [crate::ast::Stmt]) {
+        use crate::ast::{AssignOp, Expr, Pattern, Stmt, VarKind};
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDecl {
+                    kind: VarKind::Var,
+                    pattern: Pattern::Ident(_),
+                    ..
+                } => {
+                    let prev = std::mem::replace(stmt, Stmt::Empty);
+                    if let Stmt::VarDecl {
+                        pattern: Pattern::Ident(name),
+                        init: Some(value),
+                        ..
+                    } = prev
+                    {
+                        *stmt = Stmt::Expr(Expr::Assign {
+                            op: AssignOp::Assign,
+                            target: Box::new(Expr::Ident(name)),
+                            value: Box::new(value),
+                        });
+                    }
+                }
+                Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
+                    Self::rewrite_simple_eval_vars(decls);
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::rewrite_simple_eval_vars(std::slice::from_mut(then_branch.as_mut()));
+                    if let Some(els) = else_branch {
+                        Self::rewrite_simple_eval_vars(std::slice::from_mut(els.as_mut()));
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::ForOf { body, .. }
+                | Stmt::Labeled { body, .. }
+                | Stmt::With { body, .. } => {
+                    Self::rewrite_simple_eval_vars(std::slice::from_mut(body.as_mut()));
+                }
+                Stmt::Switch { cases, .. } => {
+                    for case in cases {
+                        Self::rewrite_simple_eval_vars(&mut case.body);
+                    }
+                }
+                Stmt::Try(try_stmt) => {
+                    Self::rewrite_simple_eval_vars(&mut try_stmt.block);
+                    if let Some(catch_body) = &mut try_stmt.catch_body {
+                        Self::rewrite_simple_eval_vars(catch_body);
+                    }
+                    if let Some(finally_body) = &mut try_stmt.finally_body {
+                        Self::rewrite_simple_eval_vars(finally_body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Wraps a strict `eval` script body in a fresh block with hoisted `let`
+    /// bindings for any simple `var` declarations so neither `var` nor
+    /// `function` declarations leak into the caller or global environment.
+    pub(crate) fn isolate_strict_eval_vars(program: &mut crate::ast::Program) {
+        use crate::ast::{Expr, Pattern, Stmt, VarKind};
+        if program.is_module {
+            return;
+        }
+        let mut split = 0usize;
+        while split < program.body.len()
+            && matches!(&program.body[split], Stmt::Expr(Expr::String(_)))
+        {
+            split += 1;
+        }
+        if split >= program.body.len() {
+            return;
+        }
+        let mut var_names = Vec::new();
+        let mut seen = crate::fxhash::FxHashSet::default();
+        let mut has_top_fn = false;
+        let has_lex = program.body[split..].iter().any(|s| match s {
+            Stmt::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+            | Stmt::Class(_) => true,
+            Stmt::VarDeclList(decls) => Self::eval_needs_lexical_wrapper(decls),
+            _ => false,
+        });
+        if !Self::collect_simple_eval_vars(
+            &program.body[split..],
+            &mut var_names,
+            &mut seen,
+            &mut has_top_fn,
+            true,
+        ) {
+            return;
+        }
+        if var_names.is_empty() && !has_top_fn && !has_lex {
+            return;
+        }
+        let mut block_body = program.body.split_off(split);
+        if !var_names.is_empty() {
+            Self::rewrite_simple_eval_vars(&mut block_body);
+            let mut hoisted = Vec::with_capacity(var_names.len() + block_body.len());
+            for name in var_names {
+                hoisted.push(Stmt::VarDecl {
+                    kind: VarKind::Let,
+                    pattern: Pattern::Ident(name),
+                    init: None,
+                });
+            }
+            hoisted.extend(block_body);
+            block_body = hoisted;
+        }
+        program.body.push(Stmt::Block(block_body));
+    }
+
+    /// Executes a compiled script prototype using `this_val` as the frame receiver.
+    pub(crate) fn run_script_with_this(
+        &mut self,
+        entry_id: u32,
+        this_val: JsValue,
+    ) -> EcmaResult<JsValue> {
+        self.pending_exception = None;
+        let reg_count = self
+            .protos
+            .get(entry_id as usize)
+            .map_or(1, |p| p.reg_count);
+        let frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
+        let frame_idx = self.push_frame(frame)?;
+        let res = self.run_frame_loop(frame_idx);
+        let _ = self.pop_frame();
+        match res {
+            Ok(FrameExit::Return(v)) => Ok(v),
+            Ok(FrameExit::SuspendedYield { value, .. }) => Ok(value),
+            Ok(FrameExit::SuspendedAsync(p)) => Ok(JsValue::from_handle(p)),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Parses, compiles, and evaluates an ECMAScript script source string,
-    /// optionally forcing strict mode (used by direct `eval` inside strict frames).
+    /// optionally forcing strict mode and overriding `this` (used by direct
+    /// and indirect `eval`).
     pub(crate) fn eval_source_with_strict(
         &mut self,
         source: &str,
         strict: bool,
+        this_val: Option<JsValue>,
     ) -> EcmaResult<JsValue> {
         let strict_source;
         let eval_src = if !strict {
@@ -1300,7 +1603,10 @@ impl Vm {
         if strict && !program.body.is_empty() {
             program.body.insert(1, Self::void_zero_stmt());
         }
-        if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
+        let is_strict_eval = !program.is_module && Self::is_strict_script_body(&program.body);
+        if is_strict_eval {
+            Self::isolate_strict_eval_vars(&mut program);
+        } else if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
             let mut split = 0usize;
             while split < program.body.len()
                 && matches!(
@@ -1315,10 +1621,14 @@ impl Vm {
         }
         let (mut new_protos, entry_id) = Compiler::compile(&program)?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
-        if !program.is_module {
+        if !program.is_module && !is_strict_eval {
             self.predeclare_script_vars(&program, false)?;
         }
-        self.run_script(base_id + entry_id)
+        if let Some(tv) = this_val {
+            self.run_script_with_this(base_id + entry_id, tv)
+        } else {
+            self.run_script(base_id + entry_id)
+        }
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string,

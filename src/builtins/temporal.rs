@@ -4929,9 +4929,11 @@ fn canonical_iana_tz(tz: &str) -> String {
     let lower = tz.to_ascii_lowercase();
     match lower.as_str() {
         "utc" | "etc/utc" | "etc/uct" | "uct" | "z" | "gmt" | "etc/gmt" | "etc/gmt+0"
-        | "etc/gmt-0" | "etc/gmt0" | "gmt+0" | "gmt-0" | "gmt0" | "greenwich" | "universal"
-        | "zulu" => "UTC".to_string(),
+        | "etc/gmt-0" | "etc/gmt0" | "gmt+0" | "gmt-0" | "gmt0" | "greenwich" | "etc/greenwich"
+        | "universal" | "etc/universal" | "zulu" | "etc/zulu" => "UTC".to_string(),
         "asia/calcutta" => "Asia/Kolkata".to_string(),
+        "asia/choibalsan" | "asia/ulan_bator" => "Asia/Ulaanbaatar".to_string(),
+        "asia/istanbul" => "Europe/Istanbul".to_string(),
         "asia/saigon" => "Asia/Ho_Chi_Minh".to_string(),
         "asia/katmandu" => "Asia/Kathmandu".to_string(),
         "asia/rangoon" => "Asia/Yangon".to_string(),
@@ -4956,7 +4958,9 @@ fn canonical_iana_tz(tz: &str) -> String {
         "australia/yancowinna" => "Australia/Broken_Hill".to_string(),
         "america/atka" => "America/Adak".to_string(),
         "america/buenos_aires" => "America/Argentina/Buenos_Aires".to_string(),
-        "america/catamarca" | "america/comodrivadavia" => "America/Argentina/Catamarca".to_string(),
+        "america/catamarca" | "america/comodrivadavia" | "america/argentina/comodrivadavia" => {
+            "America/Argentina/Catamarca".to_string()
+        }
         "america/cordoba" | "america/rosario" => "America/Argentina/Cordoba".to_string(),
         "america/jujuy" => "America/Argentina/Jujuy".to_string(),
         "america/mendoza" => "America/Argentina/Mendoza".to_string(),
@@ -4977,7 +4981,35 @@ fn canonical_iana_tz(tz: &str) -> String {
         "america/godthab" => "America/Nuuk".to_string(),
         "america/coral_harbour" => "America/Atikokan".to_string(),
         "america/shiprock" | "us/mountain" => "America/Denver".to_string(),
-        "america/ensanada" => "America/Tijuana".to_string(),
+        "america/ensanada" | "america/ensenada" => "America/Tijuana".to_string(),
+        "antarctica/south_pole" => "Antarctica/McMurdo".to_string(),
+        "atlantic/faeroe" => "Atlantic/Faroe".to_string(),
+        "atlantic/jan_mayen" => "Arctic/Longyearbyen".to_string(),
+        "australia/currie" => "Australia/Hobart".to_string(),
+        "brazil/acre" => "America/Rio_Branco".to_string(),
+        "brazil/denoronha" => "America/Noronha".to_string(),
+        "brazil/east" => "America/Sao_Paulo".to_string(),
+        "brazil/west" => "America/Manaus".to_string(),
+        "cet" | "met" => "Europe/Brussels".to_string(),
+        "chile/continental" => "America/Santiago".to_string(),
+        "chile/easterisland" => "Pacific/Easter".to_string(),
+        "eet" => "Europe/Athens".to_string(),
+        "est" => "America/Panama".to_string(),
+        "hst" => "Pacific/Honolulu".to_string(),
+        "iran" => "Asia/Tehran".to_string(),
+        "libya" => "Africa/Tripoli".to_string(),
+        "mst" => "America/Phoenix".to_string(),
+        "mexico/bajanorte" => "America/Tijuana".to_string(),
+        "mexico/bajasur" => "America/Mazatlan".to_string(),
+        "mexico/general" => "America/Mexico_City".to_string(),
+        "navajo" => "America/Denver".to_string(),
+        "w-su" => "Europe/Moscow".to_string(),
+        "wet" => "Europe/Lisbon".to_string(),
+        "us/aleutian" => "America/Adak".to_string(),
+        "us/michigan" => "America/Detroit".to_string(),
+        "us/samoa" => "Pacific/Pago_Pago".to_string(),
+        "canada/saskatchewan" => "America/Regina".to_string(),
+        "canada/yukon" => "America/Whitehorse".to_string(),
         "europe/kiev" | "europe/uzhgorod" | "europe/zaporozhye" => "Europe/Kyiv".to_string(),
         "europe/belfast" => "Europe/London".to_string(),
         "europe/tiraspol" => "Europe/Chisinau".to_string(),
@@ -6328,6 +6360,14 @@ fn to_relative_to_full(
                 EcmaError::RangeError("Invalid time zone annotation in relativeTo".into())
             })?;
             let (tz_id, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
+            if !has_utc_designator(core) {
+                let ep = epoch_days_from_ymd(date.year, date.month, date.day);
+                if !(-100_000_000..=100_000_000).contains(&ep) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime wall-clock time is outside the representable range".into(),
+                    ));
+                }
+            }
             let epoch_ns = if has_utc_designator(core) {
                 ymd_time_to_epoch_ns(&date, &time, 0)?
             } else {
@@ -8302,14 +8342,6 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 "relativeTo is required for calendar units".into(),
             ));
         }
-        if let Some(zdt_ns) = rel_zdt_ns
-            && largest_rank >= 6
-            && zdt_ns.div_euclid(NS_PER_DAY) * NS_PER_DAY + NS_PER_DAY > MAX_INSTANT_NS
-        {
-            return Err(EcmaError::RangeError(
-                "Next day boundary is out of range".into(),
-            ));
-        }
         if is_blank {
             return alloc_with_data(vm, "Duration", TemporalDurationData::default());
         }
@@ -8412,7 +8444,13 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     rem != 0 && den != 0 && round_progress_up(neg, rem, den, quot % 2 == 0, r_mode);
                 let (chosen, chosen_date) = if round_up { (next, d2) } else { (base, d1) };
                 out = if largest_rank > smallest_rank {
-                    difference_calendar_date(rel, &chosen_date, largest_unit)?
+                    let mut bal = difference_calendar_date(rel, &chosen_date, largest_unit)?;
+                    if smallest_unit == "week" && bal.days != 0.0 {
+                        let w = (bal.days as i128) / 7;
+                        bal.weeks = if w == 0 { 0.0 } else { w as f64 };
+                        bal.days = 0.0;
+                    }
+                    bal
                 } else {
                     chosen
                 };
@@ -8569,6 +8607,23 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 return Ok(Vm::number_to_value(div_i128_exact(total_ns, div)));
             }
             if total_ns == 0 {
+                if rank >= 6 {
+                    let next_date = add_date_duration(
+                        &start_date,
+                        &TemporalDurationData {
+                            days: 1.0,
+                            ..Default::default()
+                        },
+                        "constrain",
+                    )?;
+                    let _ = zdt_local_to_epoch_ns(
+                        &zdt.time_zone,
+                        tz_off,
+                        &next_date,
+                        &start_time,
+                        "compatible",
+                    )?;
+                }
                 return Ok(Vm::number_to_value(0.0));
             }
             let dir: i128 = if total_ns < 0 { -1 } else { 1 };
@@ -11346,6 +11401,8 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             }
             let epoch_ns = if has_z {
                 ymd_time_to_epoch_ns(&date, &time, 0)?
+            } else if offset_ns.is_none() && !core.contains(['T', 't', ' ']) {
+                zdt_start_of_day_ns(&time_zone, &date)?
             } else {
                 let raw_off_s = extract_raw_offset_str(&s);
                 let match_minutes = raw_off_s.is_some_and(|r| !offset_str_has_seconds(r));
@@ -11919,6 +11976,14 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         }
         let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
         if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
+            && canonical_iana_tz(&az.time_zone) != canonical_iana_tz(&bz.time_zone)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between time zones {} and {}",
+                az.time_zone, bz.time_zone
+            )));
+        }
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
             && matches!(
                 opts.smallest_unit,
                 "hour" | "minute" | "second" | "millisecond" | "microsecond"
@@ -11995,6 +12060,14 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             )));
         }
         let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
+            && canonical_iana_tz(&az.time_zone) != canonical_iana_tz(&bz.time_zone)
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Cannot compute difference between time zones {} and {}",
+                az.time_zone, bz.time_zone
+            )));
+        }
         if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
             && matches!(
                 opts.smallest_unit,

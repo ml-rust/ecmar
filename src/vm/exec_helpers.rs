@@ -1691,7 +1691,9 @@ impl Vm {
             let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
                 && (self.globals.get("Function") == Some(&ctor)
                     || self.globals.get("RegExp") == Some(&ctor)
-                    || self.typed_array_protos.contains(&Some(proto)));
+                    || self.typed_array_protos.contains(&Some(proto))
+                    || self.array_buffer_proto == Some(proto)
+                    || self.data_view_proto == Some(proto));
             let mut final_proto = if defer_proto_lookup {
                 proto
             } else if let Some(nt) = new_target
@@ -3050,12 +3052,12 @@ impl Vm {
         step: JsValue,
         ys_site: Option<YieldStarSite>,
     ) -> EcmaResult<()> {
+        if !Self::is_js_object(step) {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
         if let Some(site) = ys_site {
-            if !Self::is_js_object(step) {
-                return Err(EcmaError::TypeError(
-                    "Iterator result is not an object".into(),
-                ));
-            }
             let fast_done =
                 self.iter_result_shape
                     .zip(step.as_handle())

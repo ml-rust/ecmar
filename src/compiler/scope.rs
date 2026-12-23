@@ -40,6 +40,8 @@ pub(super) struct Local {
     pub(super) reg: u16,
     pub(super) is_const: bool,
     pub(super) is_tdz: bool,
+    /// Immutable binding whose reassignment throws only in strict mode (e.g. named function expression).
+    pub(super) is_strict_only_const: bool,
     /// Declaration ordinal inside the function, stable across compile passes.
     pub(super) decl_id: u32,
     /// Context slot when an inner function captures this binding.
@@ -171,6 +173,8 @@ pub(super) struct FuncState {
     pub(super) eval_allow_new_target: bool,
     /// Whether direct `eval` inside this function runs inside a class field initializer.
     pub(super) eval_in_class_field_init: bool,
+    /// True while compiling a class `<static_init>` body executed synchronously during class definition.
+    pub(super) is_static_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub(super) eval_param_names: Vec<String>,
     /// Pending instance field and private method initializers for derived constructors,
@@ -242,6 +246,7 @@ impl FuncState {
             eval_allow_super_call: false,
             eval_allow_new_target: false,
             eval_in_class_field_init: false,
+            is_static_init: false,
             eval_param_names: Vec::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
@@ -897,6 +902,7 @@ impl Compiler {
             reg,
             is_const,
             is_tdz: false,
+            is_strict_only_const: false,
             decl_id,
             ctx_slot,
             lexical: false,
@@ -991,6 +997,24 @@ impl Compiler {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn set_local_strict_only_const(&mut self, reg: u16, value: bool) {
+        if let Some(state) = self.funcs.last_mut() {
+            for local in state.locals.iter_mut().rev() {
+                if local.reg == reg {
+                    local.is_strict_only_const = value;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_local_strict_only_const(&self, frame_idx: usize, reg: u16) -> bool {
+        self.funcs
+            .get(frame_idx)
+            .and_then(|state| state.locals.iter().rev().find(|l| l.reg == reg))
+            .is_some_and(|l| l.is_strict_only_const)
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {

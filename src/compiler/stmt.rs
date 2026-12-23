@@ -1856,6 +1856,8 @@ impl Compiler {
                             argc: 0,
                             call_ic_idx,
                         });
+                    } else if field.computed_key.is_none() {
+                        c.compile_expr_named(init, val_reg, &field.name)?;
                     } else {
                         c.compile_expr(init, val_reg)?;
                     }
@@ -2082,6 +2084,7 @@ impl Compiler {
             state.eval_allow_super_call = eval_allow_super_call;
             state.eval_allow_new_target = eval_allow_new_target;
             state.eval_in_class_field_init = eval_in_class_field_init;
+            state.is_static_init = func.name.as_deref() == Some("<static_init>");
             state.eval_param_names = eval_param_names.clone();
             state.with_depth = outer_with;
             state.outer_with_depth = outer_with;

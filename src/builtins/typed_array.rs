@@ -3835,6 +3835,11 @@ fn is_detached_buffer(vm: &Vm, buf_h: Handle) -> bool {
 }
 
 fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if vm.active_new_target.is_none_or(|nt| nt.is_undefined()) {
+        return Err(EcmaError::TypeError(
+            "Constructor DataView requires 'new'".into(),
+        ));
+    }
     let buf_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let Some(buf_h) = buf_val.as_handle().filter(|h| {
         matches!(

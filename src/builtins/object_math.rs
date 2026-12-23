@@ -1058,19 +1058,22 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
         HeapKind::Context => None,
         HeapKind::Function => match vm.heap.func(h) {
-            Some(f) => f
-                .proto()
-                .or(if f.is_async() && f.is_generator() {
-                    vm.async_generator_fn_proto
-                } else if f.is_generator() {
-                    vm.generator_fn_proto
-                } else if f.is_async() {
-                    vm.async_fn_proto
-                } else {
-                    None
-                })
-                .or(vm.function_proto)
-                .or(vm.object_proto),
+            Some(f) => {
+                let default = f
+                    .proto()
+                    .or(if f.is_async() && f.is_generator() {
+                        vm.async_generator_fn_proto
+                    } else if f.is_generator() {
+                        vm.generator_fn_proto
+                    } else if f.is_async() {
+                        vm.async_fn_proto
+                    } else {
+                        None
+                    })
+                    .or(vm.function_proto)
+                    .or(vm.object_proto);
+                vm.effective_builtin_proto(h, default)
+            }
             _ => vm.function_proto.or(vm.object_proto),
         },
         HeapKind::NativeFn => match vm.heap.native_fn(h) {
@@ -2832,7 +2835,7 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
 }
 
 fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> EcmaResult<()> {
-    if key != "length" && key != "name" {
+    if key != "length" && key != "name" && key != "prototype" {
         return Ok(());
     }
     let Some(orig_h) = orig.as_handle() else {
@@ -2846,6 +2849,19 @@ fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> Ec
         .get_property_descriptor(bag, key, &vm.shapes)
         .is_some()
     {
+        return Ok(());
+    }
+    if key == "prototype" {
+        if let Some(proto) = vm.ensure_fn_prototype(orig_h)? {
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, false));
+            let _ = vm.heap.define_property(
+                bag,
+                key,
+                JsValue::from_handle(proto),
+                desc,
+                &mut vm.shapes,
+            )?;
+        }
         return Ok(());
     }
     let del_marker = if key == "length" {
@@ -4559,7 +4575,7 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> EcmaResult<()> {
     let current = match vm.heap.cell(th) {
         Some(CellRef::Object(o)) => Some((o.proto(), o.frozen() || !o.extensible())),
-        Some(CellRef::Function(f)) => Some((f.proto(), false)),
+        Some(CellRef::Function(_)) => Some((get_proto_handle(vm, th), false)),
         Some(CellRef::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
         Some(
             CellRef::Array(_)
@@ -4618,6 +4634,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             }
             Some(CellMut::Function(mut f)) => {
                 f.set_proto(proto);
+                vm.instance_protos.insert(th, proto);
             }
             Some(CellMut::NativeFn(id)) => {
                 let nid = id.0;

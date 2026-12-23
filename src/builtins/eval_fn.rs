@@ -139,9 +139,27 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             match vm.heap.cell(cur_h) {
                 Some(CellRef::Object(o)) => o.proto(),
                 Some(CellRef::Array(_)) => vm.array_proto,
-                Some(CellRef::Function(f)) => f.proto().or(vm.function_proto),
+                Some(CellRef::Function(f)) => f.proto().or_else(|| {
+                    if f.is_generator() && f.is_async() {
+                        vm.async_generator_fn_proto.or(vm.function_proto)
+                    } else if f.is_generator() {
+                        vm.generator_fn_proto.or(vm.function_proto)
+                    } else if f.is_async() {
+                        vm.async_fn_proto.or(vm.function_proto)
+                    } else {
+                        vm.function_proto
+                    }
+                }),
                 Some(CellRef::NativeFn(id)) => {
                     vm.native_protos.get(&id.0).copied().or(vm.function_proto)
+                }
+                Some(CellRef::Iterator(_)) => crate::builtins::iterator_instance_proto(vm, cur_h),
+                Some(CellRef::Generator(g)) => {
+                    if g.is_async {
+                        vm.async_generator_proto
+                    } else {
+                        vm.generator_proto
+                    }
                 }
                 Some(CellRef::Map(_)) => vm.map_proto,
                 Some(CellRef::Set(_)) => vm.set_proto,
@@ -247,6 +265,11 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         None
     };
     let caller_strict = caller_ctx.as_ref().is_some_and(|(s, ..)| *s);
+    let caller_this = if caller_strict {
+        vm.frames.last().map(|f| f.this_val)
+    } else {
+        None
+    };
     if let Some((
         strict,
         allow_super_property,
@@ -286,11 +309,18 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         if strict && !program.body.is_empty() {
             program.body.insert(1, Vm::void_zero_stmt());
         }
+        if strict {
+            Vm::isolate_strict_eval_vars(&mut program);
+        }
         let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;
         let base_id = vm.rebase_and_load_protos(&mut new_protos);
-        return vm.run_script(base_id + entry_id);
+        return if let Some(tv) = caller_this {
+            vm.run_script_with_this(base_id + entry_id, tv)
+        } else {
+            vm.run_script(base_id + entry_id)
+        };
     }
-    vm.eval_source_with_strict(&source, caller_strict)
+    vm.eval_source_with_strict(&source, caller_strict, caller_this)
 }
 
 /// Coerces `val` to a string, calling a callable `toString()` method on non-string objects.
