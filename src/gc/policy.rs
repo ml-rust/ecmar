@@ -46,7 +46,7 @@ impl GcPolicy {
     /// Clamps the requested nursery to an eighth of `budget_bytes`, the bytes
     /// the program can still allocate under its limit.
     ///
-    /// The budget stays at least [`MIN_NURSERY_BYTES`], or the request if smaller.
+    /// The budget stays at least `MIN_NURSERY_BYTES`, or the request if smaller.
     pub fn set_heap_budget(&mut self, budget_bytes: u64) {
         self.nursery_budget = self
             .nursery_request

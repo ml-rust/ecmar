@@ -3225,7 +3225,7 @@ impl Heap {
         self.alloc_js_string(JsString::from_utf16_vec(units))
     }
 
-    /// Allocates a string from an atom-table property key, decoding [`UTF16_KEY_PREFIX`] if present.
+    /// Allocates a string from an atom-table property key, decoding `UTF16_KEY_PREFIX` if present.
     #[inline]
     pub fn alloc_str_from_key(&mut self, key: &str) -> EcmaResult<Handle> {
         if let Some(units) = decode_utf16_key(key) {
@@ -3235,7 +3235,7 @@ impl Heap {
         }
     }
 
-    /// Allocates a string `JsValue` from an atom-table property key, decoding [`UTF16_KEY_PREFIX`] if present.
+    /// Allocates a string `JsValue` from an atom-table property key, decoding `UTF16_KEY_PREFIX` if present.
     #[inline]
     pub fn alloc_string_from_key(&mut self, key: &str) -> EcmaResult<JsValue> {
         Ok(JsValue::from_handle(self.alloc_str_from_key(key)?))
@@ -3958,7 +3958,7 @@ impl Heap {
     }
 
     /// Returns the property-key encoding of `handle`: normal UTF-8 for well-formed strings,
-    /// or [`UTF16_KEY_PREFIX`] + hex UTF-16 units for strings containing lone surrogates.
+    /// or `UTF16_KEY_PREFIX` + hex UTF-16 units for strings containing lone surrogates.
     #[inline]
     pub fn get_string_key(&self, handle: Handle) -> Option<Cow<'_, str>> {
         let s = self.js_string(handle)?;
