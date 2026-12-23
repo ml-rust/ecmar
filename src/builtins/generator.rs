@@ -143,11 +143,10 @@ fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 
 /// Allocates a standard `{ value, done }` iterator result object.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
-    let _ = vm.heap.set_property(obj, "value", value, &mut vm.shapes)?;
-    let _ = vm
+    let shape = vm.iter_result_shape()?;
+    let obj = vm
         .heap
-        .set_property(obj, "done", JsValue::from_bool(done), &mut vm.shapes)?;
+        .alloc_object_with_inline(vm.object_proto, shape, &[value, JsValue::from_bool(done)])?;
     Ok(JsValue::from_handle(obj))
 }
 

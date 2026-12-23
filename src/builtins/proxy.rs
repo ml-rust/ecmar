@@ -188,14 +188,85 @@ fn with_proxy_guard<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> EcmaResult<T>) ->
     res
 }
 
+/// Borrowed or stack-formatted property key, avoiding heap `String` allocation for symbols.
+enum KeyBuf<'a> {
+    Cow(std::borrow::Cow<'a, str>),
+    Symbol { buf: [u8; 32], len: usize },
+}
+
+impl KeyBuf<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            KeyBuf::Cow(c) => c.as_ref(),
+            KeyBuf::Symbol { buf, len } => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+        }
+    }
+}
+
+#[inline]
+fn key_buf(vm: &Vm, key: JsValue) -> KeyBuf<'_> {
+    if let Some(s) = vm.heap.as_str(key) {
+        return KeyBuf::Cow(s);
+    }
+    if let Some(h) = key.as_handle()
+        && let Some(HeapObject::Symbol(sym)) = vm.heap.get(h)
+    {
+        let mut buf = [0u8; 32];
+        let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
+        let mut pos = prefix.len();
+        buf[..pos].copy_from_slice(prefix);
+        let mut n = sym.id;
+        let mut digits = [0u8; 20];
+        let mut dlen = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while n > 0 {
+                digits[dlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                dlen += 1;
+            }
+        }
+        while dlen > 0 {
+            dlen -= 1;
+            buf[pos] = digits[dlen];
+            pos += 1;
+        }
+        return KeyBuf::Symbol { buf, len: pos };
+    }
+    KeyBuf::Cow(std::borrow::Cow::Owned(vm.format_value(key)))
+}
+
 /// Looks up a trap function on a proxy's handler object.
 pub(crate) fn get_proxy_trap(
     vm: &mut Vm,
     handler: JsValue,
     trap_name: &str,
 ) -> EcmaResult<Option<JsValue>> {
-    if handler.as_handle().is_none() {
+    let Some(h) = handler.as_handle() else {
         return Ok(None);
+    };
+    if h.kind() == HeapKind::Object
+        && let Some(HeapObject::Object(o)) = vm.heap.get(h)
+        && o.dict.is_none()
+        && let Some(slot) = vm.shapes.lookup(o.shape, trap_name)
+        && o.descriptors.as_ref().is_none_or(|d| !d.contains_key(&slot))
+    {
+        let trap = vm
+            .heap
+            .get_object_slot(h, slot)
+            .unwrap_or_else(JsValue::undefined);
+        if trap.is_nullish() {
+            return Ok(None);
+        }
+        if !is_callable(trap) {
+            return Err(EcmaError::TypeError(format!(
+                "Proxy trap '{trap_name}' is not a function"
+            )));
+        }
+        return Ok(Some(trap));
     }
     let trap = vm.get_prop_ic(handler, trap_name, u32::MAX, 0)?;
     if trap.is_nullish() {
@@ -207,6 +278,66 @@ pub(crate) fn get_proxy_trap(
         )));
     }
     Ok(Some(trap))
+}
+
+/// Returns `true` when `handler` is a plain non-dict `Object` whose prototype chain consists
+/// solely of plain non-dict `Object`s with no `trap_name` property (or a nullish plain data slot).
+#[inline]
+fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
+    let mut cur = handler.as_handle();
+    let mut depth = 0usize;
+    while let Some(h) = cur {
+        if depth > MAX_PROTO_DEPTH || h.kind() != HeapKind::Object {
+            return false;
+        }
+        if Some(h) == vm.global_this.as_handle() {
+            return false;
+        }
+        depth += 1;
+        let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+            return false;
+        };
+        if o.dict.is_some() {
+            return false;
+        }
+        if let Some(slot) = vm.shapes.lookup(o.shape, trap_name) {
+            if o.descriptors
+                .as_ref()
+                .is_some_and(|d| d.contains_key(&slot))
+            {
+                return false;
+            }
+            let val = vm
+                .heap
+                .get_object_slot(h, slot)
+                .unwrap_or_else(JsValue::undefined);
+            return val.is_nullish();
+        }
+        cur = o.proto;
+    }
+    true
+}
+
+/// Returns `Ok(Some(slot))` if `obj_h` is a non-dict plain `Object` with a writable own data
+/// property named `name`. Returns `Err(())` if `obj_h` has a non-writable own data property or
+/// own accessor property. Returns `Ok(None)` if absent or in dict mode.
+#[inline]
+fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option<u32>, ()> {
+    let Some(HeapObject::Object(o)) = vm.heap.get(obj_h) else {
+        return Ok(None);
+    };
+    if o.dict.is_some() {
+        return Ok(None);
+    }
+    let Some(slot) = vm.shapes.lookup(o.shape, name) else {
+        return Ok(None);
+    };
+    if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+        && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
+    {
+        return Err(());
+    }
+    Ok(Some(slot))
 }
 
 fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
@@ -232,8 +363,8 @@ fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
 }
 
 fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue) -> EcmaResult<()> {
-    let key_str = vm.to_property_key(key);
-    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, &key_str) else {
+    let key_str = key_buf(vm, key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
         return Ok(());
     };
     if td.attrs.configurable {
@@ -259,8 +390,8 @@ fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue)
 }
 
 fn check_set_invariants(vm: &Vm, target: JsValue, key: JsValue, value: JsValue) -> EcmaResult<()> {
-    let key_str = vm.to_property_key(key);
-    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, &key_str) else {
+    let key_str = key_buf(vm, key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
         return Ok(());
     };
     if td.attrs.configurable {
@@ -501,8 +632,8 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
             let out = vm.call_value(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if !result {
-                let key_str = vm.to_property_key(key);
-                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, &key_str) {
+                let key_str = key_buf(vm, key);
+                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, key_str.as_str()) {
                     if is_non_configurable(&desc_opt) {
                         return Err(EcmaError::TypeError(
                             "'has' on proxy: trap returned falsish for property which exists in the proxy target as non-configurable".into(),
@@ -1348,8 +1479,8 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         if h.kind() == HeapKind::Proxy {
             return proxy_get(vm, h, key, receiver);
         }
-        let name = vm.to_property_key(key);
-        match find_ordinary_property(vm, h, &name) {
+        let name = key_buf(vm, key);
+        match find_ordinary_property(vm, h, name.as_str()) {
             PropLookup::Accessor {
                 getter: Some(g), ..
             } => return vm.call_value(g, receiver, &[]),
@@ -1372,6 +1503,95 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         if h.kind() == HeapKind::Proxy {
             let ok = proxy_set(vm, h, key, value, receiver)?;
             return Ok(JsValue::from_bool(ok));
+        }
+        enum SetAction {
+            Return(JsValue),
+            WriteSlot(Handle, u32),
+            CallSetter(JsValue),
+            ForwardProxy(Handle),
+            Slow,
+        }
+        let action = {
+            let name = key_buf(vm, key);
+            let name_str = name.as_str();
+            if h.kind() == HeapKind::TypedArray
+                && vm.typed_array_numeric_index(h, name_str).is_some()
+            {
+                SetAction::Slow
+            } else {
+                match find_ordinary_property(vm, h, name_str) {
+                    PropLookup::Accessor {
+                        setter: Some(s), ..
+                    } => SetAction::CallSetter(s),
+                    PropLookup::Accessor { setter: None, .. } => {
+                        SetAction::Return(JsValue::from_bool(false))
+                    }
+                    PropLookup::Proxy(proto_h) => SetAction::ForwardProxy(proto_h),
+                    PropLookup::Data { writable: false, .. } => {
+                        SetAction::Return(JsValue::from_bool(false))
+                    }
+                    PropLookup::Data { writable: true, .. } | PropLookup::NotFound => {
+                        match receiver.as_handle() {
+                            Some(recv_h) if recv_h.kind() == HeapKind::Object => {
+                                match lookup_writable_own_slot(vm, recv_h, name_str) {
+                                    Ok(Some(slot)) => SetAction::WriteSlot(recv_h, slot),
+                                    Err(()) => SetAction::Return(JsValue::from_bool(false)),
+                                    Ok(None) => SetAction::Slow,
+                                }
+                            }
+                            Some(recv_h) if recv_h.kind() == HeapKind::Proxy => {
+                                match vm.heap.get(recv_h) {
+                                    Some(HeapObject::Proxy(px))
+                                        if !px.revoked
+                                            && has_no_trap_fast(
+                                                vm,
+                                                px.handler,
+                                                "getOwnPropertyDescriptor",
+                                            )
+                                            && has_no_trap_fast(
+                                                vm,
+                                                px.handler,
+                                                "defineProperty",
+                                            ) =>
+                                    {
+                                        if let Some(rt_h) = px.target.as_handle()
+                                            && rt_h.kind() == HeapKind::Object
+                                        {
+                                            match lookup_writable_own_slot(vm, rt_h, name_str) {
+                                                Ok(Some(slot)) => SetAction::WriteSlot(rt_h, slot),
+                                                Err(()) => {
+                                                    SetAction::Return(JsValue::from_bool(false))
+                                                }
+                                                Ok(None) => SetAction::Slow,
+                                            }
+                                        } else {
+                                            SetAction::Slow
+                                        }
+                                    }
+                                    _ => SetAction::Slow,
+                                }
+                            }
+                            _ => SetAction::Slow,
+                        }
+                    }
+                }
+            }
+        };
+        match action {
+            SetAction::Return(v) => return Ok(v),
+            SetAction::WriteSlot(obj_h, slot) => {
+                let ok = vm.heap.set_object_slot_in_place(obj_h, slot, value);
+                return Ok(JsValue::from_bool(ok));
+            }
+            SetAction::CallSetter(s) => {
+                vm.call_value(s, receiver, &[value])?;
+                return Ok(JsValue::from_bool(true));
+            }
+            SetAction::ForwardProxy(proto_h) => {
+                let ok = proxy_set(vm, proto_h, key, value, receiver)?;
+                return Ok(JsValue::from_bool(ok));
+            }
+            SetAction::Slow => {}
         }
         let name = vm.to_property_key(key).into_owned();
         if h.kind() == HeapKind::TypedArray
@@ -1422,11 +1642,21 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let target = require_object_arg(args, "has")?;
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let key = to_proxy_key(vm, raw_key)?;
-    if let Some(h) = target.as_handle()
-        && h.kind() == HeapKind::Proxy
-    {
-        let ok = proxy_has(vm, h, key)?;
-        return Ok(JsValue::from_bool(ok));
+    if let Some(h) = target.as_handle() {
+        if h.kind() == HeapKind::Proxy {
+            let ok = proxy_has(vm, h, key)?;
+            return Ok(JsValue::from_bool(ok));
+        }
+        if h.kind() == HeapKind::Object {
+            let name = key_buf(vm, key);
+            if vm
+                .heap
+                .get_own_property(h, name.as_str(), &vm.shapes)
+                .is_some()
+            {
+                return Ok(JsValue::from_bool(true));
+            }
+        }
     }
     Ok(JsValue::from_bool(vm.has_property(target, key)))
 }

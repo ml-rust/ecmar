@@ -725,6 +725,8 @@ pub struct Vm {
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
     pub(crate) regexp_match_bag_shape: Option<ShapeId>,
+    /// Cached hidden class for `{ value, done }` iterator result objects.
+    pub(crate) iter_result_shape: Option<ShapeId>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
     pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
     /// Single-entry weak cache of the most recent regex match/capture result (cleared on GC).
@@ -1019,6 +1021,7 @@ impl Vm {
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
             regexp_match_bag_shape: None,
+            iter_result_shape: None,
             regex_cache: FxHashMap::default(),
             regex_exec_cache: None,
             last_regexp_hit: None,
@@ -1757,6 +1760,18 @@ impl Vm {
         self.regexp_match_bag_shape = Some(s3);
         Ok(s3)
     }
+
+    /// Returns the cached hidden class for `{ value, done }` iterator result objects.
+    pub(crate) fn iter_result_shape(&mut self) -> EcmaResult<ShapeId> {
+        if let Some(shape) = self.iter_result_shape {
+            return Ok(shape);
+        }
+        let (s1, _, _) = self.shapes.try_transition(ShapeId::ROOT, "value")?;
+        let (s2, _, _) = self.shapes.try_transition(s1, "done")?;
+        self.iter_result_shape = Some(s2);
+        Ok(s2)
+    }
+
 
     /// Attaches a static property onto a native function or constructor by `NativeFnId`.
     pub(crate) fn set_native_prop(

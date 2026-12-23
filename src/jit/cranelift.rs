@@ -31,7 +31,9 @@ use crate::jit::ir::{
     self, ObjectLiteralInitAction, ObjectLiteralInitPlan, VirtualAccess, VirtualAllocKind,
     VirtualAllocPlan, WrappingFusion, WrappingOp,
 };
-use crate::jit::runtime::{JitContext, JitHelpers};
+use crate::jit::runtime::{
+    JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_RETURN,
+};
 use crate::value::JsValue;
 use crate::vm::GlobalIcEntry;
 
@@ -614,6 +616,9 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::SetPrivate { .. }
             | OpCode::InitPrivate { .. }
             | OpCode::ToString { .. }
+            | OpCode::PushTry { .. }
+            | OpCode::PopTry
+            | OpCode::EndFinally { .. }
     )
 }
 
@@ -798,6 +803,19 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::AttachAccessorKey {
             ctor, key, func, ..
         } => valid_reg(ctor) && valid_reg(key) && valid_reg(func),
+        OpCode::PushTry {
+            catch_target,
+            catch_reg,
+            finally_target,
+        } => {
+            valid_reg(catch_reg)
+                && (catch_target == u32::MAX || valid_target(catch_target))
+                && (finally_target == u32::MAX || valid_target(finally_target))
+        }
+        OpCode::PopTry => true,
+        OpCode::EndFinally { finally_target } => {
+            finally_target == u32::MAX || valid_target(finally_target)
+        }
         _ => false,
     }
 }
@@ -1904,6 +1922,21 @@ fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<us
             | OpCode::JumpIfNullish { target, .. }
             | OpCode::JumpIfUndef { target, .. } => {
                 starts.insert(target as usize);
+                if idx + 1 < code.len() {
+                    starts.insert(idx + 1);
+                }
+            }
+            OpCode::PushTry {
+                catch_target,
+                finally_target,
+                ..
+            } => {
+                if catch_target != u32::MAX {
+                    starts.insert(catch_target as usize);
+                }
+                if finally_target != u32::MAX {
+                    starts.insert(finally_target as usize);
+                }
                 if idx + 1 < code.len() {
                     starts.insert(idx + 1);
                 }
@@ -3251,6 +3284,9 @@ fn emit_op(
             | OpCode::LoopBack { .. }
             | OpCode::Throw { .. }
             | OpCode::ThrowTypeError { .. }
+            | OpCode::PushTry { .. }
+            | OpCode::PopTry
+            | OpCode::EndFinally { .. }
             | OpCode::Return { .. }
     ) {
         state.flush_and_clear_local_f64(builder);
@@ -3531,6 +3567,26 @@ fn emit_op(
         | OpCode::InheritClass { .. }
         | OpCode::SetPrivate { .. }
         | OpCode::InitPrivate { .. } => emit_single_op_fallback(builder, state, pc, None),
+        OpCode::PushTry { .. } | OpCode::PopTry | OpCode::EndFinally { .. } => {
+            let frame_idx_v = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, frame_idx) as i32,
+            );
+            let is_shadow = builder.ins().icmp_imm_s(IntCC::Equal, frame_idx_v, -1);
+            let shadow_bb = builder.create_block();
+            let real_bb = builder.create_block();
+            builder
+                .ins()
+                .brif(is_shadow, shadow_bb, &[], real_bb, &[]);
+            builder.switch_to_block(shadow_bb);
+            builder.seal_block(shadow_bb);
+            state.jump_deopt(builder, pc);
+            builder.switch_to_block(real_bb);
+            builder.seal_block(real_bb);
+            emit_single_op_fallback(builder, state, pc, None)
+        }
         OpCode::PrepareIndexKey { obj, key } => {
             if state.find_active_hoisted_ta(obj).is_some()
                 && (state.active_i32_var(key).is_some() || state.active_f64_var(key).is_some())
@@ -3610,10 +3666,51 @@ fn emit_single_op_fallback(
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, exec_single_op));
     let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-    let _ = builder
+    let inst = builder
         .ins()
         .call_indirect(state.sigs.exec_single_op, fn_ptr, &[state.ctx_ptr, pc_v]);
+    let status = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
+
+    let is_bail = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_BAILOUT));
+    let bail_bb = builder.create_block();
+    let check_ret_bb = builder.create_block();
+    builder
+        .ins()
+        .brif(is_bail, bail_bb, &[], check_ret_bb, &[]);
+
+    builder.switch_to_block(bail_bb);
+    builder.seal_block(bail_bb);
+    let rpc = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, resume_pc) as i32,
+    );
+    builder.def_var(state.resume_pc_var, rpc);
+    builder.ins().jump(state.bailout_block, &[]);
+
+    builder.switch_to_block(check_ret_bb);
+    builder.seal_block(check_ret_bb);
+    let is_ret = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_RETURN));
+    let ret_bb = builder.create_block();
+    let cont_bb = builder.create_block();
+    builder.ins().brif(is_ret, ret_bb, &[], cont_bb, &[]);
+
+    builder.switch_to_block(ret_bb);
+    builder.seal_block(ret_bb);
+    state.flush_exit_state(builder);
+    let ok_code = builder
+        .ins()
+        .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
+    builder.ins().return_(&[ok_code]);
+
+    builder.switch_to_block(cont_bb);
+    builder.seal_block(cont_bb);
     state.check_helper_error(builder, pc + 1);
     state.reload_fast_meta(builder);
     if let Some(dst) = dst_opt

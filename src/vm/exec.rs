@@ -2890,35 +2890,79 @@ impl Vm {
             OpCode::ArraySpread { arr, src } => {
                 let a = self.read_reg(frame_idx, arr);
                 let s = self.read_reg(frame_idx, src);
-                let items = match s.as_handle() {
-                    Some(sh) => match sh.kind() {
-                        HeapKind::Array => match self.heap.get(sh) {
-                            Some(HeapObject::Array(vec)) => vec.clone(),
-                            _ => Vec::new(),
-                        },
-                        HeapKind::TypedArray => {
-                            let len = match self.heap.get(sh) {
-                                Some(HeapObject::TypedArray(ta)) => ta.length,
-                                _ => 0,
-                            };
-                            let mut out = Vec::with_capacity(len);
-                            for i in 0..len {
-                                if let Some(v) =
-                                    crate::builtins::typed_array_get_mut(&mut self.heap, sh, i)
-                                {
-                                    out.push(v);
+                let mut copied_inline = false;
+                if let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle())
+                    && sh.kind() == HeapKind::Array
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&sh))
+                {
+                    const STACK_SPREAD_CAP: usize = 16;
+                    let mut stack_buf = [JsValue::undefined(); STACK_SPREAD_CAP];
+                    let inline_len = match self.heap.get(sh) {
+                        Some(HeapObject::Array(vec))
+                            if vec.len() <= STACK_SPREAD_CAP
+                                && !vec.iter().any(|v| v.is_empty()) =>
+                        {
+                            let len = vec.len();
+                            stack_buf[..len].copy_from_slice(vec);
+                            Some(len)
+                        }
+                        _ => None,
+                    };
+                    if let Some(len) = inline_len {
+                        if len > 0 {
+                            self.heap.grow_accounting(len.saturating_mul(8))?;
+                            if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
+                                vec.extend_from_slice(&stack_buf[..len]);
+                            }
+                        }
+                        copied_inline = true;
+                    }
+                }
+                if !copied_inline {
+                    let items = match s.as_handle() {
+                        Some(sh) => match sh.kind() {
+                            HeapKind::Array
+                                if (self.array_props_len == 0
+                                    || !self.array_props.contains_key(&sh)) =>
+                            {
+                                match self.heap.get(sh) {
+                                    Some(HeapObject::Array(vec))
+                                        if !vec.iter().any(|v| v.is_empty()) =>
+                                    {
+                                        vec.clone()
+                                    }
+                                    Some(HeapObject::Array(_)) => {
+                                        crate::builtins::collect_iterable(self, s)?
+                                    }
+                                    _ => Vec::new(),
                                 }
                             }
-                            out
+                            HeapKind::TypedArray => {
+                                let len = match self.heap.get(sh) {
+                                    Some(HeapObject::TypedArray(ta)) => ta.length,
+                                    _ => 0,
+                                };
+                                let mut out = Vec::with_capacity(len);
+                                for i in 0..len {
+                                    if let Some(v) =
+                                        crate::builtins::typed_array_get_mut(&mut self.heap, sh, i)
+                                    {
+                                        out.push(v);
+                                    }
+                                }
+                                out
+                            }
+                            _ => crate::builtins::collect_iterable(self, s)?,
+                        },
+                        None => Vec::new(),
+                    };
+                    if let Some(h) = a.as_handle()
+                        && !items.is_empty()
+                    {
+                        self.heap.grow_accounting(items.len().saturating_mul(8))?;
+                        if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
+                            vec.extend(items);
                         }
-                        _ => crate::builtins::collect_iterable(self, s)?,
-                    },
-                    None => Vec::new(),
-                };
-                if let Some(h) = a.as_handle() {
-                    self.heap.grow_accounting(items.len().saturating_mul(8))?;
-                    if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
-                        vec.extend(items);
                     }
                 }
             }
@@ -2957,9 +3001,83 @@ impl Vm {
                             }
                         }
                     } else {
-                        for k in self.own_keys(s) {
-                            if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
-                                let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                        let plain_pair = if dh != sh {
+                            match (self.heap.get(sh), self.heap.get(dh)) {
+                                (
+                                    Some(HeapObject::Object(src_o)),
+                                    Some(HeapObject::Object(dst_o)),
+                                ) if src_o.dict.is_none()
+                                    && src_o.descriptors.is_none()
+                                    && !dst_o.frozen
+                                    && dst_o.extensible
+                                    && dst_o.dict.is_none()
+                                    && dst_o.descriptors.is_none() =>
+                                {
+                                    Some((src_o.shape, src_o.slot_len))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((src_shape, src_slot_len)) = plain_pair {
+                            const STACK_OBJ_CAP: usize = 8;
+                            let mut copied_inline = false;
+                            if (src_slot_len as usize) <= STACK_OBJ_CAP {
+                                let mut stack_entries: [Option<(std::sync::Arc<str>, JsValue)>;
+                                    STACK_OBJ_CAP] = Default::default();
+                                let mut count = 0usize;
+                                {
+                                    let keys = self.shapes.keys(src_shape);
+                                    for (idx, k) in keys.iter().enumerate() {
+                                        if idx >= src_slot_len as usize {
+                                            break;
+                                        }
+                                        if Self::is_symbol_key(k) {
+                                            continue;
+                                        }
+                                        if let Some(v) = self.heap.get_object_slot(sh, idx as u32)
+                                        {
+                                            stack_entries[count] =
+                                                Some((std::sync::Arc::clone(k), v));
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                                for entry in stack_entries.iter().take(count) {
+                                    if let Some((k, v)) = entry {
+                                        let _ = self
+                                            .heap
+                                            .set_property(dh, k, *v, &mut self.shapes)?;
+                                    }
+                                }
+                                copied_inline = true;
+                            }
+                            if !copied_inline {
+                                let entries: Vec<(std::sync::Arc<str>, JsValue)> = {
+                                    let keys = self.shapes.keys(src_shape);
+                                    keys.iter()
+                                        .enumerate()
+                                        .take(src_slot_len as usize)
+                                        .filter(|(_, k)| !Self::is_symbol_key(k))
+                                        .filter_map(|(idx, k)| {
+                                            self.heap
+                                                .get_object_slot(sh, idx as u32)
+                                                .map(|v| (std::sync::Arc::clone(k), v))
+                                        })
+                                        .collect()
+                                };
+                                for (k, v) in &entries {
+                                    let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
+                                }
+                            }
+                        } else {
+                            for k in self.own_keys(s) {
+                                if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes)
+                                {
+                                    let _ =
+                                        self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                                }
                             }
                         }
                     }

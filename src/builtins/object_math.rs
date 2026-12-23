@@ -1515,12 +1515,46 @@ fn console_emit(vm: &mut Vm, level: ConsoleLevel, args: &[JsValue]) -> EcmaResul
     Ok(JsValue::undefined())
 }
 
+#[inline]
+fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId, usize)> {
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+        return None;
+    };
+    if o.dict.is_some() || o.descriptors.is_some() {
+        return None;
+    }
+    let keys = vm.shapes.keys(o.shape);
+    if keys.len() != o.slot_len as usize {
+        return None;
+    }
+    for k in keys {
+        if Vm::is_symbol_key(k) || k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    Some((o.shape, keys.len()))
+}
+
 fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     if target.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
+    }
+    if let Some(h) = target.as_handle()
+        && let Some((shape, len)) = plain_object_fast_shape(vm, h)
+    {
+        let mut vals = vm.heap.take_reusable_array_vec(len);
+        for i in 0..len {
+            let key = &vm.shapes.keys(shape)[i];
+            vals.push(JsValue::from_handle(vm.heap.alloc_str(key)?));
+        }
+        let arr = vm.heap.alloc_array(vals)?;
+        return Ok(JsValue::from_handle(arr));
     }
     let keys = if let Some(h) = target.as_handle() {
         match h.kind() {
@@ -1572,6 +1606,20 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
+    }
+    if let Some(h) = target.as_handle()
+        && let Some((_shape, len)) = plain_object_fast_shape(vm, h)
+    {
+        let mut vals = vm.heap.take_reusable_array_vec(len);
+        for i in 0..len {
+            let v = vm
+                .heap
+                .get_object_slot(h, i as u32)
+                .unwrap_or_else(JsValue::undefined);
+            vals.push(v);
+        }
+        let out = vm.heap.alloc_array(vals)?;
+        return Ok(JsValue::from_handle(out));
     }
     let mut vals = Vec::new();
     if let Some(h) = target.as_handle() {
@@ -1633,6 +1681,26 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
+    }
+    if let Some(h) = target.as_handle()
+        && let Some((shape, len)) = plain_object_fast_shape(vm, h)
+    {
+        let mut pairs = vm.heap.take_reusable_array_vec(len);
+        for i in 0..len {
+            let v = vm
+                .heap
+                .get_object_slot(h, i as u32)
+                .unwrap_or_else(JsValue::undefined);
+            let key = &vm.shapes.keys(shape)[i];
+            let kv = JsValue::from_handle(vm.heap.alloc_str(key)?);
+            let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+            pair_vec.push(kv);
+            pair_vec.push(v);
+            let pair = vm.heap.alloc_array(pair_vec)?;
+            pairs.push(JsValue::from_handle(pair));
+        }
+        let out = vm.heap.alloc_array(pairs)?;
+        return Ok(JsValue::from_handle(out));
     }
     let mut pairs = Vec::new();
     if let Some(h) = target.as_handle() {
