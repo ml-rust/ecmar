@@ -357,10 +357,14 @@ fn exec_temp_op<const N: usize>(
     let is_shadow = frame_idx == usize::MAX;
     let temp_base = vm.reg_stack.len();
     vm.reg_stack.extend_from_slice(&init_regs);
-    let temp_frame = crate::vm::Frame::new(proto_id, temp_base, N, JsValue::from_bits(this_bits));
+    let mut temp_frame =
+        crate::vm::Frame::new(proto_id, temp_base, N, JsValue::from_bits(this_bits));
     // A shadow context runs on the top JIT frame. The temporary record replaces it,
-    // so stack traces list the function once.
-    let shadow_saved = if is_shadow && vm.frames.last().is_some_and(|f| f.is_jit()) {
+    // so stack traces list the function once; keep `callee` rooted across GC.
+    let shadow_saved = if is_shadow
+        && let Some(top) = vm.frames.last().filter(|f| f.is_jit())
+    {
+        temp_frame.callee = top.callee;
         vm.frames.replace_top(temp_frame)
     } else {
         None
@@ -3057,8 +3061,10 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             let mut temp =
                 crate::vm::Frame::new(proto_id, reg_base, reg_count, JsValue::from_bits(this_bits));
             temp.ip = next_pc;
-            // The temporary record replaces the top JIT frame, so traces list the function once.
-            let saved = if vm.frames.last().is_some_and(|f| f.is_jit()) {
+            // The temporary record replaces the top JIT frame, so traces list the function once;
+            // keep `callee` rooted across GC.
+            let saved = if let Some(top) = vm.frames.last().filter(|f| f.is_jit()) {
+                temp.callee = top.callee;
                 vm.frames.replace_top(temp)
             } else {
                 None
