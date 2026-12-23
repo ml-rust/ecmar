@@ -3637,9 +3637,9 @@ impl Vm {
             }
             OpCode::Sub { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(ba.wrapping_sub(bb))?;
+                        let r = self.heap.alloc_js_bigint(ba.sub(&bb))?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3655,9 +3655,9 @@ impl Vm {
             }
             OpCode::Mul { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(ba.wrapping_mul(bb))?;
+                        let r = self.heap.alloc_js_bigint(ba.mul(&bb))?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3673,12 +3673,12 @@ impl Vm {
             }
             OpCode::Div { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        if bb == 0 {
-                            return Err(EcmaError::RangeError("Division by zero".into()));
-                        }
-                        let r = self.heap.alloc_bigint(ba.wrapping_div(bb))?;
+                        let q = ba
+                            .div(&bb)
+                            .ok_or_else(|| EcmaError::RangeError("Division by zero".into()))?;
+                        let r = self.heap.alloc_js_bigint(q)?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3694,12 +3694,12 @@ impl Vm {
             }
             OpCode::Mod { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        if bb == 0 {
-                            return Err(EcmaError::RangeError("Division by zero".into()));
-                        }
-                        let r = self.heap.alloc_bigint(ba.wrapping_rem(bb))?;
+                        let rem = ba
+                            .rem(&bb)
+                            .ok_or_else(|| EcmaError::RangeError("Division by zero".into()))?;
+                        let r = self.heap.alloc_js_bigint(rem)?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3721,9 +3721,9 @@ impl Vm {
             }
             OpCode::BitAnd { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(ba & bb)?;
+                        let r = self.heap.alloc_js_bigint(ba.bit_and(&bb))?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3740,9 +3740,9 @@ impl Vm {
             }
             OpCode::BitOr { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(ba | bb)?;
+                        let r = self.heap.alloc_js_bigint(ba.bit_or(&bb))?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3759,9 +3759,9 @@ impl Vm {
             }
             OpCode::BitXor { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(ba ^ bb)?;
+                        let r = self.heap.alloc_js_bigint(ba.bit_xor(&bb))?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3778,9 +3778,12 @@ impl Vm {
             }
             OpCode::Shl { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(bigint_shl(ba, bb))?;
+                        let shifted = ba
+                            .shl(&bb)
+                            .map_err(|msg| EcmaError::RangeError(msg.into()))?;
+                        let r = self.heap.alloc_js_bigint(shifted)?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3797,9 +3800,12 @@ impl Vm {
             }
             OpCode::Shr { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+                match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                     (Some(ba), Some(bb)) => {
-                        let r = self.heap.alloc_bigint(bigint_shr(ba, bb))?;
+                        let shifted = ba
+                            .shr(&bb)
+                            .map_err(|msg| EcmaError::RangeError(msg.into()))?;
+                        let r = self.heap.alloc_js_bigint(shifted)?;
                         self.write_reg(frame_idx, dst, r);
                     }
                     (Some(_), None) | (None, Some(_)) => {
@@ -3816,7 +3822,7 @@ impl Vm {
             }
             OpCode::UShr { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                if self.heap.as_bigint(lnum).is_some() || self.heap.as_bigint(rnum).is_some() {
+                if is_bigint_value(lnum) || is_bigint_value(rnum) {
                     return Err(EcmaError::TypeError(
                         "BigInts have no unsigned right shift".into(),
                     ));
@@ -3896,8 +3902,8 @@ impl Vm {
             OpCode::Neg { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
                 let num = self.to_numeric_checked(val)?;
-                if let Some(bi) = self.heap.as_bigint(num) {
-                    let r = self.heap.alloc_bigint(bi.wrapping_neg())?;
+                if let Some(bi) = self.heap.as_js_bigint(num) {
+                    let r = self.heap.alloc_js_bigint(bi.neg())?;
                     self.write_reg(frame_idx, dst, r);
                 } else {
                     let v = -self.to_number(num);
@@ -3917,8 +3923,8 @@ impl Vm {
             OpCode::BitNot { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
                 let num = self.to_numeric_checked(val)?;
-                if let Some(bi) = self.heap.as_bigint(num) {
-                    let r = self.heap.alloc_bigint(!bi)?;
+                if let Some(bi) = self.heap.as_js_bigint(num) {
+                    let r = self.heap.alloc_js_bigint(bi.bit_not())?;
                     self.write_reg(frame_idx, dst, r);
                 } else {
                     let v = !f64_to_i32(self.to_number(num));
@@ -4313,7 +4319,7 @@ impl Vm {
             return Ok(val);
         }
         let prim = self.to_primitive_hint(val, "number")?;
-        if self.heap.as_bigint(prim).is_some() {
+        if is_bigint_value(prim) {
             return Ok(prim);
         }
         if prim
@@ -4427,8 +4433,8 @@ impl Vm {
         } else {
             let lnum = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;
             let rnum = self.with_temp_roots(&[lnum], |vm| vm.to_numeric_checked(rprim))?;
-            match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
-                (Some(ba), Some(bb)) => self.heap.alloc_bigint(ba.wrapping_add(bb))?,
+            match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
+                (Some(ba), Some(bb)) => self.heap.alloc_js_bigint(ba.add(&bb))?,
                 (Some(_), None) | (None, Some(_)) => {
                     return Err(EcmaError::TypeError(
                         "Cannot mix BigInt and other types".into(),
@@ -4448,7 +4454,7 @@ impl Vm {
         b: JsValue,
         left_first: bool,
     ) -> EcmaResult<Option<std::cmp::Ordering>> {
-        if let (Some(ba), Some(bb)) = (self.heap.as_bigint(a), self.heap.as_bigint(b)) {
+        if let (Some(ba), Some(bb)) = (self.heap.as_js_bigint(a), self.heap.as_js_bigint(b)) {
             return Ok(Some(ba.cmp(&bb)));
         }
         let (lprim, rprim) = if left_first {
@@ -4482,18 +4488,18 @@ impl Vm {
         if let (Some(sa), Some(sb)) = (self.heap.as_str(lprim), self.heap.as_str(rprim)) {
             return Ok(Some(sa.encode_utf16().cmp(sb.encode_utf16())));
         }
-        if let (Some(ba), Some(sb)) = (self.heap.as_bigint(lprim), self.heap.as_str(rprim)) {
-            return Ok(string_to_bigint(&sb).map(|bb| ba.cmp(&bb)));
+        if let (Some(ba), Some(sb)) = (self.heap.as_js_bigint(lprim), self.heap.as_str(rprim)) {
+            return Ok(crate::bigint::JsBigInt::parse_js_str(&sb).map(|bb| ba.cmp(&bb)));
         }
-        if let (Some(sa), Some(bb)) = (self.heap.as_str(lprim), self.heap.as_bigint(rprim)) {
-            return Ok(string_to_bigint(&sa).map(|ba| ba.cmp(&bb)));
+        if let (Some(sa), Some(bb)) = (self.heap.as_str(lprim), self.heap.as_js_bigint(rprim)) {
+            return Ok(crate::bigint::JsBigInt::parse_js_str(&sa).map(|ba| ba.cmp(&bb)));
         }
         let nx = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;
         let ny = self.with_temp_roots(&[nx], |vm| vm.to_numeric_checked(rprim))?;
-        match (self.heap.as_bigint(nx), self.heap.as_bigint(ny)) {
+        match (self.heap.as_js_bigint(nx), self.heap.as_js_bigint(ny)) {
             (Some(ba), Some(bb)) => Ok(Some(ba.cmp(&bb))),
-            (Some(ba), None) => Ok(cmp_bigint_f64(ba, self.to_number(ny))),
-            (None, Some(bb)) => Ok(cmp_bigint_f64(bb, self.to_number(nx)).map(|o| o.reverse())),
+            (Some(ba), None) => Ok(ba.cmp_f64(self.to_number(ny))),
+            (None, Some(bb)) => Ok(bb.cmp_f64(self.to_number(nx)).map(|o| o.reverse())),
             (None, None) => Ok(self.to_number(nx).partial_cmp(&self.to_number(ny))),
         }
     }
@@ -4508,8 +4514,9 @@ impl Vm {
             }
         } else {
             let num = self.to_numeric_checked(v)?;
-            if let Some(bi) = self.heap.as_bigint(num) {
-                self.heap.alloc_bigint(bi.wrapping_add(1))?
+            if let Some(bi) = self.heap.as_js_bigint(num) {
+                self.heap
+                    .alloc_js_bigint(bi.add(&crate::bigint::JsBigInt::Small(1)))?
             } else {
                 Self::number_to_value(self.to_number(num) + 1.0)
             }
@@ -4546,52 +4553,6 @@ impl Vm {
 fn is_bigint_value(val: JsValue) -> bool {
     val.as_handle()
         .is_some_and(|h| h.kind() == HeapKind::BigInt)
-}
-
-/// Compares a `BigInt` (`i128`) against an `f64` by exact mathematical value.
-/// Returns `None` if `n` is `NaN`.
-fn cmp_bigint_f64(bi: i128, n: f64) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    if n.is_nan() {
-        return None;
-    }
-    if n == f64::INFINITY {
-        return Some(Ordering::Less);
-    }
-    if n == f64::NEG_INFINITY {
-        return Some(Ordering::Greater);
-    }
-    if n == 0.0 {
-        return Some(bi.cmp(&0));
-    }
-    if bi >= 0 && n < 0.0 {
-        return Some(Ordering::Greater);
-    }
-    if bi <= 0 && n > 0.0 {
-        return Some(Ordering::Less);
-    }
-    let trunc = n.trunc();
-    // 2^127 is exactly representable in f64; i128 covers [-2^127, 2^127).
-    let max_excl = 170_141_183_460_469_231_731_687_303_715_884_105_728.0_f64;
-    if trunc >= max_excl {
-        return Some(Ordering::Less);
-    }
-    if trunc < -max_excl {
-        return Some(Ordering::Greater);
-    }
-    let ti = trunc as i128;
-    match bi.cmp(&ti) {
-        Ordering::Equal => {
-            if n > trunc {
-                Some(Ordering::Less)
-            } else if n < trunc {
-                Some(Ordering::Greater)
-            } else {
-                Some(Ordering::Equal)
-            }
-        }
-        ord => Some(ord),
-    }
 }
 
 /// Parses a base-`radix` (2, 8, or 16) unsigned digit sequence into an `f64`.
@@ -4645,51 +4606,6 @@ fn parse_js_number_str(s: &str) -> f64 {
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// Parses an ECMAScript `StringToBigInt` string into an `i128`, returning `None` if invalid.
-fn string_to_bigint(s: &str) -> Option<i128> {
-    let trimmed = s.trim_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '\u{00A0}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
-    });
-    if trimmed.is_empty() {
-        return Some(0);
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return i128::from_str_radix(hex, 16).ok();
-    }
-    if let Some(bin) = trimmed
-        .strip_prefix("0b")
-        .or_else(|| trimmed.strip_prefix("0B"))
-    {
-        if bin.is_empty() || !bin.bytes().all(|b| matches!(b, b'0' | b'1')) {
-            return None;
-        }
-        return i128::from_str_radix(bin, 2).ok();
-    }
-    if let Some(oct) = trimmed
-        .strip_prefix("0o")
-        .or_else(|| trimmed.strip_prefix("0O"))
-    {
-        if oct.is_empty() || !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-            return None;
-        }
-        return i128::from_str_radix(oct, 8).ok();
-    }
-    let digits = trimmed
-        .strip_prefix('+')
-        .or_else(|| trimmed.strip_prefix('-'))
-        .unwrap_or(trimmed);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    trimmed.parse::<i128>().ok()
-}
-
 /// Returns `true` if `val` is an ECMAScript primitive (not an Object).
 #[inline]
 fn is_primitive_value(val: JsValue) -> bool {
@@ -4710,34 +4626,4 @@ pub(crate) fn f64_to_i32(x: f64) -> i32 {
     } else {
         (x.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
     }
-}
-
-/// Computes `ba << bb` for 128-bit `BigInt` values without mod-128 wrapping.
-#[inline]
-fn bigint_shl(ba: i128, bb: i128) -> i128 {
-    if bb < 0 {
-        let Some(pos) = bb.checked_neg() else {
-            return if ba < 0 { -1 } else { 0 };
-        };
-        return bigint_shr(ba, pos);
-    }
-    if bb >= 128 {
-        return 0;
-    }
-    ba.wrapping_shl(bb as u32)
-}
-
-/// Computes arithmetic `ba >> bb` for 128-bit `BigInt` values without mod-128 wrapping.
-#[inline]
-fn bigint_shr(ba: i128, bb: i128) -> i128 {
-    if bb < 0 {
-        let Some(pos) = bb.checked_neg() else {
-            return 0;
-        };
-        return bigint_shl(ba, pos);
-    }
-    if bb >= 128 {
-        return if ba < 0 { -1 } else { 0 };
-    }
-    ba.wrapping_shr(bb as u32)
 }

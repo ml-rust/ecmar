@@ -699,7 +699,7 @@ pub enum Expr {
     /// Numeric literal.
     Number(f64),
     /// BigInt literal.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// String literal.
     String(String),
     /// Regular expression literal `/pattern/flags`.

@@ -381,7 +381,13 @@ impl Vm {
         va: JsValue,
         vb: JsValue,
     ) -> EcmaResult<(JsValue, JsValue)> {
-        if self.heap.as_bigint(va).is_some() && self.heap.as_bigint(vb).is_some() {
+        if va
+            .as_handle()
+            .is_some_and(|h| h.kind() == crate::value::HeapKind::BigInt)
+            && vb
+                .as_handle()
+                .is_some_and(|h| h.kind() == crate::value::HeapKind::BigInt)
+        {
             return Ok((va, vb));
         }
         let lnum = if va.is_number() {
@@ -400,12 +406,12 @@ impl Vm {
     /// Executes `a ** b`.
     pub(super) fn op_pow(&mut self, a: JsValue, b: JsValue) -> EcmaResult<JsValue> {
         let (lnum, rnum) = self.numeric_pair(a, b)?;
-        match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
+        match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
             (Some(ba), Some(bb)) => {
-                if bb < 0 {
-                    return Err(EcmaError::RangeError("Exponent must be positive".into()));
-                }
-                self.heap.alloc_bigint(ba.wrapping_pow(bb as u32))
+                let res = ba
+                    .pow(&bb)
+                    .map_err(|msg| EcmaError::RangeError(msg.into()))?;
+                self.heap.alloc_js_bigint(res)
             }
             (Some(_), None) | (None, Some(_)) => Err(EcmaError::TypeError(
                 "Cannot mix BigInt and other types".into(),

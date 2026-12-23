@@ -134,6 +134,11 @@ pub const BIGINT_LO_OFFSET: u32 = HEADER_WORDS;
 /// Body word offset of the high 64 bits of an inline `BigInt` (`i128`) cell.
 pub const BIGINT_HI_OFFSET: u32 = HEADER_WORDS + 1;
 
+/// Header flag on `HeapKind::BigInt` cells marking a large value stored in
+/// [`SideTables::large_bigint_cells`] instead of inline words `2..4`.
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on `BigInt` cells.
+pub const BIGINT_FLAG_LARGE: CellFlags = CellFlags::HAS_ELEMENTS;
+
 /// Total word size of an inline `BigInt` (`i128`) arena cell (`header + lo + hi`).
 pub const BIGINT_CELL_WORDS: u32 = HEADER_WORDS + 2;
 
@@ -362,6 +367,8 @@ pub struct SideTables {
     pub sab_max_byte_lengths: FxHashMap<u32, usize>,
     /// Sparse GC root arrays attached to `NativeFn` cells.
     pub native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
+    /// Arbitrary-precision `BigInt` payloads outside `i128` (keyed by cell offset).
+    pub large_bigint_cells: FxHashMap<u32, crate::bigint::LargeBigInt>,
 
     /// Accumulated side-table payload bytes freed since the last drain.
     pub freed_side_bytes: usize,
@@ -410,7 +417,14 @@ impl SideTables {
         if let Some(hk) = heap_kind_from_u8(kind) {
             match hk {
                 // Fields live in the arena. Sparse entries are dropped below.
-                HeapKind::Object | HeapKind::Context | HeapKind::Function | HeapKind::BigInt => {}
+                HeapKind::Object | HeapKind::Context | HeapKind::Function => {}
+                HeapKind::BigInt => {
+                    if !self.large_bigint_cells.is_empty()
+                        && let Some(b) = self.large_bigint_cells.remove(&cell_offset)
+                    {
+                        freed_bytes = freed_bytes.saturating_add(b.limbs.len().saturating_mul(8));
+                    }
+                }
                 HeapKind::Array => {
                     if let Some(mut elems) = self.arrays.free(payload_idx) {
                         freed_bytes =
@@ -633,7 +647,12 @@ pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
     ) {
         let sparse = CellFlags::HAS_SPARSE_DATA.bits()
             | CellFlags::DICT_MODE.bits()
-            | CellFlags::HAS_HOST_DATA.bits();
+            | CellFlags::HAS_HOST_DATA.bits()
+            | if matches!(heap_kind_from_u8(kind), Some(HeapKind::BigInt)) {
+                BIGINT_FLAG_LARGE.bits()
+            } else {
+                0
+            };
         return flags.bits() & sparse != 0;
     }
     true

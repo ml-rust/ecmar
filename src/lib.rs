@@ -34,6 +34,7 @@
 
 pub mod ast;
 pub mod atom;
+pub mod bigint;
 pub mod builtins;
 pub mod bytecode;
 pub mod compiler;

@@ -11315,7 +11315,12 @@ fn to_bigint(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
             "Cannot convert a Symbol value to a BigInt".into(),
         ));
     }
-    crate::builtins::bigint::to_bigint_value(vm, prim)
+    match crate::builtins::bigint::to_bigint_value(vm, prim)? {
+        crate::bigint::JsBigInt::Small(i) => Ok(i),
+        crate::bigint::JsBigInt::Large(_) => Err(EcmaError::RangeError(
+            "epochNanoseconds out of range".into(),
+        )),
+    }
 }
 
 fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

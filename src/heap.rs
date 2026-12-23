@@ -925,7 +925,7 @@ pub(crate) enum CollectionKeyRef<'a> {
     /// UTF-8 string content compared by value, never handle identity.
     String(Cow<'a, str>),
     /// `BigInt` value compared by numeric value.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// Raw [`JsValue::to_bits`] for booleans, `null`, `undefined`, and heap handle identities.
     Bits(u64),
 }
@@ -938,7 +938,7 @@ impl<'a> CollectionKeyRef<'a> {
             Self::Number(mix_number_bits(canonical_number_bits(n)))
         } else if let Some(s) = heap.as_str(val) {
             Self::String(s)
-        } else if let Some(b) = heap.as_bigint(val) {
+        } else if let Some(b) = heap.as_js_bigint(val) {
             Self::BigInt(b)
         } else {
             Self::Bits(val.to_bits())
@@ -966,7 +966,7 @@ pub(crate) enum OwnedCollectionKey {
     /// Owned UTF-8 string content.
     String(String),
     /// `BigInt` numeric value.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// Raw [`JsValue::to_bits`] for booleans, `null`, `undefined`, and heap handle identities.
     Bits(u64),
 }
@@ -978,7 +978,7 @@ pub(crate) enum OwnedCollectionKey {
 struct CollectionIndex {
     strings: FxHashMap<String, usize>,
     numbers: FxHashMap<u64, usize>,
-    bigints: FxHashMap<i128, usize>,
+    bigints: FxHashMap<crate::bigint::JsBigInt, usize>,
     bits: FxHashMap<u64, usize>,
 }
 
@@ -1685,7 +1685,7 @@ pub enum HeapObject {
     /// ECMAScript `FinalizationRegistry`.
     FinalizationRegistry(Box<JsFinalizationRegistry>),
     /// ECMAScript `BigInt` value.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// ECMAScript `DataView`.
     DataView(JsDataView),
     /// ECMAScript `SharedArrayBuffer`.
@@ -1761,7 +1761,7 @@ impl HeapObject {
                 Self::WeakSet(ws) => ws.entries.len().saturating_mul(WEAK_SET_ENTRY_BYTES),
                 Self::WeakRef(_) => 8,
                 Self::FinalizationRegistry(fr) => fr.entries.len().saturating_mul(24),
-                Self::BigInt(_) => 0,
+                Self::BigInt(b) => b.approx_heap_bytes(),
                 Self::DataView(_) => 24,
                 Self::SharedArrayBuffer(buf) => buf.len(),
                 Self::Iterator(_) => 32,
@@ -2336,6 +2336,29 @@ impl Heap {
         Ok(Handle::new(HeapKind::BigInt, cell))
     }
 
+    /// Allocates a large `BigInt` stored in [`arena_store::SideTables::large_bigint_cells`].
+    fn alloc_large_bigint_cell(
+        &mut self,
+        b: Box<crate::bigint::LargeBigInt>,
+    ) -> EcmaResult<Handle> {
+        let side_cost = b.limbs.len().saturating_mul(8);
+        self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
+        let init = CellInit::new(HeapKind::BigInt as u8).with_flags(arena_store::BIGINT_FLAG_LARGE);
+        let cell = self.alloc_arena_cell(arena_store::BIGINT_CELL_WORDS, init)?;
+        self.tables.large_bigint_cells.insert(cell, *b);
+        self.side_bytes = self.side_bytes.saturating_add(side_cost);
+        Ok(Handle::new(HeapKind::BigInt, cell))
+    }
+
+    /// Allocates a [`crate::bigint::JsBigInt`] cell (inline `Small` or side-table `Large`).
+    #[inline]
+    fn alloc_js_bigint_cell(&mut self, n: crate::bigint::JsBigInt) -> EcmaResult<Handle> {
+        match n {
+            crate::bigint::JsBigInt::Small(i) => self.alloc_bigint_cell(i),
+            crate::bigint::JsBigInt::Large(b) => self.alloc_large_bigint_cell(b),
+        }
+    }
+
     /// Allocates a heap object, failing closed with [`EcmaError::OutOfMemory`] if capped.
     pub fn alloc(&mut self, obj: HeapObject) -> EcmaResult<Handle> {
         let side_cost = obj.byte_size().saturating_sub(HEADER_BYTES);
@@ -2439,7 +2462,7 @@ impl Heap {
                         self.tables.symbols.free(idx);
                     })
             }
-            HeapObject::BigInt(n) => self.alloc_bigint_cell(n),
+            HeapObject::BigInt(n) => self.alloc_js_bigint_cell(n),
             HeapObject::NativeFn(id) => {
                 let idx = self.tables.native_fns.alloc(id);
                 self.alloc_payload_cell(HeapKind::NativeFn, idx, 0, side_cost)
@@ -2949,10 +2972,17 @@ impl Heap {
         Some((s.as_flat_str()?, s.is_ascii()))
     }
 
-    /// Allocates a `BigInt` object.
+    /// Allocates a `BigInt` object holding an inline `i128`.
     #[inline]
     pub fn alloc_bigint(&mut self, n: i128) -> EcmaResult<JsValue> {
         let handle = self.alloc_bigint_cell(n)?;
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Allocates a `BigInt` object holding an arbitrary-precision [`crate::bigint::JsBigInt`].
+    #[inline]
+    pub fn alloc_js_bigint(&mut self, n: crate::bigint::JsBigInt) -> EcmaResult<JsValue> {
+        let handle = self.alloc_js_bigint_cell(n)?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -3157,10 +3187,16 @@ impl Heap {
         Some(popped)
     }
 
-    /// Returns the `BigInt` value if `value` is a `BigInt` handle.
+    /// Returns the inline `i128` `BigInt` value if `value` is a small `BigInt` handle.
     #[inline]
     pub fn as_bigint(&self, value: JsValue) -> Option<i128> {
         self.bigint(value.as_handle()?)
+    }
+
+    /// Returns the arbitrary-precision [`crate::bigint::JsBigInt`] if `value` is a `BigInt` handle.
+    #[inline]
+    pub fn as_js_bigint(&self, value: JsValue) -> Option<crate::bigint::JsBigInt> {
+        self.js_bigint(value.as_handle()?)
     }
 
     /// Borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.

@@ -85,7 +85,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::BigInt(n) => {
-                let idx = self.cur_mut()?.add_const(Constant::BigInt(*n))?;
+                let idx = self.cur_mut()?.add_const(Constant::BigInt(n.clone()))?;
                 self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
                 Ok(())
             }
@@ -1245,7 +1245,9 @@ impl Compiler {
 
         let ty = self.alloc_temp()?;
         let bi_str_idx = self.cur_mut()?.add_string_const("bigint")?;
-        let bi_one_idx = self.cur_mut()?.add_const(Constant::BigInt(1))?;
+        let bi_one_idx = self
+            .cur_mut()?
+            .add_const(Constant::BigInt(crate::bigint::JsBigInt::Small(1)))?;
         self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
         self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
         if !prefix {

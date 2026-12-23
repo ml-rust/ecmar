@@ -43,10 +43,27 @@ pub struct ProtoIcEntry {
     pub holder_slot: u32,
     /// Getter function to invoke directly on accessor hits, or `None` for plain data slots.
     pub getter: Option<JsValue>,
-    /// Prototype id of `getter` when it is a plain non-closure, unbound JS function.
+    /// Prototype id of `getter` when it is an unbound, non-async, non-generator JS function.
     pub getter_proto_id: Option<u32>,
+    /// `true` when `getter` captures a lexical `context` (cannot use pure body inlining).
+    pub getter_has_context: bool,
     /// Index into `Vm::fast_getters` when `getter` is a `NativeCallable::HostGetterFast`.
     pub fast_getter_id: Option<u32>,
+    /// Global prototype epoch at which this entry was recorded.
+    pub proto_epoch: u64,
+}
+
+/// Cached prototype-chain accessor setter entry for a property store site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtoSetterIcEntry {
+    /// Expected hidden class of the receiver (`HeapKind::Object`).
+    pub receiver_shape: ShapeId,
+    /// Expected direct prototype handle of the receiver.
+    pub expected_proto: Option<Handle>,
+    /// Setter function value to invoke on cache hit.
+    pub setter: JsValue,
+    /// Prototype id of `setter` when it is an unbound, non-async, non-generator JS function.
+    pub setter_proto_id: Option<u32>,
     /// Global prototype epoch at which this entry was recorded.
     pub proto_epoch: u64,
 }
@@ -145,7 +162,10 @@ pub struct PropertyIc {
     entries: [IcEntry; MAX_POLY_ENTRIES],
     len: u8,
     stats: IcStats,
-    proto_entry: Option<ProtoIcEntry>,
+    proto_entries: [Option<ProtoIcEntry>; MAX_POLY_ENTRIES],
+    proto_count: u8,
+    setter_entries: [Option<ProtoSetterIcEntry>; MAX_POLY_ENTRIES],
+    setter_count: u8,
     transition: Option<TransitionIcEntry>,
 }
 
@@ -167,7 +187,10 @@ impl PropertyIc {
             entries: [EMPTY; MAX_POLY_ENTRIES],
             len: 0,
             stats: IcStats { hits: 0, misses: 0 },
-            proto_entry: None,
+            proto_entries: [None; MAX_POLY_ENTRIES],
+            proto_count: 0,
+            setter_entries: [None; MAX_POLY_ENTRIES],
+            setter_count: 0,
             transition: None,
         }
     }
@@ -190,28 +213,147 @@ impl PropertyIc {
         true
     }
 
-    /// Returns the cached prototype-chain entry, if any.
+    /// Returns the first cached prototype-chain entry, if any.
     #[inline]
     pub const fn proto_entry(&self) -> Option<ProtoIcEntry> {
-        self.proto_entry
+        self.proto_entries[0]
     }
 
-    /// Records a prototype-chain cache entry for this site.
+    /// Returns all polymorphic prototype-chain cache slots.
+    #[inline]
+    pub const fn proto_entries(&self) -> &[Option<ProtoIcEntry>; MAX_POLY_ENTRIES] {
+        &self.proto_entries
+    }
+
+    /// Returns the number of populated prototype-chain cache entries.
+    #[inline]
+    pub const fn proto_count(&self) -> usize {
+        self.proto_count as usize
+    }
+
+    /// Records a prototype-chain cache entry for this site (up to [`MAX_POLY_ENTRIES`]).
     ///
-    /// Returns `true` when the cached entry was newly populated or updated.
+    /// Returns `true` when the cached entries were newly populated or updated.
     #[inline]
     pub fn record_proto(&mut self, entry: ProtoIcEntry) -> bool {
-        if self.proto_entry == Some(entry) {
-            return false;
+        let count = self.proto_count as usize;
+        // If all existing entries are from an older prototype epoch, reset cleanly.
+        if count > 0
+            && self.proto_entries[..count]
+                .iter()
+                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
+        {
+            self.proto_entries = [None; MAX_POLY_ENTRIES];
+            self.proto_entries[0] = Some(entry);
+            self.proto_count = 1;
+            return true;
         }
-        self.proto_entry = Some(entry);
-        true
+        for slot in &mut self.proto_entries[..count] {
+            if let Some(existing) = slot
+                && existing.receiver_kind == entry.receiver_kind
+                && existing.receiver_shape == entry.receiver_shape
+                && existing.expected_proto == entry.expected_proto
+            {
+                if *existing == entry {
+                    return false;
+                }
+                *existing = entry;
+                return true;
+            }
+        }
+        if count < MAX_POLY_ENTRIES {
+            self.proto_entries[count] = Some(entry);
+            self.proto_count = (count + 1) as u8;
+            true
+        } else {
+            false
+        }
     }
 
-    /// Clears the cached prototype-chain entry for this site.
+    /// Clears all cached prototype-chain getter/data and setter entries for this site.
     #[inline]
     pub fn clear_proto(&mut self) {
-        self.proto_entry = None;
+        self.proto_entries = [None; MAX_POLY_ENTRIES];
+        self.proto_count = 0;
+        self.setter_entries = [None; MAX_POLY_ENTRIES];
+        self.setter_count = 0;
+    }
+
+    /// Returns all polymorphic prototype-chain setter cache slots.
+    #[inline]
+    pub const fn setter_entries(&self) -> &[Option<ProtoSetterIcEntry>; MAX_POLY_ENTRIES] {
+        &self.setter_entries
+    }
+
+    /// Returns the number of populated prototype-chain setter cache entries.
+    #[inline]
+    pub const fn setter_count(&self) -> usize {
+        self.setter_count as usize
+    }
+
+    /// Looks up a cached prototype-chain setter matching receiver shape, prototype, and epoch.
+    #[inline]
+    pub fn lookup_proto_setter(
+        &self,
+        receiver_shape: ShapeId,
+        expected_proto: Option<Handle>,
+        proto_epoch: u64,
+    ) -> Option<ProtoSetterIcEntry> {
+        let count = self.setter_count as usize;
+        for slot in &self.setter_entries[..count] {
+            if let Some(entry) = *slot
+                && entry.proto_epoch == proto_epoch
+                && entry.receiver_shape == receiver_shape
+                && entry.expected_proto == expected_proto
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Records a prototype-chain accessor setter cache entry (up to [`MAX_POLY_ENTRIES`]).
+    ///
+    /// Returns `true` when the cached entries were newly populated or updated.
+    #[inline]
+    pub fn record_proto_setter(&mut self, entry: ProtoSetterIcEntry) -> bool {
+        let count = self.setter_count as usize;
+        if count > 0
+            && self.setter_entries[..count]
+                .iter()
+                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
+        {
+            self.setter_entries = [None; MAX_POLY_ENTRIES];
+            self.setter_entries[0] = Some(entry);
+            self.setter_count = 1;
+            return true;
+        }
+        for slot in &mut self.setter_entries[..count] {
+            if let Some(existing) = slot
+                && existing.receiver_shape == entry.receiver_shape
+                && existing.expected_proto == entry.expected_proto
+            {
+                if *existing == entry {
+                    return false;
+                }
+                *existing = entry;
+                return true;
+            }
+        }
+        if count < MAX_POLY_ENTRIES {
+            self.setter_entries[count] = Some(entry);
+            self.setter_count = (count + 1) as u8;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears only the cached prototype-chain setter entries for this site.
+    #[inline]
+    pub fn clear_proto_setters(&mut self) {
+        self.setter_entries = [None; MAX_POLY_ENTRIES];
+        self.setter_count = 0;
     }
 
     /// Returns the current cache state.

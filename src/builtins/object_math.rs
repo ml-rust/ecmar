@@ -1875,7 +1875,7 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
             obj,
             Box::new(crate::builtins::date_symbol_regex::SymbolData(h)),
         )?;
-    } else if let Some(bi) = vm.heap.as_bigint(val) {
+    } else if let Some(bi) = vm.heap.as_js_bigint(val) {
         vm.heap
             .set_host_data(obj, Box::new(crate::builtins::bigint::BigIntData(bi)))?;
     }

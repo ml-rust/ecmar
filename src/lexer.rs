@@ -18,7 +18,7 @@ pub enum TokenKind {
     /// Numeric literal (integer or floating-point).
     Number(f64),
     /// BigInt literal (e.g. `123n`, `0xffn`, `0b101n`, `0o77n`).
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// String literal content (unescaped).
     String(String),
     /// Template literal without interpolation: `` `hello` ``.
@@ -1216,9 +1216,8 @@ impl<'a> Lexer<'a> {
                     "Identifier directly after BigInt literal".into(),
                 ));
             }
-            let val = s
-                .parse::<i128>()
-                .map_err(|_| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
+            let val = crate::bigint::JsBigInt::parse_radix(&s, 10)
+                .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
             return Ok((TokenKind::BigInt(val), false));
         }
         if self.peek() == Some('.') {
@@ -1262,7 +1261,7 @@ impl<'a> Lexer<'a> {
                     "Identifier directly after BigInt literal".into(),
                 ));
             }
-            let val = i128::from_str_radix(&s, radix).map_err(|_| {
+            let val = crate::bigint::JsBigInt::parse_radix(&s, radix).ok_or_else(|| {
                 EcmaError::SyntaxError(format!("Invalid base-{radix} BigInt literal: {s}n"))
             })?;
             return Ok(TokenKind::BigInt(val));

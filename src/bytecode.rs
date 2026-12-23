@@ -18,8 +18,8 @@ pub enum Tier {
 pub enum Constant {
     /// IEEE-754 floating-point literal.
     Number(f64),
-    /// Arbitrary/128-bit integer literal (`BigInt`).
-    BigInt(i128),
+    /// Arbitrary-precision integer literal (`BigInt`).
+    BigInt(crate::bigint::JsBigInt),
     /// String literal or property/identifier name.
     String(Arc<str>),
 }

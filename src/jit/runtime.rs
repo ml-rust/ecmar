@@ -2033,64 +2033,30 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
     )
 }
 
-/// Computes `ba << bb` for 128-bit `BigInt` values without mod-128 wrapping.
 #[inline]
-fn jit_bigint_shl(ba: i128, bb: i128) -> i128 {
-    if bb < 0 {
-        let Some(pos) = bb.checked_neg() else {
-            return if ba < 0 { -1 } else { 0 };
-        };
-        return jit_bigint_shr(ba, pos);
-    }
-    if bb >= 128 {
-        return 0;
-    }
-    ba.wrapping_shl(bb as u32)
-}
-
-/// Computes arithmetic `ba >> bb` for 128-bit `BigInt` values without mod-128 wrapping.
-#[inline]
-fn jit_bigint_shr(ba: i128, bb: i128) -> i128 {
-    if bb < 0 {
-        let Some(pos) = bb.checked_neg() else {
-            return 0;
-        };
-        return jit_bigint_shl(ba, pos);
-    }
-    if bb >= 128 {
-        return if ba < 0 { -1 } else { 0 };
-    }
-    ba.wrapping_shr(bb as u32)
-}
-
-#[inline]
-fn eval_bigint_binop(op: u32, ba: i128, bb: i128) -> Result<i128, EcmaError> {
+fn eval_bigint_binop(
+    op: u32,
+    ba: &crate::bigint::JsBigInt,
+    bb: &crate::bigint::JsBigInt,
+) -> Result<crate::bigint::JsBigInt, EcmaError> {
     match op {
-        0 => Ok(ba.wrapping_add(bb)),
-        1 => Ok(ba.wrapping_sub(bb)),
-        2 => Ok(ba.wrapping_mul(bb)),
-        3 => {
-            if bb == 0 {
-                Err(EcmaError::RangeError("Division by zero".into()))
-            } else {
-                Ok(ba.wrapping_div(bb))
-            }
-        }
-        4 => {
-            if bb == 0 {
-                Err(EcmaError::RangeError("Division by zero".into()))
-            } else {
-                Ok(ba.wrapping_rem(bb))
-            }
-        }
-        5 => Ok(ba & bb),
-        6 => Ok(ba | bb),
-        7 => Ok(ba ^ bb),
-        8 => Ok(jit_bigint_shl(ba, bb)),
-        9 => Ok(jit_bigint_shr(ba, bb)),
-        15 => Ok(ba.wrapping_neg()),
-        16 => Ok(!ba),
-        17 => Ok(ba.wrapping_add(1)),
+        0 => Ok(ba.add(bb)),
+        1 => Ok(ba.sub(bb)),
+        2 => Ok(ba.mul(bb)),
+        3 => ba
+            .div(bb)
+            .ok_or_else(|| EcmaError::RangeError("Division by zero".into())),
+        4 => ba
+            .rem(bb)
+            .ok_or_else(|| EcmaError::RangeError("Division by zero".into())),
+        5 => Ok(ba.bit_and(bb)),
+        6 => Ok(ba.bit_or(bb)),
+        7 => Ok(ba.bit_xor(bb)),
+        8 => ba.shl(bb).map_err(|msg| EcmaError::RangeError(msg.into())),
+        9 => ba.shr(bb).map_err(|msg| EcmaError::RangeError(msg.into())),
+        15 => Ok(ba.neg()),
+        16 => Ok(ba.bit_not()),
+        17 => Ok(ba.add(&crate::bigint::JsBigInt::Small(1))),
         _ => Err(EcmaError::TypeError("Invalid BigInt binary op".into())),
     }
 }
@@ -2115,7 +2081,8 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if (10..=14).contains(&op) {
-                let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) else {
+                let (Some(ba), Some(bb)) = (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb))
+                else {
                     return TAG_EMPTY;
                 };
                 return u64::from(match op {
@@ -2127,11 +2094,11 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
                 });
             }
             if !vm.heap.should_collect() {
-                if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
-                    if let Ok(res) = eval_bigint_binop(op, ba, bb) {
+                if let (Some(ba), Some(bb)) = (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb)) {
+                    if let Ok(res) = eval_bigint_binop(op, &ba, &bb) {
                         let (old_fm_ptr, old_fm_len) =
                             unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                        if let Ok(v) = vm.heap.alloc_bigint(res) {
+                        if let Ok(v) = vm.heap.alloc_js_bigint(res) {
                             let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                             if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                                 let inline_slots_ptr = vm.heap.inline_slots_raw();
@@ -2153,9 +2120,9 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
         }
     }
     with_ctx_vm_gc_retry(ctx, TAG_EMPTY, &[va, vb], |vm, _frame_idx, _proto_id| {
-        if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
-            let res = eval_bigint_binop(op, ba, bb)?;
-            Ok(vm.heap.alloc_bigint(res)?.to_bits())
+        if let (Some(ba), Some(bb)) = (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb)) {
+            let res = eval_bigint_binop(op, &ba, &bb)?;
+            Ok(vm.heap.alloc_js_bigint(res)?.to_bits())
         } else {
             Ok(TAG_EMPTY)
         }
@@ -2173,10 +2140,10 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if !vm.heap.should_collect() {
-                if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
+                if let (Some(ba), Some(bb)) = (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb)) {
                     let (old_fm_ptr, old_fm_len) =
                         unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                    if let Ok(v) = vm.heap.alloc_bigint(ba.wrapping_add(bb)) {
+                    if let Ok(v) = vm.heap.alloc_js_bigint(ba.add(&bb)) {
                         let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                         if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                             let inline_slots_ptr = vm.heap.inline_slots_raw();
@@ -2274,13 +2241,14 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     } else {
                         JsValue::from_f64(f64::from(ia) + f64::from(ib))
                     }
-                } else if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb))
+                } else if let (Some(ba), Some(bb)) =
+                    (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb))
                 {
-                    let sum = ba.wrapping_add(bb);
-                    match vm.heap.alloc_bigint(sum) {
+                    let sum = ba.add(&bb);
+                    match vm.heap.alloc_js_bigint(sum.clone()) {
                         Err(EcmaError::OutOfMemory) => {
                             vm.collect_garbage();
-                            vm.heap.alloc_bigint(sum)?
+                            vm.heap.alloc_js_bigint(sum)?
                         }
                         other => other?,
                     }
@@ -2387,7 +2355,13 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             other => other?,
                         }
                     }
-                } else if vm.heap.as_bigint(va).is_some() || vm.heap.as_bigint(vb).is_some() {
+                } else if va
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == crate::value::HeapKind::BigInt)
+                    || vb
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == crate::value::HeapKind::BigInt)
+                {
                     return Err(EcmaError::TypeError(
                         "Cannot mix BigInt and other types".into(),
                     ));

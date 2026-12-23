@@ -2577,7 +2577,10 @@ fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
     to_number_primitive(vm, prim)
 }
 
-pub(super) fn to_bigint_strict(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
+pub(super) fn to_js_bigint_strict(
+    vm: &mut Vm,
+    val: JsValue,
+) -> EcmaResult<crate::bigint::JsBigInt> {
     let prim = to_primitive_number(vm, val)?;
     if prim.is_undefined() || prim.is_null() || prim.as_int().is_some() || prim.as_f64().is_some() {
         return Err(EcmaError::TypeError(
@@ -2593,6 +2596,10 @@ pub(super) fn to_bigint_strict(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
         ));
     }
     to_bigint_value(vm, prim)
+}
+
+pub(super) fn to_bigint_strict(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
+    to_js_bigint_strict(vm, val).map(|bi| i128::from(bi.to_i64_wrapping()))
 }
 
 fn to_integer_or_infinity(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
@@ -3464,7 +3471,10 @@ fn sort_with_comparator(
     if sorted.is_ok() {
         for (i, &v) in values.iter().enumerate() {
             let num = v.as_int().map(f64::from).or_else(|| v.as_f64());
-            let bi = vm.heap.as_bigint(v);
+            let bi = vm
+                .heap
+                .as_js_bigint(v)
+                .map(|b| i128::from(b.to_i64_wrapping()));
             store_element(&mut vm.heap, dst, i, num.unwrap_or(0.0), bi.unwrap_or(0));
         }
     }
@@ -3681,8 +3691,8 @@ pub(crate) fn write_element_value(
         ));
     }
     let (num, bi) = if ta.kind.is_bigint() {
-        match vm.heap.as_bigint(val) {
-            Some(bi) => (0.0, bi),
+        match vm.heap.as_js_bigint(val) {
+            Some(bi) => (0.0, i128::from(bi.to_i64_wrapping())),
             None => (0.0, to_bigint_strict(vm, val)?),
         }
     } else if let Some(n) = val.as_int() {
@@ -3953,7 +3963,7 @@ fn atomics_rmw(vm: &mut Vm, args: &[JsValue], op: u8) -> EcmaResult<JsValue> {
         let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
         let old = typed_array_get_mut(&mut vm.heap, h, idx)
             .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
-        let a = to_bigint_value(vm, old)?;
+        let a = i128::from(to_bigint_value(vm, old)?.to_i64_wrapping());
         let next = match op {
             0 => a.wrapping_add(b),
             1 => a.wrapping_sub(b),
@@ -3994,7 +4004,7 @@ fn atomics_compare_exchange(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         let start = revalidate_atomics_slot(&vm.heap, ta, idx)?;
         let old = typed_array_get_mut(&mut vm.heap, h, idx)
             .ok_or_else(|| EcmaError::TypeError("Atomics index out of bounds".into()))?;
-        let old_bi = to_bigint_value(vm, old)?;
+        let old_bi = i128::from(to_bigint_value(vm, old)?.to_i64_wrapping());
         let matches = match ta.kind {
             TypedArrayKind::BigUint64 => (old_bi as u64) == (expected as u64),
             _ => (old_bi as i64) == (expected as i64),
@@ -4139,7 +4149,7 @@ fn atomics_wait(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let cur = typed_array_get_mut(&mut vm.heap, h, idx)
         .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))?;
     let matches = if is_bigint {
-        to_bigint_value(vm, cur)? as i64 == expected_i64
+        to_bigint_value(vm, cur)?.to_i64_wrapping() == expected_i64
     } else {
         to_int32(vm.to_number(cur)) == expected_i32
     };
@@ -4184,7 +4194,7 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
     let cur = typed_array_get_mut(&mut vm.heap, h, idx)
         .ok_or_else(|| EcmaError::RangeError("Atomics index out of bounds".into()))?;
     let matches = if is_bigint {
-        to_bigint_value(vm, cur)? as i64 == expected_i64
+        to_bigint_value(vm, cur)?.to_i64_wrapping() == expected_i64
     } else {
         to_int32(vm.to_number(cur)) == expected_i32
     };

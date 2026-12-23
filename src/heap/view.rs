@@ -14,7 +14,7 @@
 use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::arena_store::{
-    BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET,
+    BIGINT_FLAG_LARGE, BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET,
     PAYLOAD_INDEX_OFFSET, SideTables, cache_is_current, handle_from_cell, heap_kind_from_u8,
     read_obj_slot, set_cell_flag, sync_array_cell, write_obj_slot,
 };
@@ -836,7 +836,7 @@ impl FnViewMut<'_> {
 }
 
 /// Read-only view of any heap cell, by kind.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum CellRef<'a> {
     /// String payload.
     String(&'a JsString),
@@ -875,7 +875,7 @@ pub enum CellRef<'a> {
     /// `FinalizationRegistry` payload.
     FinalizationRegistry(&'a JsFinalizationRegistry),
     /// `BigInt` value.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// `DataView` payload.
     DataView(&'a JsDataView),
     /// `SharedArrayBuffer` bytes.
@@ -956,7 +956,7 @@ pub enum CellMut<'a> {
     /// `FinalizationRegistry` payload.
     FinalizationRegistry(&'a mut JsFinalizationRegistry),
     /// `BigInt` value.
-    BigInt(i128),
+    BigInt(crate::bigint::JsBigInt),
     /// `DataView` payload.
     DataView(&'a mut JsDataView),
     /// `SharedArrayBuffer` bytes.
@@ -1087,9 +1087,16 @@ impl super::Heap {
                 CellRef::FinalizationRegistry(self.tables.finalization_registries.get(idx)?)
             }
             HeapKind::BigInt => {
-                let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
-                let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
-                CellRef::BigInt((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+                if self.gc.flags(cell).contains(BIGINT_FLAG_LARGE) {
+                    let b = self.tables.large_bigint_cells.get(&cell)?;
+                    CellRef::BigInt(crate::bigint::JsBigInt::Large(Box::new(b.clone())))
+                } else {
+                    let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+                    let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+                    CellRef::BigInt(crate::bigint::JsBigInt::Small(
+                        (u128::from(lo) | (u128::from(hi) << 64)) as i128,
+                    ))
+                }
             }
             HeapKind::DataView => CellRef::DataView(self.tables.data_views.get(idx)?),
             HeapKind::SharedArrayBuffer => {
@@ -1146,9 +1153,16 @@ impl super::Heap {
                 CellMut::FinalizationRegistry(self.tables.finalization_registries.get_mut(idx)?)
             }
             HeapKind::BigInt => {
-                let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
-                let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
-                CellMut::BigInt((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+                if self.gc.flags(cell).contains(BIGINT_FLAG_LARGE) {
+                    let b = self.tables.large_bigint_cells.get(&cell)?;
+                    CellMut::BigInt(crate::bigint::JsBigInt::Large(Box::new(b.clone())))
+                } else {
+                    let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+                    let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+                    CellMut::BigInt(crate::bigint::JsBigInt::Small(
+                        (u128::from(lo) | (u128::from(hi) << 64)) as i128,
+                    ))
+                }
             }
             HeapKind::DataView => CellMut::DataView(self.tables.data_views.get_mut(idx)?),
             HeapKind::SharedArrayBuffer => {
@@ -1326,9 +1340,25 @@ impl super::Heap {
         self.tables.native_fns.get(idx).copied()
     }
 
-    /// Returns the `BigInt` value stored at `handle`.
+    /// Returns the inline `i128` `BigInt` value stored at `handle`, or `None` if large or non-BigInt.
     #[inline]
     pub fn bigint(&self, handle: Handle) -> Option<i128> {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::BigInt
+            || !self.gc.is_allocated(cell)
+            || self.gc.kind(cell) != HeapKind::BigInt as u8
+            || self.gc.flags(cell).contains(BIGINT_FLAG_LARGE)
+        {
+            return None;
+        }
+        let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+        let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+        Some((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+    }
+
+    /// Returns the arbitrary-precision [`crate::bigint::JsBigInt`] stored at `handle`.
+    #[inline]
+    pub fn js_bigint(&self, handle: Handle) -> Option<crate::bigint::JsBigInt> {
         let cell = handle.index();
         if handle.kind() != HeapKind::BigInt
             || !self.gc.is_allocated(cell)
@@ -1336,9 +1366,16 @@ impl super::Heap {
         {
             return None;
         }
-        let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
-        let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
-        Some((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+        if self.gc.flags(cell).contains(BIGINT_FLAG_LARGE) {
+            let b = self.tables.large_bigint_cells.get(&cell)?;
+            Some(crate::bigint::JsBigInt::Large(Box::new(b.clone())))
+        } else {
+            let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+            let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+            Some(crate::bigint::JsBigInt::Small(
+                (u128::from(lo) | (u128::from(hi) << 64)) as i128,
+            ))
+        }
     }
 
     /// Returns the `[[Prototype]]` of an ordinary object or closure.

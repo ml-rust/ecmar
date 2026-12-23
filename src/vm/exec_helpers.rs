@@ -126,8 +126,10 @@ impl Vm {
             } else {
                 JsValue::from_f64(f64::from(ia) + f64::from(ib))
             }
-        } else if let (Some(ba), Some(bb)) = (self.heap.as_bigint(va), self.heap.as_bigint(vb)) {
-            self.heap.alloc_bigint(ba.wrapping_add(bb))?
+        } else if let (Some(ba), Some(bb)) =
+            (self.heap.as_js_bigint(va), self.heap.as_js_bigint(vb))
+        {
+            self.heap.alloc_js_bigint(ba.add(&bb))?
         } else if va.is_string() || vb.is_string() {
             if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
                 && ha.kind() == HeapKind::String
@@ -161,7 +163,9 @@ impl Vm {
                 out.push_str(&sb);
                 self.heap.alloc_string(out)?
             }
-        } else if self.heap.as_bigint(va).is_some() || self.heap.as_bigint(vb).is_some() {
+        } else if va.as_handle().is_some_and(|h| h.kind() == HeapKind::BigInt)
+            || vb.as_handle().is_some_and(|h| h.kind() == HeapKind::BigInt)
+        {
             return Err(EcmaError::TypeError(
                 "Cannot mix BigInt and other types".into(),
             ));
@@ -5464,12 +5468,40 @@ impl Vm {
         cmp_fn: JsValue,
         elem_len: usize,
     ) -> Option<FastJsComparator> {
-        if self.jit_compiler.is_none() || elem_len < 16 {
+        self.prepare_fast_callback_inner(cmp_fn, JsValue::undefined(), 2, elem_len, 16)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn prepare_fast_callback(
+        &mut self,
+        cb_fn: JsValue,
+        this_arg: JsValue,
+        argc: usize,
+        elem_len: usize,
+    ) -> Option<FastJsComparator> {
+        self.prepare_fast_callback_inner(cb_fn, this_arg, argc, elem_len, 4)
+    }
+
+    #[cfg(feature = "jit")]
+    fn prepare_fast_callback_inner(
+        &mut self,
+        cb_fn: JsValue,
+        this_arg: JsValue,
+        argc: usize,
+        elem_len: usize,
+        min_len: usize,
+    ) -> Option<FastJsComparator> {
+        if self.jit_compiler.is_none() || elem_len < min_len {
             return None;
         }
-        let h = cmp_fn.as_handle()?;
+        let h = cb_fn.as_handle()?;
         let (proto_id, bound_this, fn_context) = match self.heap.cell(h)? {
-            CellRef::Function(f) if f.bound_new_target().is_none() => {
+            CellRef::Function(f)
+                if f.bound_new_target().is_none()
+                    && !f.is_async()
+                    && !f.is_generator()
+                    && f.captured_with_stack().is_none() =>
+            {
                 (f.proto_id(), f.bound_this(), f.context())
             }
             _ => return None,
@@ -5485,7 +5517,7 @@ impl Vm {
                 .fast_execs
                 .saturating_add(u32::try_from(elem_len).unwrap_or(u32::MAX));
         }
-        let (is_small_cmp, has_cold_ics, proto_ic_epoch) =
+        let (is_small_cb, has_cold_ics, proto_ic_epoch) =
             self.protos.get(proto_id as usize).map(|p| {
                 (
                     p.code.len() <= 64 && p.reg_count <= 32,
@@ -5493,8 +5525,8 @@ impl Vm {
                     p.ic_epoch,
                 )
             })?;
-        // Avoid compiling a comparator with completely empty property ICs; let
-        // the initial sort calls warm the ICs in the interpreter/baseline first.
+        // Avoid compiling a callback with completely empty property ICs; let
+        // the initial calls warm the ICs in the interpreter/baseline first.
         if has_cold_ics {
             return None;
         }
@@ -5510,11 +5542,11 @@ impl Vm {
                         || entry.compiled_ic_epoch != proto_ic_epoch)
             });
         if needs_compile {
-            if is_small_cmp && elem_len >= 64 && self.can_spend_sync_tier2_budget() {
+            if is_small_cb && elem_len >= 64 && self.can_spend_sync_tier2_budget() {
                 let prev_sync = self.sync_jit;
                 self.sync_jit = true;
                 self.maybe_compile_native_jit(proto_id);
-                // If first compile produced Tier-1, immediately promote tiny comparator to Tier-2.
+                // If first compile produced Tier-1, immediately promote tiny callback to Tier-2.
                 let still_unopt = self
                     .jit_table
                     .get(proto_id as usize)
@@ -5537,35 +5569,74 @@ impl Vm {
             .and_then(Option::as_ref)
             .filter(|entry| !entry.disabled)
             .and_then(|entry| entry.compiled.as_ref().cloned())?;
-        let (reg_count, param_count, is_strict, is_arrow) =
-            self.protos.get(proto_id as usize).and_then(|p| {
-                if p.arguments_reg.is_some()
-                    || p.has_rest
-                    || p.is_class_ctor
-                    || p.reg_count < 2
-                    || p.param_count > 2
-                    || p.code.iter().any(|op| {
-                        matches!(
-                            op,
-                            crate::bytecode::OpCode::PushContext { .. }
-                                | crate::bytecode::OpCode::PopContext
-                                | crate::bytecode::OpCode::CopyContext
-                                | crate::bytecode::OpCode::MakeClosure { .. }
-                                | crate::bytecode::OpCode::LoadNewTarget { .. }
-                        )
-                    })
-                {
-                    None
-                } else {
+        let compiled_ptr = std::sync::Arc::as_ptr(&compiled);
+        let cache_idx = ((compiled_ptr as usize >> 5) ^ (compiled_ptr as usize >> 11))
+            & (FAST_CB_CACHE_LEN - 1);
+        let cached = FAST_CB_ELIGIBILITY_CACHE.with(|cache| {
+            let c = cache.borrow();
+            c[cache_idx].as_ref().and_then(|slot| {
+                if std::ptr::eq(slot.weak.as_ptr(), compiled_ptr) {
                     Some((
+                        slot.eligible,
+                        slot.reg_count,
+                        slot.param_count,
+                        slot.is_strict,
+                        slot.is_arrow,
+                    ))
+                } else {
+                    None
+                }
+            })
+        });
+        let (reg_count, param_count, is_strict, is_arrow) = match cached {
+            Some((false, ..)) => return None,
+            Some((true, rc, pc, strict, arrow)) => {
+                if pc > argc {
+                    return None;
+                }
+                (rc, pc, strict, arrow)
+            }
+            None => {
+                let (ok, rc, pc, strict, arrow) = self.protos.get(proto_id as usize).map(|p| {
+                    let ok = p.arguments_reg.is_none()
+                        && !p.has_rest
+                        && !p.is_class_ctor
+                        && (p.reg_count as usize) >= (p.param_count as usize)
+                        && !p.code.iter().any(|op| {
+                            matches!(
+                                op,
+                                crate::bytecode::OpCode::PushContext { .. }
+                                    | crate::bytecode::OpCode::PopContext
+                                    | crate::bytecode::OpCode::CopyContext
+                                    | crate::bytecode::OpCode::MakeClosure { .. }
+                                    | crate::bytecode::OpCode::LoadNewTarget { .. }
+                            )
+                        });
+                    (
+                        ok,
                         p.reg_count as usize,
                         p.param_count as usize,
                         p.is_strict,
                         p.is_arrow,
-                    ))
+                    )
+                })?;
+                FAST_CB_ELIGIBILITY_CACHE.with(|cache| {
+                    let mut c = cache.borrow_mut();
+                    c[cache_idx] = Some(FastCbEligibilitySlot {
+                        weak: std::sync::Arc::downgrade(&compiled),
+                        reg_count: rc,
+                        param_count: pc,
+                        is_strict: strict,
+                        is_arrow: arrow,
+                        eligible: ok,
+                    });
+                });
+                if !ok || pc > argc {
+                    return None;
                 }
-            })?;
-        let _ = param_count;
+                (rc, pc, strict, arrow)
+            }
+        };
         self.ensure_jit_ctx_initialized()?;
         let typeof_bits = self.jit_ctx.as_ref()?.typeof_bits;
         self.heap.enable_fast_meta();
@@ -5577,25 +5648,36 @@ impl Vm {
             self.reg_stack
                 .resize(self.reg_top + reg_count, JsValue::undefined());
         }
-        let mut effective_this = bound_this.unwrap_or(JsValue::undefined());
-        if !is_arrow
-            && !is_strict
-            && effective_this.is_nullish()
-            && !self.global_this.is_undefined()
-        {
-            effective_this = self.global_this;
+        let mut effective_this = bound_this.unwrap_or(this_arg);
+        if !is_arrow && !is_strict && !self.global_this.is_undefined() {
+            if effective_this.is_nullish() {
+                effective_this = self.global_this;
+            } else if !effective_this.is_empty() {
+                let is_prim = match effective_this.as_handle() {
+                    None => true,
+                    Some(th) => matches!(
+                        th.kind(),
+                        crate::value::HeapKind::String
+                            | crate::value::HeapKind::Symbol
+                            | crate::value::HeapKind::BigInt
+                    ),
+                };
+                if is_prim {
+                    return None;
+                }
+            }
         }
         let this_bits = effective_this.to_bits();
         let base = self.reg_top;
         self.reg_top = base + reg_count;
         if let Some(regs) = self.reg_stack.get_mut(base..base + reg_count) {
-            regs[2..].fill(JsValue::undefined());
+            regs.fill(JsValue::undefined());
         }
         let saved_frames_len = self.frames.len();
         let mut frame = Frame::new(proto_id, base, reg_count, effective_this);
         frame.flags = crate::vm::FRAME_JIT;
-        frame.callee = cmp_fn;
-        frame.argc = 2;
+        frame.callee = cb_fn;
+        frame.argc = argc as u16;
         frame.set_context(fn_context);
         let context_bits = fn_context.map_or(0, |c| JsValue::from_handle(c).to_bits());
         self.frames.push(frame);
@@ -5659,13 +5741,19 @@ impl Vm {
             arena_mask,
             alloc,
         };
+        let last_gc_runs = self.heap.gc_runs();
+        let last_reg_stack_cap = self.reg_stack.capacity();
         Some(FastJsComparator {
             proto_id,
             compiled,
             reg_count,
+            param_count,
+            this_arg,
             base,
             saved_frames_len,
             frame,
+            last_gc_runs,
+            last_reg_stack_cap,
             ctx,
         })
     }
@@ -5678,23 +5766,28 @@ impl Vm {
         self.reg_top = fast.base;
     }
 
-    /// Calls `cmp_fn` through the general path while the comparator's JIT frame is hidden.
     #[cfg(feature = "jit")]
-    fn call_fast_cmp_slow(
+    pub(crate) fn finish_fast_callback(&mut self, fast: FastJsComparator) {
+        self.finish_fast_cmp(fast);
+    }
+
+    /// Calls `cb_fn` through the general path while the fast callback's JIT frame is hidden.
+    #[cfg(feature = "jit")]
+    fn call_fast_callback_slow(
         &mut self,
-        fast: &FastJsComparator,
-        cmp_fn: JsValue,
-        a: JsValue,
-        b: JsValue,
+        fast: &mut FastJsComparator,
+        cb_fn: JsValue,
+        args: &[JsValue],
     ) -> EcmaResult<JsValue> {
         let prev_top = self.reg_top;
         while self.frames.len() > fast.saved_frames_len {
             self.frames.pop();
         }
         self.reg_top = fast.base;
-        let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+        let res = self.call_value(cb_fn, fast.this_arg, args);
         self.frames.push(fast.frame);
         self.reg_top = prev_top;
+        fast.last_gc_runs = u64::MAX;
         res
     }
 
@@ -5705,6 +5798,16 @@ impl Vm {
         cmp_fn: JsValue,
         a: JsValue,
         b: JsValue,
+    ) -> EcmaResult<JsValue> {
+        self.call_fast_callback(fast, cmp_fn, &[a, b])
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn call_fast_callback(
+        &mut self,
+        fast: &mut FastJsComparator,
+        cb_fn: JsValue,
+        args: &[JsValue],
     ) -> EcmaResult<JsValue> {
         let still_valid = self
             .jit_table
@@ -5718,20 +5821,25 @@ impl Vm {
                         .is_some_and(|c| std::sync::Arc::ptr_eq(c, &fast.compiled))
             });
         if !still_valid {
-            return self.call_fast_cmp_slow(fast, cmp_fn, a, b);
+            return self.call_fast_callback_slow(fast, cb_fn, args);
         }
         let base = fast.base;
         if let Some(regs) = self.reg_stack.get_mut(base..base + fast.reg_count) {
-            regs[0] = a;
-            regs[1] = b;
-            regs[2..].fill(JsValue::undefined());
+            let pc = fast.param_count;
+            if args.len() >= pc {
+                regs[..pc].copy_from_slice(&args[..pc]);
+            } else {
+                let n = args.len();
+                regs[..n].copy_from_slice(args);
+                regs[n..pc].fill(JsValue::undefined());
+            }
         }
-        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
-        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
-        if fast.ctx.fast_meta_ptr != fast_meta_ptr
-            || fast.ctx.fast_meta_len != fast_meta_len
-            || fast.ctx.reg_stack_base_ptr != reg_stack_base_ptr
-        {
+        let gc_runs = self.heap.gc_runs();
+        let reg_stack_cap = self.reg_stack.capacity();
+        if gc_runs != fast.last_gc_runs || reg_stack_cap != fast.last_reg_stack_cap {
+            let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+            let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+            let arena_base = self.heap.arena_base_mut();
             fast.ctx.vm = std::ptr::from_mut(self);
             fast.ctx.reg_base = base;
             fast.ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(base);
@@ -5742,13 +5850,18 @@ impl Vm {
             fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
             fast.ctx.frame_stack = self.frames.prepare_jit(self.max_call_depth);
             fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+            fast.ctx.arena_base = arena_base;
+            fast.ctx.arena_mask = self.heap.arena_mask();
+            fast.ctx.alloc = self.heap.jit_alloc_state(self.object_proto);
+            let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
+            fast.ctx.global_ics_ptr = global_ics_ptr;
+            fast.ctx.global_ics_len = global_ics_len;
+            fast.ctx.direct_targets_ptr = self.jit_direct_targets.as_ptr();
+            fast.ctx.direct_targets_len = self.jit_direct_targets.len();
+            fast.ctx.reg_stack_cap = self.reg_stack.len();
+            fast.last_gc_runs = gc_runs;
+            fast.last_reg_stack_cap = reg_stack_cap;
         }
-        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
-        fast.ctx.global_ics_ptr = global_ics_ptr;
-        fast.ctx.global_ics_len = global_ics_len;
-        fast.ctx.direct_targets_ptr = self.jit_direct_targets.as_ptr();
-        fast.ctx.direct_targets_len = self.jit_direct_targets.len();
-        fast.ctx.reg_stack_cap = self.reg_stack.len();
         fast.ctx.fuel = self.fuel;
         fast.ctx.has_error = 0;
         fast.ctx.out_bits = JsValue::undefined().to_bits();
@@ -5781,21 +5894,48 @@ impl Vm {
                 if disable_direct {
                     self.disable_direct_call_target(fast.proto_id);
                 }
-                self.call_fast_cmp_slow(fast, cmp_fn, a, b)
+                self.call_fast_callback_slow(fast, cb_fn, args)
             }
         }
     }
 }
 
-/// Pre-bound native JIT comparator state hoisted out of `Array.prototype.sort` loops.
+/// Cached callback eligibility entry keyed by a `Weak` handle to a live
+/// `CompiledNativeFn`. Holding the `Weak` keeps the `ArcInner` allocation
+/// alive so no distinct compilation can reuse the same address while occupied.
+#[cfg(feature = "jit")]
+struct FastCbEligibilitySlot {
+    weak: std::sync::Weak<crate::jit::CompiledNativeFn>,
+    reg_count: usize,
+    param_count: usize,
+    is_strict: bool,
+    is_arrow: bool,
+    eligible: bool,
+}
+
+#[cfg(feature = "jit")]
+const FAST_CB_CACHE_LEN: usize = 64;
+
+#[cfg(feature = "jit")]
+thread_local! {
+    static FAST_CB_ELIGIBILITY_CACHE: std::cell::RefCell<
+        Box<[Option<FastCbEligibilitySlot>; FAST_CB_CACHE_LEN]>,
+    > = std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+}
+
+/// Pre-bound native JIT callback state hoisted out of `Array.prototype` HOF loops.
 #[cfg(feature = "jit")]
 pub(crate) struct FastJsComparator {
     proto_id: u32,
     compiled: std::sync::Arc<crate::jit::CompiledNativeFn>,
     reg_count: usize,
+    param_count: usize,
+    this_arg: JsValue,
     base: usize,
     saved_frames_len: usize,
     frame: Frame,
+    last_gc_runs: u64,
+    last_reg_stack_cap: usize,
     ctx: crate::jit::JitContext,
 }
 

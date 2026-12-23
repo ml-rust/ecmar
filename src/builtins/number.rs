@@ -270,8 +270,8 @@ fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let n = match args.first() {
         Some(&val) => {
             let prim = vm.to_primitive_hint(val, "number")?;
-            if let Some(bi) = vm.heap.as_bigint(prim) {
-                bi as f64
+            if let Some(bi) = vm.heap.as_js_bigint(prim) {
+                bi.to_f64()
             } else if let Some(s) = vm.heap.as_str(prim) {
                 parse_special_string_number(&s).unwrap_or_else(|| vm.to_number(prim))
             } else {

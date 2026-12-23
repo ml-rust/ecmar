@@ -3463,21 +3463,35 @@ impl Vm {
         let jit_active = self.frames.has_jit_frames();
         for (pid, proto) in self.protos.iter_mut().enumerate() {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
-                if let Some(entry) = ic.proto_entry() {
-                    let holder_dead = !self.heap.is_live(entry.holder_handle);
-                    let expected_proto_dead =
-                        entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
-                    let getter_dead = entry
-                        .getter
-                        .and_then(JsValue::as_handle)
-                        .is_some_and(|h| !self.heap.is_live(h));
-                    if holder_dead || expected_proto_dead || getter_dead {
-                        ic.clear_proto();
-                        if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
-                            *live = crate::ic::LiveProtoIc::EMPTY;
-                        }
-                        cleared_proto_ic = true;
+                let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
+                    slot.is_some_and(|entry| {
+                        let holder_dead = !self.heap.is_live(entry.holder_handle);
+                        let expected_proto_dead =
+                            entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
+                        let getter_dead = entry
+                            .getter
+                            .and_then(JsValue::as_handle)
+                            .is_some_and(|h| !self.heap.is_live(h));
+                        holder_dead || expected_proto_dead || getter_dead
+                    })
+                });
+                let setter_dead = ic.setter_entries()[..ic.setter_count()].iter().any(|slot| {
+                    slot.is_some_and(|entry| {
+                        let expected_proto_dead =
+                            entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
+                        let setter_dead = entry
+                            .setter
+                            .as_handle()
+                            .is_some_and(|h| !self.heap.is_live(h));
+                        expected_proto_dead || setter_dead
+                    })
+                });
+                if proto_dead || setter_dead {
+                    ic.clear_proto();
+                    if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
+                        *live = crate::ic::LiveProtoIc::EMPTY;
                     }
+                    cleared_proto_ic = true;
                 }
             }
             let mut cleared_call_ic = false;
@@ -3856,7 +3870,7 @@ impl Vm {
             return Ok(h);
         }
         let val = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
-            Some(&Constant::BigInt(n)) => self.heap.alloc_bigint(n)?,
+            Some(Constant::BigInt(n)) => self.heap.alloc_js_bigint(n.clone())?,
             Some(Constant::String(s)) => {
                 let s = s.to_string();
                 self.heap.alloc_string(s)?
@@ -4122,8 +4136,10 @@ impl Vm {
         }
         if let Some(s) = self.heap.as_str(val) {
             !s.is_empty()
-        } else if let Some(b) = self.heap.as_bigint(val) {
-            b != 0
+        } else if let Some(h) = val.as_handle()
+            && h.kind() == HeapKind::BigInt
+        {
+            self.heap.bigint(h) != Some(0)
         } else {
             val.is_truthy_without_heap()
         }
