@@ -9,7 +9,7 @@ use crate::builtins::string::{NormForm, unicode_normalize};
 use crate::builtins::temporal::{
     TemporalInstantData, TemporalPlainDateData, TemporalPlainDateTimeData,
     TemporalPlainMonthDayData, TemporalPlainTimeData, TemporalPlainYearMonthData,
-    TemporalZonedDateTimeData,
+    TemporalZonedDateTimeData, iso_to_cal_ymd,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, NativeFnId};
@@ -3171,16 +3171,63 @@ fn format_datetime_parts(
                 cfg.era.as_deref().unwrap_or("short"),
             );
             let show_era = cfg.era.is_some() && !era_label.is_empty();
-            let display_y =
-                if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
-                    cal_y
+            let is_cal_ymd = matches!(
+                cfg.calendar.as_str(),
+                "coptic"
+                    | "ethioaa"
+                    | "ethiopic"
+                    | "indian"
+                    | "islamic"
+                    | "islamic-civil"
+                    | "islamic-tbla"
+                    | "islamic-umalqura"
+                    | "persian"
+                    | "hebrew"
+            );
+            let (disp_y, disp_m0, disp_d) = if is_cal_ymd {
+                let cal_id = if cfg.calendar == "islamic" {
+                    "islamic-civil"
                 } else {
-                    y
+                    cfg.calendar.as_str()
                 };
+                let (cy, cm, cd) = iso_to_cal_ymd(cal_id, y as i32, (m0 + 1) as u8, d as u8);
+                let ey = match cal_id {
+                    "islamic-civil" | "islamic-tbla" | "islamic-umalqura" => {
+                        if cy >= 1 {
+                            cy
+                        } else {
+                            1 - cy
+                        }
+                    }
+                    "ethiopic" => {
+                        if cy >= 1 {
+                            cy
+                        } else {
+                            cy + 5500
+                        }
+                    }
+                    _ => cy,
+                };
+                (ey as i64, cm.saturating_sub(1) as i64, cd as i64)
+            } else {
+                (y, m0, d)
+            };
+            let display_y = if is_cal_ymd {
+                disp_y
+            } else if cfg.era.is_some()
+                || matches!(cfg.calendar.as_str(), "buddhist" | "roc" | "japanese")
+            {
+                cal_y
+            } else {
+                y
+            };
             let format_year = |ys: &str| {
                 if ys == "2-digit" {
                     format!("{:02}", display_y.rem_euclid(100))
-                } else if cfg.era.is_some() || matches!(cfg.calendar.as_str(), "buddhist" | "roc") {
+                } else if cfg.era.is_some()
+                    || is_cal_ymd
+                    || matches!(cfg.calendar.as_str(), "buddhist" | "roc" | "japanese")
+                {
                     display_y.to_string()
                 } else {
                     format!("{display_y:04}")
@@ -3205,18 +3252,18 @@ fn format_datetime_parts(
             if long_month {
                 if let Some(ms_style) = m_style {
                     let mname = match ms_style {
-                        "long" => MONTHS_LONG[m0 as usize % 12],
-                        "narrow" => &MONTHS_SHORT[m0 as usize % 12][..1],
-                        _ => MONTHS_SHORT[m0 as usize % 12],
+                        "long" => MONTHS_LONG[disp_m0 as usize % 12],
+                        "narrow" => &MONTHS_SHORT[disp_m0 as usize % 12][..1],
+                        _ => MONTHS_SHORT[disp_m0 as usize % 12],
                     };
                     parts.push(("month", mname.to_owned()));
                 }
                 if let Some(ds) = d_style {
                     parts.push(("literal", " ".to_owned()));
                     let dv = if ds == "2-digit" {
-                        format!("{d:02}")
+                        format!("{disp_d:02}")
                     } else {
-                        d.to_string()
+                        disp_d.to_string()
                     };
                     parts.push(("day", dv));
                 }
@@ -3233,9 +3280,9 @@ fn format_datetime_parts(
                 let mut need_sep = false;
                 if let Some(ms_style) = m_style {
                     let mv = if ms_style == "2-digit" {
-                        format!("{:02}", m0 + 1)
+                        format!("{:02}", disp_m0 + 1)
                     } else {
-                        (m0 + 1).to_string()
+                        (disp_m0 + 1).to_string()
                     };
                     parts.push(("month", mv));
                     need_sep = true;
@@ -3245,9 +3292,9 @@ fn format_datetime_parts(
                         parts.push(("literal", "/".to_owned()));
                     }
                     let dv = if ds == "2-digit" {
-                        format!("{d:02}")
+                        format!("{disp_d:02}")
                     } else {
-                        d.to_string()
+                        disp_d.to_string()
                     };
                     parts.push(("day", dv));
                     need_sep = true;

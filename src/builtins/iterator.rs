@@ -644,10 +644,7 @@ pub(crate) fn try_array_iter_next_raw(
 ///
 /// Uses a shape-mode fast path when `step` is a plain object without a dictionary or custom
 /// descriptors, falling back to `vm.get_property` for inherited properties or getters.
-pub(crate) fn read_iter_result_value(
-    vm: &mut Vm,
-    step: JsValue,
-) -> EcmaResult<Option<JsValue>> {
+pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<Option<JsValue>> {
     if !is_js_object(step) {
         return Err(EcmaError::TypeError(
             "Iterator result is not an object".into(),
@@ -867,8 +864,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 && matches!(
                     vm.heap.get(wh),
                     Some(HeapObject::Generator(g)) if g.is_async
-                )
-            {
+                ) {
                 vm.resume_generator(wh, JsValue::undefined(), None)?
             } else {
                 let next_fn = vm.get_prop_ic(val, "next", u32::MAX, 0)?;
@@ -1286,8 +1282,16 @@ fn wrap_for_valid_iterator_return(
             "return method called on incompatible WrapForValidIterator".into(),
         ));
     };
-    iterator_close_value(vm, target)?;
-    make_iter_result(vm, JsValue::undefined(), true)
+    let return_method = vm.get_prop_ic(target, "return", u32::MAX, 0)?;
+    if return_method.is_nullish() {
+        return make_iter_result(vm, JsValue::undefined(), true);
+    }
+    if !Vm::is_callable_value(return_method) {
+        return Err(EcmaError::TypeError(
+            "Iterator return method is not a function".into(),
+        ));
+    }
+    vm.call_value(return_method, target, &[])
 }
 
 fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2641,6 +2645,19 @@ fn parse_zip_options(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<(&'static str,
     Ok((mode, padding_opt))
 }
 
+fn get_iterator_sync(vm: &mut Vm, obj: JsValue) -> EcmaResult<(JsValue, JsValue)> {
+    let Some(iter) = vm.lookup_symbol_iterator(obj, false)? else {
+        return Err(EcmaError::TypeError("Object is not iterable".into()));
+    };
+    if !is_js_object(iter) {
+        return Err(EcmaError::TypeError(
+            "Iterator result is not an object".into(),
+        ));
+    }
+    let next_method = get_direct_next_method(vm, iter)?;
+    Ok((iter, next_method))
+}
+
 fn get_iterator_flattenable(vm: &mut Vm, obj: JsValue) -> EcmaResult<(JsValue, JsValue)> {
     if !is_js_object(obj) {
         return Err(EcmaError::TypeError(
@@ -2783,14 +2800,15 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         ));
     }
     let (mode, padding_opt) = parse_zip_options(vm, args)?;
-    let outer_iter = make_iterator_handle(vm, iterables)?;
+    let (outer_iter, outer_next) = get_iterator_sync(vm, iterables)?;
     let mut iters = Vec::new();
     let mut nexts = Vec::new();
     let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(outer_iter));
+    vm.push_root(outer_iter);
+    vm.push_root(outer_next);
     vm.push_root(padding_opt);
     loop {
-        let item = match next_iterator_value(vm, outer_iter) {
+        let item = match step_direct_iterator(vm, outer_iter, outer_next) {
             Ok(Some(v)) => v,
             Ok(None) => break,
             Err(e) => {
@@ -2809,9 +2827,8 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             }
             Err(e) => {
                 vm.restore_roots(root_mark);
-                let outer_val = JsValue::from_handle(outer_iter);
                 close_all_open_iters(vm, &iters);
-                close_all_open_iters(vm, std::slice::from_ref(&outer_val));
+                close_all_open_iters(vm, std::slice::from_ref(&outer_iter));
                 return Err(e);
             }
         }
@@ -2822,18 +2839,19 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         if padding_opt.is_undefined() {
             padding.resize(iter_count, JsValue::undefined());
         } else {
-            let pad_iter = match make_iterator_handle(vm, padding_opt) {
-                Ok(h) => h,
+            let (pad_iter, pad_next) = match get_iterator_sync(vm, padding_opt) {
+                Ok(pair) => pair,
                 Err(e) => {
                     vm.restore_roots(root_mark);
                     close_all_open_iters(vm, &iters);
                     return Err(e);
                 }
             };
-            vm.push_root(JsValue::from_handle(pad_iter));
+            vm.push_root(pad_iter);
+            vm.push_root(pad_next);
             let mut pad_done = false;
             for _ in 0..iter_count {
-                match next_iterator_value(vm, pad_iter) {
+                match step_direct_iterator(vm, pad_iter, pad_next) {
                     Ok(Some(v)) => {
                         vm.push_root(v);
                         padding.push(v);
@@ -2849,7 +2867,7 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                     }
                 }
             }
-            if !pad_done && let Err(e) = iterator_close_value(vm, JsValue::from_handle(pad_iter)) {
+            if !pad_done && let Err(e) = iterator_close_value(vm, pad_iter) {
                 vm.restore_roots(root_mark);
                 close_all_open_iters(vm, &iters);
                 return Err(e);

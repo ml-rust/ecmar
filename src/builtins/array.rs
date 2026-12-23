@@ -2688,12 +2688,14 @@ fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     super::object_math::obj_proto_to_string(vm, array, &[])
 }
 
-fn arr_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn arr_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     require_object_like(this)?;
     let len = to_length(vm, this)?;
     if len == 0 {
         return vm.heap.alloc_string(String::new());
     }
+    let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let options = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let mut parts = Vec::with_capacity(len.min(1024));
     for i in 0..len {
         let elem = vm.get_index(this, Vm::number_to_value(i as f64))?;
@@ -2701,7 +2703,7 @@ fn arr_to_locale_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             parts.push(String::new());
         } else {
             let method = vm.get_property(elem, "toLocaleString")?;
-            let res = vm.call_value(method, elem, &[])?;
+            let res = vm.call_value(method, elem, &[locales, options])?;
             parts.push(vm.format_value(res));
         }
     }

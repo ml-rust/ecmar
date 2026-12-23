@@ -107,15 +107,79 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     super::temporal::install(vm)?;
     uri::install(vm)?;
     eval_fn::install(vm)?;
+    {
+        let ro_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let async_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
+        vm.heap.mark_as_prototype(async_fn_proto);
+        vm.async_fn_proto = Some(async_fn_proto);
+        let async_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+            ctor: eval_fn::async_fn_ctor,
+            prototype: async_fn_proto,
+        });
+        let async_fn_ctor =
+            JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_fn_ctor_id))?);
+        if let Some(ctor_h) = async_fn_ctor.as_handle() {
+            let ctor_bag = vm.resolve_prop_target(ctor_h)?;
+            let _ = vm.heap.define_property(
+                ctor_bag,
+                "prototype",
+                JsValue::from_handle(async_fn_proto),
+                crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(false, false, false),
+                ),
+                &mut vm.shapes,
+            )?;
+            let _ = vm.heap.define_property(
+                ctor_bag,
+                "length",
+                JsValue::from_int(1),
+                ro_desc,
+                &mut vm.shapes,
+            )?;
+            let name_val = vm.heap.alloc_string("AsyncFunction")?;
+            let _ = vm
+                .heap
+                .define_property(ctor_bag, "name", name_val, ro_desc, &mut vm.shapes)?;
+        }
+        let _ = vm.heap.define_property(
+            async_fn_proto,
+            "constructor",
+            async_fn_ctor,
+            ro_desc,
+            &mut vm.shapes,
+        )?;
+        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
+            && let Some(sym_h) = tag_sym.as_handle()
+            && let Some(HeapObject::Symbol(sym)) = vm.heap.get(sym_h)
+        {
+            let tag_key = format!("@@sym:{}", sym.id);
+            let tag_val = vm.heap.alloc_string("AsyncFunction")?;
+            let _ = vm.heap.define_property(
+                async_fn_proto,
+                &tag_key,
+                tag_val,
+                ro_desc,
+                &mut vm.shapes,
+            )?;
+        }
+    }
     if let Some(func_ctor_h) = vm
         .globals
         .get("Function")
         .copied()
         .and_then(JsValue::as_handle)
     {
-        for fn_proto in [vm.generator_fn_proto, vm.async_generator_fn_proto]
-            .into_iter()
-            .flatten()
+        for fn_proto in [
+            vm.generator_fn_proto,
+            vm.async_generator_fn_proto,
+            vm.async_fn_proto,
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Ok(ctor_val) = vm.get_property(JsValue::from_handle(fn_proto), "constructor")
                 && let Some(ctor_h) = ctor_val.as_handle()

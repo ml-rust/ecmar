@@ -1302,7 +1302,7 @@ impl Vm {
 
     /// Lazily materializes and caches a non-arrow function's `.prototype` object.
     pub(crate) fn ensure_fn_prototype(&mut self, fn_handle: Handle) -> EcmaResult<Option<Handle>> {
-        match self.heap.get(fn_handle) {
+        let (is_async, is_generator) = match self.heap.get(fn_handle) {
             Some(HeapObject::Function(f)) => {
                 if f.prototype.is_some() {
                     return Ok(f.prototype);
@@ -1310,25 +1310,41 @@ impl Vm {
                 if !f.has_lazy_proto {
                     return Ok(None);
                 }
+                (f.is_async, f.is_generator)
             }
             _ => return Ok(None),
-        }
-        let po = self.heap.alloc_object(self.object_proto)?;
-        let desc = crate::property::PropertyDescriptor {
-            kind: crate::property::PropertyKind::Data,
-            attrs: crate::property::PropertyAttributes {
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
         };
-        let _ = self.heap.define_property(
-            po,
-            "constructor",
-            JsValue::from_handle(fn_handle),
-            desc,
-            &mut self.shapes,
-        );
+        if is_async && !is_generator {
+            if let Some(HeapObject::Function(f)) = self.heap.get_mut(fn_handle) {
+                f.has_lazy_proto = false;
+            }
+            return Ok(None);
+        }
+        let parent_proto = if is_generator && is_async {
+            self.async_generator_proto.or(self.object_proto)
+        } else if is_generator {
+            self.generator_proto.or(self.object_proto)
+        } else {
+            self.object_proto
+        };
+        let po = self.heap.alloc_object(parent_proto)?;
+        if !is_generator {
+            let desc = crate::property::PropertyDescriptor {
+                kind: crate::property::PropertyKind::Data,
+                attrs: crate::property::PropertyAttributes {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            };
+            let _ = self.heap.define_property(
+                po,
+                "constructor",
+                JsValue::from_handle(fn_handle),
+                desc,
+                &mut self.shapes,
+            );
+        }
         if let Some(HeapObject::Function(f)) = self.heap.get_mut(fn_handle) {
             f.prototype = Some(po);
             f.has_lazy_proto = false;
@@ -1420,7 +1436,7 @@ impl Vm {
             },
             is_async,
             is_generator,
-            has_lazy_proto: !is_arrow,
+            has_lazy_proto: !is_arrow && !(is_async && !is_generator),
             prototype: None,
             props: None,
             super_ctor: None,

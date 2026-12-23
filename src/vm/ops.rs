@@ -1470,14 +1470,35 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                let (props, fn_proto, proto_id) = match self.heap.get(handle) {
-                    Some(HeapObject::Function(f)) => (f.props, f.proto, f.proto_id),
-                    _ => return Ok(JsValue::undefined()),
-                };
+                let (props, fn_proto, proto_id, is_async, is_generator, has_ctor_proto) =
+                    match self.heap.get(handle) {
+                        Some(HeapObject::Function(f)) => (
+                            f.props,
+                            f.proto,
+                            f.proto_id,
+                            f.is_async,
+                            f.is_generator,
+                            f.has_lazy_proto || f.prototype.is_some(),
+                        ),
+                        _ => return Ok(JsValue::undefined()),
+                    };
                 if let Some(props) = props
                     && let Some(val) = self.read_bag_property(props, name, obj)?
                 {
                     return Ok(val);
+                }
+                if (name == "caller" || name == "arguments")
+                    && !is_async
+                    && !is_generator
+                    && has_ctor_proto
+                    && let Some(p) = self.protos.get(proto_id as usize)
+                    && !p.is_strict
+                    && !p.is_arrow
+                    && !p.is_async
+                    && !p.is_generator
+                    && !p.is_class_ctor
+                {
+                    return Ok(JsValue::null());
                 }
                 if name == "name"
                     && !props.is_some_and(|p| {
@@ -1507,7 +1528,9 @@ impl Vm {
                     return Ok(JsValue::from_int(param_count));
                 }
                 self.get_function_proto_property(
-                    fn_proto.or(self.function_proto).or(self.object_proto),
+                    fn_proto
+                        .or_else(|| self.fn_default_proto(is_async, is_generator))
+                        .or(self.object_proto),
                     obj,
                     name,
                 )
@@ -1651,6 +1674,15 @@ impl Vm {
         Ok(val.unwrap_or_else(JsValue::undefined))
     }
 
+    #[inline]
+    fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
+        if is_async && !is_generator {
+            self.async_fn_proto.or(self.function_proto)
+        } else {
+            self.function_proto
+        }
+    }
+
     /// Walks a prototype chain that may contain ordinary objects, JS functions,
     /// and native functions (supporting class static method inheritance).
     fn get_function_proto_property(
@@ -1678,7 +1710,8 @@ impl Vm {
                     proto = o.proto;
                 }
                 Some(HeapObject::Function(f)) => {
-                    let (props, fn_proto, proto_id) = (f.props, f.proto, f.proto_id);
+                    let (props, fn_proto, proto_id, is_async, is_generator) =
+                        (f.props, f.proto, f.proto_id, f.is_async, f.is_generator);
                     if let Some(props) = props
                         && let Some(val) = self.read_bag_property(props, name, receiver)?
                     {
@@ -1699,7 +1732,9 @@ impl Vm {
                             .map_or(0, |p| p.param_count as i32);
                         return Ok(JsValue::from_int(param_count));
                     }
-                    proto = fn_proto.or(self.function_proto).or(self.object_proto);
+                    proto = fn_proto
+                        .or_else(|| self.fn_default_proto(is_async, is_generator))
+                        .or(self.object_proto);
                 }
                 Some(HeapObject::NativeFn(id)) => {
                     let nid = id.0;
@@ -1864,7 +1899,10 @@ impl Vm {
                     {
                         return found;
                     }
-                    handle = f.proto.or(self.function_proto).or(self.object_proto);
+                    handle = f
+                        .proto
+                        .or_else(|| self.fn_default_proto(f.is_async, f.is_generator))
+                        .or(self.object_proto);
                 }
                 Some(HeapObject::Array(_)) => {
                     if self.array_props_len > 0
@@ -2547,14 +2585,16 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                let (props, fn_proto) = match self.heap.get(handle) {
-                    Some(HeapObject::Function(f)) => (f.props, f.proto),
+                let (props, fn_proto, is_async, is_generator) = match self.heap.get(handle) {
+                    Some(HeapObject::Function(f)) => (f.props, f.proto, f.is_async, f.is_generator),
                     _ => return Ok(()),
                 };
                 let setter_opt = match props.and_then(|p| self.find_own_accessor_setter(p, name)) {
                     Some(found) => found,
                     None => self.find_accessor_setter(
-                        fn_proto.or(self.function_proto).or(self.object_proto),
+                        fn_proto
+                            .or_else(|| self.fn_default_proto(is_async, is_generator))
+                            .or(self.object_proto),
                         name,
                     ),
                 };
@@ -4008,7 +4048,9 @@ impl Vm {
         match self.heap.get(handle) {
             Some(HeapObject::Object(o)) => o.proto,
             Some(HeapObject::Array(_)) => self.effective_builtin_proto(handle, self.array_proto),
-            Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
+            Some(HeapObject::Function(f)) => f
+                .proto
+                .or_else(|| self.fn_default_proto(f.is_async, f.is_generator)),
             Some(HeapObject::NativeFn(id)) => self
                 .native_protos
                 .get(&id.0)
@@ -4383,7 +4425,10 @@ impl Vm {
                 )
             }
             Some(HeapObject::Function(f)) => {
-                if key_str == "prototype" || key_str == "name" || key_str == "length" {
+                if (key_str == "prototype" && (f.prototype.is_some() || f.has_lazy_proto))
+                    || key_str == "name"
+                    || key_str == "length"
+                {
                     return true;
                 }
                 if let Some(props) = f.props
@@ -4394,7 +4439,9 @@ impl Vm {
                 {
                     return true;
                 }
-                f.proto.or(self.function_proto).or(self.object_proto)
+                f.proto
+                    .or_else(|| self.fn_default_proto(f.is_async, f.is_generator))
+                    .or(self.object_proto)
             }
             Some(HeapObject::NativeFn(id)) => {
                 let nid = id.0;
@@ -4432,7 +4479,10 @@ impl Vm {
                     cur = o.proto;
                 }
                 Some(HeapObject::Function(f)) => {
-                    if key_str == "prototype" || key_str == "name" || key_str == "length" {
+                    if (key_str == "prototype" && (f.prototype.is_some() || f.has_lazy_proto))
+                        || key_str == "name"
+                        || key_str == "length"
+                    {
                         return true;
                     }
                     if let Some(props) = f.props
@@ -4443,7 +4493,10 @@ impl Vm {
                     {
                         return true;
                     }
-                    cur = f.proto.or(self.function_proto).or(self.object_proto);
+                    cur = f
+                        .proto
+                        .or_else(|| self.fn_default_proto(f.is_async, f.is_generator))
+                        .or(self.object_proto);
                 }
                 Some(HeapObject::Proxy(px)) if !px.revoked => {
                     cur = px.target.as_handle();

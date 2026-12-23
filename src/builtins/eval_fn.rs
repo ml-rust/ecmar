@@ -511,7 +511,6 @@ pub(crate) fn generator_fn_ctor(
 }
 
 /// Implements `AsyncFunction(...params, body)` and `new AsyncFunction(...params, body)`.
-#[allow(dead_code)]
 pub(crate) fn async_fn_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     create_dynamic_function(vm, DynamicFnKind::Async, args)
 }

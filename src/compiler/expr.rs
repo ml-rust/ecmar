@@ -525,16 +525,18 @@ impl Compiler {
             argc: 4,
             call_ic_idx,
         });
-        let j_ok = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-            cond: ok_reg,
-            target: 0,
-        });
-        let msg_idx = self
-            .cur_mut()?
-            .add_string_const("Cannot assign to property of super")?;
-        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-        let end = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_ok, end);
+        if self.cur()?.is_strict {
+            let j_ok = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: ok_reg,
+                target: 0,
+            });
+            let msg_idx = self
+                .cur_mut()?
+                .add_string_const("Cannot assign to property of super")?;
+            self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            let end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_ok, end);
+        }
         self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }

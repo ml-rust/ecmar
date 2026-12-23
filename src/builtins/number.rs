@@ -31,6 +31,7 @@ const RADIX_DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// Installs the global `Number` constructor, statics, constants, and `Number.prototype`.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    vm.heap.set_host_data(proto, Box::new(NumberData(0.0)))?;
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let non_enum_fixed = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
 

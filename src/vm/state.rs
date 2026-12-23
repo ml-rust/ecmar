@@ -587,6 +587,10 @@ pub struct Vm {
     pub(crate) globals: FxHashMap<String, JsValue>,
     /// Top-level script `const` binding names.
     pub(crate) global_consts: crate::fxhash::FxHashSet<String>,
+    /// Top-level classic script `let`/`const`/`class` declaration names.
+    pub(crate) global_lex_decls: crate::fxhash::FxHashSet<String>,
+    /// Top-level classic script `var`/`function` declaration names (including Annex B hoisted block functions).
+    pub(crate) global_var_decls: crate::fxhash::FxHashSet<String>,
     /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
     pub(crate) global_this: JsValue,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
@@ -693,6 +697,8 @@ pub struct Vm {
     pub(crate) generator_proto: Option<Handle>,
     /// Cached `GeneratorFunction.prototype` handle.
     pub(crate) generator_fn_proto: Option<Handle>,
+    /// Cached `AsyncFunction.prototype` handle.
+    pub(crate) async_fn_proto: Option<Handle>,
     /// Cached `AsyncGenerator.prototype` handle.
     pub(crate) async_generator_proto: Option<Handle>,
     /// Cached `AsyncGeneratorFunction.prototype` handle.
@@ -954,6 +960,8 @@ impl Vm {
             protos: Vec::new(),
             globals: FxHashMap::default(),
             global_consts: crate::fxhash::FxHashSet::default(),
+            global_lex_decls: crate::fxhash::FxHashSet::default(),
+            global_var_decls: crate::fxhash::FxHashSet::default(),
             global_this: JsValue::undefined(),
             active_new_target: None,
             global_epoch: 1,
@@ -1020,6 +1028,7 @@ impl Vm {
             error_proto: None,
             generator_proto: None,
             generator_fn_proto: None,
+            async_fn_proto: None,
             async_generator_proto: None,
             async_generator_fn_proto: None,
             weak_map_proto: None,
@@ -1317,21 +1326,168 @@ impl Vm {
     }
 
     /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
-    /// classic script `var` bindings: ensures each hoisted `var` name exists in
-    /// the global environment (initialized to `undefined`) without overwriting
-    /// existing globals or `globalThis` properties.
-    fn predeclare_script_vars(&mut self, program: &crate::ast::Program) -> EcmaResult<()> {
-        let mut added = false;
+    /// classic script bindings (`is_script == true`) and `eval` bindings
+    /// (`is_script == false`).
+    fn predeclare_script_vars(
+        &mut self,
+        program: &crate::ast::Program,
+        is_script: bool,
+    ) -> EcmaResult<()> {
+        if !is_script {
+            let mut added = false;
+            for stmt in &program.body {
+                if let crate::ast::Stmt::Function(func) = stmt
+                    && let Some(name) = &func.name
+                {
+                    self.predeclare_script_fn_name(name, &mut added)?;
+                }
+            }
+            self.predeclare_script_vars_stmts(&program.body, &mut added)?;
+            self.collect_script_const_stmts(&program.body);
+            if added {
+                self.bump_global_epoch();
+            }
+            return Ok(());
+        }
+
+        let mut lex_names = Vec::new();
+        Self::collect_script_lex_names(&program.body, &mut lex_names);
+
+        let mut fn_names = Vec::new();
         for stmt in &program.body {
             if let crate::ast::Stmt::Function(func) = stmt
                 && let Some(name) = &func.name
             {
-                self.predeclare_script_fn_name(name, &mut added)?;
+                fn_names.push(name.clone());
             }
         }
-        self.predeclare_script_vars_stmts(&program.body, &mut added)?;
+
+        let is_strict = Self::is_strict_script_body(&program.body);
+        let mut var_names = Vec::new();
+        let mut annex_b_fn_names = Vec::new();
+        Self::collect_script_var_names_stmts(
+            &program.body,
+            &mut var_names,
+            if is_strict {
+                None
+            } else {
+                Some(&mut annex_b_fn_names)
+            },
+            true,
+        );
+
+        // Step 1: Check lexical name collisions against existing var/lex declarations
+        // and non-configurable own properties on `globalThis`.
+        for name in &lex_names {
+            if self.global_var_decls.contains(name) || self.global_lex_decls.contains(name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+            let has_restricted_global = if let Some(gt) = self.global_this.as_handle() {
+                match self.heap.get_property_descriptor(gt, name, &self.shapes) {
+                    Some((_, desc)) => !desc.attrs.configurable,
+                    None => {
+                        matches!(name.as_str(), "NaN" | "Infinity" | "undefined")
+                            && self.globals.contains_key(name)
+                    }
+                }
+            } else {
+                matches!(name.as_str(), "NaN" | "Infinity" | "undefined")
+                    && self.globals.contains_key(name)
+            };
+            if has_restricted_global {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+        }
+
+        // Step 2: Check var/function name collisions against existing lexical declarations.
+        for name in fn_names.iter().chain(&var_names) {
+            if self.global_lex_decls.contains(name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+        }
+
+        // Step 3: Validate `CanDeclareGlobalFunction` and `CanDeclareGlobalVar` before mutating.
+        for name in &fn_names {
+            self.check_can_declare_global_fn(name)?;
+        }
+        for name in &var_names {
+            if !fn_names.contains(name) {
+                self.check_can_declare_global_var(name)?;
+            }
+        }
+
+        // Step 4: Commit validated declarations.
+        let mut changed = false;
+        let global_var_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, false),
+        );
+        for name in &fn_names {
+            let existed_in_globals = self.globals.contains_key(name);
+            self.predeclare_script_var_name(name, &mut changed);
+            if let Some(gt) = self.global_this.as_handle() {
+                match self.heap.get_property_descriptor(gt, name, &self.shapes) {
+                    Some((val, desc)) if desc.attrs.configurable => {
+                        let _ = self.heap.define_property(
+                            gt,
+                            name,
+                            val,
+                            global_var_desc,
+                            &mut self.shapes,
+                        );
+                    }
+                    None if !existed_in_globals => {
+                        let _ = self.heap.define_property(
+                            gt,
+                            name,
+                            JsValue::undefined(),
+                            global_var_desc,
+                            &mut self.shapes,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            self.global_var_decls.insert(name.clone());
+        }
+        for name in &var_names {
+            if fn_names.contains(name) {
+                continue;
+            }
+            let existed_in_globals = self.globals.contains_key(name);
+            self.predeclare_script_var_name(name, &mut changed);
+            if !existed_in_globals
+                && let Some(gt) = self.global_this.as_handle()
+                && self.heap.get_own_property(gt, name, &self.shapes).is_none()
+            {
+                let _ = self.heap.define_property(
+                    gt,
+                    name,
+                    JsValue::undefined(),
+                    global_var_desc,
+                    &mut self.shapes,
+                );
+            }
+            self.global_var_decls.insert(name.clone());
+        }
+        for name in &annex_b_fn_names {
+            if !lex_names.contains(name) {
+                self.global_var_decls.insert(name.clone());
+            }
+        }
+        for name in &lex_names {
+            if self.globals.remove(name).is_some() {
+                changed = true;
+            }
+            self.global_lex_decls.insert(name.clone());
+        }
         self.collect_script_const_stmts(&program.body);
-        if added {
+        if changed {
             self.bump_global_epoch();
         }
         Ok(())
@@ -1981,6 +2137,8 @@ impl Vm {
             self.global_this = value;
         }
         self.global_consts.remove(&key);
+        self.global_lex_decls.remove(&key);
+        self.global_var_decls.remove(&key);
         self.globals.insert(key, value);
         self.bump_global_epoch();
     }
@@ -1988,6 +2146,8 @@ impl Vm {
     /// Removes a global binding and any top-level `const` lock for `name`.
     pub fn remove_global(&mut self, name: &str) {
         self.global_consts.remove(name);
+        self.global_lex_decls.remove(name);
+        self.global_var_decls.remove(name);
         if self.globals.remove(name).is_some() {
             self.bump_global_epoch();
         }
@@ -2772,6 +2932,7 @@ impl Vm {
             self.error_proto,
             self.generator_proto,
             self.generator_fn_proto,
+            self.async_fn_proto,
             self.async_generator_proto,
             self.async_generator_fn_proto,
             self.weak_map_proto,

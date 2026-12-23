@@ -1198,6 +1198,18 @@ impl Compiler {
                         Stmt::VarDeclList(decls) => {
                             self.predeclare_bindings(decls)?;
                         }
+                        Stmt::Class(class) => {
+                            if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty())
+                                && self.lookup_local_in_scope(name).is_none()
+                            {
+                                let reg = self.declare_local(name, false)?;
+                                self.set_local_tdz(reg, true);
+                                if self.cur()?.closure_loop_depth > 0 {
+                                    self.emit_box_local(reg)?;
+                                }
+                                self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                            }
+                        }
                         Stmt::Function(func) => {
                             if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
                                 && self.lookup_local_in_scope(name).is_none()
@@ -2634,7 +2646,7 @@ impl Compiler {
 
     fn compile_class_stmt(&mut self, class: &ClassDecl) -> EcmaResult<()> {
         let name = class.name.clone().unwrap_or_default();
-        if self.cur()?.is_script {
+        if self.cur()?.is_script && self.cur()?.scope_depth == 0 {
             let res = self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 c.compile_class_value_with_binding(class, tmp, Some(&name), None)

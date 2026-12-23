@@ -839,6 +839,99 @@ fn round_offset_ns_to_minute(off_ns: i128) -> i128 {
     sign * (rounded as i128)
 }
 
+/// Correctly-rounded IEEE-754 `f64` quotient `num / den` with no double rounding.
+fn div_i128_exact(num: i128, den: i128) -> f64 {
+    if den == 0 {
+        return f64::NAN;
+    }
+    let neg = (num < 0) ^ (den < 0);
+    let n = num.unsigned_abs();
+    let d = den.unsigned_abs();
+    if n == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let q = n / d;
+    let r = n % d;
+    if r == 0 {
+        let v = q as f64;
+        return if neg { -v } else { v };
+    }
+    let (mut exp, mut sig): (i32, u64) = if q > 0 {
+        let q_bits = 128 - q.leading_zeros();
+        let exp = (q_bits - 1) as i32;
+        if q_bits >= 53 {
+            let shift = q_bits - 53;
+            let mut s = (q >> shift) as u64;
+            let round_up = if shift == 0 {
+                r > d - r || (r == d - r && (s & 1) == 1)
+            } else {
+                let low = q & ((1u128 << shift) - 1);
+                let half = 1u128 << (shift - 1);
+                low > half || (low == half && (r != 0 || (s & 1) == 1))
+            };
+            if round_up {
+                s += 1;
+            }
+            (exp, s)
+        } else {
+            let k = 53 - q_bits;
+            let mut s = (q as u64) << k;
+            let mut rem = r;
+            for i in (0..k).rev() {
+                if rem >= d - rem {
+                    rem -= d - rem;
+                    s |= 1u64 << i;
+                } else {
+                    rem += rem;
+                }
+            }
+            if rem > d - rem || (rem == d - rem && (s & 1) == 1) {
+                s += 1;
+            }
+            (exp, s)
+        }
+    } else {
+        let mut exp: i32 = -1;
+        let mut rem = r;
+        while rem < d - rem {
+            rem += rem;
+            exp -= 1;
+            if exp < -1022 {
+                let v = (n as f64) / (d as f64);
+                return if neg { -v } else { v };
+            }
+        }
+        rem -= d - rem;
+        let mut s: u64 = 1u64 << 52;
+        for i in (0..52).rev() {
+            if rem >= d - rem {
+                rem -= d - rem;
+                s |= 1u64 << i;
+            } else {
+                rem += rem;
+            }
+        }
+        if rem > d - rem || (rem == d - rem && (s & 1) == 1) {
+            s += 1;
+        }
+        (exp, s)
+    };
+    if sig == (1u64 << 53) {
+        sig >>= 1;
+        exp += 1;
+    }
+    if exp > 1023 {
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let sign_bit: u64 = if neg { 1 } else { 0 };
+    let bits = (sign_bit << 63) | (((exp + 1023) as u64) << 52) | (sig & 0x000f_ffff_ffff_ffff);
+    f64::from_bits(bits)
+}
+
 /// Returns `true` if a raw ISO UTC offset string specifies seconds (or fractional seconds).
 fn offset_str_has_seconds(off_s: &str) -> bool {
     let rest = off_s
@@ -2334,7 +2427,12 @@ fn cal_day_of_year(calendar: &str, cal_y: i32, cal_m: u8, cal_d: u8) -> u16 {
     }
 }
 
-fn iso_to_cal_ymd(calendar: &str, iso_year: i32, iso_month: u8, iso_day: u8) -> (i32, u8, u8) {
+pub(crate) fn iso_to_cal_ymd(
+    calendar: &str,
+    iso_year: i32,
+    iso_month: u8,
+    iso_day: u8,
+) -> (i32, u8, u8) {
     if let Some(epoch) = eth_epoch_day(calendar) {
         return epoch_days_to_eth(epoch_days_from_ymd(iso_year, iso_month, iso_day), epoch);
     }
@@ -7816,35 +7914,56 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "with", 1, |vm, this, args| {
         let mut d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let like = arg(args, 0);
+        if !is_js_object(like) {
+            return Err(EcmaError::TypeError(
+                "Duration.prototype.with argument must be an object".into(),
+            ));
+        }
+        let mut any = false;
         if let Some(v) = opt_prop_f64(vm, like, "years")? {
             d.years = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "months")? {
             d.months = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "weeks")? {
             d.weeks = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "days")? {
             d.days = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "hours")? {
             d.hours = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "minutes")? {
             d.minutes = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "seconds")? {
             d.seconds = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "milliseconds")? {
             d.milliseconds = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "microseconds")? {
             d.microseconds = v;
+            any = true;
         }
         if let Some(v) = opt_prop_f64(vm, like, "nanoseconds")? {
             d.nanoseconds = v;
+            any = true;
+        }
+        if !any {
+            return Err(EcmaError::TypeError(
+                "Duration.prototype.with requires at least one duration property".into(),
+            ));
         }
         normalize_duration(&mut d)?;
         alloc_with_data(vm, "Duration", d)
@@ -8274,11 +8393,13 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             }
             let total_ns = end_ns - start_ns;
             if let Some(div) = unit_to_ns(canon_unit) {
-                return Ok(Vm::number_to_value((total_ns as f64) / (div as f64)));
+                return Ok(Vm::number_to_value(div_i128_exact(total_ns, div)));
             }
             if canon_unit == "week" {
-                let week_ns = (7 * NS_PER_DAY) as f64;
-                return Ok(Vm::number_to_value((total_ns as f64) / week_ns));
+                return Ok(Vm::number_to_value(div_i128_exact(
+                    total_ns,
+                    7 * NS_PER_DAY,
+                )));
             }
             // year or month: step from start_date toward end_ns
             if total_ns == 0 {
@@ -8342,7 +8463,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 ));
             }
         }
-        Ok(Vm::number_to_value((total as f64) / (div as f64)))
+        Ok(Vm::number_to_value(div_i128_exact(total, div)))
     })?;
     define_method(vm, proto, "toString", 0, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
@@ -9834,9 +9955,9 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else {
             to_tz_id_arg(vm, arg(args, 0))?
         };
-        let _ = parse_disambiguation(vm, arg(args, 1))?;
+        let disambiguation = parse_disambiguation(vm, arg(args, 1))?;
         let (tz, off) = canonicalize_tz_id(&raw_tz)?;
-        let epoch_ns = ymd_time_to_epoch_ns(&dt.date, &dt.time, off)?;
+        let epoch_ns = zdt_local_to_epoch_ns(&tz, off, &dt.date, &dt.time, disambiguation)?;
         alloc_with_data(
             vm,
             "ZonedDateTime",

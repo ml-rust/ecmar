@@ -7691,7 +7691,8 @@ fn is_regexr_safe_group_name(name: &str) -> bool {
 /// - Forward, self-referencing, or sibling-alternative `\k<name>` backreferences are replaced
 ///   with `(?:)`.
 /// - `\k<name>` matching multiple visible duplicate groups in prior alternatives is rewritten
-///   to `(?:\c1|\c2|...)`.
+///   to `(?:\c1)(?:\c2)...` so unmatched alternatives contribute `""` without
+///   short-circuiting a later matched candidate.
 fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
     if !pattern.contains("(?<") && !pattern.contains("\\k<") {
         return Cow::Borrowed(pattern);
@@ -7767,15 +7768,11 @@ fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
                             changed = true;
                         }
                     } else {
-                        out.push_str("(?:");
-                        for (pos, (idx, _)) in candidates.iter().enumerate() {
-                            if pos > 0 {
-                                out.push('|');
-                            }
-                            out.push('\\');
+                        for (idx, _) in &candidates {
+                            out.push_str("(?:\\");
                             out.push_str(&idx.to_string());
+                            out.push(')');
                         }
-                        out.push(')');
                         changed = true;
                     }
                     i = name_start + rel_end + 1;

@@ -429,6 +429,7 @@ pub(crate) fn obj_proto_to_string(
                 vm.async_generator_fn_proto
             }
             Some(HeapObject::Function(f)) if f.is_generator => vm.generator_fn_proto,
+            Some(HeapObject::Function(f)) if f.is_async => vm.async_fn_proto,
             _ => None,
         };
         if let Some(fp) = fn_proto
@@ -1067,6 +1068,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                     vm.async_generator_fn_proto
                 } else if f.is_generator {
                     vm.generator_fn_proto
+                } else if f.is_async {
+                    vm.async_fn_proto
                 } else {
                     None
                 })
