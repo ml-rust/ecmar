@@ -5218,6 +5218,48 @@ mod jit_deopt_tests {
     }
 
     #[test]
+    fn jit_baseline_direct_call_child_bailout_preserves_callee_upvalues() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            hot_threshold: 8,
+            baseline_threshold: 4,
+            jit_loop_free_threshold: 8,
+            ..VmConfig::default()
+        })?;
+        if realm.vm().jit_compiler.is_none() {
+            return Ok(());
+        }
+        let val = realm.eval(
+            "(function() {
+                 const S = { cleanData(x) { return x + 10; } };
+                 function removeInner(item) {
+                     // Trigger a mid-body bailout before reading upvalue `S`.
+                     const v = item.extra + 1;
+                     return S.cleanData(v);
+                 }
+                 function run(items) {
+                     let sum = 0;
+                     for (let i = 0; i < items.length; i++) {
+                         sum += removeInner(items[i]);
+                     }
+                     return sum;
+                 }
+                 const items = [];
+                 for (let i = 0; i < 40; i++) {
+                     items.push({
+                         extra: i < 25 ? 1 : { valueOf() { return 2; } },
+                     });
+                 }
+                 return run(items);
+             })();",
+        )?;
+        // 25 * (1 + 1 + 10) + 15 * (2 + 1 + 10) = 300 + 195 = 495
+        assert_eq!(val.as_number(), Some(495.0));
+        Ok(())
+    }
+
+    #[test]
     fn jit_final_shape_object_literal_init_and_proto_setter_fallback() -> EcmaResult<()> {
         let mut realm = crate::Realm::with_config(VmConfig {
             max_heap_bytes: 2 * 1024 * 1024,

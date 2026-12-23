@@ -395,28 +395,6 @@ fn iterator_close_silent(vm: &mut Vm, iter_h: Handle) {
     close_raw_iterator_silent(vm, JsValue::from_handle(iter_h));
 }
 
-fn extract_iter_result_value(vm: &mut Vm, step_obj: JsValue) -> EcmaResult<Option<JsValue>> {
-    let Some(h) = step_obj.as_handle() else {
-        return Err(EcmaError::TypeError(
-            "Iterator result is not an object".into(),
-        ));
-    };
-    if !matches!(
-        h.kind(),
-        HeapKind::Object | HeapKind::Proxy | HeapKind::Array | HeapKind::Promise
-    ) {
-        return Err(EcmaError::TypeError(
-            "Iterator result is not an object".into(),
-        ));
-    }
-    let done = vm.get_property(step_obj, "done")?;
-    if vm.is_truthy(done) {
-        return Ok(None);
-    }
-    let value = vm.get_property(step_obj, "value")?;
-    Ok(Some(value))
-}
-
 fn array_from_iterable(
     vm: &mut Vm,
     this: JsValue,
@@ -892,7 +870,7 @@ fn from_async_handle_step_obj(
     }
     vm.push_root(step_obj);
     let res = (|| -> EcmaResult<()> {
-        match extract_iter_result_value(vm, step_obj)? {
+        match read_iter_result_value(vm, step_obj)? {
             None => {
                 from_async_finalize(vm, ctx.promise, ctx.out, ctx.use_define, index)?;
             }
@@ -967,11 +945,11 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
                             return Ok(());
                         }
                         PromiseState::Fulfilled(step_obj) => {
-                            extract_iter_result_value(vm, step_obj)
+                            read_iter_result_value(vm, step_obj)
                         }
                     }
                 } else {
-                    extract_iter_result_value(vm, raw)
+                    read_iter_result_value(vm, raw)
                 }
             };
             let next_val = match step_result {
