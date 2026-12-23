@@ -141,7 +141,7 @@ mod x86_64_impl {
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
         FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_I32, FN_FLAG_DIRECT,
-        GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
+        INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
@@ -186,7 +186,6 @@ mod x86_64_impl {
     const OFF_REGS_PTR: i32 = offset_of!(JitContext, regs_ptr) as i32;
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
-    const OFF_SLOT_GEN_PTR: i32 = offset_of!(JitContext, slot_gen_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
     const OFF_PROTO_EPOCH_PTR: i32 = offset_of!(JitContext, proto_epoch_ptr) as i32;
     const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
@@ -277,7 +276,6 @@ mod x86_64_impl {
     const OFF_NEW_OBJECT: i32 = offset_of!(JitHelpers, new_object) as i32;
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
     const OFF_STR_EQ: i32 = offset_of!(JitHelpers, str_eq) as i32;
-    const OFF_WRITE_BARRIER: i32 = offset_of!(JitHelpers, write_barrier) as i32;
     const OFF_BARRIER_CELL: i32 = offset_of!(JitHelpers, barrier_cell) as i32;
 
     const OFF_LP_EPOCH: i32 = offset_of!(LiveProtoIc, proto_epoch) as i32;

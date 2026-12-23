@@ -1578,7 +1578,7 @@ impl HeapObject {
                 Self::WeakSet(ws) => ws.entries.len().saturating_mul(WEAK_SET_ENTRY_BYTES),
                 Self::WeakRef(_) => 8,
                 Self::FinalizationRegistry(fr) => fr.entries.len().saturating_mul(24),
-                Self::BigInt(_) => 16,
+                Self::BigInt(_) => 0,
                 Self::DataView(_) => 24,
                 Self::SharedArrayBuffer(buf) => buf.len(),
                 Self::Iterator(_) => 32,
@@ -1606,11 +1606,6 @@ pub(crate) const FAST_META_NO_PROTO: u32 = 0x7FFF_FFFF;
 /// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing prototype index;
 /// writers (`SetPropIc`) check `proto_index >= 0` (signed) so prototype writes take the slow path.
 pub(crate) const FAST_META_IS_PROTOTYPE_BIT: u32 = 0x8000_0000;
-
-/// Sentinel `len` tag marking a plain JS function with no bound `this`/`new.target`.
-/// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id` and
-/// `proto_index` holds the closure's context index ([`FAST_META_NO_CONTEXT`] when none).
-pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
 
 /// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
 pub const FAST_META_STRING: u32 = u32::MAX - 3;
@@ -1688,6 +1683,9 @@ pub struct Heap {
     next_full_trigger: usize,
     gc_runs: u64,
     minor_gc_runs: u64,
+    /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
+    /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
+    ta_cells: Vec<(Handle, u32)>,
 }
 
 impl Default for Heap {
@@ -1712,6 +1710,7 @@ impl Heap {
             next_full_trigger: Self::trigger_after_full_gc(0, 0, 0, max_heap_bytes),
             gc_runs: 0,
             minor_gc_runs: 0,
+            ta_cells: Vec::new(),
         }
     }
 
@@ -1761,6 +1760,26 @@ impl Heap {
     pub(crate) fn sync_typed_array_header(&mut self, cell: u32) {
         if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8 {
             arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+        }
+    }
+
+    /// Synchronizes inline arena headers for all live `TypedArray` views backed by `buf_h`,
+    /// pruning any entries whose arena cells have been freed.
+    pub fn sync_typed_arrays_for_buffer(&mut self, buf_h: Handle) {
+        if self.ta_cells.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.ta_cells.len() {
+            let (entry_buf, cell) = self.ta_cells[i];
+            if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::TypedArray as u8 {
+                self.ta_cells.swap_remove(i);
+                continue;
+            }
+            if entry_buf == buf_h {
+                arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+            }
+            i += 1;
         }
     }
 
@@ -1889,7 +1908,7 @@ impl Heap {
     /// Returns the number of bytes currently considered live on the heap.
     #[inline]
     pub fn live_bytes(&self) -> usize {
-        (self.gc.exact_live_bytes() as usize).saturating_add(self.side_bytes)
+        (self.gc.live_bytes() as usize).saturating_add(self.side_bytes)
     }
 
     /// Returns the configured maximum heap limit in bytes.
@@ -2001,8 +2020,17 @@ impl Heap {
     }
 
     /// Allocates an arena cell without triggering GC, returning `OutOfMemory` on exhaustion.
-    #[inline]
+    #[inline(always)]
     fn alloc_arena_cell(&mut self, words: u32, init: CellInit) -> EcmaResult<u32> {
+        if let Some(cell) = self.gc.try_bump_small(words, init) {
+            return Ok(cell);
+        }
+        self.alloc_arena_cell_slow(words, init)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_arena_cell_slow(&mut self, words: u32, init: CellInit) -> EcmaResult<u32> {
         let mut host = arena_store::SweepHost(&mut self.tables);
         let res = self
             .gc
@@ -2027,6 +2055,54 @@ impl Heap {
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
         Ok(Handle::new(kind, cell))
+    }
+
+    /// Allocates a `JsString` directly without going through [`HeapObject`] dispatch.
+    #[inline]
+    fn alloc_js_string(&mut self, s: JsString) -> EcmaResult<Handle> {
+        let side_cost = match &s {
+            JsString::Inline { .. } | JsString::Sliced { .. } | JsString::Cons { .. } => 0,
+            JsString::Flat { text, .. } => text.len(),
+            JsString::Shared { text, .. } => text.len(),
+        };
+        self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
+        let is_ascii = s.is_ascii();
+        let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
+        let flat_ascii_ptr = arena_store::str_flat_ascii_ptr(&s);
+        let flags = if is_ascii {
+            arena_store::STR_FLAG_ASCII
+        } else {
+            CellFlags::NONE
+        };
+        let idx = self.tables.strings.alloc(s);
+        let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
+        let cell = self
+            .alloc_arena_cell(arena_store::STR_CELL_WORDS, init)
+            .inspect_err(|_| {
+                self.tables.strings.free(idx);
+            })?;
+        self.gc
+            .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
+        self.gc
+            .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+        self.gc
+            .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
+        self.side_bytes = self.side_bytes.saturating_add(side_cost);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates an inline `BigInt` (`i128`) directly in arena words `2..4`.
+    #[inline]
+    fn alloc_bigint_cell(&mut self, n: i128) -> EcmaResult<Handle> {
+        self.check_budget(HEADER_BYTES)?;
+        let init = CellInit::new(HeapKind::BigInt as u8);
+        let cell = self.alloc_arena_cell(arena_store::BIGINT_CELL_WORDS, init)?;
+        let bits = n as u128;
+        self.gc
+            .write_raw(cell, arena_store::BIGINT_LO_OFFSET, bits as u64);
+        self.gc
+            .write_raw(cell, arena_store::BIGINT_HI_OFFSET, (bits >> 64) as u64);
+        Ok(Handle::new(HeapKind::BigInt, cell))
     }
 
     /// Allocates a heap object, failing closed with [`EcmaError::OutOfMemory`] if capped.
@@ -2138,31 +2214,7 @@ impl Heap {
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::Function, cell))
             }
-            HeapObject::String(s) => {
-                let is_ascii = s.is_ascii();
-                let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
-                let flat_ascii_ptr = arena_store::str_flat_ascii_ptr(&s);
-                let flags = if is_ascii {
-                    arena_store::STR_FLAG_ASCII
-                } else {
-                    CellFlags::NONE
-                };
-                let idx = self.tables.strings.alloc(s);
-                let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
-                let cell = self
-                    .alloc_arena_cell(arena_store::STR_CELL_WORDS, init)
-                    .inspect_err(|_| {
-                        self.tables.strings.free(idx);
-                    })?;
-                self.gc
-                    .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
-                self.gc
-                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-                self.gc
-                    .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
-                self.side_bytes = self.side_bytes.saturating_add(side_cost);
-                Ok(Handle::new(HeapKind::String, cell))
-            }
+            HeapObject::String(s) => self.alloc_js_string(s),
             HeapObject::Symbol(s) => {
                 let idx = self.tables.symbols.alloc(s);
                 self.alloc_payload_cell(HeapKind::Symbol, idx, 0, side_cost)
@@ -2170,13 +2222,7 @@ impl Heap {
                         self.tables.symbols.free(idx);
                     })
             }
-            HeapObject::BigInt(n) => {
-                let idx = self.tables.bigints.alloc(n);
-                self.alloc_payload_cell(HeapKind::BigInt, idx, 0, side_cost)
-                    .inspect_err(|_| {
-                        self.tables.bigints.free(idx);
-                    })
-            }
+            HeapObject::BigInt(n) => self.alloc_bigint_cell(n),
             HeapObject::NativeFn(id) => {
                 let idx = self.tables.native_fns.alloc(id);
                 self.alloc_payload_cell(HeapKind::NativeFn, idx, 0, side_cost)
@@ -2256,6 +2302,7 @@ impl Heap {
             }
             HeapObject::TypedArray(t) => {
                 let tag = arena_store::ta_fast_tag(t.kind);
+                let buf_h = t.buffer;
                 let idx = self.tables.typed_arrays.alloc(t);
                 let init = CellInit::new(HeapKind::TypedArray as u8).with_shape(tag);
                 let cell = self
@@ -2267,6 +2314,7 @@ impl Heap {
                     .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+                self.ta_cells.push((buf_h, cell));
                 Ok(Handle::new(HeapKind::TypedArray, cell))
             }
             HeapObject::DataView(d) => {
@@ -2399,7 +2447,7 @@ impl Heap {
     /// Allocates a string object, storing strings up to [`INLINE_STR_MAX_BYTES`] inline.
     #[inline]
     pub fn alloc_str(&mut self, s: &str) -> EcmaResult<Handle> {
-        self.alloc(HeapObject::String(JsString::from_str_inline_or_flat(s)))
+        self.alloc_js_string(JsString::from_str_inline_or_flat(s))
     }
 
     /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
@@ -2409,17 +2457,18 @@ impl Heap {
         debug_assert!(bytes.len() <= INLINE_STR_MAX_BYTES && bytes.is_ascii());
         let mut buf = [0u8; INLINE_STR_MAX_BYTES];
         buf[..bytes.len()].copy_from_slice(bytes);
-        self.alloc(HeapObject::String(JsString::Inline {
+        self.alloc_js_string(JsString::Inline {
             buf,
             len: bytes.len() as u8,
             utf16_len: bytes.len() as u8,
             is_ascii: true,
-        }))
+        })
     }
 
     /// Allocates a flat string object.
+    #[inline]
     pub fn alloc_string(&mut self, s: impl Into<String>) -> EcmaResult<JsValue> {
-        let handle = self.alloc(HeapObject::String(JsString::from_flat(s.into())))?;
+        let handle = self.alloc_js_string(JsString::from_flat(s.into()))?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -2447,7 +2496,7 @@ impl Heap {
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
             self.append_string_to(right, &mut buf);
-            return self.alloc(HeapObject::String(JsString::from_flat(buf)));
+            return self.alloc_js_string(JsString::from_flat(buf));
         };
         if total_bytes <= INLINE_STR_MAX_BYTES
             && let (Some(ls), Some(rs)) = (self.js_string(left), self.js_string(right))
@@ -2457,26 +2506,26 @@ impl Heap {
             let l_len = l_str.len();
             buf[..l_len].copy_from_slice(l_str.as_bytes());
             buf[l_len..total_bytes].copy_from_slice(r_str.as_bytes());
-            return self.alloc(HeapObject::String(JsString::Inline {
+            return self.alloc_js_string(JsString::Inline {
                 buf,
                 len: total_bytes as u8,
                 utf16_len: total_u16 as u8,
                 is_ascii: l_ascii && r_ascii,
-            }));
+            });
         }
         if total_bytes < CONS_MIN_BYTES {
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
             self.append_string_to(right, &mut buf);
-            return self.alloc(HeapObject::String(JsString::from_flat(buf)));
+            return self.alloc_js_string(JsString::from_flat(buf));
         }
-        self.alloc(HeapObject::String(JsString::Cons {
+        self.alloc_js_string(JsString::Cons {
             left,
             right,
             byte_len,
             utf16_len,
             is_ascii: l_ascii && r_ascii,
-        }))
+        })
     }
 
     /// Allocates a substring of `handle` over `[byte_start..byte_end]`, creating a zero-copy
@@ -2685,8 +2734,9 @@ impl Heap {
     }
 
     /// Allocates a `BigInt` object.
+    #[inline]
     pub fn alloc_bigint(&mut self, n: i128) -> EcmaResult<JsValue> {
-        let handle = self.alloc(HeapObject::BigInt(n))?;
+        let handle = self.alloc_bigint_cell(n)?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -4114,6 +4164,11 @@ impl Heap {
             let mut sweep_host = arena_store::SweepHost(&mut self.tables);
             self.gc.finish_sweeping(&mut sweep_host);
         }
+        if !self.ta_cells.is_empty() {
+            self.ta_cells.retain(|&(_, cell)| {
+                self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8
+            });
+        }
         let freed_side = self.drain_freed_side_bytes();
         self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);
         let live_after = self.gc.live_bytes() as usize;
@@ -4171,6 +4226,11 @@ impl Heap {
         {
             let mut sweep_host = arena_store::SweepHost(&mut self.tables);
             self.gc.finish_sweeping(&mut sweep_host);
+        }
+        if !self.ta_cells.is_empty() {
+            self.ta_cells.retain(|&(_, cell)| {
+                self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8
+            });
         }
         let freed_side = self.drain_freed_side_bytes();
         self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);

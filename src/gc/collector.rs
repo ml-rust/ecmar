@@ -99,6 +99,8 @@ pub struct Gc {
     pub(super) remembered: Vec<u32>,
     pub(super) gray: Vec<u32>,
     pub(super) pending: Vec<u32>,
+    pub(super) pending_sweep: Vec<u32>,
+    pub(super) blocks_with_new: Vec<u32>,
     pub(super) policy: GcPolicy,
     pub(super) live_bytes: u64,
     pub(super) allocated_since_gc: u64,
@@ -120,6 +122,8 @@ impl Gc {
             remembered: Vec::new(),
             gray: Vec::new(),
             pending: Vec::new(),
+            pending_sweep: Vec::new(),
+            blocks_with_new: Vec::new(),
             policy: GcPolicy::new(config.max_heap_bytes, config.nursery_bytes),
             live_bytes: 0,
             allocated_since_gc: 0,
@@ -154,24 +158,18 @@ impl Gc {
         self.arena.mask()
     }
 
-    /// Returns bytes held by allocated cells, counted by size class.
+    /// Returns exact bytes held by allocated cells, counted by size class.
     ///
-    /// Cells handed out from a bump window count once the window is retired.
     /// Dead cells stop counting at the collection that finds them.
     #[inline]
     pub fn live_bytes(&self) -> u64 {
         self.live_bytes
     }
 
-    /// Returns exact bytes held by allocated cells, excluding unallocated tails
-    /// of active bump windows.
+    /// Returns exact bytes held by allocated cells (O(1); same as [`Gc::live_bytes`]).
     #[inline]
     pub fn exact_live_bytes(&self) -> u64 {
-        let mut unused = 0u64;
-        for w in &self.cursors {
-            unused += u64::from(w.end.saturating_sub(w.cursor)) * 8;
-        }
-        self.live_bytes.saturating_sub(unused)
+        self.live_bytes
     }
 
     /// Returns bytes handed out since the last collection.
@@ -309,6 +307,9 @@ impl Gc {
         let ok = (window.cursor..=window.end).contains(&cursor)
             && (cursor - window.cursor) % class.words() == 0;
         if ok {
+            let bytes = u64::from(cursor - window.cursor) * 8;
+            self.live_bytes += bytes;
+            self.allocated_since_gc += bytes;
             window.cursor = cursor;
         }
         ok

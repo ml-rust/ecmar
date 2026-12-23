@@ -69,14 +69,21 @@ impl Gc {
     ///
     /// Each collection runs this first, so it starts from an exact heap.
     pub fn finish_sweeping<H: GcHost + ?Sized>(&mut self, host: &mut H) {
-        for b in 1..self.space.usable_end {
-            let pending = self.space.meta(b).is_some_and(|m| {
+        let mut pending = std::mem::take(&mut self.pending_sweep);
+        if pending.is_empty() {
+            self.pending_sweep = pending;
+            return;
+        }
+        for &b in &pending {
+            let needs_sweep = self.space.meta(b).is_some_and(|m| {
                 matches!(m.usage, BlockUse::Small(_)) && m.sweep != SweepState::Swept
             });
-            if pending {
+            if needs_sweep {
                 self.sweep_block(host, b);
             }
         }
+        pending.clear();
+        self.pending_sweep = pending;
         let metas = &self.space.metas;
         for (ci, list) in self.space.classes.iter_mut().enumerate() {
             list.blocks.retain(|&b| {

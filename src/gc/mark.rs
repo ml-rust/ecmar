@@ -73,15 +73,20 @@ impl Gc {
         self.remembered = remembered;
         self.drain(host, Collection::Minor);
         self.sweep_large(host, Collection::Minor);
-        for meta in &mut self.space.metas {
-            if matches!(meta.usage, BlockUse::Small(_)) {
-                if meta.has_new {
-                    meta.sweep = SweepState::PendingMinor;
-                    meta.has_new = false;
-                }
+        let mut with_new = std::mem::take(&mut self.blocks_with_new);
+        for &b in &with_new {
+            if let Some(meta) = self.space.meta_mut(b)
+                && matches!(meta.usage, BlockUse::Small(_))
+                && meta.has_new
+            {
+                meta.sweep = SweepState::PendingMinor;
+                meta.has_new = false;
                 meta.scan = 0;
+                self.pending_sweep.push(b);
             }
         }
+        with_new.clear();
+        self.blocks_with_new = with_new;
         let dead_new = self.allocated_since_gc.saturating_sub(self.marked_bytes);
         self.live_bytes = live_before.saturating_sub(dead_new);
         self.stats.minor_collections += 1;
@@ -112,11 +117,18 @@ impl Gc {
             host.sweep_weak(&mut weak);
         }
         self.sweep_large(host, Collection::Full);
-        for meta in &mut self.space.metas {
-            if matches!(meta.usage, BlockUse::Small(_)) {
-                meta.sweep = SweepState::PendingFull;
-                meta.has_new = false;
-                meta.scan = 0;
+        self.blocks_with_new.clear();
+        for ci in 0..self.space.classes.len() {
+            for idx in 0..self.space.classes[ci].blocks.len() {
+                let b = self.space.classes[ci].blocks[idx];
+                if let Some(meta) = self.space.meta_mut(b)
+                    && matches!(meta.usage, BlockUse::Small(_))
+                {
+                    meta.sweep = SweepState::PendingFull;
+                    meta.has_new = false;
+                    meta.scan = 0;
+                    self.pending_sweep.push(b);
+                }
             }
         }
         self.live_bytes = self.marked_bytes;
@@ -459,9 +471,11 @@ mod tests {
     fn policy_runs_minor_at_nursery_budget() -> TestResult {
         let (mut gc, mut host) = setup()?;
         assert_eq!(gc.should_collect(), None);
-        let _ = gc.alloc(&mut host, 4, node(0))?;
-        // The first 16 KiB window passes the 12 KiB nursery budget.
+        // Exact accounting: 384 cells * 32 bytes = 12 KiB passes the nursery budget.
         assert_eq!(gc.policy().nursery_budget(), 12 * 1024);
+        for _ in 0..384 {
+            let _ = gc.alloc(&mut host, 4, node(0))?;
+        }
         assert_eq!(gc.should_collect(), Some(Collection::Minor));
         assert_eq!(gc.collect_if_needed(&mut host), Some(Collection::Minor));
         assert_eq!(gc.allocated_since_gc(), 0);

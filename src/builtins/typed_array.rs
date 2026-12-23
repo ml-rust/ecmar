@@ -1139,6 +1139,7 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     if let Some(b) = vm.heap.array_buffer_mut(h) {
         b.data.resize(new_len, 0);
     }
+    vm.heap.sync_typed_arrays_for_buffer(h);
     Ok(JsValue::undefined())
 }
 
@@ -1193,6 +1194,7 @@ fn ab_transfer_impl(
         b.data.clear();
         b.detached = true;
     }
+    vm.heap.sync_typed_arrays_for_buffer(h);
     let out = vm
         .heap
         .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {

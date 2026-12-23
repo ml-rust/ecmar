@@ -2108,6 +2108,7 @@ impl Vm {
             buf.detached = true;
             buf.data.clear();
             buf.dirty = true;
+            self.heap.sync_typed_arrays_for_buffer(handle);
             return Ok(());
         }
         Err(EcmaError::TypeError("Expected ArrayBuffer".into()))
@@ -3059,22 +3060,6 @@ impl Vm {
         self.reg_top = new_top;
         frame.reg_base = base;
         Ok(self.frames.push(frame))
-    }
-
-    /// Pushes `frame` onto the call stack and initializes its register window from `regs`.
-    #[inline]
-    pub(crate) fn push_frame_with_regs(
-        &mut self,
-        frame: Frame,
-        regs: &[JsValue],
-    ) -> EcmaResult<usize> {
-        self.push_saved_frame_with_regs(
-            SavedFrame {
-                frame,
-                ..SavedFrame::default()
-            },
-            regs,
-        )
     }
 
     /// Pushes a saved frame with its extras and locals, initializing its registers from `regs`.

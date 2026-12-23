@@ -127,6 +127,15 @@ pub const STR_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 /// Total word size of a `String` arena cell (`header + payload_idx + flat_ascii_ptr`).
 pub const STR_CELL_WORDS: u32 = HEADER_WORDS + 2;
 
+/// Body word offset of the low 64 bits of an inline `BigInt` (`i128`) cell.
+pub const BIGINT_LO_OFFSET: u32 = HEADER_WORDS;
+
+/// Body word offset of the high 64 bits of an inline `BigInt` (`i128`) cell.
+pub const BIGINT_HI_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Total word size of an inline `BigInt` (`i128`) arena cell (`header + lo + hi`).
+pub const BIGINT_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
 /// Computes the stable flat ASCII data pointer for a [`JsString`], or `0` if inline/cons/non-ASCII.
 ///
 /// `JsString::Inline` bytes live inside `SlotTable<JsString>`'s backing `Vec`, which can
@@ -312,8 +321,6 @@ pub struct SideTables {
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
     pub symbols: SlotTable<JsSymbol>,
-    /// BigInt payloads (`HeapKind::BigInt`).
-    pub bigints: SlotTable<i128>,
     /// Native function id payloads (`HeapKind::NativeFn`).
     pub native_fns: SlotTable<NativeFnId>,
     /// Promise payloads (`HeapKind::Promise`).
@@ -392,6 +399,7 @@ impl SideTables {
     /// Releases the side-table payload and all sparse per-handle maps for a freed cell.
     ///
     /// Called from [`crate::gc::GcHost::cell_freed`].
+    #[inline]
     pub fn free_cell(&mut self, cell_offset: u32, kind: u8, payload_idx: u32) {
         let mut freed_bytes = 0usize;
         if let Some(hk) = heap_kind_from_u8(kind) {
@@ -432,11 +440,7 @@ impl SideTables {
                         freed_bytes = freed_bytes.saturating_add(bytes);
                     }
                 }
-                HeapKind::BigInt => {
-                    if self.bigints.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(16);
-                    }
-                }
+                HeapKind::BigInt => return,
                 HeapKind::NativeFn => {
                     if self.native_fns.free(payload_idx).is_some() {
                         freed_bytes = freed_bytes.saturating_add(8);
@@ -530,7 +534,7 @@ impl SideTables {
         self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
         if !matches!(
             heap_kind_from_u8(kind),
-            Some(HeapKind::String | HeapKind::BigInt | HeapKind::Context | HeapKind::Symbol)
+            Some(HeapKind::String | HeapKind::Context | HeapKind::Symbol)
         ) {
             self.clear_sparse_for(cell_offset);
         }
@@ -601,6 +605,7 @@ impl GcHost for SweepHost<'_> {
 
     fn trace_cell(&mut self, _arena: &Arena, _cell: u32, _kind: u8, _tracer: &mut Tracer<'_>) {}
 
+    #[inline]
     fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;

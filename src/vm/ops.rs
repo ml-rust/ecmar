@@ -136,6 +136,30 @@ pub(crate) fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     (format_js_number(n) == s).then_some(n)
 }
 
+/// Maps a `TypedArrayKind` to the arena header tag stored at cell word 0,
+/// or `None` for kinds that share `FAST_META_SLOW`.
+#[inline]
+const fn typed_array_proto_ic_tag(kind: crate::heap::TypedArrayKind) -> Option<u32> {
+    use crate::heap::{
+        FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
+        FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, TypedArrayKind,
+    };
+    match kind {
+        TypedArrayKind::Float32 => Some(FAST_META_TA_F32),
+        TypedArrayKind::Float64 => Some(FAST_META_TA_F64),
+        TypedArrayKind::Int32 => Some(FAST_META_TA_I32),
+        TypedArrayKind::Uint32 => Some(FAST_META_TA_U32),
+        TypedArrayKind::Uint8 => Some(FAST_META_TA_U8),
+        TypedArrayKind::Uint8Clamped => Some(FAST_META_TA_U8C),
+        TypedArrayKind::Int16 => Some(FAST_META_TA_I16),
+        TypedArrayKind::Uint16 => Some(FAST_META_TA_U16),
+        TypedArrayKind::Int8
+        | TypedArrayKind::Float16
+        | TypedArrayKind::BigInt64
+        | TypedArrayKind::BigUint64 => None,
+    }
+}
+
 /// Computes the current valid element length of a `TypedArray`, handling
 /// `auto_length`, detached buffers, and shrunk out-of-bounds views.
 pub(crate) fn typed_array_current_length(
@@ -619,6 +643,31 @@ impl Vm {
             ),
             HeapKind::Array | HeapKind::RegExp => {
                 self.array_props_len == 0 || !self.array_props.contains_key(&handle)
+            }
+            HeapKind::DataView => {
+                self.instance_protos.is_empty()
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && self.data_view_proto.or(self.object_proto) == entry.expected_proto
+            }
+            HeapKind::TypedArray => {
+                let Some(ta) = self.heap.typed_array(handle) else {
+                    return false;
+                };
+                let Some(tag) = typed_array_proto_ic_tag(ta.kind) else {
+                    return false;
+                };
+                if tag != entry.receiver_shape.0 {
+                    return false;
+                }
+                let ta_proto = self
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(self.typed_array_proto);
+                self.instance_protos.is_empty()
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && ta_proto == entry.expected_proto
             }
             HeapKind::String => true,
             _ => false,
@@ -1315,14 +1364,29 @@ impl Vm {
                         _ => {}
                     }
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(
+                let dv_proto = self.data_view_proto.or(self.object_proto);
+                let eff_proto = self.effective_builtin_proto(handle, dv_proto);
+                if self.instance_protos.is_empty()
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && eff_proto == dv_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
                         handle,
-                        self.data_view_proto.or(self.object_proto),
-                    ),
-                    obj,
-                    name,
-                )
+                        (crate::shape::ShapeId::ROOT, dv_proto),
+                        dv_proto,
+                        name,
+                        proto_id,
+                        ic_idx,
+                    );
+                }
+                self.get_proto_property(eff_proto, obj, name)
             }
             HeapKind::TypedArray => {
                 if self.array_props_len > 0
@@ -1361,16 +1425,40 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                let ta_proto = match self.heap.typed_array(handle) {
-                    Some(ta) => self
+                let ta_kind = self.heap.typed_array(handle).map(|ta| ta.kind);
+                let ta_proto = match ta_kind {
+                    Some(kind) => self
                         .typed_array_protos
-                        .get(ta.kind as usize)
+                        .get(kind as usize)
                         .copied()
                         .flatten()
                         .or(self.typed_array_proto),
                     _ => self.typed_array_proto,
                 };
-                self.get_proto_property(self.effective_builtin_proto(handle, ta_proto), obj, name)
+                let eff_proto = self.effective_builtin_proto(handle, ta_proto);
+                if self.instance_protos.is_empty()
+                    && let Some(kind) = ta_kind
+                    && let Some(tag) = typed_array_proto_ic_tag(kind)
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && eff_proto == ta_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId(tag), ta_proto),
+                        ta_proto,
+                        name,
+                        proto_id,
+                        ic_idx,
+                    );
+                }
+                self.get_proto_property(eff_proto, obj, name)
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;

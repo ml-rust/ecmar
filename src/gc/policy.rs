@@ -1,7 +1,7 @@
 //! Collection policy (§5.5).
 
-/// Default nursery budget: 1 MiB of allocation between minor GCs.
-pub const DEFAULT_NURSERY_BYTES: u64 = 1024 * 1024;
+/// Default nursery budget: 2 MiB of allocation between minor GCs.
+pub const DEFAULT_NURSERY_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Floor of the full-GC trigger: 4 MiB.
 pub const MIN_FULL_TRIGGER_BYTES: u64 = 4 * 1024 * 1024;
@@ -112,7 +112,7 @@ mod tests {
     fn nursery_budget_clamps_to_an_eighth() {
         assert_eq!(
             GcPolicy::new(16 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(),
-            MIB
+            2 * MIB
         );
         assert_eq!(
             GcPolicy::new(4 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(),

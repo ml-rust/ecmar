@@ -7,9 +7,7 @@
 //! 4. If no block is free, collect, then retry once.
 //! 5. If the retry fails, return [`GcError::OutOfMemory`].
 //!
-//! Window bytes count as live when the window is handed out. The unused tail
-//! is subtracted when the window retires, so inline JIT bumps need no
-//! accounting.
+//! Bytes are charged per bumped cell so [`Gc::live_bytes`] is exact in O(1).
 
 use super::block::{BLOCK_BYTES, BLOCK_WORDS, BlockUse, SweepState, block_start};
 use super::collector::{AllocCursor, CellInit, Gc};
@@ -89,6 +87,16 @@ impl Gc {
         Err(GcError::OutOfMemory)
     }
 
+    /// Step 1 fast path: bumps and initializes one small cell from the active window.
+    #[inline(always)]
+    pub fn try_bump_small(&mut self, words: u32, init: CellInit) -> Option<u32> {
+        let words = words.max(HEADER_WORDS);
+        let class = SizeClass::for_words(words)?;
+        let cell = self.bump(class)?;
+        self.init_small(cell, class, init);
+        Some(cell)
+    }
+
     /// Step 1: bumps the class cursor by one cell.
     #[inline]
     fn bump(&mut self, class: SizeClass) -> Option<u32> {
@@ -97,12 +105,16 @@ impl Gc {
         if window.end.saturating_sub(window.cursor) >= w {
             let cell = window.cursor;
             window.cursor += w;
+            let bytes = u64::from(w) * 8;
+            self.live_bytes += bytes;
+            self.allocated_since_gc += bytes;
             Some(cell)
         } else {
             None
         }
     }
 
+    #[inline]
     fn init_small(&mut self, cell: u32, class: SizeClass, init: CellInit) {
         self.arena.write(
             cell,
@@ -203,11 +215,16 @@ impl Gc {
         while j < cells && is_free(self, j) {
             j += 1;
         }
+        let mut pushed_new = false;
         if let Some(meta) = self.space.meta_mut(b) {
             meta.scan = j as u16;
-            if i < cells {
+            if i < cells && !meta.has_new {
                 meta.has_new = true;
+                pushed_new = true;
             }
+        }
+        if pushed_new {
+            self.blocks_with_new.push(b);
         }
         if i >= cells {
             return false;
@@ -217,18 +234,11 @@ impl Gc {
             end: start + j * w,
         };
         self.cursors[class.index() as usize] = window;
-        let bytes = u64::from(window.end - window.cursor) * 8;
-        self.live_bytes += bytes;
-        self.allocated_since_gc += bytes;
         true
     }
 
-    /// Ends the bump window of class index `ci` and un-counts its unused tail.
+    /// Ends the bump window of class index `ci`.
     fn retire_window(&mut self, ci: usize) {
-        let window = self.cursors[ci];
-        let unused = u64::from(window.end.saturating_sub(window.cursor)) * 8;
-        self.live_bytes = self.live_bytes.saturating_sub(unused);
-        self.allocated_since_gc = self.allocated_since_gc.saturating_sub(unused);
         self.cursors[ci] = AllocCursor::default();
     }
 
@@ -237,6 +247,7 @@ impl Gc {
         for ci in 0..NUM_SIZE_CLASSES {
             self.retire_window(ci);
             self.space.classes[ci].current = 0;
+            self.space.classes[ci].next = 0;
         }
     }
 
@@ -341,8 +352,9 @@ mod tests {
         let (mut gc, mut host) = (gc_with_blocks(4)?, TestHost::default());
         assert_eq!(gc.live_bytes(), 0);
         let _ = gc.alloc(&mut host, 4, node(0))?;
-        // The whole fresh block is the first window.
-        assert_eq!(gc.live_bytes(), BLOCK_BYTES);
+        // Exact per-bump accounting counts only the allocated cell, not the window tail.
+        assert_eq!(gc.live_bytes(), 32);
+        assert_eq!(gc.allocated_since_gc(), 32);
         gc.retire_all_windows();
         assert_eq!(gc.live_bytes(), 32);
         assert_eq!(gc.allocated_since_gc(), 32);

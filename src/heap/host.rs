@@ -705,6 +705,7 @@ impl GcHost for HeapGcHost<'_> {
         self.pending_ephemerons.clear();
     }
 
+    #[inline]
     fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;

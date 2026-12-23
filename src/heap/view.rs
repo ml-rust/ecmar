@@ -14,8 +14,9 @@
 use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::arena_store::{
-    CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET, SideTables, handle_from_cell,
-    heap_kind_from_u8, read_obj_slot, set_cell_flag, sync_array_cell, sync_fn_cell, write_obj_slot,
+    BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET,
+    PAYLOAD_INDEX_OFFSET, SideTables, handle_from_cell, heap_kind_from_u8, read_obj_slot,
+    set_cell_flag, sync_array_cell, sync_fn_cell, write_obj_slot,
 };
 use super::{
     DictProperties, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
@@ -988,6 +989,7 @@ impl super::Heap {
     }
 
     /// Returns a read-only view of the cell at `handle`.
+    #[inline]
     pub fn cell(&self, handle: Handle) -> Option<CellRef<'_>> {
         let cell = handle.index();
         if !self.gc.is_allocated(cell) {
@@ -1024,7 +1026,11 @@ impl super::Heap {
             HeapKind::FinalizationRegistry => {
                 CellRef::FinalizationRegistry(self.tables.finalization_registries.get(idx)?)
             }
-            HeapKind::BigInt => CellRef::BigInt(*self.tables.bigints.get(idx)?),
+            HeapKind::BigInt => {
+                let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+                let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+                CellRef::BigInt((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+            }
             HeapKind::DataView => CellRef::DataView(self.tables.data_views.get(idx)?),
             HeapKind::SharedArrayBuffer => {
                 CellRef::SharedArrayBuffer(self.tables.shared_array_buffers.get(idx)?)
@@ -1037,6 +1043,7 @@ impl super::Heap {
     /// Returns a mutable view of the cell at `handle`.
     ///
     /// Runs the write barrier for the cell.
+    #[inline]
     pub fn cell_mut(&mut self, handle: Handle) -> Option<CellMut<'_>> {
         let cell = handle.index();
         if !self.gc.is_allocated(cell) {
@@ -1078,7 +1085,11 @@ impl super::Heap {
             HeapKind::FinalizationRegistry => {
                 CellMut::FinalizationRegistry(self.tables.finalization_registries.get_mut(idx)?)
             }
-            HeapKind::BigInt => CellMut::BigInt(*self.tables.bigints.get(idx)?),
+            HeapKind::BigInt => {
+                let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+                let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+                CellMut::BigInt((u128::from(lo) | (u128::from(hi) << 64)) as i128)
+            }
             HeapKind::DataView => CellMut::DataView(self.tables.data_views.get_mut(idx)?),
             HeapKind::SharedArrayBuffer => {
                 CellMut::SharedArrayBuffer(self.tables.shared_array_buffers.get_mut(idx)?)
@@ -1258,11 +1269,15 @@ impl super::Heap {
     #[inline]
     pub fn bigint(&self, handle: Handle) -> Option<i128> {
         let cell = handle.index();
-        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::BigInt as u8 {
+        if handle.kind() != HeapKind::BigInt
+            || !self.gc.is_allocated(cell)
+            || self.gc.kind(cell) != HeapKind::BigInt as u8
+        {
             return None;
         }
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-        self.tables.bigints.get(idx).copied()
+        let lo = self.gc.read(cell, BIGINT_LO_OFFSET);
+        let hi = self.gc.read(cell, BIGINT_HI_OFFSET);
+        Some((u128::from(lo) | (u128::from(hi) << 64)) as i128)
     }
 
     /// Returns the `[[Prototype]]` of an ordinary object or closure.
