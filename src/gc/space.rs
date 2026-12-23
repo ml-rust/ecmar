@@ -1,0 +1,280 @@
+//! Block space: metadata table, empty-block run allocator and per-class block lists.
+
+use super::arena::Arena;
+use super::block::{BLOCK_BYTES, BLOCK_SHIFT, BLOCK_WORDS, BlockMeta, BlockUse, block_of};
+use super::header::CellState;
+use super::size_class::{NUM_SIZE_CLASSES, SizeClass};
+
+/// Blocks a size class allocates from, with the step-3 scan position.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ClassBlocks {
+    /// Blocks holding cells of this class.
+    pub(super) blocks: Vec<u32>,
+    /// Index of the next block to try for free cells.
+    pub(super) next: usize,
+    /// Block of the current free run, or 0 for none.
+    pub(super) current: u32,
+}
+
+/// Validated location of a live-looking cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CellInfo {
+    /// Block index of the header.
+    pub(super) block: u32,
+    /// Header offset relative to the block start.
+    pub(super) rel: u32,
+    /// Accounted size in bytes.
+    pub(super) bytes: u64,
+}
+
+/// Block metadata and block-level allocation.
+#[derive(Debug)]
+pub(super) struct Space {
+    /// Metadata indexed by `offset >> 11`, one entry per arena block.
+    pub(super) metas: Vec<BlockMeta>,
+    /// One past the last block the heap limit allows.
+    pub(super) usable_end: u32,
+    /// Blocks currently in the empty pool.
+    pub(super) empty_count: u32,
+    /// Next-fit start position for single-block requests.
+    rover: u32,
+    /// Per-class block lists.
+    pub(super) classes: [ClassBlocks; NUM_SIZE_CLASSES],
+    /// Head blocks of large cells.
+    pub(super) large: Vec<u32>,
+}
+
+impl Space {
+    /// Creates the block table for `arena` with at most `max_heap_bytes` of usable blocks.
+    ///
+    /// Block 0 holds the null cell and is never allocated.
+    pub(super) fn new(arena: &Arena, max_heap_bytes: u64) -> Self {
+        let total = (arena.len_words() >> BLOCK_SHIFT) as u32;
+        let limit = max_heap_bytes.div_ceil(BLOCK_BYTES).max(1);
+        let usable_end = u64::from(total).min(limit.saturating_add(1)) as u32;
+        let mut metas = Vec::with_capacity(total as usize);
+        for b in 0..total {
+            let usage = if b == 0 || b >= usable_end {
+                BlockUse::Reserved
+            } else {
+                BlockUse::Empty
+            };
+            metas.push(BlockMeta::new(usage));
+        }
+        Self {
+            metas,
+            usable_end,
+            empty_count: usable_end.saturating_sub(1),
+            rover: 1,
+            classes: std::array::from_fn(|_| ClassBlocks::default()),
+            large: Vec::new(),
+        }
+    }
+
+    /// Returns the metadata of block `b`.
+    #[inline]
+    pub(super) fn meta(&self, b: u32) -> Option<&BlockMeta> {
+        self.metas.get(b as usize)
+    }
+
+    /// Returns the metadata of block `b` for modification.
+    #[inline]
+    pub(super) fn meta_mut(&mut self, b: u32) -> Option<&mut BlockMeta> {
+        self.metas.get_mut(b as usize)
+    }
+
+    /// Takes one empty block from the pool (next fit).
+    pub(super) fn take_block(&mut self, usage: BlockUse) -> Option<u32> {
+        if self.empty_count == 0 {
+            return None;
+        }
+        let span = self.usable_end.saturating_sub(1);
+        for step in 0..span {
+            let b = 1 + (self.rover - 1 + step) % span;
+            if self.is_empty_block(b) {
+                self.rover = if b + 1 >= self.usable_end { 1 } else { b + 1 };
+                self.claim(b, usage);
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Takes `count` contiguous empty blocks (first fit). Returns the first block.
+    pub(super) fn take_run(&mut self, count: u32) -> Option<u32> {
+        if count == 0 || self.empty_count < count {
+            return None;
+        }
+        let mut start = 1u32;
+        while start.checked_add(count)? <= self.usable_end {
+            let mut len = 0;
+            while len < count && self.is_empty_block(start + len) {
+                len += 1;
+            }
+            if len == count {
+                self.claim(start, BlockUse::LargeHead(count));
+                for b in start + 1..start + count {
+                    self.claim(b, BlockUse::LargeTail);
+                }
+                return Some(start);
+            }
+            start += len + 1;
+        }
+        None
+    }
+
+    /// Returns `count` blocks starting at `start` to the empty pool.
+    pub(super) fn release_run(&mut self, start: u32, count: u32) {
+        for b in start..start.saturating_add(count) {
+            if let Some(meta) = self.meta_mut(b)
+                && !matches!(meta.usage, BlockUse::Empty | BlockUse::Reserved)
+            {
+                *meta = BlockMeta::new(BlockUse::Empty);
+                self.empty_count += 1;
+            }
+        }
+    }
+
+    fn is_empty_block(&self, b: u32) -> bool {
+        self.meta(b).is_some_and(|m| m.usage == BlockUse::Empty)
+    }
+
+    fn claim(&mut self, b: u32, usage: BlockUse) {
+        if let Some(meta) = self.meta_mut(b) {
+            *meta = BlockMeta::new(usage);
+            self.empty_count -= 1;
+        }
+    }
+
+    /// Validates that `cell` is the header offset of an allocated cell.
+    ///
+    /// Checks the block use, cell alignment and a non-free state byte.
+    pub(super) fn cell_info(&self, arena: &Arena, cell: u32) -> Option<CellInfo> {
+        if cell == 0 || u64::from(cell) >= arena.len_words() {
+            return None;
+        }
+        let block = block_of(cell);
+        let rel = cell & (BLOCK_WORDS - 1);
+        let bytes = match self.meta(block)?.usage {
+            BlockUse::Small(c) => {
+                let class = SizeClass::from_index(c)?;
+                let w = class.words();
+                if rel % w != 0 || rel / w >= class.cells_per_block() {
+                    return None;
+                }
+                class.bytes()
+            }
+            BlockUse::LargeHead(n) => {
+                if rel != 0 {
+                    return None;
+                }
+                u64::from(n) * BLOCK_BYTES
+            }
+            BlockUse::Reserved | BlockUse::Empty | BlockUse::LargeTail => return None,
+        };
+        if arena.state(cell).is_none_or(|s| s == CellState::Free) {
+            return None;
+        }
+        Some(CellInfo { block, rel, bytes })
+    }
+
+    /// Returns `true` if the full-GC mark bit of `cell` is set.
+    pub(super) fn is_marked(&self, arena: &Arena, cell: u32) -> bool {
+        self.cell_info(arena, cell)
+            .and_then(|info| self.meta(info.block).map(|m| m.is_marked(info.rel)))
+            .unwrap_or(false)
+    }
+
+    /// Clears mark bits of every block that holds cells.
+    pub(super) fn clear_all_marks(&mut self) {
+        for meta in &mut self.metas {
+            if matches!(meta.usage, BlockUse::Small(_) | BlockUse::LargeHead(_)) {
+                meta.clear_marks();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::error::GcError;
+
+    fn space(blocks: u64) -> Result<(Arena, Space), GcError> {
+        let bytes = blocks * BLOCK_BYTES;
+        let arena = Arena::new(bytes)?;
+        let space = Space::new(&arena, bytes);
+        Ok((arena, space))
+    }
+
+    #[test]
+    fn usable_blocks_follow_limit() -> Result<(), GcError> {
+        // 5 blocks of limit in an 8-block arena: block 0 reserved, 1..=5 usable.
+        let (_, s) = space(5)?;
+        assert_eq!(s.metas.len(), 8);
+        assert_eq!(s.usable_end, 6);
+        assert_eq!(s.empty_count, 5);
+        assert_eq!(s.metas[0].usage, BlockUse::Reserved);
+        assert_eq!(s.metas[6].usage, BlockUse::Reserved);
+        // A power-of-two limit loses one block to the null cell.
+        let (_, s) = space(8)?;
+        assert_eq!(s.usable_end, 8);
+        assert_eq!(s.empty_count, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn single_blocks_next_fit_and_release() -> Result<(), GcError> {
+        let (_, mut s) = space(5)?;
+        assert_eq!(s.take_block(BlockUse::Small(0)), Some(1));
+        assert_eq!(s.take_block(BlockUse::Small(0)), Some(2));
+        assert_eq!(s.take_block(BlockUse::Small(1)), Some(3));
+        assert_eq!(s.take_block(BlockUse::Small(1)), Some(4));
+        assert_eq!(s.take_block(BlockUse::Small(1)), Some(5));
+        assert_eq!(s.take_block(BlockUse::Small(1)), None);
+        s.release_run(2, 1);
+        assert_eq!(s.empty_count, 1);
+        assert_eq!(s.take_block(BlockUse::Small(2)), Some(2));
+        assert_eq!(s.metas[2].usage, BlockUse::Small(2));
+        // Releasing twice counts once.
+        s.release_run(3, 1);
+        s.release_run(3, 1);
+        assert_eq!(s.empty_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_runs() -> Result<(), GcError> {
+        let (_, mut s) = space(6)?;
+        assert_eq!(s.take_block(BlockUse::Small(0)), Some(1));
+        assert_eq!(s.take_block(BlockUse::Small(0)), Some(2));
+        assert_eq!(s.take_block(BlockUse::Small(0)), Some(3));
+        s.release_run(2, 1);
+        // Blocks 2, 4, 5, 6 are empty. A 3-run must skip the hole at 2.
+        assert_eq!(s.take_run(3), Some(4));
+        assert_eq!(s.metas[4].usage, BlockUse::LargeHead(3));
+        assert_eq!(s.metas[5].usage, BlockUse::LargeTail);
+        assert_eq!(s.metas[6].usage, BlockUse::LargeTail);
+        assert_eq!(s.take_run(2), None);
+        assert_eq!(s.take_run(1), Some(2));
+        s.release_run(4, 3);
+        assert_eq!(s.empty_count, 3);
+        assert_eq!(s.take_run(3), Some(4));
+        assert_eq!(s.take_run(0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmentation_blocks_large_runs() -> Result<(), GcError> {
+        let (_, mut s) = space(5)?;
+        for _ in 0..5 {
+            assert!(s.take_block(BlockUse::Small(0)).is_some());
+        }
+        s.release_run(1, 1);
+        s.release_run(3, 1);
+        s.release_run(5, 1);
+        assert_eq!(s.empty_count, 3);
+        assert_eq!(s.take_run(2), None);
+        Ok(())
+    }
+}

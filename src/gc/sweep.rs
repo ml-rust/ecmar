@@ -1,0 +1,120 @@
+//! Sweeping: lazy for small blocks, eager for large cells.
+//!
+//! After a minor GC, a small cell still in state `New` is dead. After a full
+//! GC, a cell without a mark bit is dead. The sweeper calls
+//! [`GcHost::cell_freed`] for each dead cell and clears its header.
+
+use super::block::{BlockUse, SweepState, block_start};
+use super::collector::Gc;
+use super::header::{CellState, word0_kind, word0_state_bits};
+use super::policy::Collection;
+use super::size_class::SizeClass;
+use super::trace::GcHost;
+
+impl Gc {
+    /// Sweeps small block `b` if it has pending sweep work.
+    ///
+    /// A block left with no live cell returns to the empty pool.
+    pub(super) fn sweep_block<H: GcHost + ?Sized>(&mut self, host: &mut H, b: u32) {
+        let Some(meta) = self.space.meta(b) else {
+            return;
+        };
+        let BlockUse::Small(ci) = meta.usage else {
+            return;
+        };
+        let mode = meta.sweep;
+        if mode == SweepState::Swept {
+            return;
+        }
+        let Some(class) = SizeClass::from_index(ci) else {
+            return;
+        };
+        let w = class.words();
+        let cells = class.cells_per_block();
+        let start = block_start(b);
+        let mut free = 0u32;
+        for i in 0..cells {
+            let cell = start + i * w;
+            let word0 = self.arena.read(cell, 0);
+            let state = word0_state_bits(word0);
+            if state == CellState::Free.bits() {
+                free += 1;
+                continue;
+            }
+            let dead = match mode {
+                SweepState::PendingMinor => state == CellState::New.bits(),
+                SweepState::PendingFull => !meta.is_marked(i * w),
+                SweepState::Swept => false,
+            };
+            if dead {
+                host.cell_freed(cell, word0_kind(word0));
+                self.arena.write(cell, 0, 0);
+                self.arena.write(cell, 1, 0);
+                self.stats.cells_freed += 1;
+                free += 1;
+            }
+        }
+        if free == cells {
+            self.space.release_run(b, 1);
+        } else if let Some(meta) = self.space.meta_mut(b) {
+            meta.sweep = SweepState::Swept;
+            meta.free_cells = free as u16;
+            meta.scan = 0;
+        }
+    }
+
+    /// Sweeps every small block with pending work and drops released blocks
+    /// from the class lists.
+    ///
+    /// Each collection runs this first, so it starts from an exact heap.
+    pub fn finish_sweeping<H: GcHost + ?Sized>(&mut self, host: &mut H) {
+        for b in 1..self.space.usable_end {
+            let pending = self.space.meta(b).is_some_and(|m| {
+                matches!(m.usage, BlockUse::Small(_)) && m.sweep != SweepState::Swept
+            });
+            if pending {
+                self.sweep_block(host, b);
+            }
+        }
+        let metas = &self.space.metas;
+        for (ci, list) in self.space.classes.iter_mut().enumerate() {
+            list.blocks.retain(|&b| {
+                metas
+                    .get(b as usize)
+                    .is_some_and(|m| m.usage == BlockUse::Small(ci as u8))
+            });
+            list.next = 0;
+        }
+    }
+
+    /// Frees dead large cells at the end of a collection.
+    pub(super) fn sweep_large<H: GcHost + ?Sized>(&mut self, host: &mut H, collection: Collection) {
+        let mut i = 0;
+        while let Some(&b) = self.space.large.get(i) {
+            let cell = block_start(b);
+            let Some(meta) = self.space.meta(b) else {
+                self.space.large.swap_remove(i);
+                continue;
+            };
+            let BlockUse::LargeHead(blocks) = meta.usage else {
+                self.space.large.swap_remove(i);
+                continue;
+            };
+            let word0 = self.arena.read(cell, 0);
+            let dead = match collection {
+                Collection::Minor => word0_state_bits(word0) == CellState::New.bits(),
+                Collection::Full => !meta.is_marked(0),
+            };
+            if dead {
+                host.cell_freed(cell, word0_kind(word0));
+                self.arena.write(cell, 0, 0);
+                self.arena.write(cell, 1, 0);
+                self.stats.cells_freed += 1;
+                self.space.release_run(b, blocks);
+                self.space.large.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
