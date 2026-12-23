@@ -5281,3 +5281,51 @@ fn direct_eval_uses_caller_class_environment() -> ecmar::EcmaResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn global_this_proxy_allows_var_and_function_declarations() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let proxy = realm.eval("new Proxy({}, {})")?;
+    realm.vm_mut().set_global("globalThis", proxy);
+
+    let val = realm.eval(
+        r#"
+        var app = 41;
+        function three() { return app + 1; }
+        three();
+        "#,
+    )?;
+    assert_eq!(val.as_number(), Some(42.0));
+
+    // Non-extensible proxy target must still reject new global var/function declarations.
+    let frozen_proxy = realm.eval("new Proxy(Object.preventExtensions({}), {})")?;
+    realm.vm_mut().set_global("globalThis", frozen_proxy);
+    let err_var = realm.eval("var blockedVar = 1;");
+    assert!(
+        matches!(&err_var, Err(ecmar::EcmaError::TypeError(m)) if m.contains("non-extensible")),
+        "expected non-extensible TypeError for var, got {err_var:?}"
+    );
+    let err_fn = realm.eval("function blockedFn() {}");
+    assert!(
+        matches!(&err_fn, Err(ecmar::EcmaError::TypeError(m)) if m.contains("non-extensible")),
+        "expected non-extensible TypeError for function, got {err_fn:?}"
+    );
+
+    // Custom Proxy isExtensible trap is consulted.
+    let mut trap_realm = Realm::new()?;
+    let trap_proxy = trap_realm.eval(
+        r#"
+        var trapHits = 0;
+        new Proxy({}, {
+            isExtensible(target) {
+                trapHits++;
+                return Reflect.isExtensible(target);
+            }
+        })
+        "#,
+    )?;
+    trap_realm.vm_mut().set_global("globalThis", trap_proxy);
+    let out = trap_realm.eval("var trappedVar = 7; function trappedFn() { return trappedVar; } [trappedFn(), trapHits].join(',');")?;
+    assert_eq!(trap_realm.format_value(out), "7,2");
+    Ok(())
+}

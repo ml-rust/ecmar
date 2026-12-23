@@ -2046,7 +2046,7 @@ impl Vm {
     }
 
     /// Validates `CanDeclareGlobalFunction(name)` without mutating global state.
-    fn check_can_declare_global_fn(&self, name: &str) -> EcmaResult<()> {
+    fn check_can_declare_global_fn(&mut self, name: &str) -> EcmaResult<()> {
         if matches!(name, "NaN" | "Infinity" | "undefined")
             && self.globals.contains_key(name)
             && self
@@ -2069,7 +2069,9 @@ impl Vm {
                         "Cannot redefine non-configurable property '{name}'"
                     )));
                 }
-            } else if !self.heap.is_extensible(gt) && !self.globals.contains_key(name) {
+            } else if !self.globals.contains_key(name)
+                && !crate::builtins::is_extensible_value(self, self.global_this)?
+            {
                 return Err(EcmaError::TypeError(format!(
                     "Cannot declare global function '{name}' on non-extensible global object"
                 )));
@@ -2079,11 +2081,11 @@ impl Vm {
     }
 
     /// Validates `CanDeclareGlobalVar(name)` without mutating global state.
-    fn check_can_declare_global_var(&self, name: &str) -> EcmaResult<()> {
+    fn check_can_declare_global_var(&mut self, name: &str) -> EcmaResult<()> {
         if let Some(gt) = self.global_this.as_handle()
             && self.heap.get_own_property(gt, name, &self.shapes).is_none()
             && !self.globals.contains_key(name)
-            && !self.heap.is_extensible(gt)
+            && !crate::builtins::is_extensible_value(self, self.global_this)?
         {
             return Err(EcmaError::TypeError(format!(
                 "Cannot declare global variable '{name}' on non-extensible global object"
