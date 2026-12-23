@@ -417,6 +417,7 @@ pub(crate) const INLINE_PROP_SLOTS: usize = 4;
 const _: () = assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
 
 /// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
+#[allow(dead_code)]
 pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
 
 /// Entry stored in an object's private member table (`#name`).
@@ -482,6 +483,7 @@ impl std::fmt::Debug for JsObject {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn read_object_slot_parts(
     o: &JsObject,
@@ -501,6 +503,7 @@ fn read_object_slot_parts(
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn write_object_slot_parts(
     o: &mut JsObject,
@@ -606,6 +609,7 @@ impl JsObject {
     }
 
     /// Stores or clears the accessor pair for shape-mode `slot`.
+    #[allow(dead_code)]
     #[inline]
     fn put_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
         match pair {
@@ -662,6 +666,7 @@ fn private_entry_from_dict(val: JsValue, desc: Option<PropertyDescriptor>) -> Pr
     }
 }
 
+#[allow(dead_code)]
 fn convert_object_to_dict(
     o: &mut JsObject,
     inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
@@ -1788,6 +1793,7 @@ pub(crate) const FAST_META_NO_PROTO: u32 = 0x7FFF_FFFF;
 /// Bit set in `FastSlotMeta::proto_index` for plain objects with `is_prototype == true`.
 /// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing prototype index;
 /// writers (`SetPropIc`) check `proto_index >= 0` (signed) so prototype writes take the slow path.
+#[allow(dead_code)]
 pub(crate) const FAST_META_IS_PROTOTYPE_BIT: u32 = 0x8000_0000;
 
 /// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
@@ -1847,10 +1853,13 @@ impl Default for FastSlotMeta {
 }
 
 /// Generation tag for slots allocated since the last GC cycle.
+#[allow(dead_code)]
 pub(crate) const GEN_YOUNG: u8 = 0;
 /// Generation tag for slots that survived at least one GC cycle.
+#[allow(dead_code)]
 pub(crate) const GEN_OLD: u8 = 1;
 /// Generation tag for old slots recorded in `Heap::remembered_set`.
+#[allow(dead_code)]
 pub(crate) const GEN_REMEMBERED: u8 = 3;
 
 /// Bounded generational mark-sweep heap for ECMAScript objects and captured-variable contexts.
@@ -1869,6 +1878,9 @@ pub struct Heap {
     /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
     /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
     ta_cells: Vec<(Handle, u32)>,
+    /// Test-only countdown: when `Some(1)`, the next `check_budget` call returns `OutOfMemory`.
+    #[cfg(test)]
+    fail_check_budget_after: std::cell::Cell<Option<usize>>,
 }
 
 impl Default for Heap {
@@ -1880,7 +1892,7 @@ impl Default for Heap {
 impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
-        let arena_bytes = (max_heap_bytes as u64).min(64 * 1024 * 1024);
+        let arena_bytes = (max_heap_bytes.saturating_mul(2) as u64).min(512 * 1024 * 1024);
         #[allow(clippy::unreachable)]
         let gc = Gc::new(GcConfig::new(arena_bytes)).unwrap_or_else(|_| {
             Gc::new(GcConfig::new(DEFAULT_MAX_HEAP_BYTES as u64)).unwrap_or_else(|_| unreachable!())
@@ -1890,10 +1902,12 @@ impl Heap {
             tables: arena_store::SideTables::new(),
             max_heap_bytes,
             side_bytes: 0,
-            next_full_trigger: Self::trigger_after_full_gc(0, 0, 0, max_heap_bytes),
+            next_full_trigger: Self::initial_full_trigger(0, max_heap_bytes),
             gc_runs: 0,
             minor_gc_runs: 0,
             ta_cells: Vec::new(),
+            #[cfg(test)]
+            fail_check_budget_after: std::cell::Cell::new(None),
         }
     }
 
@@ -1958,11 +1972,13 @@ impl Heap {
     }
 
     /// Stubbed for Item 8 JIT cutover.
+    #[allow(dead_code)]
     #[cfg(any(feature = "jit", test))]
     pub(crate) fn enable_fast_meta(&mut self) {}
 
     /// Synchronizes a `TypedArray` arena cell's inline header and data pointer
     /// from its side-table payload and backing buffer.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn sync_typed_array_header(&mut self, cell: u32) {
         if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8 {
@@ -2144,9 +2160,21 @@ impl Heap {
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
         let live = self.live_bytes();
-        self.next_full_trigger = Self::trigger_after_full_gc(live, 0, live, max_heap_bytes);
+        self.next_full_trigger = Self::initial_full_trigger(live, max_heap_bytes);
         self.gc
             .set_heap_budget(max_heap_bytes.saturating_sub(live) as u64);
+    }
+
+    /// Returns the hard allocation ceiling (`2 * max_heap_bytes`, saturating).
+    #[inline]
+    pub const fn hard_limit(&self) -> usize {
+        self.max_heap_bytes.saturating_mul(2)
+    }
+
+    /// Returns `true` when live bytes exceed the soft heap cap `max_heap_bytes`.
+    #[inline]
+    pub fn over_limit(&self) -> bool {
+        self.live_bytes() > self.max_heap_bytes
     }
 
     /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
@@ -2179,30 +2207,53 @@ impl Heap {
         Ok(h)
     }
 
+    /// Computes the full-GC trigger from live bytes without applying the thrash guard.
+    ///
+    /// Formula: `max(min(max(2 * live, MIN_FULL_GC_TRIGGER), cap), live + cap / 16)`.
+    const fn initial_full_trigger(live: usize, max_heap_bytes: usize) -> usize {
+        let grown = live.saturating_mul(2);
+        let target = if grown > MIN_FULL_GC_TRIGGER {
+            grown
+        } else {
+            MIN_FULL_GC_TRIGGER
+        };
+        let capped = if target < max_heap_bytes {
+            target
+        } else {
+            max_heap_bytes
+        };
+        let floor = live.saturating_add(max_heap_bytes / 16);
+        if capped > floor { capped } else { floor }
+    }
+
     /// Computes the next full-GC trigger from the result of a full GC.
     ///
-    /// Growth: `live_after * 2`, floored at [`MIN_FULL_GC_TRIGGER`], capped at `max_heap_bytes`.
-    /// Thrash guard: a GC that frees under 1/16 of `live_before` defers the next full GC to the cap.
+    /// Growth: `max(min(max(2 * live_after, MIN_FULL_GC_TRIGGER), cap), live_after + cap / 16)`.
+    /// Thrash guard: a GC that frees under 1/16 of `live_before` replaces the `min(..)` term
+    /// with `max_heap_bytes`, still keeping the `live_after + cap / 16` progress floor.
     const fn trigger_after_full_gc(
         live_after: usize,
         freed: usize,
         live_before: usize,
         max_heap_bytes: usize,
     ) -> usize {
-        if freed.saturating_mul(16) < live_before {
-            return max_heap_bytes;
-        }
-        let grown = live_after.saturating_mul(2);
-        let target = if grown > MIN_FULL_GC_TRIGGER {
-            grown
-        } else {
-            MIN_FULL_GC_TRIGGER
-        };
-        if target < max_heap_bytes {
-            target
-        } else {
+        let base = if freed.saturating_mul(16) < live_before {
             max_heap_bytes
-        }
+        } else {
+            let grown = live_after.saturating_mul(2);
+            let target = if grown > MIN_FULL_GC_TRIGGER {
+                grown
+            } else {
+                MIN_FULL_GC_TRIGGER
+            };
+            if target < max_heap_bytes {
+                target
+            } else {
+                max_heap_bytes
+            }
+        };
+        let floor = live_after.saturating_add(max_heap_bytes / 16);
+        if base > floor { base } else { floor }
     }
 
     /// Returns the live-byte level at which the next full GC runs.
@@ -2211,21 +2262,40 @@ impl Heap {
         self.next_full_trigger
     }
 
+    /// Returns `true` when the young-generation nursery has reached its budget (or stress mode is on).
+    #[inline]
+    fn nursery_full(&self) -> bool {
+        self.gc.gc_stress() || self.gc.allocated_since_gc() >= self.gc.policy().nursery_budget()
+    }
+
+    /// Returns `true` when arena live bytes reach half of the arena capacity
+    /// while new young allocations exist (relevant for caps above 256 MiB).
+    #[inline]
+    fn arena_pressure(&self) -> bool {
+        let arena_bytes = (self.arena_words() as u64).saturating_mul(8);
+        self.gc.allocated_since_gc() > 0 && self.gc.live_bytes() >= arena_bytes / 2
+    }
+
     /// Returns `true` when minor GC preconditions are satisfied.
     #[inline]
     pub(crate) fn can_minor_collect(&self) -> bool {
         self.max_heap_bytes > 0
             && self.live_bytes() < self.next_full_trigger
-            && self.gc.should_collect() == Some(Collection::Minor)
+            && !self.arena_pressure()
+            && self.nursery_full()
     }
 
-    /// Returns `true` when young allocations or live bytes reach their collection threshold.
+    /// Returns `true` when young allocations, live bytes, or arena pressure
+    /// reach their collection threshold.
+    ///
+    /// `Heap` is the sole owner of collection decisions; `GcPolicy` is left
+    /// unchanged because `tests/gc/` tests it directly.
     #[inline]
     pub fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && (self.gc.gc_stress()
-                || self.gc.should_collect() == Some(Collection::Minor)
-                || self.live_bytes() >= self.next_full_trigger)
+            && (self.nursery_full()
+                || self.live_bytes() >= self.next_full_trigger
+                || self.arena_pressure())
     }
 
     /// Turns stress mode on or off: every safepoint collects.
@@ -2234,10 +2304,27 @@ impl Heap {
         self.gc.set_gc_stress(on);
     }
 
-    /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
+    /// Test-only hook: forces the `n`-th (1-indexed) `check_budget` call to return `OutOfMemory`.
+    #[cfg(test)]
+    pub(crate) fn set_fail_check_budget_after(&self, n: Option<usize>) {
+        self.fail_check_budget_after.set(n);
+    }
+
+    /// Checks whether adding `extra` bytes would exceed the hard allocation limit (`2 * max_heap_bytes`).
+    ///
+    /// The soft cap `max_heap_bytes` is enforced at safepoints after collection; allocations
+    /// may transiently exceed it up to `hard_limit()` between safepoints.
     pub fn check_budget(&self, extra: usize) -> EcmaResult<()> {
+        #[cfg(test)]
+        if let Some(rem) = self.fail_check_budget_after.get() {
+            if rem <= 1 {
+                self.fail_check_budget_after.set(None);
+                return Err(EcmaError::OutOfMemory);
+            }
+            self.fail_check_budget_after.set(Some(rem - 1));
+        }
         match self.live_bytes().checked_add(extra) {
-            Some(total) if total <= self.max_heap_bytes => Ok(()),
+            Some(total) if total <= self.hard_limit() => Ok(()),
             _ => Err(EcmaError::OutOfMemory),
         }
     }
@@ -2337,15 +2424,12 @@ impl Heap {
     }
 
     /// Allocates a large `BigInt` stored in [`arena_store::SideTables::large_bigint_cells`].
-    fn alloc_large_bigint_cell(
-        &mut self,
-        b: Box<crate::bigint::LargeBigInt>,
-    ) -> EcmaResult<Handle> {
+    fn alloc_large_bigint_cell(&mut self, b: crate::bigint::LargeBigInt) -> EcmaResult<Handle> {
         let side_cost = b.limbs.len().saturating_mul(8);
         self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
         let init = CellInit::new(HeapKind::BigInt as u8).with_flags(arena_store::BIGINT_FLAG_LARGE);
         let cell = self.alloc_arena_cell(arena_store::BIGINT_CELL_WORDS, init)?;
-        self.tables.large_bigint_cells.insert(cell, *b);
+        self.tables.large_bigint_cells.insert(cell, b);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
         Ok(Handle::new(HeapKind::BigInt, cell))
     }
@@ -2355,7 +2439,7 @@ impl Heap {
     fn alloc_js_bigint_cell(&mut self, n: crate::bigint::JsBigInt) -> EcmaResult<Handle> {
         match n {
             crate::bigint::JsBigInt::Small(i) => self.alloc_bigint_cell(i),
-            crate::bigint::JsBigInt::Large(b) => self.alloc_large_bigint_cell(b),
+            crate::bigint::JsBigInt::Large(b) => self.alloc_large_bigint_cell(*b),
         }
     }
 
@@ -3142,7 +3226,8 @@ impl Heap {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn array_push_fast(&mut self, handle: Handle, val: JsValue) -> Option<i32> {
-        if self.live_bytes().saturating_add(8) > self.max_heap_bytes {
+        if self.max_heap_bytes > 0 && self.live_bytes().saturating_add(8) >= self.next_full_trigger
+        {
             return None;
         }
         let cell = handle.index();
@@ -3910,11 +3995,11 @@ impl Heap {
         }
         self.gc.set_shape(cell, new_shape.0);
         let inline_count = new_slots.len().min(INLINE_PROP_SLOTS);
-        for i in 0..inline_count {
+        for (i, slot_val) in new_slots.iter().enumerate().take(inline_count) {
             self.gc.write_value(
                 cell,
                 arena_store::OBJ_INLINE_OFFSET + i as u32,
-                new_slots[i].to_bits(),
+                slot_val.to_bits(),
             );
         }
         for i in inline_count..INLINE_PROP_SLOTS {
@@ -4730,8 +4815,167 @@ mod tests {
 
     #[test]
     fn full_trigger_has_four_mib_floor() {
-        let t = Heap::trigger_after_full_gc(MIB, MIB, 2 * MIB, 64 * MIB);
+        let t = Heap::trigger_after_full_gc(MIB, MIB, 2 * MIB, 16 * MIB);
         assert_eq!(t, 4 * MIB);
+    }
+
+    #[test]
+    fn initial_full_trigger_ignores_thrash_guard() {
+        let t = Heap::initial_full_trigger(300 * 1024, 16 * MIB);
+        assert_eq!(t, 4 * MIB);
+    }
+
+    #[test]
+    fn full_trigger_progress_floor_advances_past_cap() {
+        let live_after = 15 * MIB + 9 * MIB / 10;
+        let t = Heap::trigger_after_full_gc(live_after, 0, live_after, 16 * MIB);
+        assert_eq!(t, live_after + MIB);
+    }
+
+    #[test]
+    fn minor_gc_remains_enabled_above_four_mib_arena_live() -> EcmaResult<()> {
+        let mut heap = Heap::new(32 * MIB);
+        let mut keep = Vec::new();
+        // Allocate arena cells until arena live bytes exceed 4 MiB while staying below next_full_trigger.
+        heap.set_max_heap_bytes(32 * MIB);
+        while heap.gc.live_bytes() <= 4 * MIB as u64 {
+            let h = heap.alloc_object(None)?;
+            keep.push(JsValue::from_handle(h));
+        }
+        // Raise the full trigger above current live bytes (e.g. via a larger cap) without running a full GC.
+        heap.set_max_heap_bytes(64 * MIB);
+        assert!(heap.live_bytes() < heap.next_full_trigger());
+        assert!(heap.gc.live_bytes() > 4 * MIB as u64);
+        assert!(heap.nursery_full());
+        assert!(heap.can_minor_collect());
+        Ok(())
+    }
+
+    fn run_oom_fault_injection_no_replay(sync_jit: bool, jit_enabled: bool) {
+        let mut realm = crate::Realm::with_config(crate::VmConfig {
+            sync_jit,
+            fuel: u64::MAX,
+            ..crate::VmConfig::default()
+        })
+        .expect("realm init");
+        realm.set_jit_enabled(jit_enabled);
+        realm
+            .eval(
+                r#"
+                var counter = 0;
+                function bumpAndAlloc() {
+                    counter++;
+                    var a = [1, 2, 3, 4];
+                    var o = { x: a, y: "v" + counter };
+                    return o;
+                }
+                "#,
+            )
+            .expect("define");
+        if jit_enabled {
+            realm
+                .eval("for (var i = 0; i < 500; i++) bumpAndAlloc();")
+                .expect("warmup");
+        }
+        for n in 1..=200 {
+            realm.eval("counter = 0;").expect("reset counter");
+            realm.vm_mut().heap.set_fail_check_budget_after(Some(n));
+            let res = realm.eval("bumpAndAlloc();");
+            realm.vm_mut().heap.set_fail_check_budget_after(None);
+            assert!(
+                matches!(res, Ok(_) | Err(EcmaError::OutOfMemory)),
+                "unexpected error at n={n}: {res:?}"
+            );
+            let c = realm
+                .eval("counter;")
+                .expect("read counter")
+                .as_number()
+                .expect("number");
+            assert!(
+                c <= 1.0,
+                "side effect ran more than once at n={n} (jit={jit_enabled}): counter={c}"
+            );
+        }
+    }
+
+    #[test]
+    fn oom_fault_injection_never_replays_no_jit() {
+        run_oom_fault_injection_no_replay(false, false);
+    }
+
+    #[test]
+    fn oom_fault_injection_never_replays_sync_jit() {
+        run_oom_fault_injection_no_replay(true, true);
+    }
+
+    #[test]
+    fn typed_array_reservation_roots_survive_gc_stress() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(crate::VmConfig {
+            max_heap_bytes: 2 * MIB,
+            fuel: u64::MAX,
+            ..crate::VmConfig::default()
+        })?;
+        realm.vm_mut().heap.set_gc_stress(true);
+        let res = realm.eval(
+            r#"
+            function check(ta, expected) {
+              if (ta.length !== expected.length) throw new Error("len " + ta.length + " != " + expected.length);
+              for (var i = 0; i < expected.length; i++) {
+                if (ta[i] !== expected[i]) throw new Error("idx " + i + ": " + ta[i] + " != " + expected[i]);
+              }
+            }
+            // 1. Array of fresh objects with valueOf
+            var objs = [];
+            var exp = [];
+            for (var i = 0; i < 32; i++) {
+              (function (v) {
+                objs.push({ valueOf: function () { return v; } });
+                exp.push(v);
+              })(i * 3 + 1);
+            }
+            var fromObjs = new Int32Array(objs);
+            check(fromObjs, exp);
+
+            // 2. Iterator
+            var iter = {
+              [Symbol.iterator]: function () {
+                var idx = 0;
+                return {
+                  next: function () {
+                    if (idx < 24) {
+                      var v = idx * 2 + 5;
+                      idx++;
+                      return { value: { valueOf: function () { return v; } }, done: false };
+                    }
+                    return { value: undefined, done: true };
+                  }
+                };
+              }
+            };
+            var expIter = [];
+            for (var j = 0; j < 24; j++) expIter.push(j * 2 + 5);
+            var fromIter = new Int32Array(iter);
+            check(fromIter, expIter);
+
+            // 3. Another typed array
+            var fromTa = new Int32Array(fromObjs);
+            check(fromTa, exp);
+
+            // 4. slice, map, subarray
+            var sliced = fromTa.slice(4, 20);
+            check(sliced, exp.slice(4, 20));
+
+            var mapped = sliced.map(function (x) { return x + 10; });
+            check(mapped, exp.slice(4, 20).map(function (x) { return x + 10; }));
+
+            var sub = mapped.subarray(2, 10);
+            check(sub, exp.slice(6, 14).map(function (x) { return x + 10; }));
+
+            true;
+            "#,
+        )?;
+        assert_eq!(res, JsValue::from_bool(true));
+        Ok(())
     }
 
     #[test]

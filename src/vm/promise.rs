@@ -310,8 +310,8 @@ impl Vm {
             // Each job boundary is a safepoint. Code that only awaits never reaches a loop
             // back-edge or call safepoint, so nothing else would collect its garbage. The
             // queue is a root set, so collect before taking the next job off it.
-            if !self.microtasks.is_empty() && self.heap.should_collect() {
-                self.collect_garbage_auto();
+            if !self.microtasks.is_empty() {
+                self.gc_safepoint()?;
             }
             let Some(task) = self.microtasks.pop_front() else {
                 break;

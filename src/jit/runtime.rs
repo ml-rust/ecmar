@@ -600,9 +600,7 @@ fn with_ctx_vm_op<R>(
         }
         vm.fuel = fuel;
         let res = vm.with_temp_roots(roots, |vm| {
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
-            }
+            vm.gc_safepoint()?;
             f(vm, proto_id)
         });
         // SAFETY: `ctx` remains valid after the helper body returns.
@@ -1060,9 +1058,7 @@ fn with_ctx_vm_gc_retry<R>(
 ) -> R {
     with_ctx_vm_rooted(ctx, default, |vm, frame_idx, proto_id| {
         vm.with_temp_roots(roots, |vm| {
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
-            }
+            vm.gc_safepoint()?;
             match f(vm, frame_idx, proto_id) {
                 Err(EcmaError::OutOfMemory) => {
                     vm.collect_garbage();
@@ -1176,9 +1172,7 @@ pub extern "C" fn jit_get_prop(
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, proto_id| {
             vm.with_temp_roots(&[obj], |vm| {
-                if vm.heap.should_collect() {
-                    vm.collect_garbage_auto();
-                }
+                vm.gc_safepoint()?;
                 let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
                 let name = name_arc.as_deref().unwrap_or("");
                 let key = vm.const_key(proto_id, name_idx as u16);
@@ -1206,9 +1200,7 @@ pub extern "C" fn jit_set_prop(
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
         vm.with_temp_roots(&[obj, val], |vm| {
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
-            }
+            vm.gc_safepoint()?;
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let key = vm.const_key(proto_id, name_idx as u16);
@@ -1236,9 +1228,7 @@ pub extern "C" fn jit_define_own_prop(
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
         vm.with_temp_roots(&[obj, val], |vm| {
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
-            }
+            vm.gc_safepoint()?;
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let key = vm.const_key(proto_id, name_idx as u16);
@@ -1282,9 +1272,7 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
             vm.with_temp_roots(&[obj, key], |vm| {
-                if vm.heap.should_collect() {
-                    vm.collect_garbage_auto();
-                }
+                vm.gc_safepoint()?;
                 if let Some(h) = obj.as_handle()
                     && h.kind() == HeapKind::String
                     && let Some(idx) = key.as_int()
@@ -1324,9 +1312,7 @@ pub extern "C" fn jit_set_index(
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, _proto_id| {
         vm.with_temp_roots(&[obj, key, val], |vm| {
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
-            }
+            vm.gc_safepoint()?;
             vm.set_index(obj, key, val)?;
             if let Some(h) = obj.as_handle()
                 && matches!(
@@ -1752,8 +1738,9 @@ pub(crate) extern "C" fn jit_call(
             for &arg in args {
                 vm.push_root(arg);
             }
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
+            if let Err(err) = vm.gc_safepoint() {
+                vm.restore_roots(saved_roots);
+                return Err(err);
             }
             let res = match call_compiled(vm, callee, this_val, args) {
                 Some(r) => r,
@@ -2014,8 +2001,9 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
             for &bits in raw_slice {
                 vm.push_root(JsValue::from_bits(bits));
             }
-            if vm.heap.should_collect() {
-                vm.collect_garbage_auto();
+            if let Err(err) = vm.gc_safepoint() {
+                vm.restore_roots(saved);
+                return Err(err);
             }
             let elems: Vec<JsValue> = raw_slice.iter().copied().map(JsValue::from_bits).collect();
             let res = match vm.heap.alloc_array(elems) {
@@ -2232,9 +2220,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         JsValue::undefined().to_bits(),
         |vm, _frame_idx, _proto_id| {
             vm.with_temp_roots(&[va, vb], |vm| {
-                if vm.heap.should_collect() {
-                    vm.collect_garbage_auto();
-                }
+                vm.gc_safepoint()?;
                 let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
                     if let Some(sum) = ia.checked_add(ib) {
                         JsValue::from_int(sum)
@@ -2903,14 +2889,20 @@ pub extern "C" fn jit_string_slice(
     let did_gc = vm.heap.should_collect();
     let res = if did_gc {
         let out: crate::error::EcmaResult<Option<u64>> = vm.with_temp_roots(&[s_val], |vm| {
-            vm.collect_garbage_auto();
+            vm.gc_safepoint()?;
             Ok(vm
                 .heap
                 .alloc_sliced_string(h, s_idx, e_idx)
                 .ok()
                 .map(|new_h| JsValue::from_handle(new_h).to_bits()))
         });
-        out.ok().flatten()
+        match out {
+            Ok(v) => v,
+            Err(err) => {
+                record_error(ctx, err);
+                None
+            }
+        }
     } else {
         vm.heap
             .alloc_sliced_string(h, s_idx, e_idx)
@@ -3184,7 +3176,10 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     }
     let res = if did_gc {
         vm.with_temp_roots(&[re_val, arg_val], |vm| {
-            vm.collect_garbage_auto();
+            if let Err(err) = vm.gc_safepoint() {
+                record_error(ctx, err);
+                return Err(EcmaError::OutOfMemory);
+            }
             crate::builtins::regexp_exec(vm, re_val, &[arg_val])
         })
     } else {
@@ -3402,7 +3397,10 @@ pub extern "C" fn jit_string_replace(
     let did_gc = vm.heap.should_collect();
     let res = if did_gc {
         vm.with_temp_roots(&[str_val, search_val, repl_val], |vm| {
-            vm.collect_garbage_auto();
+            if let Err(err) = vm.gc_safepoint() {
+                record_error(ctx, err);
+                return Err(EcmaError::OutOfMemory);
+            }
             crate::builtins::str_replace_plain(vm, str_val, search_val, repl_val)
         })
     } else {
@@ -3462,9 +3460,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
     let saved_fuel = unsafe { (*ctx).fuel };
     with_ctx_vm_rooted(ctx, SINGLE_OP_ERROR, |vm, frame_idx, proto_id| {
-        if vm.heap.should_collect() {
-            vm.collect_garbage_auto();
-        }
+        vm.gc_safepoint()?;
         let Some(op) = vm
             .protos
             .get(proto_id as usize)

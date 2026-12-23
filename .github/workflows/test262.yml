@@ -53,7 +53,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             ./tools/test262/target/release/ecmar-test262 run --filter language/statements/let --json-out test262-report.json
           else
-            ./tools/test262/target/release/ecmar-test262 run --json-out test262-report.json
+            ./tools/test262/target/release/ecmar-test262 run --expectations tools/test262/expectations.txt --json-out test262-report.json
           fi
 
       - name: Upload Test262 report

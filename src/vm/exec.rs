@@ -149,6 +149,7 @@ struct CallLayout {
 /// Outcome of starting a bytecode function call.
 enum JsCallStart {
     /// The callee ran to completion in native JIT code.
+    #[allow(dead_code)]
     Done(JsValue),
     /// The callee frame is pushed at this index with its arguments in place.
     Pushed(usize),
@@ -1227,12 +1228,20 @@ impl Vm {
         last_gc_tick: &mut u64,
         gc_interval: &mut u64,
     ) -> EcmaResult<()> {
+        if self.heap.max_heap_bytes() > 0 && self.heap.live_bytes() >= self.heap.next_full_trigger()
+        {
+            self.gc_safepoint()?;
+            *last_gc_tick = *safepoint_ticks;
+            *gc_interval = 64;
+        }
         let ticks = safepoint_ticks.wrapping_add(1);
         *safepoint_ticks = ticks;
         if (ticks & 63) == 0 {
             let max = self.heap.max_heap_bytes();
             if self.heap.should_collect() && ticks.saturating_sub(*last_gc_tick) >= *gc_interval {
-                let reclaimed = self.collect_garbage_auto();
+                let before_live = self.heap.live_bytes();
+                self.gc_safepoint()?;
+                let reclaimed = before_live.saturating_sub(self.heap.live_bytes());
                 *last_gc_tick = ticks;
                 if reclaimed < max / 16 {
                     *gc_interval = gc_interval.saturating_mul(2).min(4_096);
@@ -1271,7 +1280,6 @@ impl Vm {
         let mut safepoint_ticks: u64 = 0;
         let mut last_gc_tick: u64 = 0;
         let mut gc_interval: u64 = 64;
-        let mut oom_retry_ip: Option<usize> = None;
         let mut frame_idx = entry_idx;
         let Some(FrameCursor {
             mut proto_id,
@@ -2121,7 +2129,6 @@ impl Vm {
                                 }
                                 None => return Ok(FrameExit::Return(JsValue::undefined())),
                             }
-                            oom_retry_ip = None;
                             continue;
                         }
                         Ok(FlatCall::Done) => {
@@ -2227,35 +2234,7 @@ impl Vm {
             };
             match step {
                 Ok(Some(exit)) => return Ok(exit),
-                Ok(None) => {
-                    oom_retry_ip = None;
-                }
-                Err(EcmaError::OutOfMemory) if oom_retry_ip != Some(cur_ip) => {
-                    let reclaimed = self.collect_garbage();
-                    if reclaimed > 0 {
-                        oom_retry_ip = Some(cur_ip);
-                        ip = cur_ip;
-                        self.frames[frame_idx].ip = cur_ip;
-                        continue;
-                    }
-                    self.frames[frame_idx].ip = ip;
-                    frame_idx =
-                        self.unwind_to_handler(entry_idx, frame_idx, &EcmaError::OutOfMemory)?;
-                    match self.frame_cursor(frame_idx) {
-                        Some(c) => {
-                            FrameCursor {
-                                proto_id,
-                                code,
-                                constants,
-                                is_strict,
-                                ip,
-                                reg_base,
-                                reg_end,
-                            } = c;
-                        }
-                        None => return Err(EcmaError::OutOfMemory),
-                    }
-                }
+                Ok(None) => {}
                 Err(err) => {
                     self.frames[frame_idx].ip = ip;
                     frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;

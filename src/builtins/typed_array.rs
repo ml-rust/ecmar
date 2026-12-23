@@ -1082,9 +1082,7 @@ fn array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
             ));
         }
     }
-    vm.heap
-        .check_budget(byte_len.saturating_add(32))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(byte_len.saturating_add(32), &[])?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1136,6 +1134,7 @@ fn ab_resize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         ));
     }
     if new_len > old_len {
+        vm.reserve_buffer_bytes(new_len - old_len, &[this])?;
         vm.heap
             .grow_accounting(new_len - old_len)
             .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1269,9 +1268,7 @@ fn ab_slice_to_immutable(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             "ArrayBuffer shrunk below slice end".into(),
         ));
     }
-    vm.heap
-        .check_budget(new_len.saturating_add(32))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(new_len.saturating_add(32), &[this])?;
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1326,6 +1323,7 @@ fn sab_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         ));
     }
     if new_len > old_len {
+        vm.reserve_buffer_bytes(new_len - old_len, &[this])?;
         vm.heap
             .grow_accounting(new_len - old_len)
             .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1450,9 +1448,7 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             return Ok(new_val);
         }
     }
-    vm.heap
-        .check_budget(new_len.saturating_add(32))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(new_len.saturating_add(32), &[this])?;
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1573,9 +1569,7 @@ fn sab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             return Ok(new_val);
         }
     }
-    vm.heap
-        .check_budget(new_len.saturating_add(32))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(new_len.saturating_add(32), &[this])?;
     let mut data = Vec::new();
     data.try_reserve_exact(new_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1613,9 +1607,7 @@ fn shared_array_buffer_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             ));
         }
     }
-    vm.heap
-        .check_budget(byte_len.saturating_add(32))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(byte_len.saturating_add(32), &[])?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1631,14 +1623,13 @@ fn alloc_backed_typed_array(
     vm: &mut Vm,
     kind: TypedArrayKind,
     length: usize,
+    roots: &[JsValue],
 ) -> EcmaResult<Handle> {
     let width = kind.byte_width();
     let byte_len = length
         .checked_mul(width)
         .ok_or_else(|| EcmaError::RangeError("Invalid typed array length".into()))?;
-    vm.heap
-        .check_budget(byte_len.saturating_add(64))
-        .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
+    vm.reserve_buffer_bytes(byte_len.saturating_add(64), roots)?;
     let mut data = Vec::new();
     data.try_reserve_exact(byte_len)
         .map_err(|_| EcmaError::RangeError("Array buffer allocation failed".into()))?;
@@ -1678,7 +1669,7 @@ fn construct_typed_array(
     }
     let width = kind.byte_width();
     let Some(first) = args.first().copied() else {
-        let ta = alloc_backed_typed_array(vm, kind, 0)?;
+        let ta = alloc_backed_typed_array(vm, kind, 0, &[])?;
         return Ok(JsValue::from_handle(ta));
     };
 
@@ -1755,7 +1746,7 @@ fn construct_typed_array(
                             .into(),
                     ));
                 };
-                let ta_handle = alloc_backed_typed_array(vm, kind, src_len)?;
+                let ta_handle = alloc_backed_typed_array(vm, kind, src_len, &[first])?;
                 if let Some(out) = vm.heap.typed_array(ta_handle).copied() {
                     copy_elements(&mut vm.heap, src_ta, 0, out, 0, src_len);
                 }
@@ -1775,7 +1766,7 @@ fn construct_typed_array(
                 } else {
                     let len_val = vm.get_prop_ic(first, "length", u32::MAX, 0)?;
                     let len = to_length(to_number_checked(vm, len_val)?);
-                    let ta_handle = alloc_backed_typed_array(vm, kind, len)?;
+                    let ta_handle = alloc_backed_typed_array(vm, kind, len, &[first])?;
                     let root_mark = vm.save_roots();
                     vm.push_root(JsValue::from_handle(ta_handle));
                     for i in 0..len {
@@ -1794,9 +1785,12 @@ fn construct_typed_array(
                     vm.restore_roots(root_mark);
                     return Ok(JsValue::from_handle(ta_handle));
                 };
-                let ta_handle = alloc_backed_typed_array(vm, kind, items.len())?;
+                let ta_handle = alloc_backed_typed_array(vm, kind, items.len(), &items)?;
                 let root_mark = vm.save_roots();
                 vm.push_root(JsValue::from_handle(ta_handle));
+                for &item in &items {
+                    vm.push_root(item);
+                }
                 for (i, val) in items.into_iter().enumerate() {
                     if let Err(e) = write_element_value(vm, ta_handle, i, val) {
                         vm.restore_roots(root_mark);
@@ -1811,7 +1805,7 @@ fn construct_typed_array(
     }
 
     let length = parse_byte_length(vm, Some(first))?;
-    let ta_handle = alloc_backed_typed_array(vm, kind, length)?;
+    let ta_handle = alloc_backed_typed_array(vm, kind, length, &[])?;
     Ok(JsValue::from_handle(ta_handle))
 }
 
@@ -2032,7 +2026,7 @@ fn typed_array_species_create(
     let (default_ctor, ctor) = resolve_typed_array_species_ctor(vm, exemplar_val, exemplar)?;
 
     if default_ctor.as_handle().is_some() && ctor.as_handle() == default_ctor.as_handle() {
-        return alloc_backed_typed_array(vm, exemplar.kind, length);
+        return alloc_backed_typed_array(vm, exemplar.kind, length, &[exemplar_val]);
     }
 
     let len_val = JsValue::from_f64(length as f64);
@@ -3551,7 +3545,7 @@ fn typed_array_to_locale_string(
 fn typed_array_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (_h, ta) = require_ta(vm, this)?;
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
-    let out = alloc_backed_typed_array(vm, ta.kind, len)?;
+    let out = alloc_backed_typed_array(vm, ta.kind, len, &[this])?;
     if let Some(out_ta) = vm.heap.typed_array(out).copied() {
         copy_elements(&mut vm.heap, ta, 0, out_ta, 0, len);
         if let Some(bytes) = elements_mut(&mut vm.heap, out_ta, 0, len) {
@@ -3572,7 +3566,12 @@ fn typed_array_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     }
     let (_h, ta) = require_ta(vm, this)?;
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
-    let out = alloc_backed_typed_array(vm, ta.kind, len)?;
+    let out = alloc_backed_typed_array(
+        vm,
+        ta.kind,
+        len,
+        &[this, cmp_arg.unwrap_or_else(JsValue::undefined)],
+    )?;
     let Some(out_ta) = vm.heap.typed_array(out).copied() else {
         return Ok(JsValue::from_handle(out));
     };
@@ -3612,7 +3611,7 @@ fn typed_array_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         return Err(EcmaError::RangeError("Invalid typed array index".into()));
     }
     let target_idx = idx as usize;
-    let out = alloc_backed_typed_array(vm, ta.kind, len)?;
+    let out = alloc_backed_typed_array(vm, ta.kind, len, &[this])?;
     let Some(out_ta) = vm.heap.typed_array(out).copied() else {
         return Ok(JsValue::from_handle(out));
     };
@@ -4567,7 +4566,7 @@ fn uint8_from_base64(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let (alphabet, last_chunk, _) = parse_b64_options(vm, args.get(1).copied(), true)?;
     let mut bytes = Vec::new();
     let _ = from_base64_core(&input, alphabet, last_chunk, usize::MAX, &mut bytes)?;
-    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
+    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len(), &[])?;
     let buf_h = match vm.heap.typed_array(ta_h) {
         Some(ta) => ta.buffer,
         _ => return Err(EcmaError::TypeError("Allocation failed".into())),
@@ -4728,7 +4727,7 @@ fn uint8_from_hex(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let input = s.into_owned();
     let mut bytes = Vec::new();
     let _ = from_hex_core(&input, usize::MAX, &mut bytes)?;
-    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
+    let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len(), &[])?;
     let buf_h = match vm.heap.typed_array(ta_h) {
         Some(ta) => ta.buffer,
         _ => return Err(EcmaError::TypeError("Allocation failed".into())),

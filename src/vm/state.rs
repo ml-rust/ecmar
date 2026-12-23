@@ -149,7 +149,8 @@ pub struct VmStats {
 
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
 pub struct VmConfig {
-    /// Strict maximum heap allocation limit in bytes.
+    /// Maximum heap limit in bytes, enforced at GC safepoints after collection.
+    /// Live memory may transiently reach up to twice this cap between safepoints.
     pub max_heap_bytes: usize,
     /// Cooperative fuel budget decremented on calls and loop back-edges.
     pub fuel: u64,
@@ -3848,6 +3849,58 @@ impl Vm {
             reclaimed
         } else {
             self.collect_garbage()
+        }
+    }
+
+    /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.
+    pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
+        if !self.heap.should_collect() {
+            return Ok(());
+        }
+        self.collect_garbage_auto();
+        if self.heap.over_limit() {
+            self.collect_garbage();
+            if self.heap.over_limit() {
+                return Err(EcmaError::OutOfMemory);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserves `extra` bytes for an `ArrayBuffer` / `SharedArrayBuffer` / `TypedArray` backing
+    /// store against `max_heap_bytes`, running a full GC with `roots` pinned if needed.
+    ///
+    /// Returns catchable `RangeError("Array buffer allocation failed")` if the allocation still
+    /// does not fit after collection.
+    pub(crate) fn reserve_buffer_bytes(
+        &mut self,
+        extra: usize,
+        roots: &[JsValue],
+    ) -> EcmaResult<()> {
+        let cap = self.heap.max_heap_bytes();
+        if self
+            .heap
+            .live_bytes()
+            .checked_add(extra)
+            .is_some_and(|total| total <= cap)
+        {
+            return Ok(());
+        }
+        let _ = self.with_temp_roots(roots, |vm| {
+            vm.collect_garbage();
+            Ok::<(), EcmaError>(())
+        });
+        if self
+            .heap
+            .live_bytes()
+            .checked_add(extra)
+            .is_some_and(|total| total <= cap)
+        {
+            Ok(())
+        } else {
+            Err(EcmaError::RangeError(
+                "Array buffer allocation failed".into(),
+            ))
         }
     }
 
