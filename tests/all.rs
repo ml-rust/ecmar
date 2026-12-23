@@ -1,5 +1,8 @@
 //! Consolidated integration tests for `ecmar`.
 
+mod common;
+mod gc;
+
 use std::any::Any;
 use std::cell::Cell;
 use std::rc::Rc;
