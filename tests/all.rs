@@ -1230,6 +1230,29 @@ fn replace_passes_named_groups_to_template_and_function() -> EcmaResult<()> {
 }
 
 #[test]
+fn regexp_class_hyphen_after_escaped_range_end_is_literal() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+            [
+                /^[\u4e00-\u9fa5-_]+$/.test("\u4e2d-_"),
+                /^[\x61-\x7a-_]+$/.test("a-_"),
+                /^[\u{61}-\u{7a}-_]+$/u.test("a-_"),
+                /[\x61-\x7a-_]/.test("^"),
+                /^[\cA-\cZ-_]+$/.test("\x01\x1a-_"),
+                /^[\ca-\cz-_]+$/.test("\x01\x1a-_"),
+                /[\cA-\cZ-_]/.test("A"),
+            ].join();
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(result),
+        "true,true,true,false,true,true,false"
+    );
+    Ok(())
+}
+
+#[test]
 fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(

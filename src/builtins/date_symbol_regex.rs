@@ -2273,6 +2273,22 @@ fn rewrite_surrogate_pair_classes(source: &str) -> Cow<'_, str> {
     }
 }
 
+/// Length of what follows `\x`, `\u` or `\c` in a complete escape, or 0. `\u{...}` is an
+/// escape only in Unicode mode.
+fn escape_tail_len(chars: &[char], start: usize, kind: char, unicode: bool) -> usize {
+    let rest = &chars[start..];
+    let hex = rest.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    match kind {
+        'x' if hex >= 2 => 2,
+        'u' if hex >= 4 => 4,
+        'u' if unicode && rest.first() == Some(&'{') => {
+            rest.iter().position(|&c| c == '}').map_or(0, |end| end + 1)
+        }
+        'c' if rest.first().is_some_and(char::is_ascii_alphabetic) => 1,
+        _ => 0,
+    }
+}
+
 fn translate_js_pattern(
     source: &str,
     has_u_or_v: bool,
@@ -2378,6 +2394,10 @@ fn translate_js_pattern(
                     after_range = !after_shorthand && expecting_range_end;
                     expecting_range_end = false;
                     i += 2;
+                    // Copy the rest too, so the whole escape counts as one class atom.
+                    let tail = escape_tail_len(&chars, i, next, has_u_or_v);
+                    out.extend(&chars[i..i + tail]);
+                    i += tail;
                 }
                 '-' => {
                     let at_end = i + 1 < chars.len() && chars[i + 1] == ']';
