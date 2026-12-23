@@ -1969,13 +1969,26 @@ impl Vm {
     }
 
     /// Sets or overwrites a global binding by name.
+    ///
+    /// Clears any prior top-level `const` lock for `name` so embedders can reset
+    /// global bindings across iframe teardowns without triggering `TypeError:
+    /// Assignment to constant variable` on subsequent scripts.
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
         let key = name.into();
         if key == "globalThis" {
             self.global_this = value;
         }
+        self.global_consts.remove(&key);
         self.globals.insert(key, value);
         self.bump_global_epoch();
+    }
+
+    /// Removes a global binding and any top-level `const` lock for `name`.
+    pub fn remove_global(&mut self, name: &str) {
+        self.global_consts.remove(name);
+        if self.globals.remove(name).is_some() {
+            self.bump_global_epoch();
+        }
     }
 
     /// Advances `global_epoch`, skipping `0` so zeroed IC slots always miss.
@@ -4406,6 +4419,27 @@ mod tests {
         }
         assert_eq!(iter1_protos, base_protos);
         assert!(iter1_natives <= base_natives + 64);
+        Ok(())
+    }
+
+    #[test]
+    fn set_global_and_remove_global_clear_global_consts() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let v1 = realm.eval("const additionalStyleSheet = 1; additionalStyleSheet")?;
+        assert_eq!(v1, JsValue::from_int(1));
+
+        // Resetting via set_global (browsr iframe teardown path) must clear the const lock.
+        realm
+            .vm_mut()
+            .set_global("additionalStyleSheet", JsValue::undefined());
+        let v2 = realm.eval("const additionalStyleSheet = 2; additionalStyleSheet")?;
+        assert_eq!(v2, JsValue::from_int(2));
+
+        // Removing via remove_global must also clear both the binding and const lock.
+        realm.vm_mut().remove_global("additionalStyleSheet");
+        assert_eq!(realm.vm().get_global("additionalStyleSheet"), None);
+        let v3 = realm.eval("const additionalStyleSheet = 3; additionalStyleSheet")?;
+        assert_eq!(v3, JsValue::from_int(3));
         Ok(())
     }
 }

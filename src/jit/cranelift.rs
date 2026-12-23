@@ -10781,7 +10781,12 @@ fn emit_arith(
         builder.ins().jump(done_blk, &[]);
 
         builder.switch_to_block(num_add_blk);
-    } else {
+    } else if state
+        .proto
+        .constants
+        .iter()
+        .any(|c| matches!(c, Constant::BigInt(_)))
+    {
         let op_id = match kind {
             ArithKind::Add => 0,
             ArithKind::Sub => 1,
@@ -10991,6 +10996,11 @@ fn emit_bitwise(
         BitOp::UShr => None,
     };
     if let Some(op_id) = bi_op_id
+        && state
+            .proto
+            .constants
+            .iter()
+            .any(|c| matches!(c, Constant::BigInt(_)))
         && state.active_i32_var(dst).is_none()
         && state.active_i32_var(a_reg).is_none()
         && state.active_f64_var(a_reg).is_none()
