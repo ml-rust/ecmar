@@ -487,6 +487,16 @@ impl Compiler {
     pub(super) fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
         match stmt {
             Stmt::Expr(expr) => self.compile_expr(expr, result_reg),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.compile_if_with_result(
+                cond,
+                then_branch,
+                else_branch.as_deref(),
+                Some(result_reg),
+            ),
             Stmt::Switch { discr, cases } => {
                 self.compile_switch_with_result(discr, cases, Some(result_reg))
             }

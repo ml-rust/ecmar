@@ -252,7 +252,9 @@ pub(crate) fn get_proxy_trap(
         && let Some(HeapObject::Object(o)) = vm.heap.get(h)
         && o.dict.is_none()
         && let Some(slot) = vm.shapes.lookup(o.shape, trap_name)
-        && o.descriptors.as_ref().is_none_or(|d| !d.contains_key(&slot))
+        && o.descriptors
+            .as_ref()
+            .is_none_or(|d| !d.contains_key(&slot))
     {
         let trap = vm
             .heap
@@ -1353,6 +1355,9 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                 cur = o.proto;
             }
             Some(HeapObject::TypedArray(ta)) => {
+                if vm.typed_array_numeric_index(h, name).is_some() {
+                    return PropLookup::NotFound;
+                }
                 if vm.array_props_len > 0
                     && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
                     && let Some((val, desc_opt)) =
@@ -1381,6 +1386,30 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
         }
     }
     PropLookup::NotFound
+}
+
+fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
+    let mut cur = match vm.heap.get(start) {
+        Some(HeapObject::Object(o)) => o.proto,
+        Some(HeapObject::Array(_)) => vm.effective_builtin_proto(start, vm.array_proto),
+        _ => return false,
+    };
+    let mut depth = 0usize;
+    while let Some(h) = cur {
+        if depth > MAX_PROTO_DEPTH {
+            return false;
+        }
+        depth += 1;
+        if h == target {
+            return true;
+        }
+        cur = match vm.heap.get(h) {
+            Some(HeapObject::Object(o)) => o.proto,
+            Some(HeapObject::Array(_)) => vm.effective_builtin_proto(h, vm.array_proto),
+            _ => return false,
+        };
+    }
+    false
 }
 
 fn set_data_on_receiver(
@@ -1527,9 +1556,9 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                         SetAction::Return(JsValue::from_bool(false))
                     }
                     PropLookup::Proxy(proto_h) => SetAction::ForwardProxy(proto_h),
-                    PropLookup::Data { writable: false, .. } => {
-                        SetAction::Return(JsValue::from_bool(false))
-                    }
+                    PropLookup::Data {
+                        writable: false, ..
+                    } => SetAction::Return(JsValue::from_bool(false)),
                     PropLookup::Data { writable: true, .. } | PropLookup::NotFound => {
                         match receiver.as_handle() {
                             Some(recv_h) if recv_h.kind() == HeapKind::Object => {
@@ -1630,6 +1659,14 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 return set_data_on_receiver(vm, &name, key, value, receiver);
             }
             PropLookup::NotFound => {
+                if let Some(recv_h) = receiver.as_handle()
+                    && recv_h.kind() == HeapKind::TypedArray
+                    && let Some((n, _valid)) = vm.typed_array_numeric_index(recv_h, &name)
+                    && is_in_proto_chain(vm, h, recv_h)
+                {
+                    let ok = vm.typed_array_element_set(recv_h, n, value)?;
+                    return Ok(JsValue::from_bool(ok));
+                }
                 return set_data_on_receiver(vm, &name, key, value, receiver);
             }
         }
@@ -1647,15 +1684,21 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             let ok = proxy_has(vm, h, key)?;
             return Ok(JsValue::from_bool(ok));
         }
-        if h.kind() == HeapKind::Object {
+        let proxy_h = {
             let name = key_buf(vm, key);
-            if vm
-                .heap
-                .get_own_property(h, name.as_str(), &vm.shapes)
-                .is_some()
+            if h.kind() == HeapKind::Object
+                && vm
+                    .heap
+                    .get_own_property(h, name.as_str(), &vm.shapes)
+                    .is_some()
             {
                 return Ok(JsValue::from_bool(true));
             }
+            vm.find_proto_proxy_for_has(h, name.as_str())
+        };
+        if let Some(proxy_h) = proxy_h {
+            let ok = proxy_has(vm, proxy_h, key)?;
+            return Ok(JsValue::from_bool(ok));
         }
     }
     Ok(JsValue::from_bool(vm.has_property(target, key)))

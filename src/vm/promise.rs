@@ -285,6 +285,27 @@ impl Vm {
         Ok(())
     }
 
+    fn set_resolving_fn_meta(&mut self, fn_val: JsValue) -> EcmaResult<()> {
+        let Some(h) = fn_val.as_handle() else {
+            return Ok(());
+        };
+        let bag = self.resolve_prop_target(h)?;
+        let desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, true),
+        );
+        let _ = self.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(1),
+            desc,
+            &mut self.shapes,
+        )?;
+        let name_val = self.heap.alloc_string("")?;
+        let _ = self
+            .heap
+            .define_property(bag, "name", name_val, desc, &mut self.shapes)?;
+        Ok(())
+    }
     fn run_thenable_job(
         &mut self,
         promise: Handle,
@@ -323,6 +344,8 @@ impl Vm {
         self.push_root(then_fn);
         self.push_root(resolve_fn);
         self.push_root(reject_fn);
+        self.set_resolving_fn_meta(resolve_fn)?;
+        self.set_resolving_fn_meta(reject_fn)?;
         let call_res = self.call_value(then_fn, thenable, &[resolve_fn, reject_fn]);
         self.restore_roots(root_mark);
         if let Err(err) = call_res {

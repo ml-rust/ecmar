@@ -2172,8 +2172,13 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let items = if let Some(iter_items) = try_collect_iterable(vm, src)? {
         iter_items
     } else {
-        let len_val = vm.get_prop_ic(src, "length", u32::MAX, 0)?;
-        let len = to_length(to_number_checked(vm, len_val)?);
+        let str_units: Option<Vec<u16>> = vm.heap.as_str(src).map(|s| s.encode_utf16().collect());
+        let len = if let Some(units) = &str_units {
+            units.len()
+        } else {
+            let len_val = vm.get_prop_ic(src, "length", u32::MAX, 0)?;
+            to_length(to_number_checked(vm, len_val)?)
+        };
         let target = vm.exec_new_with_target(this, &[JsValue::from_f64(len as f64)], None)?;
         let (target_h, target_ta) = require_ta(vm, target)?;
         ensure_ta_writable(vm, target_ta)?;
@@ -2185,7 +2190,11 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         let root_mark = vm.save_roots();
         vm.push_root(target);
         for i in 0..len {
-            let elem = match vm.get_prop_ic(src, &i.to_string(), u32::MAX, 0) {
+            let elem = match if let Some(units) = &str_units {
+                vm.heap.alloc_string(String::from_utf16_lossy(&[units[i]]))
+            } else {
+                vm.get_prop_ic(src, &i.to_string(), u32::MAX, 0)
+            } {
                 Ok(v) => v,
                 Err(e) => {
                     vm.restore_roots(root_mark);
@@ -2274,22 +2283,25 @@ fn typed_array_static_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(target)
 }
 
-fn require_ta(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, JsTypedArray)> {
+fn require_ta_raw(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, JsTypedArray)> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected TypedArray receiver".into()));
     };
     match vm.heap.get(h) {
-        Some(HeapObject::TypedArray(ta)) => {
-            if typed_array_buffer_detached(&vm.heap, ta.buffer) {
-                return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
-            }
-            if typed_array_current_length(&vm.heap, *ta).is_none() {
-                return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
-            }
-            Ok((h, *ta))
-        }
+        Some(HeapObject::TypedArray(ta)) => Ok((h, *ta)),
         _ => Err(EcmaError::TypeError("Expected TypedArray receiver".into())),
     }
+}
+
+fn require_ta(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, JsTypedArray)> {
+    let (h, ta) = require_ta_raw(vm, this)?;
+    if typed_array_buffer_detached(&vm.heap, ta.buffer) {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    }
+    if typed_array_current_length(&vm.heap, ta).is_none() {
+        return Err(EcmaError::TypeError("TypedArray is out of bounds".into()));
+    }
+    Ok((h, ta))
 }
 
 fn is_primitive_value(val: JsValue) -> bool {
@@ -2617,8 +2629,7 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 }
 
 fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (h, ta) = require_ta(vm, this)?;
-    ensure_ta_writable(vm, ta)?;
+    let (h, ta) = require_ta_raw(vm, this)?;
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
     let offset = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
         let n = to_integer_or_infinity(vm, v)?;
@@ -2635,6 +2646,7 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let Some(target_len) = typed_array_current_length(&vm.heap, ta) else {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
     };
+    ensure_ta_writable(vm, ta)?;
     if let Some(sh) = src.as_handle()
         && let Some(src_ta) = match vm.heap.get(sh) {
             Some(HeapObject::TypedArray(src_ta)) => Some(*src_ta),

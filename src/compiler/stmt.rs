@@ -18,6 +18,12 @@ fn next_using_name() -> String {
     format!("__ecmar_using_{id}")
 }
 
+fn next_pm_bind_name() -> String {
+    static NEXT_PM_BIND_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_PM_BIND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("\0pm_bind_{id}")
+}
+
 fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str) -> bool {
     stmts.iter().any(|s| stmt_has_hoisted_var_name(s, name))
 }
@@ -1508,7 +1514,13 @@ impl Compiler {
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
                 let mreg = c.alloc_temp()?;
-                c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
+                if let [Stmt::Expr(Expr::Ident(binding))] = pm.func.body.as_slice()
+                    && binding.starts_with("\0pm_bind_")
+                {
+                    c.emit_read_ident(binding, mreg)?;
+                } else {
+                    c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
+                }
                 let encoded_name = match pm.kind {
                     MethodKind::Getter => format!("\0get:{}", pm.name),
                     MethodKind::Setter => format!("\0set:{}", pm.name),
@@ -2575,11 +2587,37 @@ impl Compiler {
             .filter(|f| !f.is_static)
             .cloned()
             .collect();
-        let inst_private_methods: Vec<&ClassMethod> = class
+        let mut hoisted_inst_pm: Vec<ClassMethod> = Vec::new();
+        for pm in class
             .methods
             .iter()
             .filter(|m| !m.is_static && m.is_private)
-            .collect();
+        {
+            let pm_name = next_pm_bind_name();
+            if self.cur()?.is_script {
+                self.with_saved_regs(|c| {
+                    let pm_reg = c.alloc_temp()?;
+                    c.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
+                    let name_idx = c.cur_mut()?.add_string_const(&pm_name)?;
+                    c.cur_mut()?.emit(OpCode::SetGlobal {
+                        name_idx,
+                        src: pm_reg,
+                    });
+                    Ok(())
+                })?;
+            } else {
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                let pm_reg = self.declare_local(&pm_name, true)?;
+                self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
+            }
+            let mut stub = pm.clone();
+            stub.func.body = vec![Stmt::Expr(Expr::Ident(pm_name))];
+            hoisted_inst_pm.push(stub);
+        }
+        let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
         self.compile_func_value_with_inits(
             &ctor_decl,
             dst,
@@ -2841,18 +2879,37 @@ impl Compiler {
         then_branch: &Stmt,
         else_branch: Option<&Stmt>,
     ) -> EcmaResult<()> {
+        self.compile_if_with_result(cond, then_branch, else_branch, None)
+    }
+
+    pub(super) fn compile_if_with_result(
+        &mut self,
+        cond: &crate::ast::Expr,
+        then_branch: &Stmt,
+        else_branch: Option<&Stmt>,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let cond_reg = self.alloc_temp()?;
         self.compile_expr(cond, cond_reg)?;
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         let j_else = self.cur_mut()?.emit(OpCode::JumpIfFalse {
             cond: cond_reg,
             target: 0,
         });
+        let compile_branch = |c: &mut Self, branch: &Stmt| -> EcmaResult<()> {
+            match result_reg {
+                Some(r) => c.compile_script_stmt(branch, r),
+                None => c.compile_stmt(branch),
+            }
+        };
         if matches!(then_branch, Stmt::Function(_)) {
             self.push_scope()?;
-            self.compile_stmt(then_branch)?;
+            compile_branch(self, then_branch)?;
             self.pop_scope()?;
         } else {
-            self.compile_stmt(then_branch)?;
+            compile_branch(self, then_branch)?;
         }
         if let Some(els) = else_branch {
             let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
@@ -2860,10 +2917,10 @@ impl Compiler {
             self.cur_mut()?.patch_jump(j_else, else_start);
             if matches!(els, Stmt::Function(_)) {
                 self.push_scope()?;
-                self.compile_stmt(els)?;
+                compile_branch(self, els)?;
                 self.pop_scope()?;
             } else {
-                self.compile_stmt(els)?;
+                compile_branch(self, els)?;
             }
             let end = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_end, end);
@@ -3060,8 +3117,7 @@ impl Compiler {
                 VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 _
             ))
-        ) && !self.cur()?.is_script
-        {
+        ) {
             let depth = self.cur()?.scope_depth;
             self.cur()?
                 .locals

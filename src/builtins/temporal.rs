@@ -4392,8 +4392,8 @@ fn canonical_iana_tz(tz: &str) -> String {
 }
 
 /// Checks `Temporal` calendar equality against an `Intl.DateTimeFormat` instance's resolved calendar.
-fn check_dtf_calendar(vm: &mut Vm, dtf: JsValue, cal: &str) -> EcmaResult<()> {
-    if cal == "iso8601" {
+fn check_dtf_calendar(vm: &mut Vm, dtf: JsValue, cal: &str, allow_iso: bool) -> EcmaResult<()> {
+    if allow_iso && cal == "iso8601" {
         return Ok(());
     }
     let resolved_fn = vm.get_property(dtf, "resolvedOptions")?;
@@ -4414,6 +4414,8 @@ fn temporal_to_locale_string<F>(
     this: JsValue,
     args: &[JsValue],
     calendar: Option<&str>,
+    allow_iso: bool,
+    forbidden_style: Option<&str>,
     fallback: F,
 ) -> EcmaResult<JsValue>
 where
@@ -4424,10 +4426,18 @@ where
     };
     let locales = arg(args, 0);
     let options = arg(args, 1);
+    if let Some(style_key) = forbidden_style
+        && is_js_object(options)
+        && !vm.get_property(options, style_key)?.is_undefined()
+    {
+        return Err(EcmaError::TypeError(format!(
+            "{style_key} option is not allowed for this Temporal type"
+        )));
+    }
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
     if let Some(cal) = calendar {
-        check_dtf_calendar(vm, dtf, cal)?;
+        check_dtf_calendar(vm, dtf, cal, allow_iso)?;
     }
     let format_fn = vm.get_property(dtf, "format")?;
     vm.call_value(format_fn, dtf, &[this])
@@ -4531,7 +4541,7 @@ fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, JsValue::from_handle(opts_h)], None)?;
-    check_dtf_calendar(vm, dtf, &z.calendar)?;
+    check_dtf_calendar(vm, dtf, &z.calendar, true)?;
     let format_fn = vm.get_property(dtf, "format")?;
     let epoch_ms = z.epoch_ns.div_euclid(1_000_000) as f64;
     vm.call_value(format_fn, dtf, &[JsValue::from_f64(epoch_ms)])
@@ -5976,10 +5986,12 @@ fn to_plain_year_month_data_with_overflow(
             let _ = parse_tz_id_offset_ns(ann)?;
         }
         let mut has_day = false;
+        let mut parsed_day = 1u8;
         let (year, month) = if let Some(idx) = core.find(['T', 't', ' ']) {
             has_day = true;
             let (date_str, to) = (&core[..idx], &core[idx + 1..]);
-            let (y, m, _) = parse_iso_date_core_raw(date_str)?;
+            let (y, m, d) = parse_iso_date_core_raw(date_str)?;
+            parsed_day = d;
             let time_str =
                 if let Some(stripped) = to.strip_suffix('Z').or_else(|| to.strip_suffix('z')) {
                     stripped
@@ -5998,7 +6010,8 @@ fn to_plain_year_month_data_with_overflow(
                     if let Some((y_part, after_y)) = rest.split_once('-') {
                         let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
                             has_day = true;
-                            let _ = parse_iso_date_core_raw(core)?;
+                            let (_, _, d) = parse_iso_date_core_raw(core)?;
+                            parsed_day = d;
                             m_p
                         } else {
                             after_y
@@ -6007,7 +6020,7 @@ fn to_plain_year_month_data_with_overflow(
                     } else if rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
                         (sign, &rest[..6], &rest[6..8])
                     } else if rest.len() == 10 && rest.bytes().all(|b| b.is_ascii_digit()) {
-                        let (_, m, _) = parse_iso_date_core_raw(core)?;
+                        let (_, m, d) = parse_iso_date_core_raw(core)?;
                         let y_mag = parse_digits(&rest[..6])?;
                         if sign < 0 && y_mag == 0 {
                             return Err(EcmaError::RangeError(
@@ -6023,7 +6036,7 @@ fn to_plain_year_month_data_with_overflow(
                         return Ok(TemporalPlainYearMonthData {
                             year: y,
                             month: m,
-                            ref_day: 1,
+                            ref_day: if calendar != ISO_CALENDAR { d } else { 1 },
                             calendar,
                         });
                     } else {
@@ -6034,7 +6047,8 @@ fn to_plain_year_month_data_with_overflow(
                 } else if let Some((y_part, after_y)) = core.split_once('-') {
                     let m_part = if let Some((m_p, _)) = after_y.split_once('-') {
                         has_day = true;
-                        let _ = parse_iso_date_core_raw(core)?;
+                        let (_, _, d) = parse_iso_date_core_raw(core)?;
+                        parsed_day = d;
                         m_p
                     } else {
                         after_y
@@ -6043,7 +6057,7 @@ fn to_plain_year_month_data_with_overflow(
                 } else if core.len() == 6 && core.bytes().all(|b| b.is_ascii_digit()) {
                     (1i32, &core[..4], &core[4..6])
                 } else if core.len() == 8 && core.bytes().all(|b| b.is_ascii_digit()) {
-                    let (y, m, _) = parse_iso_date_core_raw(core)?;
+                    let (y, m, d) = parse_iso_date_core_raw(core)?;
                     if (y, m) < (-271821, 4) || (y, m) > (275760, 9) {
                         return Err(EcmaError::RangeError(
                             "PlainYearMonth out of representable range".into(),
@@ -6052,7 +6066,7 @@ fn to_plain_year_month_data_with_overflow(
                     return Ok(TemporalPlainYearMonthData {
                         year: y,
                         month: m,
-                        ref_day: 1,
+                        ref_day: if calendar != ISO_CALENDAR { d } else { 1 },
                         calendar,
                     });
                 } else {
@@ -6084,7 +6098,11 @@ fn to_plain_year_month_data_with_overflow(
         return Ok(TemporalPlainYearMonthData {
             year,
             month,
-            ref_day: 1,
+            ref_day: if has_day && calendar != ISO_CALENDAR {
+                parsed_day
+            } else {
+                1
+            },
             calendar,
         });
     }
@@ -6265,6 +6283,16 @@ fn to_plain_month_day_data_with_overflow(
                 )));
             }
             (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8)
+        } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            if calendar != ISO_CALENDAR {
+                return Err(EcmaError::RangeError(format!(
+                    "Non-ISO calendar requires a year component in PlainMonthDay string: {s}"
+                )));
+            }
+            (
+                parse_digits(&trimmed[..2])? as u8,
+                parse_digits(&trimmed[2..4])? as u8,
+            )
         } else {
             return Err(EcmaError::RangeError(format!(
                 "Invalid PlainMonthDay string: {s}"
@@ -6989,7 +7017,9 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
-        temporal_to_locale_string(vm, this, args, None, || Ok(format_instant_iso(ns, 0)))
+        temporal_to_locale_string(vm, this, args, None, true, None, || {
+            Ok(format_instant_iso(ns, 0))
+        })
     })?;
     define_method(vm, proto, "toZonedDateTimeISO", 1, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
@@ -8228,9 +8258,15 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
-        temporal_to_locale_string(vm, this, args, Some(&d.calendar), || {
-            Ok(format_iso_date(&d))
-        })
+        temporal_to_locale_string(
+            vm,
+            this,
+            args,
+            Some(&d.calendar),
+            true,
+            Some("timeStyle"),
+            || Ok(format_iso_date(&d)),
+        )
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -8475,7 +8511,9 @@ fn install_plain_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let t = *get_host::<TemporalPlainTimeData>(vm, this, "Temporal.PlainTime")?;
-        temporal_to_locale_string(vm, this, args, None, || Ok(format_iso_time(&t)))
+        temporal_to_locale_string(vm, this, args, None, true, Some("dateStyle"), || {
+            Ok(format_iso_time(&t))
+        })
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -9224,7 +9262,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
-        temporal_to_locale_string(vm, this, args, Some(&dt.date.calendar), || {
+        temporal_to_locale_string(vm, this, args, Some(&dt.date.calendar), true, None, || {
             Ok(format_iso_date_time(&dt))
         })
     })?;
@@ -9911,7 +9949,15 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let ym =
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
-        temporal_to_locale_string(vm, this, args, Some(&ym.calendar), || Ok(format_ym(&ym)))
+        temporal_to_locale_string(
+            vm,
+            this,
+            args,
+            Some(&ym.calendar),
+            false,
+            Some("timeStyle"),
+            || Ok(format_ym(&ym)),
+        )
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())
@@ -10167,7 +10213,15 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
-        temporal_to_locale_string(vm, this, args, Some(&md.calendar), || Ok(format_md(&md)))
+        temporal_to_locale_string(
+            vm,
+            this,
+            args,
+            Some(&md.calendar),
+            false,
+            Some("timeStyle"),
+            || Ok(format_md(&md)),
+        )
     })?;
     define_method(vm, proto, "valueOf", 0, value_of_throws)?;
     Ok(())

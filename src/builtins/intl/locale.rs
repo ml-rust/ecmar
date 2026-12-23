@@ -1390,6 +1390,7 @@ fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             vec![JsValue::from_int(4), JsValue::from_int(5)]
         }
         Some("IR") => vec![JsValue::from_int(5)],
+        Some("IN") => vec![JsValue::from_int(7)],
         _ => vec![JsValue::from_int(6), JsValue::from_int(7)],
     };
     let obj = vm.heap.alloc_object(vm.object_proto)?;

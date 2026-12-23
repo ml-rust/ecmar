@@ -79,6 +79,7 @@ impl HostData for NumberFormatData {
 
 fn number_separators(lang: &str, region: Option<&str>) -> (&'static str, &'static str) {
     match lang {
+        "pt" if region == Some("PT") => ("\u{00a0}", ","),
         "de" | "es" | "it" | "nl" | "pt" | "tr" | "id" => (".", ","),
         "fr" | "ru" | "sv" | "pl" | "uk" | "cs" => ("\u{00a0}", ","),
         "ms" => (",", "."),
@@ -1028,7 +1029,9 @@ fn format_number_parts_dec(
                 } else {
                     sym
                 };
-                if matches!(cfg.lang.as_str(), "de" | "fr" | "es") {
+                if matches!(cfg.lang.as_str(), "de" | "fr" | "es")
+                    || (cfg.lang == "pt" && cfg.region.as_deref() == Some("PT"))
+                {
                     currency_suffix = Some(label.to_owned());
                 } else {
                     parts.push(("currency", label.to_owned()));
@@ -1871,6 +1874,7 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     }
     let cfg = nf_data(vm, JsValue::from_handle(h))?;
     let is_en = cfg.lang == "en";
+    let is_pt_pt = cfg.lang == "pt" && cfg.region.as_deref() == Some("PT");
     let is_currency = cfg.style == "currency";
     let sign_always = cfg.sign_display == "always";
     let p1 = format_number_parts_dec(cfg, start);
@@ -1885,6 +1889,33 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     }
     if s1 == s2 {
         return vm.heap.alloc_string(format!("~{s1}"));
+    }
+    if is_pt_pt && is_currency && p1.len() >= 2 && p2.len() >= 2 {
+        let p1_sfx = &p1[p1.len() - 2..];
+        let p2_sfx = &p2[p2.len() - 2..];
+        if p1_sfx == p2_sfx && p1_sfx[0].0 == "literal" && p1_sfx[1].0 == "currency" {
+            let mut s1_trimmed = String::new();
+            for (_, v) in &p1[..p1.len() - 2] {
+                s1_trimmed.push_str(v);
+            }
+            let skip_p2 = if sign_always
+                && p1
+                    .first()
+                    .is_some_and(|(k, v)| *k == "plusSign" && v == "+")
+                && p2
+                    .first()
+                    .is_some_and(|(k, v)| *k == "plusSign" && v == "+")
+            {
+                1
+            } else {
+                0
+            };
+            let mut s2_trimmed = String::new();
+            for (_, v) in p2.iter().skip(skip_p2) {
+                s2_trimmed.push_str(v);
+            }
+            return vm.heap.alloc_string(format!("{s1_trimmed} - {s2_trimmed}"));
+        }
     }
     if is_en
         && is_currency
@@ -1901,7 +1932,9 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         }
         return vm.heap.alloc_string(format!("{s1}\u{2013}{s2_trimmed}"));
     }
-    let sep = if is_en && !is_currency {
+    let sep = if is_pt_pt {
+        " - "
+    } else if is_en && !is_currency {
         "\u{2013}"
     } else {
         " \u{2013} "

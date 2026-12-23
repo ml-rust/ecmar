@@ -426,7 +426,24 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         return Ok(h);
     }
     let source = match h.kind() {
-        HeapKind::Array => IteratorSource::Array { array: h, index: 0 },
+        HeapKind::Array => {
+            if vm.array_props.contains_key(&h)
+                && let Some(iter) = vm.lookup_symbol_iterator(val, false)?
+            {
+                let Some(ih) = iter.as_handle() else {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                };
+                if ih.kind() == HeapKind::Iterator {
+                    return Ok(ih);
+                }
+                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
+                    source: IteratorSource::Wrapped(iter),
+                }));
+            }
+            IteratorSource::Array { array: h, index: 0 }
+        }
         HeapKind::TypedArray => IteratorSource::TypedArray { array: h, index: 0 },
         HeapKind::String => {
             let text = vm

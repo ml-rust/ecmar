@@ -501,7 +501,12 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if let Some(iter) = vm.lookup_symbol_iterator(src, false)? {
         return array_from_iterable(vm, this, iter, map_fn, this_arg);
     }
-    let len = to_length(vm, src)?;
+    let str_units: Option<Vec<u16>> = vm.heap.as_str(src).map(|s| s.encode_utf16().collect());
+    let len = if let Some(units) = &str_units {
+        units.len()
+    } else {
+        to_length(vm, src)?
+    };
     if len > u32::MAX as usize {
         return Err(EcmaError::RangeError("Invalid array length".into()));
     }
@@ -521,7 +526,12 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                     vm.consume_fuel()?;
                     vm.check_watchdog()?;
                 }
-                let v = vm.get_property(src, &i.to_string())?;
+                let v = if let Some(units) = &str_units {
+                    vm.heap
+                        .alloc_string(String::from_utf16_lossy(&[units[i]]))?
+                } else {
+                    vm.get_property(src, &i.to_string())?
+                };
                 let inner_mark = vm.save_roots();
                 vm.push_root(v);
                 let mapped = if let Some(mf) = map_fn {
@@ -554,7 +564,12 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 vm.consume_fuel()?;
                 vm.check_watchdog()?;
             }
-            let v = vm.get_property(src, &i.to_string())?;
+            let v = if let Some(units) = &str_units {
+                vm.heap
+                    .alloc_string(String::from_utf16_lossy(&[units[i]]))?
+            } else {
+                vm.get_property(src, &i.to_string())?
+            };
             let inner_mark = vm.save_roots();
             vm.push_root(v);
             let mapped = if let Some(mf) = map_fn {
@@ -1579,7 +1594,7 @@ fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
         && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
         && vm
             .heap
-            .get_own_property(bag, &idx.to_string(), &vm.shapes)
+            .get_property_descriptor(bag, &idx.to_string(), &vm.shapes)
             .is_some()
     {
         return true;
@@ -3194,6 +3209,10 @@ fn splice_array_in_place(
     let res = (|| -> EcmaResult<JsValue> {
         let removed = if let Some(target) = species {
             for k in 0..del_count {
+                if k & 0x3FF == 0 {
+                    vm.consume_fuel()?;
+                    vm.check_watchdog()?;
+                }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
                 if has_array_like_index(vm, this, idx) {
@@ -3207,6 +3226,10 @@ fn splice_array_in_place(
         } else {
             let mut buf = Vec::with_capacity(del_count.min(1024));
             for k in 0..del_count {
+                if k & 0x3FF == 0 {
+                    vm.consume_fuel()?;
+                    vm.check_watchdog()?;
+                }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
                 if has_array_like_index(vm, this, idx) {

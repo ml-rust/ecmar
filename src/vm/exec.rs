@@ -1336,6 +1336,7 @@ impl Vm {
                     self.record_index_fb(proto_id, cur_ip, o);
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
+                        && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
                         && let Some(HeapObject::Array(a)) = self.heap.get(oh)
@@ -1395,10 +1396,13 @@ impl Vm {
                     self.record_index_fb(proto_id, cur_ip, o);
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
+                        && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
+                        && self.effective_builtin_proto(oh, self.array_proto) == self.array_proto
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
                         && let Some(HeapObject::Array(a)) = self.heap.get_mut(oh)
                         && let Some(slot) = a.get_mut(idx_i32 as usize)
+                        && !slot.is_empty()
                     {
                         *slot = v;
                         Ok(None)

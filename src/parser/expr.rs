@@ -1436,7 +1436,7 @@ impl Parser {
                 "import() does not allow spread arguments".into(),
             ));
         }
-        let spec = self.parse_assign_expr()?;
+        let spec = self.with_allow_in(true, |p| p.parse_assign_expr())?;
         let mut options = None;
         if self.eat(&TokenKind::Comma) && !matches!(self.peek(), TokenKind::RParen) {
             if matches!(self.peek(), TokenKind::Ellipsis) {
@@ -1444,7 +1444,9 @@ impl Parser {
                     "import() does not allow spread arguments".into(),
                 ));
             }
-            options = Some(Box::new(self.parse_assign_expr()?));
+            options = Some(Box::new(
+                self.with_allow_in(true, |p| p.parse_assign_expr())?,
+            ));
             let _ = self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;
