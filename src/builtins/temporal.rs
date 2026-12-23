@@ -6154,6 +6154,83 @@ fn to_plain_year_month_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPla
     to_plain_year_month_data_with_overflow(vm, val, "constrain")
 }
 
+fn lunisolar_month_day_to_ref_data(
+    calendar: &str,
+    tz: f64,
+    target_mc: &str,
+    day: u8,
+    overflow: &str,
+) -> EcmaResult<TemporalPlainMonthDayData> {
+    let find_ref = |mc: &str| -> Option<TemporalPlainMonthDayData> {
+        for y in (1873..=1972).rev() {
+            let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
+            for m in 1..=n_months {
+                if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
+                    let ep = lunisolar_to_epoch_days(y, m, day, tz);
+                    let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                    if iso_y <= 1972 {
+                        return Some(TemporalPlainMonthDayData {
+                            month: iso_m,
+                            day: iso_d,
+                            ref_year: iso_y,
+                            calendar: calendar.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        // Rare leap months (M09L, M10L, M11L) did not occur in 1873..=1972;
+        // search forward for the earliest occurrence after 1972.
+        for y in 1973..=2035 {
+            let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
+            for m in 1..=n_months {
+                if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
+                    let ep = lunisolar_to_epoch_days(y, m, day, tz);
+                    let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                    if iso_y >= 1973 {
+                        return Some(TemporalPlainMonthDayData {
+                            month: iso_m,
+                            day: iso_d,
+                            ref_year: iso_y,
+                            calendar: calendar.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    };
+    // Per TC39 Temporal NonISOMonthDayToISOReferenceDate (Table 6):
+    // M01L/M12L never occur in the reference table; M02L/M08L/M09L/M10L/M11L
+    // never have day 30 in the reference table.
+    let missing_ref = matches!(target_mc, "M01L" | "M12L")
+        || (day == 30 && matches!(target_mc, "M02L" | "M08L" | "M09L" | "M10L" | "M11L"));
+    if missing_ref {
+        if overflow == "reject" {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
+            )));
+        }
+        if let Some(non_leap_mc) = target_mc.strip_suffix('L')
+            && let Some(found) = find_ref(non_leap_mc)
+        {
+            return Ok(found);
+        }
+    }
+    if let Some(found) = find_ref(target_mc) {
+        return Ok(found);
+    }
+    if overflow == "constrain"
+        && let Some(non_leap_mc) = target_mc.strip_suffix('L')
+        && let Some(found) = find_ref(non_leap_mc)
+    {
+        return Ok(found);
+    }
+    Err(EcmaError::RangeError(format!(
+        "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
+    )))
+}
+
 /// Converts a JS value to `TemporalPlainMonthDayData` with `overflow` handling.
 fn to_plain_month_day_data_with_overflow(
     vm: &mut Vm,
@@ -6279,78 +6356,7 @@ fn to_plain_month_day_data_with_overflow(
         } else {
             raw_day as u8
         };
-        let find_ref = |mc: &str| -> Option<TemporalPlainMonthDayData> {
-            for y in (1873..=1972).rev() {
-                let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
-                for m in 1..=n_months {
-                    if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
-                        let ep = lunisolar_to_epoch_days(y, m, day, tz);
-                        let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
-                        if iso_y <= 1972 {
-                            return Some(TemporalPlainMonthDayData {
-                                month: iso_m,
-                                day: iso_d,
-                                ref_year: iso_y,
-                                calendar: calendar.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            // Rare leap months (M09L, M10L, M11L) did not occur in 1873..=1972;
-            // search forward for the earliest occurrence after 1972.
-            for y in 1973..=2035 {
-                let (_, n_months, _, lens) = lunisolar_year_info(y, tz);
-                for m in 1..=n_months {
-                    if lunisolar_month_code(y, m, tz) == mc && day <= lens[usize::from(m - 1)] {
-                        let ep = lunisolar_to_epoch_days(y, m, day, tz);
-                        let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
-                        if iso_y >= 1973 {
-                            return Some(TemporalPlainMonthDayData {
-                                month: iso_m,
-                                day: iso_d,
-                                ref_year: iso_y,
-                                calendar: calendar.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            None
-        };
-        // Per TC39 Temporal NonISOMonthDayToISOReferenceDate (Table 6):
-        // M01L/M12L never occur in the reference table; M02L/M08L/M09L/M10L/M11L
-        // never have day 30 in the reference table.
-        let missing_ref = matches!(target_mc.as_str(), "M01L" | "M12L")
-            || (day == 30
-                && matches!(
-                    target_mc.as_str(),
-                    "M02L" | "M08L" | "M09L" | "M10L" | "M11L"
-                ));
-        if missing_ref {
-            if overflow == "reject" {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
-                )));
-            }
-            if let Some(non_leap_mc) = target_mc.strip_suffix('L')
-                && let Some(found) = find_ref(non_leap_mc)
-            {
-                return Ok(found);
-            }
-        }
-        if let Some(found) = find_ref(&target_mc) {
-            return Ok(found);
-        }
-        if overflow == "constrain"
-            && let Some(non_leap_mc) = target_mc.strip_suffix('L')
-            && let Some(found) = find_ref(non_leap_mc)
-        {
-            return Ok(found);
-        }
-        return Err(EcmaError::RangeError(format!(
-            "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
-        )));
+        return lunisolar_month_day_to_ref_data(&calendar, tz, &target_mc, day, overflow);
     }
     if calendar == "hebrew" {
         let month_opt = if mv.is_undefined() {
@@ -7534,7 +7540,23 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let inc = smallest_ns
             .checked_mul(r_inc)
             .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
-        let total_raw = duration_time_ns(&d, true);
+        let total_raw = if let Some(rel) = &rel_date
+            && (d.years != 0.0 || d.months != 0.0 || d.weeks != 0.0)
+        {
+            let date_part = TemporalDurationData {
+                years: d.years,
+                months: d.months,
+                weeks: d.weeks,
+                days: d.days,
+                ..Default::default()
+            };
+            let end = add_date_duration(rel, &date_part, "constrain")?;
+            let diff_days = epoch_days_from_ymd(end.year, end.month, end.day)
+                - epoch_days_from_ymd(rel.year, rel.month, rel.day);
+            i128::from(diff_days) * NS_PER_DAY + duration_time_ns(&d, false)
+        } else {
+            duration_time_ns(&d, true)
+        };
         if let Some(rel) = rel_date {
             if let Some(zdt_ns) = rel_zdt_ns {
                 if zdt_ns.saturating_add(total_raw).abs() > MAX_INSTANT_NS {
@@ -8150,16 +8172,20 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
     define_method(vm, proto, "toPlainMonthDay", 0, |vm, this, _| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
-        alloc_with_data(
-            vm,
-            "PlainMonthDay",
+        let md = if let Some(tz) = lunisolar_tz_hours(&d.calendar) {
+            let ep = epoch_days_from_ymd(d.year, d.month, d.day);
+            let (cal_y, cal_m, cal_d) = epoch_days_to_lunisolar(ep, tz);
+            let mc = lunisolar_month_code(cal_y, cal_m, tz);
+            lunisolar_month_day_to_ref_data(&d.calendar, tz, &mc, cal_d, "constrain")?
+        } else {
             TemporalPlainMonthDayData {
                 month: d.month,
                 day: d.day,
                 ref_year: 1972,
                 calendar: d.calendar,
-            },
-        )
+            }
+        };
+        alloc_with_data(vm, "PlainMonthDay", md)
     })?;
     define_method(vm, proto, "toZonedDateTime", 1, |vm, this, args| {
         let date = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
@@ -10786,6 +10812,31 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
             }
         }
+        if opts.smallest_unit == "day" && az.epoch_ns != bz.epoch_ns {
+            let inc = NS_PER_DAY
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            let abs_diff = (bz.epoch_ns - az.epoch_ns).unsigned_abs();
+            if abs_diff % (inc as u128) != 0 {
+                let step: i128 = if bz.epoch_ns > az.epoch_ns { 1 } else { -1 };
+                let quot = (abs_diff / (inc as u128)) as i128;
+                let next_end = quot
+                    .checked_add(1)
+                    .and_then(|q| q.checked_mul(inc))
+                    .and_then(|d| d.checked_mul(step))
+                    .and_then(|d| az.epoch_ns.checked_add(d))
+                    .ok_or_else(|| {
+                        EcmaError::RangeError(
+                            "ZonedDateTime difference rounding out of range".into(),
+                        )
+                    })?;
+                if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_end) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime difference rounding out of range".into(),
+                    ));
+                }
+            }
+        }
         let mut diff = bz.epoch_ns - az.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
@@ -10832,6 +10883,31 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                         )
                     })?;
                 if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_day_end) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime difference rounding out of range".into(),
+                    ));
+                }
+            }
+        }
+        if opts.smallest_unit == "day" && az.epoch_ns != bz.epoch_ns {
+            let inc = NS_PER_DAY
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            let abs_diff = (bz.epoch_ns - az.epoch_ns).unsigned_abs();
+            if abs_diff % (inc as u128) != 0 {
+                let step: i128 = if bz.epoch_ns > az.epoch_ns { 1 } else { -1 };
+                let quot = (abs_diff / (inc as u128)) as i128;
+                let next_end = quot
+                    .checked_add(1)
+                    .and_then(|q| q.checked_mul(inc))
+                    .and_then(|d| d.checked_mul(step))
+                    .and_then(|d| az.epoch_ns.checked_add(d))
+                    .ok_or_else(|| {
+                        EcmaError::RangeError(
+                            "ZonedDateTime difference rounding out of range".into(),
+                        )
+                    })?;
+                if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_end) {
                     return Err(EcmaError::RangeError(
                         "ZonedDateTime difference rounding out of range".into(),
                     ));

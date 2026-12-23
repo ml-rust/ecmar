@@ -2105,9 +2105,21 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
         return Ok(None);
     };
     match h.kind() {
-        HeapKind::Array
-        | HeapKind::TypedArray
-        | HeapKind::String
+        HeapKind::Array | HeapKind::String => {
+            if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
+                let Some(ih) = iter.as_handle() else {
+                    return Err(EcmaError::TypeError(
+                        "Iterator result is not an object".into(),
+                    ));
+                };
+                if ih.kind() == HeapKind::Iterator {
+                    return Ok(Some(drain_iterator_handle(vm, ih)?));
+                }
+                return Ok(Some(drain_wrapped_iterator(vm, iter)?));
+            }
+            Ok(None)
+        }
+        HeapKind::TypedArray
         | HeapKind::Map
         | HeapKind::Set
         | HeapKind::Iterator
@@ -2674,12 +2686,8 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         }
         return Ok(JsValue::undefined());
     }
-    let src_len = if is_primitive_value(src) {
-        0
-    } else {
-        let len_val = vm.get_property(src, "length")?;
-        to_length(to_number_checked(vm, len_val)?)
-    };
+    let len_val = vm.get_property(src, "length")?;
+    let src_len = to_length(to_number_checked(vm, len_val)?);
     if offset
         .checked_add(src_len)
         .is_none_or(|end| end > target_len)
@@ -3255,6 +3263,14 @@ fn typed_array_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
+    let cmp_arg = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cmp) = cmp_arg
+        && !Vm::is_callable_value(cmp)
+    {
+        return Err(EcmaError::TypeError(
+            "TypedArray.sort comparefn is not a function".into(),
+        ));
+    }
     ensure_ta_writable(vm, ta)?;
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     let mut vals = Vec::with_capacity(len);
@@ -3263,7 +3279,7 @@ fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             vals.push(v);
         }
     }
-    if let Some(cmp) = args.first().copied().filter(|v| !v.is_undefined()) {
+    if let Some(cmp) = cmp_arg {
         for i in 1..vals.len() {
             let mut j = i;
             while j > 0 {
@@ -3303,7 +3319,9 @@ fn typed_array_to_locale_string(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
-    let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
+    let Some(len) = typed_array_current_length(&vm.heap, ta) else {
+        return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+    };
     if len == 0 {
         return vm.heap.alloc_string(String::new());
     }
@@ -4526,16 +4544,16 @@ fn from_base64_core(
     alphabet: Base64Alphabet,
     last_chunk: LastChunkHandling,
     max_length: usize,
-) -> EcmaResult<(usize, Vec<u8>)> {
+    out: &mut Vec<u8>,
+) -> EcmaResult<usize> {
     let bytes = input.as_bytes();
-    let mut out = Vec::new();
     let mut chunk = [0u8; 4];
     let mut chunk_len = 0usize;
     let mut chunk_start_idx = 0usize;
     let mut read;
     let mut i = 0usize;
     if max_length == 0 {
-        return Ok((0, out));
+        return Ok(0);
     }
     while i < bytes.len() {
         let b = bytes[i];
@@ -4567,7 +4585,7 @@ fn from_base64_core(
                 }
                 if !found_second_eq {
                     if last_chunk == LastChunkHandling::StopBeforePartial {
-                        return Ok((chunk_start_idx, out));
+                        return Ok(chunk_start_idx);
                     }
                     return Err(EcmaError::SyntaxError("Incomplete base64 padding".into()));
                 }
@@ -4596,13 +4614,13 @@ fn from_base64_core(
             }
             let needed = if chunk_len == 2 { 1 } else { 2 };
             if out.len() + needed > max_length {
-                return Ok((chunk_start_idx, out));
+                return Ok(chunk_start_idx);
             }
             out.push((chunk[0] << 2) | (chunk[1] >> 4));
             if chunk_len == 3 {
                 out.push(((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2));
             }
-            return Ok((bytes.len(), out));
+            return Ok(bytes.len());
         }
         let Some(v) = b64_char_val(b, alphabet) else {
             return Err(EcmaError::SyntaxError("Invalid base64 character".into()));
@@ -4613,36 +4631,36 @@ fn from_base64_core(
         chunk[chunk_len] = v;
         chunk_len += 1;
         if chunk_len == 4 {
-            if !decode_base64_chunk(&chunk, 4, last_chunk, &mut out, max_length)? {
-                return Ok((chunk_start_idx, out));
+            if !decode_base64_chunk(&chunk, 4, last_chunk, out, max_length)? {
+                return Ok(chunk_start_idx);
             }
             read = i;
             chunk_len = 0;
             if out.len() == max_length {
-                return Ok((read, out));
+                return Ok(read);
             }
         }
     }
     if chunk_len > 0 {
         if chunk_len == 1 {
             if last_chunk == LastChunkHandling::StopBeforePartial {
-                return Ok((chunk_start_idx, out));
+                return Ok(chunk_start_idx);
             }
             return Err(EcmaError::SyntaxError(
                 "Invalid trailing base64 character".into(),
             ));
         }
         if last_chunk == LastChunkHandling::StopBeforePartial {
-            return Ok((chunk_start_idx, out));
+            return Ok(chunk_start_idx);
         }
-        if !decode_base64_chunk(&chunk, chunk_len, last_chunk, &mut out, max_length)? {
-            return Ok((chunk_start_idx, out));
+        if !decode_base64_chunk(&chunk, chunk_len, last_chunk, out, max_length)? {
+            return Ok(chunk_start_idx);
         }
         read = bytes.len();
     } else {
         read = bytes.len();
     }
-    Ok((read, out))
+    Ok(read)
 }
 
 fn uint8_from_base64(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -4654,7 +4672,8 @@ fn uint8_from_base64(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     };
     let input = s.into_owned();
     let (alphabet, last_chunk, _) = parse_b64_options(vm, args.get(1).copied(), true)?;
-    let (_, bytes) = from_base64_core(&input, alphabet, last_chunk, usize::MAX)?;
+    let mut bytes = Vec::new();
+    let _ = from_base64_core(&input, alphabet, last_chunk, usize::MAX, &mut bytes)?;
     let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
     let buf_h = match vm.heap.get(ta_h) {
         Some(HeapObject::TypedArray(ta)) => ta.buffer,
@@ -4667,8 +4686,18 @@ fn uint8_from_base64(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn uint8_to_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_ta_h, buf_h, offset, len) = require_uint8_array(vm, this)?;
+    let is_u8 = this
+        .as_handle()
+        .and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::TypedArray(ta)) => Some(ta.kind == TypedArrayKind::Uint8),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !is_u8 {
+        return Err(EcmaError::TypeError("Expected Uint8Array receiver".into()));
+    }
     let (alphabet, _, omit_padding) = parse_b64_options(vm, args.first().copied(), false)?;
+    let (_ta_h, buf_h, offset, len) = require_uint8_array(vm, this)?;
     let table = match alphabet {
         Base64Alphabet::Standard => BASE64_STD,
         Base64Alphabet::Url => BASE64_URL,
@@ -4713,7 +4742,12 @@ fn uint8_to_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn uint8_set_from_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_ta_h, buf_h, _offset, len) = require_uint8_array(vm, this)?;
+    let (_ta_h, buf_h, _offset, _len) = require_uint8_array(vm, this)?;
+    if matches!(vm.heap.get(buf_h), Some(HeapObject::ArrayBuffer(b)) if b.immutable) {
+        return Err(EcmaError::TypeError(
+            "Cannot write to immutable ArrayBuffer".into(),
+        ));
+    }
     let Some(s_val) = args.first().copied() else {
         return Err(EcmaError::TypeError("Expected string argument".into()));
     };
@@ -4728,8 +4762,9 @@ fn uint8_set_from_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             "Cannot write to immutable ArrayBuffer".into(),
         ));
     }
-    let (read, bytes) = from_base64_core(&input, alphabet, last_chunk, len2)?;
-    let written = bytes.len().min(len);
+    let mut bytes = Vec::new();
+    let decode_res = from_base64_core(&input, alphabet, last_chunk, len2, &mut bytes);
+    let written = bytes.len().min(len2);
     if buf_h == buf_h2
         && let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h2)
         && let Some(dst) = ab.data.get_mut(offset2..offset2 + written)
@@ -4737,6 +4772,7 @@ fn uint8_set_from_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         dst.copy_from_slice(&bytes[..written]);
         ab.dirty = true;
     }
+    let read = decode_res?;
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         true, true, true,
@@ -4767,7 +4803,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn from_hex_core(input: &str, max_length: usize) -> EcmaResult<(usize, Vec<u8>)> {
+fn from_hex_core(input: &str, max_length: usize, out: &mut Vec<u8>) -> EcmaResult<usize> {
     let bytes = input.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         return Err(EcmaError::SyntaxError(
@@ -4775,7 +4811,7 @@ fn from_hex_core(input: &str, max_length: usize) -> EcmaResult<(usize, Vec<u8>)>
         ));
     }
     let pairs = (bytes.len() / 2).min(max_length);
-    let mut out = Vec::with_capacity(pairs);
+    out.reserve(pairs);
     let mut read = 0usize;
     for p in 0..pairs {
         let hi = hex_nibble(bytes[p * 2])
@@ -4785,7 +4821,7 @@ fn from_hex_core(input: &str, max_length: usize) -> EcmaResult<(usize, Vec<u8>)>
         out.push((hi << 4) | lo);
         read += 2;
     }
-    Ok((read, out))
+    Ok(read)
 }
 
 fn uint8_from_hex(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -4796,7 +4832,8 @@ fn uint8_from_hex(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Err(EcmaError::TypeError("Expected string argument".into()));
     };
     let input = s.into_owned();
-    let (_, bytes) = from_hex_core(&input, usize::MAX)?;
+    let mut bytes = Vec::new();
+    let _ = from_hex_core(&input, usize::MAX, &mut bytes)?;
     let ta_h = alloc_backed_typed_array(vm, TypedArrayKind::Uint8, bytes.len())?;
     let buf_h = match vm.heap.get(ta_h) {
         Some(HeapObject::TypedArray(ta)) => ta.buffer,
@@ -4825,7 +4862,7 @@ fn uint8_to_hex(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn uint8_set_from_hex(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_ta_h, buf_h, _offset, len) = require_uint8_array(vm, this)?;
+    let (_ta_h, buf_h, _offset, _len) = require_uint8_array(vm, this)?;
     let Some(s_val) = args.first().copied() else {
         return Err(EcmaError::TypeError("Expected string argument".into()));
     };
@@ -4839,8 +4876,9 @@ fn uint8_set_from_hex(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         ));
     }
     let (_ta_h2, buf_h2, offset2, len2) = require_uint8_array(vm, this)?;
-    let (read, bytes) = from_hex_core(&input, len2)?;
-    let written = bytes.len().min(len);
+    let mut bytes = Vec::new();
+    let decode_res = from_hex_core(&input, len2, &mut bytes);
+    let written = bytes.len().min(len2);
     if buf_h == buf_h2
         && let Some(HeapObject::ArrayBuffer(ab)) = vm.heap.get_mut(buf_h2)
         && let Some(dst) = ab.data.get_mut(offset2..offset2 + written)
@@ -4848,6 +4886,7 @@ fn uint8_set_from_hex(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         dst.copy_from_slice(&bytes[..written]);
         ab.dirty = true;
     }
+    let read = decode_res?;
     let obj = vm.heap.alloc_object(vm.object_proto)?;
     let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         true, true, true,

@@ -307,6 +307,20 @@ fn is_constructor_value(vm: &Vm, mut val: JsValue) -> bool {
     false
 }
 
+fn is_intrinsic_array_ctor(vm: &Vm, val: JsValue) -> bool {
+    let Some(h) = val.as_handle() else {
+        return false;
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return false;
+    };
+    matches!(
+        vm.natives.get(id.0 as usize),
+        Some(crate::vm::NativeCallable::BuiltinCtor { ctor, .. })
+            if std::ptr::fn_addr_eq(*ctor, array_ctor as crate::vm::BuiltinFn)
+    )
+}
+
 fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if is_array_value(vm, arg)? {
@@ -319,14 +333,7 @@ fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn array_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let default_ctor = vm
-        .globals
-        .get("Array")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    if is_constructor_value(vm, this)
-        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle())
-    {
+    if is_constructor_value(vm, this) && !is_intrinsic_array_ctor(vm, this) {
         let len = args.len();
         let len_val = Vm::number_to_value(len as f64);
         let out = vm.exec_new_with_target(this, &[len_val], None)?;
@@ -415,13 +422,7 @@ fn array_from_iterable(
     map_fn: Option<JsValue>,
     this_arg: JsValue,
 ) -> EcmaResult<JsValue> {
-    let default_ctor = vm
-        .globals
-        .get("Array")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    let custom_ctor = is_constructor_value(vm, this)
-        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle());
+    let custom_ctor = is_constructor_value(vm, this) && !is_intrinsic_array_ctor(vm, this);
     let out = if custom_ctor {
         vm.exec_new_with_target(this, &[], None)?
     } else {
@@ -504,14 +505,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if len > u32::MAX as usize {
         return Err(EcmaError::RangeError("Invalid array length".into()));
     }
-    let default_ctor = vm
-        .globals
-        .get("Array")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    if is_constructor_value(vm, this)
-        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle())
-    {
+    if is_constructor_value(vm, this) && !is_intrinsic_array_ctor(vm, this) {
         let len_val = Vm::number_to_value(len as f64);
         let out = vm.exec_new_with_target(this, &[len_val], None)?;
         let outer_mark = vm.save_roots();
@@ -590,13 +584,7 @@ struct FromAsyncCtx {
 }
 
 fn is_custom_array_ctor(vm: &Vm, this: JsValue) -> bool {
-    let default_ctor = vm
-        .globals
-        .get("Array")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    Vm::is_callable_value(this)
-        && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle())
+    Vm::is_callable_value(this) && !is_intrinsic_array_ctor(vm, this)
 }
 
 fn from_async_write_elem(
@@ -1887,7 +1875,7 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
+    if let Some(h) = dense_array_handle(vm, this) {
         let last_is_hole = matches!(
             vm.heap.get(h),
             Some(HeapObject::Array(elems)) if elems.last().is_some_and(|v| v.is_empty())
@@ -1958,7 +1946,7 @@ fn has_property_mop(vm: &mut Vm, this: JsValue, key: JsValue) -> EcmaResult<bool
 }
 
 fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
+    if let Some(h) = dense_array_handle(vm, this) {
         if is_array_frozen_or_length_non_writable(vm, h)
             || (!args.is_empty() && is_array_non_extensible_or_frozen(vm, h))
         {
@@ -2000,8 +1988,11 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             if has_property_mop(vm, this, from)? {
                 let val = vm.get_index(this, from)?;
                 vm.set_index_strict(this, to, val)?;
-            } else {
-                let _ = vm.delete_property(this, to)?;
+            } else if !vm.delete_property(this, to)? {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot delete property '{}' of object",
+                    k + arg_count
+                )));
             }
         }
         for (j, arg) in args.iter().enumerate() {
@@ -2021,7 +2012,7 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(h) = array_handle(vm, this) {
+    if let Some(h) = dense_array_handle(vm, this) {
         let needs_slow = match vm.heap.get(h) {
             Some(HeapObject::Array(elems)) => {
                 elems.first().is_some_and(|v| v.is_empty())
@@ -2075,12 +2066,20 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
         if has_property_mop(vm, this, from)? {
             let val = vm.get_index(this, from)?;
             vm.set_index_strict(this, to, val)?;
-        } else {
-            let _ = vm.delete_property(this, to)?;
+        } else if !vm.delete_property(this, to)? {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot delete property '{}' of object",
+                k - 1
+            )));
         }
     }
     let new_len = Vm::number_to_value((len - 1) as f64);
-    let _ = vm.delete_property(this, new_len)?;
+    if !vm.delete_property(this, new_len)? {
+        return Err(EcmaError::TypeError(format!(
+            "Cannot delete property '{}' of object",
+            len - 1
+        )));
+    }
     if let Some(h) = array_handle(vm, this)
         && is_array_frozen_or_length_non_writable(vm, h)
     {
@@ -3367,7 +3366,7 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     }
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     if let Some(h) = opt_h {
-        if dense_array_len(vm, h) != Some(len) {
+        if vm.array_props.contains_key(&h) || dense_array_len(vm, h) != Some(len) {
             return splice_array_in_place(vm, this, species, len, start, del_count, items);
         }
         if (items.len() != del_count && is_array_length_non_writable(vm, h))
@@ -3826,16 +3825,24 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
         };
         match (lower_exists, upper_exists) {
             (true, true) => {
-                vm.set_index(this, lower_key, upper_val)?;
-                vm.set_index(this, upper_key, lower_val)?;
+                vm.set_index_strict(this, lower_key, upper_val)?;
+                vm.set_index_strict(this, upper_key, lower_val)?;
             }
             (false, true) => {
-                vm.set_index(this, lower_key, upper_val)?;
-                let _ = vm.delete_property(this, upper_key)?;
+                vm.set_index_strict(this, lower_key, upper_val)?;
+                if !vm.delete_property(this, upper_key)? {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot delete property '{upper}' of object"
+                    )));
+                }
             }
             (true, false) => {
-                let _ = vm.delete_property(this, lower_key)?;
-                vm.set_index(this, upper_key, lower_val)?;
+                if !vm.delete_property(this, lower_key)? {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot delete property '{lower}' of object"
+                    )));
+                }
+                vm.set_index_strict(this, upper_key, lower_val)?;
             }
             (false, false) => {}
         }

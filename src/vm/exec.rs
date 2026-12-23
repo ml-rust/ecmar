@@ -1191,6 +1191,26 @@ impl Vm {
                         let msg = format!("Assignment to constant variable '{name}'");
                         return Err(EcmaError::TypeError(msg));
                     }
+                    if let Some(gt) = self.global_this.as_handle() {
+                        let is_readonly =
+                            match self.heap.get_property_descriptor(gt, name, &self.shapes) {
+                                Some((_, desc)) => match desc.kind {
+                                    crate::property::PropertyKind::Data => !desc.attrs.writable,
+                                    crate::property::PropertyKind::Accessor { setter, .. } => {
+                                        setter.is_none()
+                                    }
+                                },
+                                None => matches!(name, "NaN" | "Infinity" | "undefined"),
+                            };
+                        if is_readonly {
+                            if is_strict {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{name}' of object"
+                                )));
+                            }
+                            continue;
+                        }
+                    }
                     if let Some(slot) = self.globals.get_mut(name) {
                         *slot = val;
                     } else if is_strict && frame_idx > 0 {
@@ -2362,12 +2382,37 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
-                let f = self.read_reg(frame_idx, callee);
                 let nt = self
                     .frames
                     .get(frame_idx)
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
+                let f = nt
+                    .as_handle()
+                    .and_then(|start| {
+                        let mut cur = Some(start);
+                        let mut guard = 0usize;
+                        while let Some(h) = cur {
+                            if guard > 64 {
+                                break;
+                            }
+                            guard += 1;
+                            if let Some(HeapObject::Function(func)) = self.heap.get(h) {
+                                if func.proto_id == self.frames[frame_idx].proto_id {
+                                    return Some(
+                                        func.proto
+                                            .map(JsValue::from_handle)
+                                            .unwrap_or_else(JsValue::null),
+                                    );
+                                }
+                                cur = func.proto;
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
                     .and_then(|h| match self.heap.get(h) {
@@ -2518,12 +2563,37 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
-                let f = self.read_reg(frame_idx, callee);
                 let nt = self
                     .frames
                     .get(frame_idx)
                     .map(|fr| fr.new_target)
                     .unwrap_or_else(JsValue::undefined);
+                let f = nt
+                    .as_handle()
+                    .and_then(|start| {
+                        let mut cur = Some(start);
+                        let mut guard = 0usize;
+                        while let Some(h) = cur {
+                            if guard > 64 {
+                                break;
+                            }
+                            guard += 1;
+                            if let Some(HeapObject::Function(func)) = self.heap.get(h) {
+                                if func.proto_id == self.frames[frame_idx].proto_id {
+                                    return Some(
+                                        func.proto
+                                            .map(JsValue::from_handle)
+                                            .unwrap_or_else(JsValue::null),
+                                    );
+                                }
+                                cur = func.proto;
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
                     .and_then(|h| match self.heap.get(h) {
@@ -2739,22 +2809,45 @@ impl Vm {
                             "Assignment to constant variable '{name}'"
                         )));
                     }
-                    if let Some(slot) = self.globals.get_mut(&name) {
-                        *slot = val;
-                    } else if is_strict && frame_idx > 0 {
-                        return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+                    let blocked_readonly = if let Some(gt) = self.global_this.as_handle() {
+                        match self.heap.get_property_descriptor(gt, &name, &self.shapes) {
+                            Some((_, desc)) => match desc.kind {
+                                crate::property::PropertyKind::Data => !desc.attrs.writable,
+                                crate::property::PropertyKind::Accessor { setter, .. } => {
+                                    setter.is_none()
+                                }
+                            },
+                            None => matches!(name.as_str(), "NaN" | "Infinity" | "undefined"),
+                        }
                     } else {
-                        self.globals.insert(name.clone(), val);
+                        false
+                    };
+                    if blocked_readonly {
+                        if is_strict {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{name}' of object"
+                            )));
+                        }
+                    } else {
+                        if let Some(slot) = self.globals.get_mut(&name) {
+                            *slot = val;
+                        } else if is_strict && frame_idx > 0 {
+                            return Err(EcmaError::ReferenceError(format!(
+                                "{name} is not defined"
+                            )));
+                        } else {
+                            self.globals.insert(name.clone(), val);
+                        }
+                        if let Some(gt) = self.global_this.as_handle()
+                            && self
+                                .heap
+                                .get_own_property(gt, &name, &self.shapes)
+                                .is_some()
+                        {
+                            let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
+                        }
+                        self.bump_global_epoch();
                     }
-                    if let Some(gt) = self.global_this.as_handle()
-                        && self
-                            .heap
-                            .get_own_property(gt, &name, &self.shapes)
-                            .is_some()
-                    {
-                        let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
-                    }
-                    self.bump_global_epoch();
                 }
             }
             OpCode::BoxLocal { reg } => self.exec_box_local(frame_idx, reg)?,
@@ -3036,8 +3129,7 @@ impl Vm {
                                         if Self::is_symbol_key(k) {
                                             continue;
                                         }
-                                        if let Some(v) = self.heap.get_object_slot(sh, idx as u32)
-                                        {
+                                        if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
                                             stack_entries[count] =
                                                 Some((std::sync::Arc::clone(k), v));
                                             count += 1;
@@ -3045,9 +3137,7 @@ impl Vm {
                                     }
                                 }
                                 for (k, v) in stack_entries.iter().take(count).flatten() {
-                                    let _ = self
-                                        .heap
-                                        .set_property(dh, k, *v, &mut self.shapes)?;
+                                    let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
                                 }
                                 copied_inline = true;
                             }
@@ -3071,10 +3161,8 @@ impl Vm {
                             }
                         } else {
                             for k in self.own_keys(s) {
-                                if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes)
-                                {
-                                    let _ =
-                                        self.heap.set_property(dh, &k, v, &mut self.shapes)?;
+                                if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
+                                    let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
                                 }
                             }
                         }

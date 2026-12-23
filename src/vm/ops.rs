@@ -1886,6 +1886,49 @@ impl Vm {
         }
     }
 
+    /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
+    /// own or inherited data property (or a virtual read-only global).
+    fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
+        if Some(handle) == self.global_this.as_handle()
+            && matches!(name, "NaN" | "Infinity" | "undefined")
+            && self
+                .heap
+                .get_own_property(handle, name, &self.shapes)
+                .is_none()
+        {
+            return true;
+        }
+        if let Some((_, desc)) = self
+            .heap
+            .get_property_descriptor(handle, name, &self.shapes)
+        {
+            return matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable;
+        }
+        let mut cur = match self.heap.get(handle) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => None,
+        };
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            match self.heap.get(h) {
+                Some(HeapObject::Object(o)) => {
+                    if let Some((_, desc)) =
+                        self.heap.get_property_descriptor(h, name, &self.shapes)
+                    {
+                        return matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable;
+                    }
+                    cur = o.proto;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
     pub(crate) fn set_prop_ic(
         &mut self,
@@ -1993,6 +2036,15 @@ impl Vm {
                     if !ok && self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
                             "'set' on proxy: trap returned falsish for property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if self.is_non_writable_for_set(handle, name) {
+                    if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
                             self.format_stack_suffix()
                         )));
                     }
@@ -2677,6 +2729,15 @@ impl Vm {
             && handle.kind() == HeapKind::Object
         {
             let name = self.to_property_key(key).into_owned();
+            if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name) {
+                if !ok {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot write to immutable ArrayBuffer{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                return Ok(());
+            }
             if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
                 if let Some(setter) = setter_opt {
                     let _ = self.call_value(setter, obj, &[val])?;
@@ -2687,6 +2748,16 @@ impl Vm {
                     self.format_stack_suffix()
                 )));
             }
+            if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, &name) {
+                let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                if !ok {
+                    return Err(EcmaError::TypeError(format!(
+                        "'set' on proxy: trap returned falsish for property '{name}'{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                return Ok(());
+            }
             let (frozen, extensible) = match self.heap.get(handle) {
                 Some(HeapObject::Object(o)) => (o.frozen, o.extensible),
                 _ => (false, true),
@@ -2696,7 +2767,7 @@ impl Vm {
                 .get_property_descriptor(handle, &name, &self.shapes);
             let can_write = match own_desc {
                 Some((_, desc)) => !frozen && desc.attrs.writable,
-                None => !frozen && extensible,
+                None => !frozen && extensible && !self.is_non_writable_for_set(handle, &name),
             };
             if !can_write {
                 return Err(EcmaError::TypeError(format!(
@@ -3034,6 +3105,7 @@ impl Vm {
                     &owned_name
                 };
                 let skip_setter = name != "__proto__"
+                    && Some(handle) != self.global_this.as_handle()
                     && self.is_virtual_alloc_proto_clean()
                     && matches!(
                         self.heap.get(handle),
@@ -3068,6 +3140,15 @@ impl Vm {
                         }
                         return Ok(());
                     }
+                }
+                if !skip_setter && self.is_non_writable_for_set(handle, name) {
+                    if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
                 }
                 if self.is_current_frame_strict()
                     && matches!(self.heap.get(handle), Some(HeapObject::Object(o)) if !o.extensible)

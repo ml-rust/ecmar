@@ -160,9 +160,31 @@ pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32)
     Ok(())
 }
 
+/// Returns `true` if `val` is an object whose prototype chain contains `proto`.
+pub(crate) fn inherits_from(vm: &Vm, val: JsValue, proto: Handle) -> bool {
+    let mut cur = val.as_handle();
+    while let Some(ch) = cur {
+        if let Some(HeapObject::Object(o)) = vm.heap.get(ch) {
+            if o.proto == Some(proto) {
+                return true;
+            }
+            cur = o.proto;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// Returns a fresh instance inheriting from `proto`, reusing `this` only when
-/// invoked with `new` on the matching constructor.
+/// invoked with `new` / `Reflect.construct` or on the matching prototype.
 pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaResult<Handle> {
+    if vm.active_new_target.is_some_and(|nt| !nt.is_undefined())
+        && let Some(h) = this.as_handle()
+        && let Some(HeapObject::Object(_)) = vm.heap.get(h)
+    {
+        return Ok(h);
+    }
     if let Some(h) = this.as_handle()
         && let Some(HeapObject::Object(o)) = vm.heap.get(h)
         && o.proto == Some(proto)
@@ -173,27 +195,18 @@ pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaRe
 }
 
 /// Returns the fresh `this` instance for constructors that require `new`,
-/// throwing `TypeError` if `this` does not inherit from `proto` or is already initialized.
+/// throwing `TypeError` when `NewTarget` is undefined or `this` is already initialized.
 pub(crate) fn require_ctor_instance<T: crate::property::HostData>(
     vm: &Vm,
     this: JsValue,
-    proto: Handle,
+    _proto: Handle,
     name: &str,
 ) -> EcmaResult<Handle> {
-    if let Some(h) = this.as_handle()
+    if vm.active_new_target.is_some_and(|nt| !nt.is_undefined())
+        && let Some(h) = this.as_handle()
         && vm.heap.host_data::<T>(h).is_none()
     {
-        let mut cur = Some(h);
-        while let Some(ch) = cur {
-            if let Some(HeapObject::Object(o)) = vm.heap.get(ch) {
-                if o.proto == Some(proto) {
-                    return Ok(h);
-                }
-                cur = o.proto;
-            } else {
-                break;
-            }
-        }
+        return Ok(h);
     }
     Err(EcmaError::TypeError(format!(
         "Constructor Intl.{name} requires 'new'"

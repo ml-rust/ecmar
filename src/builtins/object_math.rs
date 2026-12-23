@@ -400,8 +400,13 @@ pub(crate) fn obj_proto_to_string(
     if let Some(custom) = lookup_to_string_tag(vm, this)? {
         return vm.heap.alloc_string(format!("[object {custom}]"));
     }
-    if h.kind() == HeapKind::Function {
-        let fn_proto = match vm.heap.get(h) {
+    let fn_handle = if h.kind() == HeapKind::Proxy {
+        unwrap_proxy_target(vm, this).unwrap_or(h)
+    } else {
+        h
+    };
+    if fn_handle.kind() == HeapKind::Function {
+        let fn_proto = match vm.heap.get(fn_handle) {
             Some(HeapObject::Function(f)) if f.is_async && f.is_generator => {
                 vm.async_generator_fn_proto
             }

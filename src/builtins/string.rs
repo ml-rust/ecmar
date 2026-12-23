@@ -895,7 +895,9 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         && sh.kind() == HeapKind::RegExp
     {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
+        let is_default_proto = vm.effective_builtin_proto(sh, vm.regexp_proto) == vm.regexp_proto;
         if !has_own_props
+            && is_default_proto
             && is_default_regexp_split(vm)
             && let Some((regex, _, _, _)) = extract_regexp(vm, sep_arg)
             && !crate::builtins::date_symbol_regex::has_left_context_assertion(regex.as_str())
@@ -1789,7 +1791,9 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     }
     if kind == HeapKind::RegExp {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
+        let is_default_proto = vm.effective_builtin_proto(sh, vm.regexp_proto) == vm.regexp_proto;
         if !has_own_props
+            && is_default_proto
             && vm.regexp_proto_replace_epoch == vm.proto_epoch
             && !vm.regexp_proto_has_custom_replace
         {
@@ -1817,7 +1821,7 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
             vm.regexp_proto_has_custom_replace = !is_default;
             vm.regexp_proto_replace_epoch = vm.proto_epoch;
         }
-        if !has_own_props && !vm.regexp_proto_has_custom_replace {
+        if !has_own_props && is_default_proto && !vm.regexp_proto_has_custom_replace {
             return None;
         }
         let val = vm.get_property(search, &key).ok()?;
@@ -1923,8 +1927,14 @@ pub(crate) fn str_replace_plain(
     if let Some(handle) = search.as_handle().filter(|h| h.kind() == HeapKind::RegExp)
         && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
     {
-        // The paths below do not pass named groups to `$<name>` or to a replacer function.
-        if re.regex.capture_names().next().is_some() {
+        // The paths below do not pass named groups to `$<name>` or to a replacer function,
+        // and slice `&s[pos..]` on global iterations which breaks left-context assertions.
+        if re.regex.capture_names().next().is_some()
+            || (re.global
+                && crate::builtins::date_symbol_regex::has_left_context_assertion(
+                    re.regex.as_str(),
+                ))
+        {
             return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
         }
         let global = re.global;

@@ -413,27 +413,38 @@ impl DecimalInput {
     }
 
     fn from_js_str(raw: &str) -> Option<Self> {
-        let s = raw.trim();
+        let s = raw.trim_matches(is_js_whitespace);
         if s.is_empty() {
             return Some(Self::zero(false));
         }
-        let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
-            (true, r)
+        let (has_sign, negative, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, true, r)
         } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
+            (true, false, r)
         } else {
-            (false, s)
+            (false, false, s)
         };
         if rest == "Infinity" {
             return Some(Self::inf(negative));
         }
-        if rest.starts_with("0x")
-            || rest.starts_with("0X")
-            || rest.starts_with("0o")
-            || rest.starts_with("0O")
-            || rest.starts_with("0b")
-            || rest.starts_with("0B")
+        let radix_str = if let Some(d) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))
         {
+            Some((16u32, d))
+        } else if let Some(d) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            Some((8u32, d))
+        } else {
+            rest.strip_prefix("0b")
+                .or_else(|| rest.strip_prefix("0B"))
+                .map(|d| (2u32, d))
+        };
+        if let Some((radix, digits)) = radix_str {
+            if !has_sign
+                && !digits.is_empty()
+                && let Ok(v) = u128::from_str_radix(digits, radix)
+                && let Ok(iv) = i128::try_from(v)
+            {
+                return Some(Self::from_i128(iv));
+            }
             return None;
         }
         let mut dec = parse_decimal_unsigned(rest)?;
@@ -448,6 +459,28 @@ impl DecimalInput {
     fn is_one(&self) -> bool {
         self.digits == [1] && self.exp == 0
     }
+}
+
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{FEFF}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{000A}'
+                | '\u{000D}'
+                | '\u{2028}'
+                | '\u{2029}'
+    )
 }
 
 fn parse_decimal_unsigned(s: &str) -> Option<DecimalInput> {
@@ -1675,10 +1708,11 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             )));
         }
 
+        let should_chain = vm.active_new_target.is_none() && super::inherits_from(vm, this, proto);
         let is_already_initialized = this
             .as_handle()
             .is_some_and(|h| vm.heap.host_data::<NumberFormatData>(h).is_some());
-        let obj = if is_already_initialized {
+        let obj = if should_chain || is_already_initialized {
             vm.heap.alloc_object(Some(proto))?
         } else {
             ctor_instance(vm, this, proto)?
@@ -1712,7 +1746,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 bound_format: None,
             }),
         )?;
-        if is_already_initialized
+        if should_chain
             && let Some(th) = this.as_handle()
             && let Some(sym_key) = super::fallback_symbol_key(vm)
         {
@@ -3721,16 +3755,17 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
             has_explicit_fields: !no_explicit_fields,
             bound_format: None,
         };
+        let should_chain = vm.active_new_target.is_none() && super::inherits_from(vm, this, proto);
         let is_already_initialized = this
             .as_handle()
             .is_some_and(|h| vm.heap.host_data::<DateTimeFormatData>(h).is_some());
-        let obj = if is_already_initialized {
+        let obj = if should_chain || is_already_initialized {
             vm.heap.alloc_object(Some(proto))?
         } else {
             ctor_instance(vm, this, proto)?
         };
         vm.heap.set_host_data(obj, Box::new(data))?;
-        if is_already_initialized
+        if should_chain
             && let Some(th) = this.as_handle()
             && let Some(sym_key) = super::fallback_symbol_key(vm)
         {

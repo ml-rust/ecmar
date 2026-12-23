@@ -18,6 +18,71 @@ fn next_using_name() -> String {
     format!("__ecmar_using_{id}")
 }
 
+fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_has_hoisted_var_name(s, name))
+}
+
+fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Var,
+            pattern,
+            ..
+        } => pattern_binds_name(pattern, name),
+        Stmt::VarDeclList(decls) | Stmt::Block(decls) => stmts_have_hoisted_var_name(decls, name),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_has_hoisted_var_name(then_branch, name)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|e| stmt_has_hoisted_var_name(e, name))
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::Labeled { body, .. }
+        | Stmt::With { body, .. } => stmt_has_hoisted_var_name(body, name),
+        Stmt::For { init, body, .. } => {
+            let init_has = matches!(
+                init,
+                Some(ForInit::Vars(VarKind::Var, decls))
+                    if decls.iter().any(|(p, _)| pattern_binds_name(p, name))
+            );
+            init_has || stmt_has_hoisted_var_name(body, name)
+        }
+        Stmt::ForIn {
+            kind,
+            pattern,
+            body,
+            ..
+        }
+        | Stmt::ForOf {
+            kind,
+            pattern,
+            body,
+            ..
+        } => {
+            (*kind == Some(VarKind::Var) && pattern_binds_name(pattern, name))
+                || stmt_has_hoisted_var_name(body, name)
+        }
+        Stmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| stmts_have_hoisted_var_name(&case.body, name)),
+        Stmt::Try(t) => {
+            stmts_have_hoisted_var_name(&t.block, name)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name))
+                || t.finally_body
+                    .as_deref()
+                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name))
+        }
+        _ => false,
+    }
+}
+
 fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
     match expr {
         Expr::Ident(name) => Some(Pattern::Ident(name.clone())),
@@ -1474,23 +1539,24 @@ impl Compiler {
                         key: key_reg,
                         val: val_reg,
                     });
+                } else if field.is_private {
+                    let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
+                    c.cur_mut()?.emit(OpCode::InitPrivate {
+                        obj: this_reg,
+                        name_idx,
+                        val: val_reg,
+                    });
+                } else if field.is_static {
+                    c.emit_define_data_prop(this_reg, &field.name, val_reg, true, true, true)?;
                 } else {
                     let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
-                    if field.is_private {
-                        c.cur_mut()?.emit(OpCode::InitPrivate {
-                            obj: this_reg,
-                            name_idx,
-                            val: val_reg,
-                        });
-                    } else {
-                        let ic_idx = c.cur_mut()?.add_ic()?;
-                        c.cur_mut()?.emit(OpCode::SetPropIc {
-                            obj: this_reg,
-                            name_idx,
-                            val: val_reg,
-                            ic_idx,
-                        });
-                    }
+                    let ic_idx = c.cur_mut()?.add_ic()?;
+                    c.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: this_reg,
+                        name_idx,
+                        val: val_reg,
+                        ic_idx,
+                    });
                 }
             }
             Ok(())
@@ -1785,6 +1851,17 @@ impl Compiler {
                 st.annex_b_hoisted_names = names;
             }
         }
+        if has_param_inits
+            && !func.is_arrow
+            && let Some(param_args_reg) = self.cur()?.arguments_reg
+            && stmts_have_hoisted_var_name(body_stmts, "arguments")
+        {
+            let body_args_reg = self.declare_local("arguments", false)?;
+            self.cur_mut()?.emit(OpCode::Move {
+                dst: body_args_reg,
+                src: param_args_reg,
+            });
+        }
         self.predeclare_hoisted_vars(body_stmts)?;
         self.predeclare_bindings(body_stmts)?;
         if !is_strict && !self.is_module {
@@ -1851,6 +1928,19 @@ impl Compiler {
         prop_name: &str,
         val_reg: u16,
     ) -> EcmaResult<()> {
+        self.emit_define_data_prop(obj_reg, prop_name, val_reg, false, false, true)
+    }
+
+    /// Defines an own data property with explicit attributes on `obj_reg`.
+    fn emit_define_data_prop(
+        &mut self,
+        obj_reg: u16,
+        prop_name: &str,
+        val_reg: u16,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> EcmaResult<()> {
         self.with_saved_regs(|c| {
             let desc_reg = c.alloc_temp()?;
             c.cur_mut()?.emit(OpCode::NewObject { dst: desc_reg });
@@ -1867,7 +1957,7 @@ impl Compiler {
 
             c.cur_mut()?.emit(OpCode::LoadBool {
                 dst: tmp_reg,
-                val: false,
+                val: writable,
             });
             let w_name = c.cur_mut()?.add_string_const("writable")?;
             let w_ic = c.cur_mut()?.add_ic()?;
@@ -1876,6 +1966,10 @@ impl Compiler {
                 name_idx: w_name,
                 val: tmp_reg,
                 ic_idx: w_ic,
+            });
+            c.cur_mut()?.emit(OpCode::LoadBool {
+                dst: tmp_reg,
+                val: enumerable,
             });
             let e_name = c.cur_mut()?.add_string_const("enumerable")?;
             let e_ic = c.cur_mut()?.add_ic()?;
@@ -1888,7 +1982,7 @@ impl Compiler {
 
             c.cur_mut()?.emit(OpCode::LoadBool {
                 dst: tmp_reg,
-                val: true,
+                val: configurable,
             });
             let c_name = c.cur_mut()?.add_string_const("configurable")?;
             let c_ic = c.cur_mut()?.add_ic()?;
@@ -2168,6 +2262,17 @@ impl Compiler {
                 st.annex_b_hoisted_names = names;
             }
         }
+        if has_param_inits
+            && !lazy.is_arrow
+            && let Some(param_args_reg) = compiler.cur()?.arguments_reg
+            && stmts_have_hoisted_var_name(body_stmts, "arguments")
+        {
+            let body_args_reg = compiler.declare_local("arguments", false)?;
+            compiler.cur_mut()?.emit(OpCode::Move {
+                dst: body_args_reg,
+                src: param_args_reg,
+            });
+        }
         compiler.predeclare_hoisted_vars(body_stmts)?;
         compiler.predeclare_bindings(body_stmts)?;
         if !lazy.is_strict && !compiler.is_module {
@@ -2244,6 +2349,23 @@ impl Compiler {
     }
 
     fn compile_class_value_with_binding(
+        &mut self,
+        class: &ClassDecl,
+        dst: u16,
+        bind_global: Option<&str>,
+        inferred_name: Option<&str>,
+    ) -> EcmaResult<()> {
+        let prev_strict = self.cur()?.is_strict;
+        self.cur_mut()?.is_strict = true;
+        let res =
+            self.compile_class_value_with_binding_strict(class, dst, bind_global, inferred_name);
+        if let Ok(state) = self.cur_mut() {
+            state.is_strict = prev_strict;
+        }
+        res
+    }
+
+    fn compile_class_value_with_binding_strict(
         &mut self,
         class: &ClassDecl,
         dst: u16,
@@ -3142,7 +3264,7 @@ impl Compiler {
             if let Some(r) = item_reg {
                 self.set_local_tdz(r, true);
                 tdz_regs.push(r);
-            } else if !self.cur()?.is_script {
+            } else {
                 let mut names = std::collections::HashSet::new();
                 super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
                 for name in names {
@@ -3160,7 +3282,7 @@ impl Compiler {
         }
         let src_reg = self.alloc_temp()?;
         self.compile_expr(iterable, src_reg)?;
-        for r in tdz_regs {
+        for &r in &tdz_regs {
             self.set_local_tdz(r, false);
         }
         let iter_reg = self.alloc_temp()?;
@@ -3255,7 +3377,20 @@ impl Compiler {
             is_with: false,
         });
         if item_reg.is_none() {
-            self.emit_bind_pattern(pattern, val_reg, kind)?;
+            if is_lexical {
+                for &r in &tdz_regs {
+                    self.emit_box_local(r)?;
+                }
+            }
+            let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
+            if flip_script {
+                self.cur_mut()?.is_script = false;
+            }
+            let bind_res = self.emit_bind_pattern(pattern, val_reg, kind);
+            if flip_script {
+                self.cur_mut()?.is_script = true;
+            }
+            bind_res?;
         }
 
         let has_cl = stmt_has_closure(body);

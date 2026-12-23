@@ -1267,6 +1267,8 @@ fn locale_get_hour_cycles(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         .or(loc.subdivision.as_deref())
         .or_else(|| likely_subtags(&loc.language, None, None).1);
     let hc = match (loc.language.as_str(), eff_region) {
+        ("fr", Some("CA")) | ("ku", Some("SY")) => "h23",
+        ("en" | "ar", Some("001")) => "h12",
         (_, Some("US" | "CA" | "AU" | "NZ" | "PH" | "IN" | "EG")) => "h12",
         _ => "h23",
     };

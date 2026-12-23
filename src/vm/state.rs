@@ -1211,6 +1211,25 @@ impl Vm {
         self.eval_source_with_phase(source).map_err(|(_, e)| e)
     }
 
+    /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
+    /// declarations (and no top-level `function` declarations) so wrapping the
+    /// body in a block isolates them in a fresh lexical environment without
+    /// leaking into `vm.globals` or breaking hoisted `var` bindings.
+    fn eval_needs_lexical_wrapper(stmts: &[crate::ast::Stmt]) -> bool {
+        use crate::ast::{Stmt, VarKind};
+        let has_lex = stmts.iter().any(|s| match s {
+            Stmt::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+            | Stmt::Class(_) => true,
+            Stmt::VarDeclList(decls) => Self::eval_needs_lexical_wrapper(decls),
+            _ => false,
+        });
+        let has_top_fn = stmts.iter().any(|s| matches!(s, Stmt::Function(_)));
+        has_lex && !has_top_fn
+    }
+
     /// Parses, compiles, and evaluates an ECMAScript script source string,
     /// optionally forcing strict mode (used by direct `eval` inside strict frames).
     pub(crate) fn eval_source_with_strict(
@@ -1218,14 +1237,36 @@ impl Vm {
         source: &str,
         strict: bool,
     ) -> EcmaResult<JsValue> {
-        if !strict {
-            return self.eval_source(source);
-        }
-        if source.trim().is_empty() {
+        let strict_source;
+        let eval_src = if !strict {
+            source
+        } else if source.trim().is_empty() {
             return Ok(JsValue::undefined());
+        } else {
+            strict_source = format!("\"use strict\";\n{source}");
+            &strict_source
+        };
+        self.pending_exception = None;
+        let mut program = Parser::parse_source(eval_src)?;
+        if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
+            let mut split = 0usize;
+            while split < program.body.len()
+                && matches!(
+                    &program.body[split],
+                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
+                )
+            {
+                split += 1;
+            }
+            let block_body = program.body.split_off(split);
+            program.body.push(crate::ast::Stmt::Block(block_body));
         }
-        let strict_source = format!("\"use strict\";\n{source}");
-        self.eval_source(&strict_source)
+        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
+        let base_id = self.rebase_and_load_protos(&mut new_protos);
+        if !program.is_module {
+            self.predeclare_script_vars(&program)?;
+        }
+        self.run_script(base_id + entry_id)
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string,
@@ -1771,7 +1812,6 @@ impl Vm {
         self.iter_result_shape = Some(s2);
         Ok(s2)
     }
-
 
     /// Attaches a static property onto a native function or constructor by `NativeFnId`.
     pub(crate) fn set_native_prop(
