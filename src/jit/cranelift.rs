@@ -12567,7 +12567,7 @@ mod tests {
         // Each iter: 10 + (10 + 1 + 2) + (10 + 3 + 1) = 37; 300 * 37 = 11100
         assert_eq!(val.as_number(), Some(11_100.0));
         assert!(
-            realm.stats().jit_executions > 0,
+            realm.stats().native_jit_executions > 0,
             "has_rest callee should execute in Cranelift JIT"
         );
     }
