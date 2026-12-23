@@ -2964,7 +2964,9 @@ fn format_checksum(val: ecmar::JsValue) -> String {
     }
 }
 
-fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool, bool), String> {
+type ParsedArgs = (bool, BenchMode, Option<String>, bool, bool, bool);
+
+fn parse_args() -> Result<ParsedArgs, String> {
     let mut jit_enabled = cfg!(feature = "jit");
     let mut mode = BenchMode::Fresh;
     let mut filter: Option<String> = None;
@@ -3079,6 +3081,8 @@ fn timed_run(realm: &mut Realm, script: &str, is_async: bool) -> Result<TimedRun
     let allocs = alloc_delta(alloc_before);
     if is_async && res.is_ok() {
         res = realm.eval(ASYNC_SETTLE);
+    } else if !is_async && res.is_ok() {
+        res = realm.drain_microtasks().and(res);
     }
     let value = res.map_err(|err| error_variant(&err).to_owned())?;
     Ok(TimedRun { value, ms, allocs })

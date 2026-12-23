@@ -2657,6 +2657,9 @@ async function runV8Warm(source, steady) {
       const begin = performance.now();
       for (let i = 0; i < STEADY_WARMUP_RUNS || performance.now() - begin < STEADY_WARMUP_MS; i++) {
         check(isAsync ? await runFn() : runFn());
+        if (!isAsync) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
       }
     }
     const measured = steady ? STEADY_MEASURED_RUNS : MEASURED_RUNS;
@@ -2664,6 +2667,9 @@ async function runV8Warm(source, steady) {
       const start = performance.now();
       const val = isAsync ? await runFn() : runFn();
       const elapsed = performance.now() - start;
+      if (!isAsync) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       check(val);
       samples.push(elapsed);
     }
@@ -2694,6 +2700,8 @@ function freshScript(source, now, log, tag) {
 }
 
 // Shell script for a warm or steady measurement in JSC.
+// Note: non-async rows run all iterations in one synchronous function, so JSC cannot drain
+// microtasks between runs.
 function warmScript(source, { now, log, tag, warmupRuns, steady, timeRun }) {
   const isAsync = isAsyncSource(source);
   const call = isAsync ? "await run()" : "run()";
