@@ -1301,7 +1301,7 @@ impl Vm {
         let (mut new_protos, entry_id) = Compiler::compile(&program)?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         if !program.is_module {
-            self.predeclare_script_vars(&program)?;
+            self.predeclare_script_vars(&program, false)?;
         }
         self.run_script(base_id + entry_id)
     }
@@ -1318,11 +1318,243 @@ impl Vm {
             Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         if !program.is_module {
-            self.predeclare_script_vars(&program)
+            self.predeclare_script_vars(&program, true)
                 .map_err(|e| (EvalPhase::Runtime, e))?;
         }
         self.run_script(base_id + entry_id)
             .map_err(|e| (EvalPhase::Runtime, e))
+    }
+
+    /// Returns `true` if the script body starts with a `"use strict"` directive.
+    fn is_strict_script_body(stmts: &[crate::ast::Stmt]) -> bool {
+        use crate::ast::{Expr, Stmt};
+        for stmt in stmts {
+            match stmt {
+                Stmt::Expr(Expr::String(s)) => {
+                    if s == "use strict" {
+                        return true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Collects bound names from a destructuring/identifier pattern.
+    fn collect_pattern_names(pattern: &crate::ast::Pattern, out: &mut Vec<String>) {
+        use crate::ast::{ObjectPatProp, Pattern};
+        match pattern {
+            Pattern::Ident(name) => out.push(name.clone()),
+            Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        Self::collect_pattern_names(pat, out);
+                    }
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        ObjectPatProp::Key { pattern, .. } => {
+                            Self::collect_pattern_names(pattern, out);
+                        }
+                        ObjectPatProp::Rest(name) => out.push(name.clone()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects top-level lexical declaration names (`let`, `const`, `class`).
+    fn collect_script_lex_names(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
+        use crate::ast::{Stmt, VarKind};
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDecl {
+                    kind: VarKind::Let | VarKind::Const,
+                    pattern,
+                    ..
+                } => Self::collect_pattern_names(pattern, out),
+                Stmt::Class(cls) => {
+                    if let Some(name) = &cls.name {
+                        out.push(name.clone());
+                    }
+                }
+                Stmt::VarDeclList(decls) => Self::collect_script_lex_names(decls, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Collects hoisted `var` names and (when `annex_b_fns` is `Some`) Annex B
+    /// block-level hoisted function declaration names.
+    fn collect_script_var_names_stmts(
+        stmts: &[crate::ast::Stmt],
+        var_out: &mut Vec<String>,
+        mut annex_b_fns: Option<&mut Vec<String>>,
+        is_top_level: bool,
+    ) {
+        for stmt in stmts {
+            Self::collect_script_var_names_stmt(
+                stmt,
+                var_out,
+                annex_b_fns.as_deref_mut(),
+                is_top_level,
+            );
+        }
+    }
+
+    fn collect_script_var_names_stmt(
+        stmt: &crate::ast::Stmt,
+        var_out: &mut Vec<String>,
+        mut annex_b_fns: Option<&mut Vec<String>>,
+        is_top_level: bool,
+    ) {
+        use crate::ast::{ForInit, Stmt, VarKind};
+        match stmt {
+            Stmt::Function(func) if !is_top_level => {
+                if let Some(out) = annex_b_fns
+                    && let Some(name) = &func.name
+                {
+                    out.push(name.clone());
+                }
+            }
+            Stmt::VarDecl {
+                kind: VarKind::Var,
+                pattern,
+                ..
+            } => Self::collect_pattern_names(pattern, var_out),
+            Stmt::VarDeclList(decls) => {
+                Self::collect_script_var_names_stmts(decls, var_out, annex_b_fns, is_top_level);
+            }
+            Stmt::Block(decls) => {
+                Self::collect_script_var_names_stmts(decls, var_out, annex_b_fns, false);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_script_var_names_stmt(
+                    then_branch,
+                    var_out,
+                    annex_b_fns.as_deref_mut(),
+                    false,
+                );
+                if let Some(els) = else_branch {
+                    Self::collect_script_var_names_stmt(els, var_out, annex_b_fns, false);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => {
+                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+                    for (pattern, _) in decls {
+                        Self::collect_pattern_names(pattern, var_out);
+                    }
+                }
+                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+            }
+            Stmt::ForIn {
+                kind,
+                pattern,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                kind,
+                pattern,
+                body,
+                ..
+            } => {
+                if *kind == Some(VarKind::Var) {
+                    Self::collect_pattern_names(pattern, var_out);
+                }
+                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    Self::collect_script_var_names_stmts(
+                        &case.body,
+                        var_out,
+                        annex_b_fns.as_deref_mut(),
+                        false,
+                    );
+                }
+            }
+            Stmt::Try(try_stmt) => {
+                Self::collect_script_var_names_stmts(
+                    &try_stmt.block,
+                    var_out,
+                    annex_b_fns.as_deref_mut(),
+                    false,
+                );
+                if let Some(catch_body) = &try_stmt.catch_body {
+                    Self::collect_script_var_names_stmts(
+                        catch_body,
+                        var_out,
+                        annex_b_fns.as_deref_mut(),
+                        false,
+                    );
+                }
+                if let Some(finally_body) = &try_stmt.finally_body {
+                    Self::collect_script_var_names_stmts(finally_body, var_out, annex_b_fns, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validates `CanDeclareGlobalFunction(name)` without mutating global state.
+    fn check_can_declare_global_fn(&self, name: &str) -> EcmaResult<()> {
+        if matches!(name, "NaN" | "Infinity" | "undefined")
+            && self.globals.contains_key(name)
+            && self
+                .global_this
+                .as_handle()
+                .is_none_or(|gt| self.heap.get_own_property(gt, name, &self.shapes).is_none())
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot redefine non-configurable property '{name}'"
+            )));
+        }
+        if let Some(gt) = self.global_this.as_handle() {
+            if let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes) {
+                if !desc.attrs.configurable
+                    && (matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+                        || !desc.attrs.writable
+                        || !desc.attrs.enumerable)
+                {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot redefine non-configurable property '{name}'"
+                    )));
+                }
+            } else if !self.heap.is_extensible(gt) && !self.globals.contains_key(name) {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot declare global function '{name}' on non-extensible global object"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `CanDeclareGlobalVar(name)` without mutating global state.
+    fn check_can_declare_global_var(&self, name: &str) -> EcmaResult<()> {
+        if let Some(gt) = self.global_this.as_handle()
+            && self.heap.get_own_property(gt, name, &self.shapes).is_none()
+            && !self.globals.contains_key(name)
+            && !self.heap.is_extensible(gt)
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot declare global variable '{name}' on non-extensible global object"
+            )));
+        }
+        Ok(())
     }
 
     /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
