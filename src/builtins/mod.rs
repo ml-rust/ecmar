@@ -35,6 +35,7 @@ pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use eval_fn::global_eval;
 pub(crate) use generator::make_iter_result;
 pub use install::install_builtins;
+pub(crate) use iterator::{collect_iterable, iterator_instance_proto, try_array_iter_next};
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, is_extensible_value};
 pub(crate) use proxy::{
