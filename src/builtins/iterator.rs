@@ -603,6 +603,58 @@ pub(crate) fn try_array_iter_next(
     Ok(Some(step))
 }
 
+/// Reads `{ done, value }` from an iterator result object, returning `Ok(None)` when `done`
+/// is truthy and `Ok(Some(value))` otherwise.
+///
+/// Uses a shape-mode fast path when `step` is a plain object without a dictionary or custom
+/// descriptors, falling back to `vm.get_property` for inherited properties or getters.
+pub(crate) fn read_iter_result_value(
+    vm: &mut Vm,
+    step: JsValue,
+) -> EcmaResult<Option<JsValue>> {
+    if !is_js_object(step) {
+        return Err(EcmaError::TypeError(
+            "Iterator result is not an object".into(),
+        ));
+    }
+    if let Some(sh) = step.as_handle()
+        && let Some(HeapObject::Object(o)) = vm.heap.get(sh)
+        && o.dict.is_none()
+        && o.descriptors.is_none()
+    {
+        let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape) {
+            (
+                vm.heap.get_object_slot(sh, 1),
+                vm.heap.get_object_slot(sh, 0),
+            )
+        } else {
+            let shape = o.shape;
+            (
+                vm.shapes
+                    .lookup(shape, "done")
+                    .and_then(|slot| vm.heap.get_object_slot(sh, slot)),
+                vm.shapes
+                    .lookup(shape, "value")
+                    .and_then(|slot| vm.heap.get_object_slot(sh, slot)),
+            )
+        };
+        if let Some(done_val) = done_opt {
+            if vm.is_truthy(done_val) {
+                return Ok(None);
+            }
+            return match val_opt {
+                Some(v) => Ok(Some(v)),
+                None => Ok(Some(vm.get_property(step, "value")?)),
+            };
+        }
+    }
+    let done_val = vm.get_property(step, "done")?;
+    if vm.is_truthy(done_val) {
+        return Ok(None);
+    }
+    Ok(Some(vm.get_property(step, "value")?))
+}
+
 /// Advances a `HeapObject::Iterator` handle by one step, returning `Ok(Some(val))` or `Ok(None)`.
 ///
 /// For `IteratorSource::Array`, respects overrides of `ArrayIteratorPrototype.next`
@@ -614,17 +666,7 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
     );
     if is_array && let Some(next_fn) = array_iter_next_override(vm, iter_h)? {
         let res = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[])?;
-        if !is_js_object(res) {
-            return Err(EcmaError::TypeError(
-                "Iterator result is not an object".into(),
-            ));
-        }
-        let done_val = vm.get_prop_ic(res, "done", u32::MAX, 0)?;
-        if vm.is_truthy(done_val) {
-            return Ok(None);
-        }
-        let val = vm.get_prop_ic(res, "value", u32::MAX, 0)?;
-        return Ok(Some(val));
+        return read_iter_result_value(vm, res);
     }
     next_iterator_value_intrinsic(vm, iter_h)
 }
@@ -781,7 +823,16 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             let Some(wh) = val.as_handle() else {
                 return Ok(None);
             };
-            let step = if wh.kind() == HeapKind::Generator {
+            if wh.kind() == HeapKind::Generator && vm.is_sync_generator_intrinsic_next(wh) {
+                let (v, done) = vm.resume_generator_raw(wh, JsValue::undefined(), None)?;
+                return Ok(if done { None } else { Some(v) });
+            }
+            let step = if wh.kind() == HeapKind::Generator
+                && matches!(
+                    vm.heap.get(wh),
+                    Some(HeapObject::Generator(g)) if g.is_async
+                )
+            {
                 vm.resume_generator(wh, JsValue::undefined(), None)?
             } else {
                 let next_fn = vm.get_prop_ic(val, "next", u32::MAX, 0)?;
@@ -792,17 +843,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 }
                 vm.call_value(next_fn, val, &[])?
             };
-            if !is_js_object(step) {
-                return Err(EcmaError::TypeError(
-                    "Iterator result is not an object".into(),
-                ));
-            }
-            let done_val = vm.get_prop_ic(step, "done", u32::MAX, 0)?;
-            if vm.is_truthy(done_val) {
-                Ok(None)
-            } else {
-                Ok(Some(vm.get_prop_ic(step, "value", u32::MAX, 0)?))
-            }
+            read_iter_result_value(vm, step)
         }
         IteratorSource::MapOp {
             source,

@@ -1671,12 +1671,11 @@ mod x86_64_impl {
                 let j_ok_done = self.a.jmp_rel32();
 
                 // Slow path: child returned non-OK (bailout / error / fuel exhausted).
-                // Keep `reg_top` elevated while `jit_resume_child_in_place` finishes the child.
+                // Keep `jit_frames_len` and `reg_top` elevated while `jit_resume_child_in_place`
+                // finishes the child so `resume_direct_child_bailout` sees the child's shadow
+                // JitFrame (including its captured upvalues) at `jit_frames[jit_frames_len - 1]`.
                 let non_ok_pos = self.a.pos();
                 self.a.patch_rel32(j_non_ok, non_ok_pos);
-                self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
-                self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
-                self.a.mov_mr(Reg::R8, 0, Reg::R9);
 
                 // Save child status + callee identity in SysV arg regs before restoring caller CTX.
                 self.a.mov_rr(Reg::Rsi, Reg::Rax);
@@ -1718,7 +1717,10 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::R10, Reg::R10, OFF_RESUME_CHILD_IN_PLACE);
                 self.a.call_r(Reg::R10);
 
-                // Restore caller reg_top now that child bailout has completed.
+                // Restore caller jit_frames_len and reg_top now that child bailout has completed.
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 88);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 96);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
