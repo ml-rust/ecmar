@@ -2282,7 +2282,7 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
     }
 }
 
-fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
+pub(super) fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
     expr.any_along_spine(|node| node_mentions_ident(node, name))
 }
 
@@ -2294,10 +2294,17 @@ fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
             f.is_arrow
                 && (params_mention_ident(&f.params, name) || stmts_mention_ident(&f.body, name))
         }
-        Expr::Class(c) => c
-            .super_class
-            .as_deref()
-            .is_some_and(|e| expr_mentions_ident(e, name)),
+        Expr::Class(c) => {
+            let mut keys = c
+                .methods
+                .iter()
+                .filter_map(|m| m.computed_key.as_ref())
+                .chain(c.fields.iter().filter_map(|f| f.computed_key.as_ref()));
+            c.super_class
+                .as_deref()
+                .is_some_and(|e| expr_mentions_ident(e, name))
+                || keys.any(|e| expr_mentions_ident(e, name))
+        }
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
