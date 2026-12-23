@@ -437,12 +437,6 @@ pub(crate) fn obj_proto_to_string(
         {
             return vm.heap.alloc_string(format!("[object {custom}]"));
         }
-        if matches!(
-            vm.heap.get(fn_handle),
-            Some(HeapObject::Function(f)) if f.is_async && !f.is_generator
-        ) {
-            return vm.heap.alloc_string("[object AsyncFunction]");
-        }
     }
     vm.heap.alloc_string(format!("[object {builtin_tag}]"))
 }
@@ -668,6 +662,10 @@ fn obj_proto_property_is_enumerable(
                 && let Some((_, d)) = vm.heap.get_property_descriptor(bag, &key, &vm.shapes)
             {
                 d.attrs.enumerable
+            } else if vm.get_regexp_match(h).is_some()
+                && matches!(key.as_ref(), "index" | "input" | "groups")
+            {
+                true
             } else {
                 key.parse::<usize>()
                     .ok()
@@ -3036,6 +3034,16 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .map(|k| k.to_string())
                     .collect()
             };
+            if Some(h) == vm.global_this.as_handle() {
+                for k in vm.globals.keys() {
+                    if !Vm::is_symbol_key(k)
+                        && !k.starts_with('\0')
+                        && !keys.iter().any(|existing| existing == k)
+                    {
+                        keys.push(k.clone());
+                    }
+                }
+            }
             sort_ordinary_string_keys(&mut keys);
             keys
         }
@@ -3047,6 +3055,11 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                 .map(|(i, _)| i.to_string())
                 .collect();
             keys.push("length".into());
+            if vm.get_regexp_match(h).is_some() {
+                keys.push("index".into());
+                keys.push("input".into());
+                keys.push("groups".into());
+            }
             if let Some(bag) = existing_prop_bag(vm, h)
                 && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
             {

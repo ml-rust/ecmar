@@ -3346,7 +3346,7 @@ fn typed_array_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 fn typed_array_to_locale_string(
     vm: &mut Vm,
     this: JsValue,
-    _args: &[JsValue],
+    args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta(vm, this)?;
     let Some(len) = typed_array_current_length(&vm.heap, ta) else {
@@ -3355,6 +3355,8 @@ fn typed_array_to_locale_string(
     if len == 0 {
         return vm.heap.alloc_string(String::new());
     }
+    let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let options = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
         let elem = if typed_array_current_length(&vm.heap, ta).is_some_and(|cur| i < cur) {
@@ -3370,7 +3372,7 @@ fn typed_array_to_locale_string(
                         "toLocaleString is not a function".into(),
                     ));
                 }
-                let res = vm.call_value(s, v, &[])?;
+                let res = vm.call_value(s, v, &[locales, options])?;
                 parts.push(to_string_checked(vm, res)?);
             }
             _ => parts.push(String::new()),

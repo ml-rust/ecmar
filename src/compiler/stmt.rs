@@ -7,8 +7,8 @@ use crate::ast::{
 };
 use crate::bytecode::{OpCode, UpvalueDesc};
 use crate::compiler::scope::{
-    Compiler, FuncState, LoopCtx, TryCtx, next_super_name, params_mention_ident,
-    pattern_binds_name, stmt_has_closure, stmts_mention_ident,
+    Compiler, FuncState, LoopCtx, PrivateNameInfo, PrivateScope, TryCtx, next_super_name,
+    params_mention_ident, pattern_binds_name, stmt_has_closure, stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -22,6 +22,12 @@ fn next_pm_bind_name() -> String {
     static NEXT_PM_BIND_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT_PM_BIND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("\0pm_bind_{id}")
+}
+
+fn next_private_class_id() -> usize {
+    static NEXT_PRIV_CLASS_ID: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(1);
+    NEXT_PRIV_CLASS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str) -> bool {
@@ -1780,6 +1786,40 @@ impl Compiler {
         self.with_saved_regs(|c| {
             let this_reg = c.alloc_temp()?;
             c.emit_load_this(this_reg)?;
+            let is_static_init = fields.first().is_some_and(|f| f.is_static)
+                || private_methods.first().is_some_and(|m| m.is_static);
+            // ECMA-262 PrivateMethodOrAccessorAdd: throw TypeError if this object
+            // already has this class's private methods/accessors installed.
+            if let Some(first_pm) = private_methods.first() {
+                let check_name = c.resolve_private_name(&first_pm.name);
+                let has_reg = c.alloc_temp()?;
+                let check_idx = c.cur_mut()?.add_string_const(&check_name)?;
+                c.cur_mut()?.emit(OpCode::HasPrivate {
+                    dst: has_reg,
+                    obj: this_reg,
+                    name_idx: check_idx,
+                });
+                let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                    cond: has_reg,
+                    target: 0,
+                });
+                let msg_idx = c
+                    .cur_mut()?
+                    .add_string_const("Cannot initialize private member twice")?;
+                c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+                let ok_pc = c.cur()?.code.len() as u32;
+                c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            }
+            if let Some((brand_binding, brand_slot)) = c.cur_private_brand_init(is_static_init) {
+                let breg = c.alloc_temp()?;
+                c.emit_read_ident(&brand_binding, breg)?;
+                let b_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
+                c.cur_mut()?.emit(OpCode::InitPrivate {
+                    obj: this_reg,
+                    name_idx: b_idx,
+                    val: breg,
+                });
+            }
             // ECMA-262 InitializeInstanceElements: install private methods before
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
@@ -1791,10 +1831,11 @@ impl Compiler {
                 } else {
                     c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
                 }
+                let mangled = c.resolve_private_name(&pm.name);
                 let encoded_name = match pm.kind {
-                    MethodKind::Getter => format!("\0get:{}", pm.name),
-                    MethodKind::Setter => format!("\0set:{}", pm.name),
-                    MethodKind::Normal => format!("\0meth:{}", pm.name),
+                    MethodKind::Getter => format!("\0get:{mangled}"),
+                    MethodKind::Setter => format!("\0set:{mangled}"),
+                    MethodKind::Normal => format!("\0meth:{mangled}"),
                 };
                 let name_idx = c.cur_mut()?.add_string_const(&encoded_name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
@@ -1844,7 +1885,8 @@ impl Compiler {
                         val: val_reg,
                     });
                 } else if field.is_private {
-                    let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
+                    let mangled = c.resolve_private_name(&field.name);
+                    let name_idx = c.cur_mut()?.add_string_const(&mangled)?;
                     c.cur_mut()?.emit(OpCode::InitPrivate {
                         obj: this_reg,
                         name_idx,
@@ -2520,6 +2562,7 @@ impl Compiler {
             module_ns_global: None,
             imported_bindings: std::collections::HashMap::new(),
             exported_bindings: std::collections::HashMap::new(),
+            private_scopes: Vec::new(),
         };
         let mut state = FuncState::new(
             lazy.name.clone(),
@@ -2906,6 +2949,78 @@ impl Compiler {
                 field.computed_key = Some(Expr::Ident(key_name));
             }
         }
+        let has_inst_private = class.fields.iter().any(|f| !f.is_static && f.is_private)
+            || class.methods.iter().any(|m| !m.is_static && m.is_private);
+        let has_static_private = class.fields.iter().any(|f| f.is_static && f.is_private)
+            || class.methods.iter().any(|m| m.is_static && m.is_private);
+        let pushed_private_scope = if has_inst_private || has_static_private {
+            let class_id = next_private_class_id();
+            let brand_binding = if !self.cur()?.is_script {
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                let bname = format!("\0cb_{class_id}");
+                let breg = self.declare_local(&bname, true)?;
+                self.cur_mut()?.emit(OpCode::NewObject { dst: breg });
+                Some(bname)
+            } else {
+                None
+            };
+            let inst_slot = format!("\0brand_i_{class_id}");
+            let static_slot = format!("\0brand_s_{class_id}");
+            let mut names = std::collections::HashMap::new();
+            for field in &class.fields {
+                if field.is_private {
+                    names.insert(
+                        field.name.clone(),
+                        PrivateNameInfo {
+                            mangled: format!("{}\0{class_id}", field.name),
+                            brand_binding: brand_binding.clone(),
+                            brand_slot: if field.is_static {
+                                static_slot.clone()
+                            } else {
+                                inst_slot.clone()
+                            },
+                        },
+                    );
+                }
+            }
+            for method in &class.methods {
+                if method.is_private {
+                    names.insert(
+                        method.name.clone(),
+                        PrivateNameInfo {
+                            mangled: format!("{}\0{class_id}", method.name),
+                            brand_binding: brand_binding.clone(),
+                            brand_slot: if method.is_static {
+                                static_slot.clone()
+                            } else {
+                                inst_slot.clone()
+                            },
+                        },
+                    );
+                }
+            }
+            let inst_brand_init = if has_inst_private {
+                brand_binding.as_ref().map(|b| (b.clone(), inst_slot))
+            } else {
+                None
+            };
+            let static_brand_init = if has_static_private {
+                brand_binding.as_ref().map(|b| (b.clone(), static_slot))
+            } else {
+                None
+            };
+            self.private_scopes.push(PrivateScope {
+                names,
+                inst_brand_init,
+                static_brand_init,
+            });
+            true
+        } else {
+            false
+        };
         let inst_fields: Vec<ClassField> = hoisted_fields
             .iter()
             .filter(|f| !f.is_static)
@@ -3043,7 +3158,16 @@ impl Compiler {
                 }
                 if let Some(key_expr) = &method.computed_key {
                     let key_reg = c.alloc_temp()?;
-                    c.compile_expr(key_expr, key_reg)?;
+                    let saved_ps = if pushed_private_scope {
+                        c.private_scopes.pop()
+                    } else {
+                        None
+                    };
+                    let key_res = c.compile_expr(key_expr, key_reg);
+                    if let Some(ps) = saved_ps {
+                        c.private_scopes.push(ps);
+                    }
+                    key_res?;
                     let dummy = c.alloc_temp()?;
                     c.cur_mut()?.emit(OpCode::LoadBool {
                         dst: dummy,
@@ -3196,6 +3320,9 @@ impl Compiler {
                 });
                 Ok(())
             })?;
+        }
+        if pushed_private_scope {
+            self.private_scopes.pop();
         }
         if pushed_super_scope {
             self.pop_scope()?;

@@ -14,7 +14,9 @@
 //! - `Intl.getCanonicalLocales(locales)` and `Intl.supportedValuesOf(key)`
 
 mod formatters;
-pub(crate) use formatters::format_bigint_locale;
+pub(crate) use formatters::{
+    compare_locale, format_bigint_locale, format_date_locale, format_number_locale,
+};
 mod locale;
 mod segmenter;
 

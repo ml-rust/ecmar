@@ -544,9 +544,10 @@ impl Vm {
                 HeapKind::Function | HeapKind::NativeFn => (6, "function"),
                 HeapKind::Proxy => match self.heap.get(h) {
                     Some(HeapObject::Proxy(px))
-                        if px.target.as_handle().is_some_and(|th| {
-                            matches!(th.kind(), HeapKind::Function | HeapKind::NativeFn)
-                        }) =>
+                        if px.callable
+                            || px.target.as_handle().is_some_and(|th| {
+                                matches!(th.kind(), HeapKind::Function | HeapKind::NativeFn)
+                            }) =>
                     {
                         (6, "function")
                     }
@@ -1260,18 +1261,40 @@ impl Vm {
                     let dv = *dv;
                     match name {
                         "buffer" => return Ok(JsValue::from_handle(dv.buffer)),
-                        "byteOffset" => return Ok(Self::number_to_value(dv.byte_offset as f64)),
+                        "byteOffset" => {
+                            let detached = matches!(
+                                self.heap.get(dv.buffer),
+                                Some(HeapObject::ArrayBuffer(b)) if b.detached
+                            );
+                            let buf_len = self.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
+                            let out_of_bounds = if dv.auto_length {
+                                dv.byte_offset > buf_len
+                            } else {
+                                dv.byte_offset
+                                    .checked_add(dv.byte_length)
+                                    .is_none_or(|e| e > buf_len)
+                            };
+                            let off = if detached || out_of_bounds {
+                                0
+                            } else {
+                                dv.byte_offset
+                            };
+                            return Ok(Self::number_to_value(off as f64));
+                        }
                         "byteLength" => {
                             let detached = matches!(
                                 self.heap.get(dv.buffer),
                                 Some(HeapObject::ArrayBuffer(b)) if b.detached
                             );
                             let buf_len = self.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
-                            let len = if detached
-                                || dv
-                                    .byte_offset
-                                    .checked_add(dv.byte_length)
-                                    .is_none_or(|e| e > buf_len)
+                            let len = if detached {
+                                0
+                            } else if dv.auto_length {
+                                buf_len.saturating_sub(dv.byte_offset)
+                            } else if dv
+                                .byte_offset
+                                .checked_add(dv.byte_length)
+                                .is_none_or(|e| e > buf_len)
                             {
                                 0
                             } else {
@@ -2371,7 +2394,11 @@ impl Vm {
                 if let Some(idx) = parse_array_index(name) {
                     return self.set_array_index(handle, idx as usize, val);
                 }
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
+                let is_regexp_match_own = self.get_regexp_match(handle).is_some()
+                    && matches!(name, "index" | "input" | "groups");
+                if !is_regexp_match_own
+                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), name)
+                {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
@@ -3540,8 +3567,28 @@ impl Vm {
     }
 
     fn set_array_length(&mut self, handle: Handle, val: JsValue) -> EcmaResult<()> {
-        let num = self.to_number_checked(val)?;
-        if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > u32::MAX as f64 {
+        let num1 = self.to_number_checked(val)?;
+        let new_len_u32 = if !num1.is_finite() || num1 == 0.0 {
+            0u32
+        } else {
+            (num1.trunc().rem_euclid(4_294_967_296.0)) as u32
+        };
+        let num = if val.as_handle().is_some_and(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) {
+            self.to_number_checked(val)?
+        } else {
+            num1
+        };
+        if !num.is_finite()
+            || num < 0.0
+            || num.fract() != 0.0
+            || num > u32::MAX as f64
+            || (num as u32) != new_len_u32
+        {
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
         if self.array_props_len > 0

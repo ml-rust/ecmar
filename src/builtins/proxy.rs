@@ -122,10 +122,19 @@ fn alloc_proxy(vm: &mut Vm, target: JsValue, handler: JsValue) -> EcmaResult<Han
             "Cannot create proxy with a non-object as target or handler".into(),
         ));
     }
+    let callable = target.as_handle().is_some_and(|th| match th.kind() {
+        HeapKind::Function | HeapKind::NativeFn => true,
+        HeapKind::Proxy => matches!(
+            vm.heap.get(th),
+            Some(HeapObject::Proxy(px)) if px.callable
+        ),
+        _ => false,
+    });
     vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target,
         handler,
         revoked: false,
+        callable,
     }))
 }
 

@@ -1146,13 +1146,17 @@ impl Vm {
         false
     }
 
-    /// Executes `OpCode::Instanceof` with a prototype-walk cycle guard.
+    /// Executes `OpCode::Instanceof` with `Symbol.hasInstance` dispatch (ES2024 §13.10.2)
+    /// and a prototype-walk cycle guard.
     pub(super) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
-        // Fast path: plain Object instanceof JS Function/class with unoverridden `.prototype`.
+        // Fast path: plain Object instanceof JS Function/class with unoverridden `.prototype`
+        // and default prototype (so it inherits the non-writable, non-configurable
+        // `Function.prototype[Symbol.hasInstance]`).
         if let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle())
             && let (Some(HeapObject::Object(o)), Some(HeapObject::Function(f))) =
                 (self.heap.get(ih), self.heap.get(ch))
             && f.props.is_none()
+            && f.proto.is_none()
             && let Some(target_proto) = f.prototype
         {
             if o.proto == Some(target_proto) {
@@ -1175,6 +1179,29 @@ impl Vm {
                 "Right-hand side of 'instanceof' is not an object".into(),
             ));
         };
+        // Plain JS functions/classes with no own props and default proto cannot override
+        // the non-writable, non-configurable `Function.prototype[Symbol.hasInstance]`.
+        let skip_has_instance = matches!(
+            self.heap.get(ch),
+            Some(HeapObject::Function(f)) if f.props.is_none() && f.proto.is_none()
+        );
+        if !skip_has_instance
+            && let Some(sym_ctor) = self.globals.get("Symbol").copied()
+            && let Ok(has_inst_sym) = self.get_property(sym_ctor, "hasInstance")
+            && !has_inst_sym.is_undefined()
+        {
+            let has_inst_key = self.to_property_key(has_inst_sym).into_owned();
+            let method = self.get_property(ctor, &has_inst_key)?;
+            if !method.is_nullish() {
+                if !Self::is_callable_value(method) {
+                    return Err(EcmaError::TypeError(
+                        "Symbol.hasInstance is not callable".into(),
+                    ));
+                }
+                let result = self.call_value(method, ctor, &[inst])?;
+                return Ok(self.is_truthy(result));
+            }
+        }
         let is_fn_proto = self.function_proto == Some(ch);
         if !is_fn_proto && !Self::is_callable_value(ctor) {
             return Err(EcmaError::TypeError(
@@ -1293,6 +1320,14 @@ impl Vm {
             } else {
                 match self.heap.get(p) {
                     Some(HeapObject::Object(o)) => o.proto,
+                    Some(HeapObject::NativeFn(id)) => self.native_protos.get(&id.0).copied().or(
+                        if self.function_proto == Some(p) {
+                            self.object_proto
+                        } else {
+                            self.function_proto
+                        },
+                    ),
+                    Some(HeapObject::Function(f)) => f.proto.or(self.function_proto),
                     _ => None,
                 }
             };
@@ -1503,12 +1538,23 @@ impl Vm {
                     self.format_not_a_function(ctor)
                 )));
             };
-            let final_proto = if let Some(nt) = new_target
+            // ES2024 CreateDynamicFunction parses arguments before calling
+            // GetPrototypeFromConstructor(newTarget, "%Function.prototype%").
+            let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
+                && self.globals.get("Function") == Some(&ctor);
+            let mut final_proto = if defer_proto_lookup {
+                proto
+            } else if let Some(nt) = new_target
                 && !nt.is_nullish()
             {
                 self.get_property(nt, "prototype")?
                     .as_handle()
-                    .filter(|h| h.kind() == HeapKind::Object)
+                    .filter(|h| {
+                        !matches!(
+                            h.kind(),
+                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                        )
+                    })
                     .unwrap_or(proto)
             } else {
                 proto
@@ -1523,6 +1569,25 @@ impl Vm {
             self.active_new_target = prev_new_target;
             self.restore_roots(root_mark);
             let result = result?;
+            if defer_proto_lookup
+                && let Some(nt) = new_target
+                && !nt.is_nullish()
+            {
+                let root_mark = self.save_roots();
+                self.push_root(result);
+                let proto_val = self.get_property(nt, "prototype");
+                self.restore_roots(root_mark);
+                final_proto = proto_val?
+                    .as_handle()
+                    .filter(|h| {
+                        !matches!(
+                            h.kind(),
+                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                        )
+                    })
+                    .unwrap_or(proto);
+                self.heap.mark_as_prototype(final_proto);
+            }
             if is_constructor_object_override(result) {
                 if final_proto != proto
                     && let Some(oh) = result.as_handle()

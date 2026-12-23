@@ -350,8 +350,7 @@ impl DictProperties {
 /// Number of property slots stored inline per heap entry in [`Heap::inline_slots`].
 pub(crate) const INLINE_PROP_SLOTS: usize = 4;
 
-const _: () =
-    assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
+const _: () = assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
 
 /// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
 pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
@@ -1106,6 +1105,8 @@ pub struct JsProxy {
     pub handler: JsValue,
     /// Whether this proxy has been revoked via `Proxy.revocable().revoke()`.
     pub revoked: bool,
+    /// Whether the target was callable at proxy creation time (preserved after revocation).
+    pub callable: bool,
 }
 
 /// ECMAScript `WeakMap` holding weak object keys.

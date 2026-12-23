@@ -312,6 +312,24 @@ impl FuncState {
     }
 }
 
+pub(super) struct PrivateNameInfo {
+    /// Mangled key unique to the declaring class AST site (prevents nested-class shadowing).
+    pub(super) mangled: String,
+    /// Lexical binding holding this class evaluation's unique brand token object.
+    pub(super) brand_binding: Option<String>,
+    /// Private slot holding the brand token on instances (`\0brand_i_{id}`) or
+    /// the constructor (`\0brand_s_{id}`).
+    pub(super) brand_slot: String,
+}
+
+pub(super) struct PrivateScope {
+    pub(super) names: HashMap<String, PrivateNameInfo>,
+    /// `(brand_binding, brand_slot)` to install on new instances, if any.
+    pub(super) inst_brand_init: Option<(String, String)>,
+    /// `(brand_binding, brand_slot)` to install on the class constructor, if any.
+    pub(super) static_brand_init: Option<(String, String)>,
+}
+
 /// Compiles parsed ECMAScript AST programs into bytecode prototypes.
 pub struct Compiler {
     pub(super) funcs: Vec<FuncState>,
@@ -324,6 +342,8 @@ pub struct Compiler {
     pub(super) imported_bindings: HashMap<String, (String, String)>,
     /// Maps exported local identifier -> exported property name on `module_ns_global`.
     pub(super) exported_bindings: HashMap<String, String>,
+    /// Stack of lexical private-name environments for enclosing classes.
+    pub(super) private_scopes: Vec<PrivateScope>,
 }
 
 impl Compiler {
@@ -375,6 +395,7 @@ impl Compiler {
             module_ns_global,
             imported_bindings,
             exported_bindings,
+            private_scopes: Vec::new(),
         };
 
         let result_reg = compiler.cur_mut()?.alloc_reg()?;
@@ -672,6 +693,160 @@ impl Compiler {
                 }
             }
         }
+    }
+
+    pub(super) fn resolve_private_name(&self, name: &str) -> String {
+        for scope in self.private_scopes.iter().rev() {
+            if let Some(info) = scope.names.get(name) {
+                return info.mangled.clone();
+            }
+        }
+        name.to_owned()
+    }
+
+    pub(super) fn lookup_private_name(
+        &self,
+        name: &str,
+    ) -> Option<(String, Option<(String, String)>)> {
+        for scope in self.private_scopes.iter().rev() {
+            if let Some(info) = scope.names.get(name) {
+                let brand = info
+                    .brand_binding
+                    .as_ref()
+                    .map(|b| (b.clone(), info.brand_slot.clone()));
+                return Some((info.mangled.clone(), brand));
+            }
+        }
+        None
+    }
+
+    pub(super) fn cur_private_brand_init(&self, is_static: bool) -> Option<(String, String)> {
+        let scope = self.private_scopes.last()?;
+        if is_static {
+            scope.static_brand_init.clone()
+        } else {
+            scope.inst_brand_init.clone()
+        }
+    }
+
+    fn emit_check_private_brand(
+        &mut self,
+        obj: u16,
+        brand_binding: &str,
+        brand_slot: &str,
+        display_name: &str,
+    ) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let obj_brand = c.alloc_temp()?;
+            let slot_idx = c.cur_mut()?.add_string_const(brand_slot)?;
+            c.cur_mut()?.emit(OpCode::GetPrivate {
+                dst: obj_brand,
+                obj,
+                name_idx: slot_idx,
+            });
+            let cur_brand = c.alloc_temp()?;
+            c.emit_read_ident(brand_binding, cur_brand)?;
+            let eq_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::StrictEq {
+                dst: eq_reg,
+                a: obj_brand,
+                b: cur_brand,
+            });
+            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: eq_reg,
+                target: 0,
+            });
+            let msg_idx = c.cur_mut()?.add_string_const(&format!(
+                "Cannot access private member '{display_name}' on an object whose class did not declare it"
+            ))?;
+            c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            let ok_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            Ok(())
+        })
+    }
+
+    pub(super) fn emit_get_private(&mut self, dst: u16, obj: u16, name: &str) -> EcmaResult<()> {
+        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+            if let Some((brand_binding, brand_slot)) = brand_info {
+                self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
+            }
+            let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
+            self.cur_mut()?
+                .emit(OpCode::GetPrivate { dst, obj, name_idx });
+        } else {
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?
+                .emit(OpCode::GetPrivate { dst, obj, name_idx });
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_set_private(&mut self, obj: u16, name: &str, val: u16) -> EcmaResult<()> {
+        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+            if let Some((brand_binding, brand_slot)) = brand_info {
+                self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
+            }
+            let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
+            self.cur_mut()?
+                .emit(OpCode::SetPrivate { obj, name_idx, val });
+        } else {
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?
+                .emit(OpCode::SetPrivate { obj, name_idx, val });
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_has_private(&mut self, dst: u16, obj: u16, name: &str) -> EcmaResult<()> {
+        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+            if let Some((brand_binding, brand_slot)) = brand_info {
+                self.with_saved_regs(|c| {
+                    let slot_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
+                    c.cur_mut()?.emit(OpCode::HasPrivate {
+                        dst,
+                        obj,
+                        name_idx: slot_idx,
+                    });
+                    let j_false = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                        cond: dst,
+                        target: 0,
+                    });
+                    let obj_brand = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::GetPrivate {
+                        dst: obj_brand,
+                        obj,
+                        name_idx: slot_idx,
+                    });
+                    let cur_brand = c.alloc_temp()?;
+                    c.emit_read_ident(&brand_binding, cur_brand)?;
+                    c.cur_mut()?.emit(OpCode::StrictEq {
+                        dst,
+                        a: obj_brand,
+                        b: cur_brand,
+                    });
+                    let j_false2 = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                        cond: dst,
+                        target: 0,
+                    });
+                    let name_idx = c.cur_mut()?.add_string_const(&mangled)?;
+                    c.cur_mut()?.emit(OpCode::HasPrivate { dst, obj, name_idx });
+                    let end_pc = c.cur()?.code.len() as u32;
+                    c.cur_mut()?.patch_jump(j_false, end_pc);
+                    c.cur_mut()?.patch_jump(j_false2, end_pc);
+                    Ok(())
+                })?;
+            } else {
+                let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
+                self.cur_mut()?
+                    .emit(OpCode::HasPrivate { dst, obj, name_idx });
+            }
+        } else {
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?
+                .emit(OpCode::HasPrivate { dst, obj, name_idx });
+        }
+        Ok(())
     }
 
     pub(super) fn is_local_tdz(&self, frame_idx: usize, reg: u16) -> bool {

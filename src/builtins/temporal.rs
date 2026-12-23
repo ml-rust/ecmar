@@ -5043,6 +5043,68 @@ where
     vm.call_value(format_fn, dtf, &[this])
 }
 
+/// Delegates `Temporal.Instant.prototype.toLocaleString(locales, options)` to `Intl.DateTimeFormat`
+/// with ECMA-402 `ToDateTimeOptions(options, "any", "all")` defaults.
+fn instant_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
+    let Some(intl) = vm.globals.get("Intl").copied() else {
+        return vm.heap.alloc_string(format_instant_iso(ns, 0));
+    };
+    let locales = arg(args, 0);
+    let raw_opts = arg(args, 1);
+    if raw_opts.is_null() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let (opts_h, check_existing) = if raw_opts.is_undefined() {
+        (vm.heap.alloc_object(None)?, false)
+    } else {
+        let proto = raw_opts.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        });
+        (vm.heap.alloc_object(proto)?, proto.is_some())
+    };
+    let opts_val = JsValue::from_handle(opts_h);
+    let mut need_defaults = true;
+    if check_existing {
+        for prop in [
+            "weekday",
+            "year",
+            "month",
+            "day",
+            "dayPeriod",
+            "hour",
+            "minute",
+            "second",
+            "fractionalSecondDigits",
+            "dateStyle",
+            "timeStyle",
+        ] {
+            if !vm.get_property(opts_val, prop)?.is_undefined() {
+                need_defaults = false;
+                break;
+            }
+        }
+    }
+    if need_defaults {
+        let numeric = vm.heap.alloc_string("numeric")?;
+        let data_desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
+        for prop in ["year", "month", "day", "hour", "minute", "second"] {
+            let _ = vm
+                .heap
+                .define_property(opts_h, prop, numeric, data_desc, &mut vm.shapes)?;
+        }
+    }
+    let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
+    let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, opts_val], None)?;
+    let format_fn = vm.get_property(dtf, "format")?;
+    vm.call_value(format_fn, dtf, &[this])
+}
+
 /// Delegates `Temporal.Duration.prototype.toLocaleString(locales, options)` to `Intl.DurationFormat`.
 fn duration_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
@@ -7718,12 +7780,7 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
         vm.heap.alloc_string(format_instant_iso(ns, 0))
     })?;
-    define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
-        let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
-        temporal_to_locale_string(vm, this, args, None, true, None, || {
-            Ok(format_instant_iso(ns, 0))
-        })
-    })?;
+    define_method(vm, proto, "toLocaleString", 0, instant_to_locale_string)?;
     define_method(vm, proto, "toZonedDateTimeISO", 1, |vm, this, args| {
         let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
         let raw_tz = if args.is_empty() || arg(args, 0).is_undefined() {
@@ -8152,6 +8209,14 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 "relativeTo is required for calendar units".into(),
             ));
         }
+        if let Some(zdt_ns) = rel_zdt_ns
+            && largest_rank >= 6
+            && zdt_ns.div_euclid(NS_PER_DAY) * NS_PER_DAY + NS_PER_DAY > MAX_INSTANT_NS
+        {
+            return Err(EcmaError::RangeError(
+                "Next day boundary is out of range".into(),
+            ));
+        }
         if is_blank {
             return alloc_with_data(vm, "Duration", TemporalDurationData::default());
         }
@@ -8176,7 +8241,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 days: d.days + (day_shift as f64),
                 ..Default::default()
             };
-            if smallest_rank >= 7 && r_inc != 1 && largest_rank != smallest_rank {
+            if smallest_rank >= 6 && r_inc != 1 && largest_rank != smallest_rank {
                 return Err(EcmaError::RangeError(
                     "largestUnit must equal smallestUnit when roundingIncrement is not 1 for calendar units".into(),
                 ));
@@ -8250,15 +8315,14 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     * NS_PER_DAY;
                 let rem = (actual_ns - ns1).unsigned_abs();
                 let den = (ns2 - ns1).unsigned_abs();
-                let chosen = if rem != 0
-                    && den != 0
-                    && round_progress_up(neg, rem, den, quot % 2 == 0, r_mode)
-                {
-                    next
+                let round_up =
+                    rem != 0 && den != 0 && round_progress_up(neg, rem, den, quot % 2 == 0, r_mode);
+                let (chosen, chosen_date) = if round_up { (next, d2) } else { (base, d1) };
+                out = if largest_rank > smallest_rank {
+                    difference_calendar_date(rel, &chosen_date, largest_unit)?
                 } else {
-                    base
+                    chosen
                 };
-                out = chosen;
             } else if smallest_rank <= 6 && rem_ns != 0 {
                 let s_ns = unit_to_ns(smallest_unit).unwrap_or(1);
                 let inc = s_ns
@@ -8350,30 +8414,134 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             return alloc_with_data(vm, "Duration", out);
         }
         let total = round_i128_mode(total_raw, inc, r_mode);
-        let out = balance_duration_from_ns(total, largest_ns);
+        let mut out = balance_duration_from_ns(total, largest_ns);
+        normalize_duration(&mut out)?;
         alloc_with_data(vm, "Duration", out)
     })?;
     define_method(vm, proto, "total", 1, |vm, this, args| {
         let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let opt = arg(args, 0);
-        let (unit, rel_date, rel_zdt_ns) = if let Some(s) = vm.heap.as_str(opt) {
+        let (unit, rel_date, rel_zdt) = if let Some(s) = vm.heap.as_str(opt) {
             (s.into_owned(), None, None)
         } else {
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
-            let (rel, zdt_ns) = if !rel_v.is_undefined() {
-                let (d, zdt_ns) = to_relative_to_date_and_zdt_ns(vm, rel_v)?;
-                (Some(d), zdt_ns)
+            let (rel, zdt) = if !rel_v.is_undefined() {
+                let (d, zdt) = to_relative_to_full(vm, rel_v)?;
+                (Some(d), zdt)
             } else {
                 (None, None)
             };
             let u = opt_prop_str(vm, opt, "unit")?
                 .ok_or_else(|| EcmaError::RangeError("unit is required".into()))?;
-            (u, rel, zdt_ns)
+            (u, rel, zdt)
         };
         let (canon_unit, rank) = unit_rank(&unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
         let has_calendar = d.years != 0.0 || d.months != 0.0 || d.weeks != 0.0;
+        let has_date = has_calendar || d.days != 0.0;
+        if let Some(ref zdt) = rel_zdt
+            && (rank >= 6 || has_date)
+        {
+            let tz_off = tz_offset_ns_at(&zdt.time_zone, zdt.epoch_ns)?;
+            let (start_date, start_time) =
+                epoch_ns_to_date_time(zdt.epoch_ns, tz_off, &zdt.calendar);
+            let start_ns = zdt.epoch_ns;
+            let time_ns = duration_time_ns(&d, false);
+            let end_ns = if has_date {
+                let target_date = add_date_duration(&start_date, &d, "constrain")?;
+                zdt_local_to_epoch_ns(
+                    &zdt.time_zone,
+                    tz_off,
+                    &target_date,
+                    &start_time,
+                    "compatible",
+                )?
+                .checked_add(time_ns)
+                .ok_or_else(|| EcmaError::RangeError("Resulting date-time out of range".into()))?
+            } else {
+                start_ns.checked_add(time_ns).ok_or_else(|| {
+                    EcmaError::RangeError("Resulting date-time out of range".into())
+                })?
+            };
+            if end_ns.abs() > MAX_INSTANT_NS {
+                return Err(EcmaError::RangeError(
+                    "Resulting date-time is outside the representable range".into(),
+                ));
+            }
+            let total_ns = end_ns - start_ns;
+            if rank <= 5 {
+                let div = unit_to_ns(canon_unit)
+                    .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
+                return Ok(Vm::number_to_value(div_i128_exact(total_ns, div)));
+            }
+            if total_ns == 0 {
+                return Ok(Vm::number_to_value(0.0));
+            }
+            let dir: i128 = if total_ns < 0 { -1 } else { 1 };
+            let step_ns = |unit: &str, count: i128| -> EcmaResult<i128> {
+                let step = match unit {
+                    "year" => TemporalDurationData {
+                        years: count as f64,
+                        ..Default::default()
+                    },
+                    "month" => TemporalDurationData {
+                        months: count as f64,
+                        ..Default::default()
+                    },
+                    "week" => TemporalDurationData {
+                        weeks: count as f64,
+                        ..Default::default()
+                    },
+                    _ => TemporalDurationData {
+                        days: count as f64,
+                        ..Default::default()
+                    },
+                };
+                let step_date = add_date_duration(&start_date, &step, "constrain")?;
+                zdt_local_to_epoch_ns(
+                    &zdt.time_zone,
+                    tz_off,
+                    &step_date,
+                    &start_time,
+                    "compatible",
+                )
+            };
+            let mut count: i128 = if canon_unit == "day" {
+                let est = total_ns / NS_PER_DAY;
+                let mut k = est;
+                loop {
+                    let k_ns = step_ns("day", k)?;
+                    if dir > 0 && k_ns > end_ns {
+                        k -= 1;
+                    } else if dir < 0 && k_ns < end_ns {
+                        k += 1;
+                    } else {
+                        break k;
+                    }
+                }
+            } else {
+                0
+            };
+            loop {
+                let next_ns = step_ns(canon_unit, count + dir)?;
+                if (dir > 0 && next_ns > end_ns) || (dir < 0 && next_ns < end_ns) {
+                    let cur_ns = step_ns(canon_unit, count)?;
+                    let denom = next_ns - cur_ns;
+                    let rem = end_ns - cur_ns;
+                    let frac = if denom != 0 {
+                        (rem as f64) / (denom as f64)
+                    } else {
+                        0.0
+                    };
+                    return Ok(Vm::number_to_value(count as f64 + frac * (dir as f64)));
+                }
+                count += dir;
+                if next_ns == end_ns {
+                    return Ok(Vm::number_to_value(count as f64));
+                }
+            }
+        }
         if rank >= 7 || has_calendar {
             let start_date = rel_date.ok_or_else(|| {
                 EcmaError::RangeError(
@@ -8453,8 +8621,9 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
         let div = unit_to_ns(canon_unit)
             .ok_or_else(|| EcmaError::RangeError(format!("Invalid unit: {unit}")))?;
         let total = duration_time_ns(&d, true);
-        if let Some(start_ns) = rel_zdt_ns {
-            let target_ns = start_ns
+        if let Some(zdt) = rel_zdt {
+            let target_ns = zdt
+                .epoch_ns
                 .checked_add(total)
                 .ok_or_else(|| EcmaError::RangeError("Resulting instant out of range".into()))?;
             if target_ns.abs() > MAX_INSTANT_NS {
@@ -11334,6 +11503,8 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let mut any_defined = false;
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
+            let old_cy = cy;
+            let old_cm = cm;
             if let Some(ey) = resolve_with_era_year(vm, like, &d.calendar, true)? {
                 any_defined = true;
                 cy = ey;
@@ -11370,7 +11541,12 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 (None, Some(mc)) => {
                     cm = parse_month_code_for_calendar(mc, &d.calendar, Some(cy), overflow)?;
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if cy != old_cy {
+                        let mc = cal_month_code(&d.calendar, old_cy, old_cm);
+                        cm = parse_month_code_for_calendar(&mc, &d.calendar, Some(cy), overflow)?;
+                    }
+                }
             }
             if let Some(v) = day_opt {
                 any_defined = true;
@@ -11485,12 +11661,6 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             any_defined = true;
             let parsed_off = parse_numeric_utc_offset_ns(&off_s, true)?;
             explicit_offset = Some((parsed_off, off_s));
-        }
-        if !any_defined
-            && (opt_prop_str(vm, like, "era")?.is_some()
-                || opt_prop_f64(vm, like, "eraYear")?.is_some())
-        {
-            any_defined = true;
         }
         if !any_defined {
             return Err(EcmaError::TypeError(

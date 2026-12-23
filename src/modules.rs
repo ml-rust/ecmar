@@ -589,6 +589,7 @@ impl Vm {
             target: JsValue::from_handle(target_h),
             handler: JsValue::from_handle(handler_h),
             revoked: false,
+            callable: false,
         }))
     }
 
@@ -920,6 +921,7 @@ impl Vm {
             target: JsValue::from_handle(target_h),
             handler: JsValue::from_handle(handler_h),
             revoked: false,
+            callable: false,
         }))
     }
 

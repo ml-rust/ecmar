@@ -900,20 +900,10 @@ fn date_to_locale_string_impl(
     if ms.is_nan() {
         return vm.heap.alloc_string("Invalid Date".to_string());
     }
-    let Some(intl) = vm.globals.get("Intl").copied() else {
-        return match default_kind {
-            "date" => date_to_date_string(vm, this, args),
-            "time" => date_to_time_string(vm, this, args),
-            _ => date_to_string(vm, this, args),
-        };
-    };
     let locales = args.first().copied().unwrap_or(JsValue::undefined());
     let options = args.get(1).copied().unwrap_or(JsValue::undefined());
     let options = to_date_time_options(vm, options, default_kind)?;
-    let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
-    let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
-    let format_fn = vm.get_property(dtf, "format")?;
-    vm.call_value(format_fn, dtf, &[this])
+    crate::builtins::intl::format_date_locale(vm, ms, locales, options)
 }
 
 /// Implements ECMA-402 `ToDateTimeOptions(options, required, defaults)`.

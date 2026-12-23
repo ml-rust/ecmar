@@ -120,13 +120,7 @@ impl Compiler {
             Expr::HasPrivate { name, object } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let name_idx = self.cur_mut()?.add_string_const(name)?;
-                self.cur_mut()?.emit(OpCode::HasPrivate {
-                    dst,
-                    obj: obj_reg,
-                    name_idx,
-                });
-                Ok(())
+                self.emit_has_private(dst, obj_reg, name)
             }
             Expr::Conditional {
                 cond,
@@ -1218,20 +1212,12 @@ impl Compiler {
             } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 if property.starts_with('#') {
-                    self.cur_mut()?.emit(OpCode::GetPrivate {
-                        dst: old,
-                        obj: obj_reg,
-                        name_idx,
-                    });
+                    self.emit_get_private(old, obj_reg, property)?;
                     let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
-                    self.cur_mut()?.emit(OpCode::SetPrivate {
-                        obj: obj_reg,
-                        name_idx,
-                        val: updated,
-                    });
+                    self.emit_set_private(obj_reg, property, updated)?;
                 } else {
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let get_ic = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::GetPropIc {
                         dst: old,
@@ -1433,14 +1419,10 @@ impl Compiler {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(value, dst)?;
-                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 if property.starts_with('#') {
-                    self.cur_mut()?.emit(OpCode::SetPrivate {
-                        obj: obj_reg,
-                        name_idx,
-                        val: dst,
-                    });
+                    self.emit_set_private(obj_reg, property, dst)?;
                 } else {
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
@@ -1617,14 +1599,10 @@ impl Compiler {
                     self.cur_mut()?.patch_jump(j_skip, rest_done);
                     self.cur_mut()?.patch_jump(j_done, rest_done);
                     if let Some((obj_reg, property)) = pre_member {
-                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         if property.starts_with('#') {
-                            self.cur_mut()?.emit(OpCode::SetPrivate {
-                                obj: obj_reg,
-                                name_idx,
-                                val: rest_reg,
-                            });
+                            self.emit_set_private(obj_reg, property, rest_reg)?;
                         } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
@@ -1752,14 +1730,10 @@ impl Compiler {
                         self.emit_default_if_undef_named(elem_reg, default, inferred)?;
                     }
                     if let Some((obj_reg, property)) = pre_member {
-                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         if property.starts_with('#') {
-                            self.cur_mut()?.emit(OpCode::SetPrivate {
-                                obj: obj_reg,
-                                name_idx,
-                                val: elem_reg,
-                            });
+                            self.emit_set_private(obj_reg, property, elem_reg)?;
                         } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
@@ -2318,16 +2292,12 @@ impl Compiler {
                 }
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 let is_private = property.starts_with('#');
                 if is_logical {
                     if is_private {
-                        self.cur_mut()?.emit(OpCode::GetPrivate {
-                            dst,
-                            obj: obj_reg,
-                            name_idx,
-                        });
+                        self.emit_get_private(dst, obj_reg, property)?;
                     } else {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::GetPropIc {
                             dst,
@@ -2339,12 +2309,9 @@ impl Compiler {
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                         self.compile_expr(value, dst)?;
                         if is_private {
-                            self.cur_mut()?.emit(OpCode::SetPrivate {
-                                obj: obj_reg,
-                                name_idx,
-                                val: dst,
-                            });
+                            self.emit_set_private(obj_reg, property, dst)?;
                         } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
@@ -2359,12 +2326,9 @@ impl Compiler {
                 } else {
                     let old = self.alloc_temp()?;
                     if is_private {
-                        self.cur_mut()?.emit(OpCode::GetPrivate {
-                            dst: old,
-                            obj: obj_reg,
-                            name_idx,
-                        });
+                        self.emit_get_private(old, obj_reg, property)?;
                     } else {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::GetPropIc {
                             dst: old,
@@ -2378,12 +2342,9 @@ impl Compiler {
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
                     if is_private {
-                        self.cur_mut()?.emit(OpCode::SetPrivate {
-                            obj: obj_reg,
-                            name_idx,
-                            val: dst,
-                        });
+                        self.emit_set_private(obj_reg, property, dst)?;
                     } else {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::SetPropIc {
                             obj: obj_reg,
@@ -2555,15 +2516,10 @@ impl Compiler {
             } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 if property.starts_with('#') {
-                    self.cur_mut()?.emit(OpCode::SetPrivate {
-                        obj: obj_reg,
-                        name_idx,
-                        val: val_reg,
-                    });
-                    return Ok(());
+                    return self.emit_set_private(obj_reg, property, val_reg);
                 }
+                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 let ic_idx = self.cur_mut()?.add_ic()?;
                 self.cur_mut()?.emit(OpCode::SetPropIc {
                     obj: obj_reg,
@@ -2627,14 +2583,10 @@ impl Compiler {
         } else {
             None
         };
-        let name_idx = self.cur_mut()?.add_string_const(property)?;
         if property.starts_with('#') {
-            self.cur_mut()?.emit(OpCode::GetPrivate {
-                dst,
-                obj: obj_reg,
-                name_idx,
-            });
+            self.emit_get_private(dst, obj_reg, property)?;
         } else {
+            let name_idx = self.cur_mut()?.add_string_const(property)?;
             let ic_idx = self.cur_mut()?.add_ic()?;
             self.cur_mut()?.emit(OpCode::GetPropIc {
                 dst,
@@ -3182,14 +3134,10 @@ impl Compiler {
                     None
                 };
                 let fn_reg = self.alloc_temp()?;
-                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 if property.starts_with('#') {
-                    self.cur_mut()?.emit(OpCode::GetPrivate {
-                        dst: fn_reg,
-                        obj: lookup_reg,
-                        name_idx,
-                    });
+                    self.emit_get_private(fn_reg, lookup_reg, property)?;
                 } else {
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::GetPropIc {
                         dst: fn_reg,

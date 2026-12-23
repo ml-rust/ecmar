@@ -4652,13 +4652,43 @@ fn validate_group_name(name: &str) -> EcmaResult<()> {
                     };
                     val = (val << 4) | d;
                 }
-                let Some(decoded) = char::from_u32(val) else {
-                    return Err(EcmaError::SyntaxError(format!(
-                        "Invalid RegExp: invalid capture group name '{name}'"
-                    )));
-                };
-                k += 6;
-                decoded
+                if (0xD800..=0xDBFF).contains(&val)
+                    && chars.get(k + 6) == Some(&'\\')
+                    && chars.get(k + 7) == Some(&'u')
+                    && chars.get(k + 8) != Some(&'{')
+                    && k + 11 < chars.len()
+                {
+                    let mut low = 0u32;
+                    for &hex in &chars[k + 8..k + 12] {
+                        let Some(d) = hex.to_digit(16) else {
+                            return Err(EcmaError::SyntaxError(format!(
+                                "Invalid RegExp: invalid capture group name '{name}'"
+                            )));
+                        };
+                        low = (low << 4) | d;
+                    }
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    }
+                    let cp = 0x10000 + (((val - 0xD800) << 10) | (low - 0xDC00));
+                    let Some(ch) = char::from_u32(cp) else {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    };
+                    k += 12;
+                    ch
+                } else {
+                    let Some(ch) = char::from_u32(val) else {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid capture group name '{name}'"
+                        )));
+                    };
+                    k += 6;
+                    ch
+                }
             }
         } else {
             let c = chars[k];

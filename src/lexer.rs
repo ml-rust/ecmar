@@ -1083,6 +1083,19 @@ impl<'a> Lexer<'a> {
             }
             if ch == '\\' {
                 if let Some(esc) = self.peek() {
+                    if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                        self.advance();
+                        raw.push('\\');
+                        if esc == '\r' {
+                            if self.peek() == Some('\n') {
+                                self.advance();
+                            }
+                            raw.push('\n');
+                        } else {
+                            raw.push(esc);
+                        }
+                        continue;
+                    }
                     let is_invalid_decimal_esc = matches!(esc, '1'..='9')
                         || (esc == '0' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()));
                     if is_invalid_decimal_esc {
@@ -1095,9 +1108,25 @@ impl<'a> Lexer<'a> {
                 let esc_start = self.pos;
                 let (decoded, _) = self.read_escape()?;
                 cooked.push(decoded);
-                for &rc in &self.chars[esc_start..self.pos] {
-                    raw.push(rc);
+                let mut i = esc_start;
+                while i < self.pos {
+                    let rc = self.chars[i];
+                    if rc == '\r' {
+                        if i + 1 < self.pos && self.chars[i + 1] == '\n' {
+                            i += 1;
+                        }
+                        raw.push('\n');
+                    } else {
+                        raw.push(rc);
+                    }
+                    i += 1;
                 }
+            } else if ch == '\r' {
+                if self.peek() == Some('\n') {
+                    self.advance();
+                }
+                cooked.push('\n');
+                raw.push('\n');
             } else {
                 cooked.push(ch);
                 raw.push(ch);
