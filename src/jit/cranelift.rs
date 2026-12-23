@@ -548,7 +548,7 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     let reg_count = proto.reg_count as usize;
     let code_len = proto.code.len();
     if reg_count == 0
-        || usize::from(proto.param_count) > reg_count
+        || usize::from(proto.param_count) + usize::from(proto.has_rest) > reg_count
         || reg_count > 256
         || code_len > 2048
     {
@@ -2522,11 +2522,12 @@ fn build_ir<'a>(
     );
     builder.def_var(slot_gen_ptr_var, sg_ptr_init);
 
+    let entry_param_regs = proto.param_count as usize + usize::from(proto.has_rest);
     for (r, &maybe_var) in val_vars.iter().enumerate() {
         let Some(var) = maybe_var else {
             continue;
         };
-        if osr_entry.is_some() || r < proto.param_count as usize {
+        if osr_entry.is_some() || r < entry_param_regs {
             let val = builder.ins().load(
                 types::I64,
                 MemFlagsData::trusted(),
@@ -12555,7 +12556,7 @@ mod tests {
                      return first + rest.length + (rest.length > 0 ? rest[0] : 0);
                  }
                  let sum = 0;
-                 for (let i = 0; i < 40; i++) {
+                 for (let i = 0; i < 300; i++) {
                      sum += collect(10);
                      sum += collect(10, 2);
                      sum += collect(10, 1, 2, 3);
@@ -12563,7 +12564,11 @@ mod tests {
                  sum;",
             )
             .expect("eval has_rest");
-        // Each iter: 10 + (10 + 1 + 2) + (10 + 3 + 1) = 37; 40 * 37 = 1480
-        assert_eq!(val.as_number(), Some(1480.0));
+        // Each iter: 10 + (10 + 1 + 2) + (10 + 3 + 1) = 37; 300 * 37 = 11100
+        assert_eq!(val.as_number(), Some(11_100.0));
+        assert!(
+            realm.stats().jit_executions > 0,
+            "has_rest callee should execute in Cranelift JIT"
+        );
     }
 }
