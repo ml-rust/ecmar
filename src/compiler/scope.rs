@@ -214,8 +214,12 @@ impl FuncState {
     }
 
     pub(super) fn add_ic(&mut self) -> EcmaResult<u16> {
-        let idx = u16::try_from(self.ics.len())
-            .map_err(|_| EcmaError::RangeError("Inline cache table overflow".into()))?;
+        let Ok(idx) = u16::try_from(self.ics.len()) else {
+            return Ok(u16::MAX);
+        };
+        if idx == u16::MAX {
+            return Ok(u16::MAX);
+        }
         self.ics.push(PropertyIc::new());
         Ok(idx)
     }

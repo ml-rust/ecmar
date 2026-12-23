@@ -4304,4 +4304,26 @@ mod tests {
             .expect("eval destructuring tdz");
         assert_eq!(realm.format_value(val), "0,0,5|10,20|true|8");
     }
+
+    #[test]
+    fn large_object_literal_exceeding_u16_ic_table_uses_uncached_sentinel() {
+        // Reproduces NewsSite-Next / NewsSite-Nuxt bundles with >65,535 static object-literal
+        // properties in a single top-level function.
+        let mut src = String::with_capacity(900_000);
+        src.push_str("const arr = [");
+        for i in 0..16_500usize {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str("{a:");
+            src.push_str(&i.to_string());
+            src.push_str(",b:1,c:2,d:3}");
+        }
+        src.push_str("]; arr[0].a + arr[16499].a + arr[16499].d");
+        let mut realm = crate::Realm::new().expect("realm");
+        let val = realm
+            .eval(&src)
+            .expect("66,000 static properties should compile and evaluate without IC overflow");
+        assert_eq!(val.as_number(), Some(16_502.0));
+    }
 }
