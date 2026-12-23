@@ -5107,8 +5107,10 @@ mod tests {
 
     #[test]
     fn inline_ascii_string_fast_meta_and_inline_slots() -> EcmaResult<()> {
-        let mut heap = Heap::default();
-        heap.fast_meta_enabled = true;
+        let mut heap = Heap {
+            fast_meta_enabled: true,
+            ..Heap::default()
+        };
         let s = heap.alloc_str("item-42")?;
         let idx = s.index() as usize;
         let meta = heap.fast_meta[idx];
