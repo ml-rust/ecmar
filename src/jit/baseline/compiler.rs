@@ -863,6 +863,7 @@ mod x86_64_impl {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn emit_set_prop_ic(
             &mut self,
             proto: &FunctionProto,

@@ -6493,6 +6493,7 @@ fn emit_get_prop(
     Some(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_set_prop(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
