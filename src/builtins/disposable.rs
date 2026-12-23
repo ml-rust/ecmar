@@ -293,6 +293,15 @@ fn is_async_disposed(vm: &Vm, h: Handle) -> bool {
     }
 }
 
+fn async_from_sync_dispose(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(method) = args.first().copied() else {
+        return Ok(JsValue::undefined());
+    };
+    // CreateAsyncFromSyncDisposeMethod discards the sync return value (even a Promise).
+    let _ = vm.call_value(method, this, &[])?;
+    Ok(JsValue::undefined())
+}
+
 fn get_dispose_method(vm: &mut Vm, val: JsValue, async_hint: bool) -> EcmaResult<JsValue> {
     if async_hint && let Some(async_key) = well_known_symbol_key(vm, "asyncDispose") {
         let method = vm.get_property(val, &async_key)?;
@@ -314,6 +323,17 @@ fn get_dispose_method(vm: &mut Vm, val: JsValue, async_hint: bool) -> EcmaResult
     if method.is_undefined() || method.is_null() || !Vm::is_callable_value(method) {
         return Err(EcmaError::TypeError(
             "Object is not disposable (Symbol.dispose is not a function)".into(),
+        ));
+    }
+    if async_hint {
+        let target = vm.alloc_builtin(async_from_sync_dispose)?;
+        let wrapped_id = vm.alloc_native(NativeCallable::Bound {
+            target,
+            this_arg: val,
+            bound_args: vec![method],
+        })?;
+        return Ok(JsValue::from_handle(
+            vm.heap.alloc(HeapObject::NativeFn(wrapped_id))?,
         ));
     }
     Ok(method)

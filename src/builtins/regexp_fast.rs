@@ -131,6 +131,15 @@ fn text(vm: &Vm, s_val: JsValue) -> EcmaResult<&str> {
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
 }
 
+/// Borrowed subject and cached O(1) ASCII flag of a flat heap string.
+fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(&str, bool)> {
+    s_val
+        .as_handle()
+        .and_then(|h| vm.heap.js_string(h))
+        .and_then(|s| Some((s.as_flat_str()?, s.is_ascii())))
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
 /// Searches `input` from byte offset `start` and appends one span per capture group,
 /// group 0 first, or only the group 0 span without `captures`. Appends nothing and returns
 /// `false` without a match. This is the one matcher behind every `RegExp` method.
@@ -279,7 +288,11 @@ pub(crate) fn builtin_exec(
     spans: &mut Vec<Span>,
     captures: bool,
 ) -> EcmaResult<bool> {
-    let raw = pattern(vm, rx)?.last_index;
+    let raw = vm
+        .heap
+        .regexp(rx)
+        .ok_or_else(|| EcmaError::TypeError("Expected RegExp receiver".into()))?
+        .last_index;
     // `lastIndex` coercion can run user code, including `compile`, so read the pattern after.
     let last_index = get_regexp_last_index(vm, this, rx, raw)?;
     let pat = pattern(vm, rx)?;
@@ -287,13 +300,12 @@ pub(crate) fn builtin_exec(
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     let units = vm.heap.str_utf16_len(subject).unwrap_or(0);
-    let s = text(vm, s_val)?;
+    let (s, ascii) = text_and_ascii(vm, s_val)?;
     if s.len() > MAX_INPUT_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp input exceeds maximum allowed length".into(),
         ));
     }
-    let ascii = s.is_ascii();
     let stateful = pat.global || pat.sticky;
     let start = if !stateful {
         0
@@ -373,8 +385,8 @@ fn collect(
     let subject = s_val
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let s = text(vm, s_val)?;
-    let (len, ascii) = (s.len(), s.is_ascii());
+    let (s, ascii) = text_and_ascii(vm, s_val)?;
+    let len = s.len();
     let mut pos = 0;
     let mut in_range = true;
     if pat.sticky && !pat.global {
@@ -554,6 +566,17 @@ pub(crate) fn groups_object(
             .unwrap_or_else(JsValue::undefined)
     };
     if let Some(shape) = groups.shape {
+        if groups.names.len() <= 8 {
+            let mut buf = [JsValue::undefined(); 8];
+            for (slot, (_, i)) in buf.iter_mut().zip(&groups.names) {
+                *slot = value(i);
+            }
+            let slots = buf.get(..groups.names.len()).unwrap_or(&[]);
+            return vm
+                .heap
+                .alloc_object_with_slots(None, shape, slots)
+                .map(JsValue::from_handle);
+        }
         let slots: Vec<JsValue> = groups.names.iter().map(|(_, i)| value(i)).collect();
         return vm
             .heap
@@ -641,7 +664,7 @@ fn replace_with_function(
     stride: usize,
 ) -> EcmaResult<String> {
     let max_len = vm.heap.max_heap_bytes();
-    let ascii = text(vm, s_val)?.is_ascii();
+    let (_, ascii) = text_and_ascii(vm, s_val)?;
     let mut out = String::new();
     let mut copied = 0;
     // Byte offset and its UTF-16 offset, advanced match by match.
@@ -712,10 +735,10 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
     let pat = pattern(vm, rx)?;
     let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
     spans.clear();
-    let s = text(vm, s_val)?;
+    let (s, ascii) = text_and_ascii(vm, s_val)?;
     let index = if match_into(&pat.regex, None, s, 0, pat.sticky, true, &mut spans)? {
         let at = spans.first().copied().flatten().map_or(0, |m| m.0);
-        byte_to_utf16_offset(s, s.is_ascii(), at) as f64
+        byte_to_utf16_offset(s, ascii, at) as f64
     } else {
         -1.0
     };

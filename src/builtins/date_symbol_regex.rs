@@ -6936,12 +6936,11 @@ fn exec_to_array(
             None => JsValue::undefined(),
         });
     }
-    let subject = s_val
+    let (subject, ascii) = s_val
         .as_handle()
         .and_then(|sh| vm.heap.js_string(sh))
-        .and_then(crate::heap::JsString::as_flat_str)
+        .and_then(|js| Some((js.as_flat_str()?, js.is_ascii())))
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let ascii = subject.is_ascii();
     let index = crate::builtins::string::byte_to_utf16_offset(subject, ascii, start);
     // UTF-16 offsets of every span, for the `d` flag.
     let offsets: Vec<Option<(usize, usize)>> = if has_indices {

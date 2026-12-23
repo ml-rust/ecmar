@@ -2604,6 +2604,7 @@ fn build_ir<'a>(
         crate::ic::CallTarget::JsProto { proto_id } => {
             !lookup_callee(proto_id).is_some_and(|v| is_pure_inline_callee(v.proto))
         }
+        crate::ic::CallTarget::Polymorphic | crate::ic::CallTarget::Uninitialized => true,
         _ => false,
     }) || proto.ics.iter().any(|ic| {
         ic.setter_entries()[..ic.setter_count()]
@@ -7602,6 +7603,9 @@ fn emit_get_prop(
                     None
                 }
             });
+            let direct_getter = poly_proto_entries
+                .iter()
+                .find_map(|e| e.getter.zip(e.getter_proto_id));
             if let Some((g_pid, getter_view)) = pure_getter {
                 let live_gpid = builder.ins().load(
                     types::I32,
@@ -7666,6 +7670,37 @@ fn emit_get_prop(
                 builder.def_var(state.ic_hits_var, hits_next);
                 builder.def_var(state.tmp_i64, fast_ret);
                 builder.ins().jump(done_block, &[]);
+            } else if let Some((getter_val, g_pid)) = direct_getter
+                && let Some(child_slot) = state.child_ctx_slot
+            {
+                let live_gpid = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_proto_id) as i32,
+                );
+                let gpid_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, live_gpid, i64::from(g_pid));
+                let g_ok_blk = builder.create_block();
+                builder.ins().brif(gpid_ok, g_ok_blk, &[], slow_block, &[]);
+                builder.switch_to_block(g_ok_blk);
+                let callee_v = builder
+                    .ins()
+                    .iconst(types::I64, getter_val.to_bits() as i64);
+                emit_direct_call_sequence(
+                    builder,
+                    state,
+                    child_slot,
+                    pc,
+                    callee_v,
+                    obj_v,
+                    &[],
+                    Some(g_pid),
+                    true,
+                    slow_block,
+                    done_block,
+                )?;
             } else {
                 let live_gpid = builder.ins().load(
                     types::I32,
@@ -8090,6 +8125,42 @@ fn emit_get_prop(
                 slow_block,
                 done_block,
             );
+        } else if let Some(getter_val) = entry.getter
+            && let Some(g_pid) = entry.getter_proto_id
+            && let Some(child_slot) = state.child_ctx_slot
+        {
+            if let Some(lp) = live_ic_ptr {
+                let live_gpid = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_proto_id) as i32,
+                );
+                let gpid_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, live_gpid, i64::from(g_pid));
+                let getter_ok_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(gpid_ok, getter_ok_blk, &[], slow_block, &[]);
+                builder.switch_to_block(getter_ok_blk);
+            }
+            let callee_v = builder
+                .ins()
+                .iconst(types::I64, getter_val.to_bits() as i64);
+            emit_direct_call_sequence(
+                builder,
+                state,
+                child_slot,
+                pc,
+                callee_v,
+                obj_v,
+                &[],
+                Some(g_pid),
+                true,
+                slow_block,
+                done_block,
+            )?;
         } else if let Some(lp) = live_ic_ptr {
             let live_gpid = builder.ins().load(
                 types::I32,
@@ -11578,7 +11649,15 @@ fn emit_call(
         return Some(false);
     }
 
-    if let Some(child_slot) = state.child_ctx_slot {
+    let is_host_target = matches!(
+        state
+            .proto
+            .call_ics
+            .get(call_ic_idx as usize)
+            .map(|ic| ic.target),
+        Some(crate::ic::CallTarget::HostMethod { .. } | crate::ic::CallTarget::FastHost { .. })
+    );
+    if !is_host_target && let Some(child_slot) = state.child_ctx_slot {
         let slow_blk = builder.create_block();
         let done_blk = builder.create_block();
         emit_direct_call_sequence(

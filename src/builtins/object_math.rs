@@ -925,6 +925,24 @@ pub(crate) fn fn_call(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 pub(crate) fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     check_fn_receiver(this)?;
     let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    match args.get(1).copied() {
+        None => return vm.call_value(this, this_arg, &[]),
+        Some(v) if v.is_nullish() => return vm.call_value(this, this_arg, &[]),
+        Some(v) => {
+            if let Some(ah) = v.as_handle()
+                && ah.kind() == HeapKind::Array
+                && !vm.array_props.contains_key(&ah)
+                && let Some(arr) = vm.heap.array(ah)
+                && arr.len() <= 8
+                && !arr.iter().any(|x| x.is_empty())
+            {
+                let len = arr.len();
+                let mut buf = [JsValue::undefined(); 8];
+                buf[..len].copy_from_slice(arr.as_slice());
+                return vm.call_value(this, this_arg, &buf[..len]);
+            }
+        }
+    }
     let arg_list: Vec<JsValue> = match args.get(1).copied() {
         None => Vec::new(),
         Some(v) if v.is_nullish() => Vec::new(),

@@ -7,9 +7,12 @@
 use std::collections::HashSet;
 
 use crate::bytecode::{
-    Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I32, OpCode,
+    Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I32, IDX_FB_TA_U8,
+    IDX_FB_TA_U32, OpCode,
 };
-use crate::heap::{FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32};
+use crate::heap::{
+    FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U32,
+};
 use crate::ic::{BuiltinId, CallTarget};
 
 /// Kind of wrapping `i32` binary operation fused with `| 0`.
@@ -47,7 +50,7 @@ pub const MAX_HOISTED_TAS: usize = 6;
 pub struct HoistedTypedArray {
     /// Register holding the loop-invariant `TypedArray` handle.
     pub reg: u16,
-    /// Expected `FastSlotMeta::shape_or_tag` (`FAST_META_TA_F32` / `F64` / `I32`).
+    /// Expected `FastSlotMeta::shape_or_tag` (`FAST_META_TA_F32` / `F64` / `I32` / `U8` / `U32`).
     pub ta_tag: u32,
     /// Whether the loop performs any `SetIndex` into this register (requires `proto_index != 0` dirty guard in preheader).
     pub has_store: bool,
@@ -1455,7 +1458,7 @@ pub fn analyze(
         let live_header = live_at.get(header).copied().unwrap_or(0);
 
         // Pass 1: collect candidate loop-invariant TypedArray registers with monomorphic
-        // IDX_FB_TA_{F32,F64,I32} feedback.
+        // IDX_FB_TA_{F32,F64,I32,U8,U32} feedback.
         let mut ta_candidates: Vec<HoistedTypedArray> = Vec::new();
         let mut ta_rejected: u64 = 0;
         let mut ta_written: u64 = 0;
@@ -1472,6 +1475,8 @@ pub fn analyze(
                         IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
                         IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
                         IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
+                        IDX_FB_TA_U8 => Some(FAST_META_TA_U8),
+                        IDX_FB_TA_U32 => Some(FAST_META_TA_U32),
                         _ => None,
                     };
                     if let Some(ta_tag) = tag {
@@ -1498,6 +1503,8 @@ pub fn analyze(
                         IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
                         IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
                         IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
+                        IDX_FB_TA_U8 => Some(FAST_META_TA_U8),
+                        IDX_FB_TA_U32 => Some(FAST_META_TA_U32),
                         _ => None,
                     };
                     if let Some(ta_tag) = tag {
@@ -1722,8 +1729,12 @@ pub fn analyze(
                                 writes_f64 |= reg_bit(dst);
                                 reads_i32_ctx |= reg_bit(key);
                             }
-                            FAST_META_TA_I32 => {
+                            FAST_META_TA_I32 | FAST_META_TA_U8 => {
                                 writes_i32 |= reg_bit(dst);
+                                reads_i32_ctx |= reg_bit(key);
+                            }
+                            FAST_META_TA_U32 => {
+                                writes_other |= reg_bit(dst);
                                 reads_i32_ctx |= reg_bit(key);
                             }
                             _ => {
@@ -1754,7 +1765,7 @@ pub fn analyze(
                                 reads_i32_ctx |= reg_bit(key);
                                 reads_f64_ctx |= reg_bit(val);
                             }
-                            FAST_META_TA_I32 => {
+                            FAST_META_TA_I32 | FAST_META_TA_U8 | FAST_META_TA_U32 => {
                                 reads_i32_ctx |= reg_bit(key) | reg_bit(val);
                             }
                             _ => {
