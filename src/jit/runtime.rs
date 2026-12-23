@@ -203,6 +203,10 @@ pub struct JitHelpers {
     pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Evaluates non-numeric ECMAScript `+` (string concatenation, BigInt, coercion).
     pub add_slow: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Evaluates a `BigInt` binary operation (`+ - * / % & | ^ << >>`) without flushing JIT regs.
+    ///
+    /// Returns `TAG_EMPTY` when either operand is not a `BigInt` handle.
+    pub bigint_binop: extern "C" fn(*mut JitContext, u32, u64, u64) -> u64,
     /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
     pub exec_single_op: extern "C" fn(*mut JitContext, u32) -> i32,
     /// Compares two `HeapKind::String` handles for equality without allocating or throwing.
@@ -268,6 +272,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     new_object_with_shape_inline: jit_new_object_with_shape_inline,
     new_array: jit_new_array,
     add_slow: jit_add_slow,
+    bigint_binop: jit_bigint_binop,
     exec_single_op: jit_exec_single_op,
     str_eq: jit_str_eq,
     is_truthy: jit_is_truthy,
@@ -1335,6 +1340,121 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
     )
 }
 
+/// Computes `ba << bb` for 128-bit `BigInt` values without mod-128 wrapping.
+#[inline]
+fn jit_bigint_shl(ba: i128, bb: i128) -> i128 {
+    if bb < 0 {
+        let Some(pos) = bb.checked_neg() else {
+            return if ba < 0 { -1 } else { 0 };
+        };
+        return jit_bigint_shr(ba, pos);
+    }
+    if bb >= 128 {
+        return 0;
+    }
+    ba.wrapping_shl(bb as u32)
+}
+
+/// Computes arithmetic `ba >> bb` for 128-bit `BigInt` values without mod-128 wrapping.
+#[inline]
+fn jit_bigint_shr(ba: i128, bb: i128) -> i128 {
+    if bb < 0 {
+        let Some(pos) = bb.checked_neg() else {
+            return 0;
+        };
+        return jit_bigint_shl(ba, pos);
+    }
+    if bb >= 128 {
+        return if ba < 0 { -1 } else { 0 };
+    }
+    ba.wrapping_shr(bb as u32)
+}
+
+#[inline]
+fn eval_bigint_binop(op: u32, ba: i128, bb: i128) -> Result<i128, EcmaError> {
+    match op {
+        0 => Ok(ba.wrapping_add(bb)),
+        1 => Ok(ba.wrapping_sub(bb)),
+        2 => Ok(ba.wrapping_mul(bb)),
+        3 => {
+            if bb == 0 {
+                Err(EcmaError::RangeError("Division by zero".into()))
+            } else {
+                Ok(ba.wrapping_div(bb))
+            }
+        }
+        4 => {
+            if bb == 0 {
+                Err(EcmaError::RangeError("Division by zero".into()))
+            } else {
+                Ok(ba.wrapping_rem(bb))
+            }
+        }
+        5 => Ok(ba & bb),
+        6 => Ok(ba | bb),
+        7 => Ok(ba ^ bb),
+        8 => Ok(jit_bigint_shl(ba, bb)),
+        9 => Ok(jit_bigint_shr(ba, bb)),
+        _ => Err(EcmaError::TypeError("Invalid BigInt binary op".into())),
+    }
+}
+
+/// Evaluates a `BigInt` binary operation without flushing live JIT registers.
+///
+/// Op codes: `0 = Add, 1 = Sub, 2 = Mul, 3 = Div, 4 = Mod, 5 = BitAnd, 6 = BitOr, 7 = BitXor,
+/// 8 = Shl, 9 = Shr`. Returns `TAG_EMPTY` when either operand is not a `BigInt` handle so the
+/// caller can fall back to the interpreter or deopt path.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_bigint_binop(
+    ctx: *mut JitContext,
+    op: u32,
+    a_bits: u64,
+    b_bits: u64,
+) -> u64 {
+    const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
+    let va = JsValue::from_bits(a_bits);
+    let vb = JsValue::from_bits(b_bits);
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            if !vm.heap.should_collect() {
+                if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
+                    if let Ok(res) = eval_bigint_binop(op, ba, bb) {
+                        let (old_fm_ptr, old_fm_len) =
+                            unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                        if let Ok(v) = vm.heap.alloc_bigint(res) {
+                            let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                            if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                                let inline_slots_ptr = vm.heap.inline_slots_raw();
+                                let slot_gen_ptr = vm.heap.slot_gen_raw();
+                                unsafe {
+                                    (*ctx).fast_meta_ptr = fm_ptr;
+                                    (*ctx).fast_meta_len = fm_len;
+                                    (*ctx).inline_slots_ptr = inline_slots_ptr;
+                                    (*ctx).slot_gen_ptr = slot_gen_ptr;
+                                }
+                            }
+                            return v.to_bits();
+                        }
+                    }
+                } else {
+                    return TAG_EMPTY;
+                }
+            }
+        }
+    }
+    with_ctx_vm_gc_retry(ctx, TAG_EMPTY, &[va, vb], |vm, _frame_idx, _proto_id| {
+        if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
+            let res = eval_bigint_binop(op, ba, bb)?;
+            Ok(vm.heap.alloc_bigint(res)?.to_bits())
+        } else {
+            Ok(TAG_EMPTY)
+        }
+    })
+}
+
 /// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
@@ -1346,6 +1466,24 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
             if !vm.heap.should_collect() {
+                if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
+                    let (old_fm_ptr, old_fm_len) =
+                        unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                    if let Ok(v) = vm.heap.alloc_bigint(ba.wrapping_add(bb)) {
+                        let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                        if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                            let inline_slots_ptr = vm.heap.inline_slots_raw();
+                            let slot_gen_ptr = vm.heap.slot_gen_raw();
+                            unsafe {
+                                (*ctx).fast_meta_ptr = fm_ptr;
+                                (*ctx).fast_meta_len = fm_len;
+                                (*ctx).inline_slots_ptr = inline_slots_ptr;
+                                (*ctx).slot_gen_ptr = slot_gen_ptr;
+                            }
+                        }
+                        return v.to_bits();
+                    }
+                }
                 let flat_str = |h: crate::value::Handle| -> Option<&str> {
                     match vm.heap.get(h) {
                         Some(HeapObject::String(s)) => s.as_flat_str(),

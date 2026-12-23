@@ -603,6 +603,42 @@ pub(crate) fn try_array_iter_next(
     Ok(Some(step))
 }
 
+/// Zero-allocation fast path for `OpCode::IteratorNext` on an unoverridden `Array` iterator.
+///
+/// Returns `Ok(Some((value, done)))` when `iter_h` is a `HeapObject::Iterator` backed by
+/// `IteratorSource::Array` and `ArrayIteratorPrototype.next` / `Iterator.prototype.next` are
+/// unoverridden, or `Ok(None)` otherwise so the caller falls back to the allocating/generic path.
+pub(crate) fn try_array_iter_next_raw(
+    vm: &mut Vm,
+    iter_h: Handle,
+) -> EcmaResult<Option<(JsValue, bool)>> {
+    let (array, index) = match vm.heap.get(iter_h) {
+        Some(HeapObject::Iterator(it)) => match it.source {
+            IteratorSource::Array { array, index } => (array, index),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if array_iter_next_override(vm, iter_h)?.is_some() {
+        return Ok(None);
+    }
+    let elem = match vm.heap.get(array) {
+        Some(HeapObject::Array(a)) => a.get(index).copied().map(JsValue::or_undefined),
+        _ => None,
+    };
+    if let Some(v) = elem {
+        if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            it.source = IteratorSource::Array {
+                array,
+                index: index + 1,
+            };
+        }
+        Ok(Some((v, false)))
+    } else {
+        Ok(Some((JsValue::undefined(), true)))
+    }
+}
+
 /// Reads `{ done, value }` from an iterator result object, returning `Ok(None)` when `done`
 /// is truthy and `Ok(Some(value))` otherwise.
 ///

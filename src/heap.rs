@@ -4032,23 +4032,31 @@ impl Heap {
                             }
                         }
                     }
-                    if let Some(crate::vm::NativeCallable::Bound {
-                        target,
-                        this_arg,
-                        bound_args,
-                    }) = natives.get(id.0 as usize)
-                    {
-                        if let Some(h) = target.as_handle() {
-                            trace_buf.push(h);
-                        }
-                        if let Some(h) = this_arg.as_handle() {
-                            trace_buf.push(h);
-                        }
-                        for v in bound_args {
-                            if let Some(h) = v.as_handle() {
+                    match natives.get(id.0 as usize) {
+                        Some(crate::vm::NativeCallable::Bound {
+                            target,
+                            this_arg,
+                            bound_args,
+                        }) => {
+                            if let Some(h) = target.as_handle() {
                                 trace_buf.push(h);
                             }
+                            if let Some(h) = this_arg.as_handle() {
+                                trace_buf.push(h);
+                            }
+                            for v in bound_args {
+                                if let Some(h) = v.as_handle() {
+                                    trace_buf.push(h);
+                                }
+                            }
                         }
+                        Some(
+                            crate::vm::NativeCallable::PromiseResolve { promise, .. }
+                            | crate::vm::NativeCallable::PromiseReject { promise, .. },
+                        ) => {
+                            trace_buf.push(*promise);
+                        }
+                        _ => {}
                     }
                 }
                 if !array_props.is_empty()
@@ -4232,6 +4240,12 @@ impl Heap {
                                         worklist.push(h);
                                     }
                                 }
+                            }
+                            Some(
+                                crate::vm::NativeCallable::PromiseResolve { promise, .. }
+                                | crate::vm::NativeCallable::PromiseReject { promise, .. },
+                            ) => {
+                                worklist.push(*promise);
                             }
                             _ => {}
                         }

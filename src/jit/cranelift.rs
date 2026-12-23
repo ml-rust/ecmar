@@ -876,6 +876,7 @@ struct HelperSigs {
     new_object_with_shape_inline: SigRef,
     new_array: SigRef,
     add_slow: SigRef,
+    bigint_binop: SigRef,
     exec_single_op: SigRef,
     str_eq: SigRef,
     is_truthy: SigRef,
@@ -970,6 +971,10 @@ impl HelperSigs {
                 .import_signature(mk(&[ptr_ty, types::I32, ptr_ty, types::I32], types::I64)),
             new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             add_slow: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            bigint_binop: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I64, types::I64],
+                types::I64,
+            )),
             exec_single_op: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
             str_eq: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I32)),
             is_truthy: builder.import_signature(mk(&[ptr_ty, types::I64], types::I32)),
@@ -1580,6 +1585,13 @@ impl<'a> IrState<'a> {
         let int_flag = self.is_int(builder, val);
         let f64_flag = self.is_f64(builder, val);
         builder.ins().bor(int_flag, f64_flag)
+    }
+
+    fn is_bigint(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
+        let shifted = builder.ins().ushr_imm(val, 32);
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, shifted, BIGINT_HANDLE_PREFIX)
     }
 
     fn is_nullish(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
@@ -10681,6 +10693,30 @@ fn emit_arith(
             .brif(both_num, num_add_blk, &[], slow_add_blk, &[]);
 
         builder.switch_to_block(slow_add_blk);
+        let both_bi = {
+            let ba = state.is_bigint(builder, a);
+            let bb = state.is_bigint(builder, b);
+            builder.ins().band(ba, bb)
+        };
+        let bi_add_blk = builder.create_block();
+        let add_slow_fallback_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(both_bi, bi_add_blk, &[], add_slow_fallback_blk, &[]);
+
+        builder.switch_to_block(bi_add_blk);
+        emit_bigint_binop_call(
+            builder,
+            state,
+            pc,
+            0,
+            a,
+            b,
+            add_slow_fallback_blk,
+            done_blk,
+        )?;
+
+        builder.switch_to_block(add_slow_fallback_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, add_slow));
@@ -10695,6 +10731,53 @@ fn emit_arith(
         builder.ins().jump(done_blk, &[]);
 
         builder.switch_to_block(num_add_blk);
+    } else {
+        let op_id = match kind {
+            ArithKind::Add => 0,
+            ArithKind::Sub => 1,
+            ArithKind::Mul => 2,
+            ArithKind::Div => 3,
+            ArithKind::Mod => 4,
+        };
+        let both_num = {
+            let na = state.is_number(builder, a);
+            let nb = state.is_number(builder, b);
+            builder.ins().band(na, nb)
+        };
+        let num_arith_blk = builder.create_block();
+        let non_num_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(both_num, num_arith_blk, &[], non_num_blk, &[]);
+
+        builder.switch_to_block(non_num_blk);
+        let both_bi = {
+            let ba = state.is_bigint(builder, a);
+            let bb = state.is_bigint(builder, b);
+            builder.ins().band(ba, bb)
+        };
+        let bi_arith_blk = builder.create_block();
+        let deopt_arith_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(both_bi, bi_arith_blk, &[], deopt_arith_blk, &[]);
+
+        builder.switch_to_block(bi_arith_blk);
+        emit_bigint_binop_call(
+            builder,
+            state,
+            pc,
+            op_id,
+            a,
+            b,
+            deopt_arith_blk,
+            done_blk,
+        )?;
+
+        builder.switch_to_block(deopt_arith_blk);
+        state.jump_deopt(builder, pc);
+
+        builder.switch_to_block(num_arith_blk);
     }
     state.unbox_number_to_var(builder, a, state.tmp_f64_a, pc);
     state.unbox_number_to_var(builder, b, state.tmp_f64_b, pc);
@@ -10808,6 +10891,37 @@ enum BitOp {
     UShr,
 }
 
+fn emit_bigint_binop_call(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    op_id: u32,
+    a: Value,
+    b: Value,
+    fallback_blk: Block,
+    done_blk: Block,
+) -> Option<()> {
+    let op_v = builder.ins().iconst(types::I32, i64::from(op_id));
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, bigint_binop));
+    let inst = builder.ins().call_indirect(
+        state.sigs.bigint_binop,
+        fn_ptr,
+        &[state.ctx_ptr, op_v, a, b],
+    );
+    let res = *builder.inst_results(inst).first()?;
+    state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
+    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, res, TAG_EMPTY);
+    let ok_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_empty, fallback_blk, &[], ok_blk, &[]);
+    builder.switch_to_block(ok_blk);
+    builder.def_var(state.tmp_i64, res);
+    builder.ins().jump(done_blk, &[]);
+    Some(())
+}
+
 fn emit_bitwise(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -10817,6 +10931,69 @@ fn emit_bitwise(
     b_reg: u16,
     op: BitOp,
 ) -> Option<bool> {
+    let bi_op_id = match op {
+        BitOp::And => Some(5u32),
+        BitOp::Or => Some(6u32),
+        BitOp::Xor => Some(7u32),
+        BitOp::Shl => Some(8u32),
+        BitOp::Shr => Some(9u32),
+        BitOp::UShr => None,
+    };
+    if let Some(op_id) = bi_op_id
+        && state.active_i32_var(dst).is_none()
+        && state.active_i32_var(a_reg).is_none()
+        && state.active_f64_var(a_reg).is_none()
+        && state.active_i32_var(b_reg).is_none()
+        && state.active_f64_var(b_reg).is_none()
+    {
+        let a = state.read_reg(builder, a_reg, pc)?;
+        let b = state.read_reg(builder, b_reg, pc)?;
+        let both_bi = {
+            let ba = state.is_bigint(builder, a);
+            let bb = state.is_bigint(builder, b);
+            builder.ins().band(ba, bb)
+        };
+        let bi_blk = builder.create_block();
+        let num_blk = builder.create_block();
+        let deopt_blk = builder.create_block();
+        let done_blk = builder.create_block();
+        builder.ins().brif(both_bi, bi_blk, &[], num_blk, &[]);
+
+        builder.switch_to_block(bi_blk);
+        emit_bigint_binop_call(builder, state, pc, op_id, a, b, deopt_blk, done_blk)?;
+
+        builder.switch_to_block(deopt_blk);
+        state.jump_deopt(builder, pc);
+
+        builder.switch_to_block(num_blk);
+        let ai = state.unbox_to_i32_or_deopt(builder, a, pc);
+        let bi = state.unbox_to_i32_or_deopt(builder, b, pc);
+        let res = match op {
+            BitOp::And => builder.ins().band(ai, bi),
+            BitOp::Or => builder.ins().bor(ai, bi),
+            BitOp::Xor => builder.ins().bxor(ai, bi),
+            BitOp::Shl => {
+                let mask = builder.ins().iconst(types::I32, 31);
+                let sh = builder.ins().band(bi, mask);
+                builder.ins().ishl(ai, sh)
+            }
+            BitOp::Shr => {
+                let mask = builder.ins().iconst(types::I32, 31);
+                let sh = builder.ins().band(bi, mask);
+                builder.ins().sshr(ai, sh)
+            }
+            BitOp::UShr => return None,
+        };
+        let boxed = state.box_i32(builder, res);
+        builder.def_var(state.tmp_i64, boxed);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let out = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, out, pc + 1)?;
+        return Some(false);
+    }
+
     let ai = state.unbox_active_to_i32(builder, a_reg, pc)?;
     let bi = state.unbox_active_to_i32(builder, b_reg, pc)?;
     let res_i = match op {

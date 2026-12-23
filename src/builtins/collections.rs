@@ -467,79 +467,19 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let promise = vm.heap.alloc_promise()?;
     let promise_val = JsValue::from_handle(promise);
     let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
-    let ar_res = std::rc::Rc::clone(&already_resolved);
-    let res_promise = promise;
-    let resolve_fn = vm.alloc_host_method_rooted(
-        Box::new(move |vm, _this, args| {
-            if ar_res.replace(true) {
-                return Ok(JsValue::undefined());
-            }
-            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-            if let Some(inner) = val.as_handle()
-                && !matches!(
-                    inner.kind(),
-                    HeapKind::String
-                        | HeapKind::Symbol
-                        | HeapKind::BigInt
-                        | HeapKind::Object
-                        | HeapKind::Function
-                        | HeapKind::Proxy
-                        | HeapKind::Promise
-                )
-            {
-                let is_pending = matches!(
-                    vm.heap.get(res_promise),
-                    Some(HeapObject::Promise(p))
-                        if matches!(p.state, crate::heap::PromiseState::Pending)
-                );
-                if is_pending {
-                    let root_mark = vm.save_roots();
-                    vm.push_root(promise_val);
-                    vm.push_root(val);
-                    let then_res = vm.get_property(val, "then");
-                    vm.restore_roots(root_mark);
-                    match then_res {
-                        Ok(then_val) if Vm::is_callable_value(then_val) => {
-                            vm.microtasks
-                                .push_back(crate::vm::Microtask::ResolveThenable {
-                                    promise: res_promise,
-                                    thenable: val,
-                                    then_fn: then_val,
-                                });
-                            return Ok(JsValue::undefined());
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            let reason = err_to_js_value(vm, &err)?;
-                            vm.reject_promise(res_promise, reason);
-                            return Ok(JsValue::undefined());
-                        }
-                    }
-                }
-            }
-            vm.fulfill_promise(res_promise, val);
-            Ok(JsValue::undefined())
-        }),
-        &[promise_val],
-    )?;
-    set_fn_meta(vm, resolve_fn, "", 1)?;
-    let ar_rej = std::rc::Rc::clone(&already_resolved);
-    let rej_promise = promise;
-    let reject_fn = vm.alloc_host_method_rooted(
-        Box::new(move |vm, _this, args| {
-            if ar_rej.replace(true) {
-                return Ok(JsValue::undefined());
-            }
-            let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(rej_promise, reason);
-            Ok(JsValue::undefined())
-        }),
-        &[promise_val],
-    )?;
-    set_fn_meta(vm, reject_fn, "", 1)?;
     let root_mark = vm.save_roots();
     vm.push_root(promise_val);
+    let resolve_id = vm.alloc_native(crate::vm::NativeCallable::PromiseResolve {
+        promise,
+        resolved: std::rc::Rc::clone(&already_resolved),
+    })?;
+    let resolve_fn = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(resolve_id))?);
     vm.push_root(resolve_fn);
+    let reject_id = vm.alloc_native(crate::vm::NativeCallable::PromiseReject {
+        promise,
+        resolved: std::rc::Rc::clone(&already_resolved),
+    })?;
+    let reject_fn = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(reject_id))?);
     vm.push_root(reject_fn);
     let call_res = vm.call_value(executor, JsValue::undefined(), &[resolve_fn, reject_fn]);
     vm.restore_roots(root_mark);

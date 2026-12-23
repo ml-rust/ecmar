@@ -293,6 +293,16 @@ pub(crate) enum NativeCallable {
         this_arg: JsValue,
         bound_args: Vec<JsValue>,
     },
+    /// Built-in Promise `resolve` function created by `new Promise(executor)`.
+    PromiseResolve {
+        promise: Handle,
+        resolved: std::rc::Rc<std::cell::Cell<bool>>,
+    },
+    /// Built-in Promise `reject` function created by `new Promise(executor)`.
+    PromiseReject {
+        promise: Handle,
+        resolved: std::rc::Rc<std::cell::Cell<bool>>,
+    },
     /// Reclaimed slot whose `HeapObject::NativeFn` was swept by major GC.
     Dead,
 }

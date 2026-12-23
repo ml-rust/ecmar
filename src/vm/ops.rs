@@ -1536,6 +1536,22 @@ impl Vm {
                     {
                         return Ok(val);
                     }
+                    if name == "name"
+                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                                .is_some()
+                        })
+                        && matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                            )
+                        )
+                    {
+                        return self.heap.alloc_string("");
+                    }
                     if name == "length"
                         && !self.native_props.get(&nid).copied().is_some_and(|p| {
                             self.heap
@@ -1543,7 +1559,18 @@ impl Vm {
                                 .is_some()
                         })
                     {
-                        return Ok(JsValue::from_int(0));
+                        let len = if matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                            )
+                        ) {
+                            1
+                        } else {
+                            0
+                        };
+                        return Ok(JsValue::from_int(len));
                     }
                     if let Some(cp) = self.native_protos.get(&nid).copied() {
                         next_proto = Some(cp);
@@ -1677,8 +1704,41 @@ impl Vm {
                     {
                         return Ok(val);
                     }
-                    if name == "length" {
-                        return Ok(JsValue::from_int(0));
+                    if name == "name"
+                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                                .is_some()
+                        })
+                        && matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                            )
+                        )
+                    {
+                        return self.heap.alloc_string("");
+                    }
+                    if name == "length"
+                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
+                            self.heap
+                                .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                                .is_some()
+                        })
+                    {
+                        let len = if matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                            )
+                        ) {
+                            1
+                        } else {
+                            0
+                        };
+                        return Ok(JsValue::from_int(len));
                     }
                     proto = self
                         .native_protos
