@@ -4189,6 +4189,8 @@ impl Vm {
                         Err(EcmaError::SyntaxError(
                             "Source phase import is not available for Source Text Modules".into(),
                         ))
+                    } else if phase == 2 {
+                        self.defer_module_specifier(&spec, &referrer, import_type.as_deref())
                     } else {
                         self.eval_module_specifier(&spec, &referrer, import_type.as_deref())
                     }

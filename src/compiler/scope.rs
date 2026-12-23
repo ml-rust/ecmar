@@ -776,6 +776,9 @@ impl Compiler {
                 body,
             } => self.compile_for_in_with_result(*kind, pattern, object, body, Some(result_reg)),
             Stmt::Try(try_stmt) => self.compile_try_with_result(try_stmt, Some(result_reg)),
+            Stmt::With { object, body } => {
+                self.compile_with_with_result(object, body, Some(result_reg))
+            }
             Stmt::Block(stmts) => {
                 if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
                     if !stmts.iter().all(stmt_has_empty_completion) {

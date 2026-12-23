@@ -1586,6 +1586,14 @@ fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId,
     Some((o.shape(), keys.len()))
 }
 
+fn append_lazy_regexp_match_keys(vm: &Vm, h: Handle, keys: &mut Vec<String>) {
+    if h.kind() == HeapKind::Array && vm.get_regexp_match(h).is_some() {
+        keys.push("index".into());
+        keys.push("input".into());
+        keys.push("groups".into());
+    }
+}
+
 fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     if target.is_nullish() {
@@ -1634,6 +1642,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             }
             _ => {
                 let mut keys = vm.own_keys(target);
+                append_lazy_regexp_match_keys(vm, h, &mut keys);
                 sort_ordinary_string_keys(&mut keys);
                 keys
             }
@@ -1704,6 +1713,7 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
         } else {
             let mut keys = vm.own_keys(target);
+            append_lazy_regexp_match_keys(vm, h, &mut keys);
             sort_ordinary_string_keys(&mut keys);
             if matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn) {
                 reorder_function_intrinsic_keys(&mut keys);
@@ -1796,6 +1806,7 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             }
         } else {
             let mut keys = vm.own_keys(target);
+            append_lazy_regexp_match_keys(vm, h, &mut keys);
             sort_ordinary_string_keys(&mut keys);
             if matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn) {
                 reorder_function_intrinsic_keys(&mut keys);
@@ -2143,11 +2154,97 @@ fn get_desc_prop(
     desc_h: Handle,
     key: &str,
 ) -> EcmaResult<Option<JsValue>> {
-    if has_desc_prop(vm, desc_val, desc_h, key) {
+    let has = if desc_h.kind() == HeapKind::Proxy {
+        let key_val = vm.heap.alloc_string(key.to_owned())?;
+        crate::builtins::proxy::proxy_has(vm, desc_h, key_val)?
+    } else {
+        has_desc_prop(vm, desc_val, desc_h, key)
+    };
+    if has {
         Ok(Some(vm.get_property(desc_val, key)?))
     } else {
         Ok(None)
     }
+}
+
+fn normalize_property_descriptor(vm: &mut Vm, desc_val: JsValue) -> EcmaResult<JsValue> {
+    let Some(desc_h) = desc_val.as_handle().filter(|h| is_object_like_handle(*h)) else {
+        return Err(EcmaError::TypeError(
+            "Property description must be an object".into(),
+        ));
+    };
+    let own_enumerable = get_desc_prop(vm, desc_val, desc_h, "enumerable")?;
+    let own_configurable = get_desc_prop(vm, desc_val, desc_h, "configurable")?;
+    let own_value = get_desc_prop(vm, desc_val, desc_h, "value")?;
+    let own_writable = get_desc_prop(vm, desc_val, desc_h, "writable")?;
+    let own_get = get_desc_prop(vm, desc_val, desc_h, "get")?;
+    let own_set = get_desc_prop(vm, desc_val, desc_h, "set")?;
+
+    let req_get = match own_get {
+        Some(v) => Some(check_callable(v, "Getter")?),
+        None => None,
+    };
+    let req_set = match own_set {
+        Some(v) => Some(check_callable(v, "Setter")?),
+        None => None,
+    };
+
+    let is_accessor = req_get.is_some() || req_set.is_some();
+    let has_data = own_value.is_some() || own_writable.is_some();
+    if is_accessor && has_data {
+        return Err(EcmaError::TypeError(
+            "Invalid property descriptor: cannot specify both accessors and value/writable".into(),
+        ));
+    }
+
+    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let attrs = PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT);
+    if is_accessor {
+        if let Some(v) = own_get {
+            let _ = vm
+                .heap
+                .define_property(out, "get", v, attrs, &mut vm.shapes)?;
+        }
+        if let Some(v) = own_set {
+            let _ = vm
+                .heap
+                .define_property(out, "set", v, attrs, &mut vm.shapes)?;
+        }
+    } else {
+        if let Some(v) = own_value {
+            let _ = vm
+                .heap
+                .define_property(out, "value", v, attrs, &mut vm.shapes)?;
+        }
+        if let Some(v) = own_writable {
+            let _ = vm.heap.define_property(
+                out,
+                "writable",
+                JsValue::from_bool(vm.is_truthy(v)),
+                attrs,
+                &mut vm.shapes,
+            )?;
+        }
+    }
+    if let Some(v) = own_enumerable {
+        let _ = vm.heap.define_property(
+            out,
+            "enumerable",
+            JsValue::from_bool(vm.is_truthy(v)),
+            attrs,
+            &mut vm.shapes,
+        )?;
+    }
+    if let Some(v) = own_configurable {
+        let _ = vm.heap.define_property(
+            out,
+            "configurable",
+            JsValue::from_bool(vm.is_truthy(v)),
+            attrs,
+            &mut vm.shapes,
+        )?;
+    }
+    Ok(JsValue::from_handle(out))
 }
 
 fn array_existing_element_desc(
@@ -2798,11 +2895,7 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {
-        if !desc.as_handle().is_some_and(is_object_like_handle) {
-            return Err(EcmaError::TypeError(
-                "Property description must be an object".into(),
-            ));
-        }
+        let normalized_desc = normalize_property_descriptor(vm, desc)?;
         let key_arg = if raw_key
             .as_handle()
             .is_some_and(|kh| kh.kind() == HeapKind::Symbol)
@@ -2811,7 +2904,7 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         } else {
             vm.heap.alloc_string(key.clone())?
         };
-        let ok = crate::builtins::proxy::proxy_define_property(vm, h, key_arg, desc)?;
+        let ok = crate::builtins::proxy::proxy_define_property(vm, h, key_arg, normalized_desc)?;
         if !ok {
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property: {key}"
@@ -4716,9 +4809,7 @@ fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
     while let Some(p) = vm.heap.proxy(cur) {
         let (target, handler) = (p.target, p.handler);
         let has_trap = handler.as_handle().is_some_and(|hh| {
-            vm.heap
-                .get_own_property(hh, "ownKeys", &vm.shapes)
-                .is_some()
+            hh.kind() == HeapKind::Proxy || vm.has_property_str(handler, "ownKeys")
         });
         if has_trap {
             return crate::builtins::proxy_own_keys(vm, cur);

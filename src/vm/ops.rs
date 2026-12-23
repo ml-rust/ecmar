@@ -2801,6 +2801,19 @@ impl Vm {
             }
             HeapKind::Function => {
                 if name == "prototype" {
+                    if let Some(f) = self.heap.func(handle) {
+                        let non_writable = f.props().is_some_and(|bag| {
+                            self.heap
+                                .get_property_descriptor(bag, "prototype", &self.shapes)
+                                .is_some_and(|(_, d)| !d.attrs.writable)
+                        }) || self
+                            .protos
+                            .get(f.proto_id() as usize)
+                            .is_some_and(|p| p.is_class_ctor);
+                        if non_writable {
+                            return Ok(());
+                        }
+                    }
                     if let Some(ph) = val.as_handle() {
                         let props = if let Some(mut f) = self.heap.func_mut(handle) {
                             f.set_prototype(Some(ph));

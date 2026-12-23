@@ -77,11 +77,15 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .define_property(proto, "valueOf", val_of, non_enum, &mut vm.shapes)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "BigInt")?;
 
-    let ctor = vm.alloc_builtin(bigint_ctor)?;
+    let ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: bigint_ctor,
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(ctor_id))?);
     set_fn_meta(vm, ctor, "BigInt", 1)?;
-    if let Some(nid) = ctor
-        .as_handle()
-        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    if let Some(h) = ctor.as_handle()
+        && let Some(nid) = vm.heap.native_fn(h).map(|id| id.0)
     {
         let as_int_n = vm.alloc_builtin(bigint_as_int_n)?;
         let as_uint_n = vm.alloc_builtin(bigint_as_uint_n)?;
@@ -89,7 +93,17 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         set_fn_meta(vm, as_uint_n, "asUintN", 2)?;
         vm.set_native_prop(nid, "asIntN", as_int_n)?;
         vm.set_native_prop(nid, "asUintN", as_uint_n)?;
-        vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
+        let bag = vm.resolve_prop_target(h)?;
+        let proto_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        let _ = vm.heap.define_property(
+            bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
     }
     let _ = vm
         .heap
@@ -124,6 +138,9 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<crate::bigint
 }
 
 fn bigint_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if vm.active_new_target.is_some_and(|nt| !nt.is_undefined()) {
+        return Err(EcmaError::TypeError("BigInt is not a constructor".into()));
+    }
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some(n) = val.as_int() {
         return vm.heap.alloc_bigint(i128::from(n));
@@ -160,8 +177,9 @@ fn bigint_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         None => 10u32,
         Some(v) if v.is_undefined() => 10u32,
         Some(v) => {
-            let r = vm.to_number(v) as i32;
-            if !(2..=36).contains(&r) {
+            let num = vm.to_number_checked(v)?;
+            let r = if num.is_nan() { 0.0 } else { num.trunc() };
+            if !(2.0..=36.0).contains(&r) {
                 return Err(EcmaError::RangeError(
                     "toString() radix argument must be between 2 and 36".into(),
                 ));

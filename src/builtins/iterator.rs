@@ -75,8 +75,31 @@ fn async_from_sync_next_method(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let (sync, next) = require_async_from_sync(vm, this)?;
-    let input = args.first().copied().unwrap_or_else(JsValue::undefined);
-    vm.async_from_sync_next(sync, next, input)
+    if let Some(&input) = args.first() {
+        return vm.async_from_sync_next(sync, next, input);
+    }
+    let root_mark = vm.save_roots();
+    vm.push_root(sync);
+    vm.push_root(next);
+    let res = (|| -> EcmaResult<JsValue> {
+        let capability = vm.heap.alloc_promise()?;
+        vm.push_root(JsValue::from_handle(capability));
+        let step = if next.is_undefined() {
+            vm.iterator_step(sync, JsValue::undefined(), true)
+        } else if Vm::is_callable_value(next) {
+            vm.call_value(next, sync, &[])
+                .map(crate::vm::IterStep::Object)
+        } else {
+            Err(EcmaError::TypeError(
+                "Iterator next is not a function".into(),
+            ))
+        };
+        let parts = step.and_then(|step| vm.sync_step_parts(step));
+        vm.async_from_sync_continue(capability, sync, parts, true)?;
+        Ok(JsValue::from_handle(capability))
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn async_from_sync_return_method(

@@ -2239,10 +2239,16 @@ fn try_unicode_prop_alias(
 const JS_WHITESPACE_CLASS_BODY: &str = "\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}";
 const JS_WHITESPACE_CLASS: &str = "[\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
 const JS_NON_WHITESPACE_CLASS: &str = "[^\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
+const JS_UI_WORD_CLASS_BODY: &str = "a-zA-Z0-9_\\u{017F}\\u{212A}";
+const JS_UI_WORD_CLASS: &str = "[a-zA-Z0-9_\\u{017F}\\u{212A}]";
+const JS_UI_NON_WORD_CLASS: &str = "[^a-zA-Z0-9_\\u{017F}\\u{212A}]";
+const JS_UI_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}]))";
+const JS_UI_NON_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}]))";
 
 fn translate_js_pattern(
     source: &str,
     has_u_or_v: bool,
+    initial_ignore_case: bool,
     initial_multiline: bool,
     initial_dot_all: bool,
 ) -> String {
@@ -2255,9 +2261,10 @@ fn translate_js_pattern(
     let mut expecting_range_end = false;
     let mut after_range = false;
     let mut can_quantify = false;
+    let mut ignore_case = initial_ignore_case;
     let mut dot_all = initial_dot_all;
     let mut multiline = initial_multiline;
-    let mut flag_stack: Vec<(bool, bool)> = Vec::new();
+    let mut flag_stack: Vec<(bool, bool, bool)> = Vec::new();
     while i < chars.len() {
         let ch = chars[i];
         if in_class {
@@ -2329,6 +2336,9 @@ fn translate_js_pattern(
                         after_shorthand = false;
                     } else if next == 's' {
                         out.push_str(JS_WHITESPACE_CLASS_BODY);
+                        after_shorthand = true;
+                    } else if next == 'w' && has_u_or_v && ignore_case {
+                        out.push_str(JS_UI_WORD_CLASS_BODY);
                         after_shorthand = true;
                     } else {
                         out.push('\\');
@@ -2461,6 +2471,18 @@ fn translate_js_pattern(
                     } else if next == 'S' {
                         out.push_str(JS_NON_WHITESPACE_CLASS);
                         i += 2;
+                    } else if next == 'w' && has_u_or_v && ignore_case {
+                        out.push_str(JS_UI_WORD_CLASS);
+                        i += 2;
+                    } else if next == 'W' && has_u_or_v && ignore_case {
+                        out.push_str(JS_UI_NON_WORD_CLASS);
+                        i += 2;
+                    } else if next == 'b' && has_u_or_v && ignore_case {
+                        out.push_str(JS_UI_WORD_BOUNDARY);
+                        i += 2;
+                    } else if next == 'B' && has_u_or_v && ignore_case {
+                        out.push_str(JS_UI_NON_WORD_BOUNDARY);
+                        i += 2;
                     } else if matches!(next, 'p' | 'P' | 'u')
                         && i + 2 < chars.len()
                         && chars[i + 2] == '{'
@@ -2470,8 +2492,20 @@ fn translate_js_pattern(
                             j += 1;
                         }
                         if j < chars.len() {
-                            for &c in &chars[i..=j] {
-                                out.push(c);
+                            let is_lu = has_u_or_v
+                                && ignore_case
+                                && matches!(next, 'p' | 'P')
+                                && chars[i + 3..j].iter().eq(['L', 'u'].iter());
+                            if is_lu {
+                                if next == 'p' {
+                                    out.push_str(r"(?:\p{Lu}|\p{Ll}|\p{Lt})");
+                                } else {
+                                    out.push_str(r"(?:\P{Lu}|[a-z])");
+                                }
+                            } else {
+                                for &c in &chars[i..=j] {
+                                    out.push(c);
+                                }
                             }
                             i = j + 1;
                         } else {
@@ -2524,7 +2558,7 @@ fn translate_js_pattern(
                     i += 1;
                 }
                 '(' => {
-                    flag_stack.push((dot_all, multiline));
+                    flag_stack.push((ignore_case, dot_all, multiline));
                     out.push('(');
                     i += 1;
                     can_quantify = false;
@@ -2566,6 +2600,8 @@ fn translate_js_pattern(
                                         for &c in &chars[i..j] {
                                             if c == '-' {
                                                 in_remove = true;
+                                            } else if c == 'i' {
+                                                ignore_case = !in_remove;
                                             } else if c == 's' {
                                                 dot_all = !in_remove;
                                             } else if c == 'm' {
@@ -2583,7 +2619,8 @@ fn translate_js_pattern(
                     }
                 }
                 ')' => {
-                    if let Some((prev_s, prev_m)) = flag_stack.pop() {
+                    if let Some((prev_i, prev_s, prev_m)) = flag_stack.pop() {
+                        ignore_case = prev_i;
                         dot_all = prev_s;
                         multiline = prev_m;
                     }
@@ -6700,7 +6737,7 @@ fn build_effective_pattern(
     dot_all: bool,
     has_u_or_v: bool,
 ) -> String {
-    let translated = translate_js_pattern(source, has_u_or_v, multiline, dot_all);
+    let translated = translate_js_pattern(source, has_u_or_v, ignore_case, multiline, dot_all);
     if !ignore_case && !multiline && !dot_all {
         return translated;
     }
@@ -7169,11 +7206,15 @@ fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
                             changed = true;
                         }
                     } else {
-                        for (idx, _) in &candidates {
-                            out.push_str("(?:\\");
+                        out.push_str("(?:");
+                        for (k, (idx, _)) in candidates.iter().enumerate() {
+                            if k > 0 {
+                                out.push('|');
+                            }
+                            out.push('\\');
                             out.push_str(&idx.to_string());
-                            out.push(')');
                         }
+                        out.push(')');
                         changed = true;
                     }
                     i = name_start + rel_end + 1;

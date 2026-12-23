@@ -338,6 +338,78 @@ impl Vm {
         self.get_or_alloc_module_namespace(&resolved, raw_ns)
     }
 
+    /// Resolves and defers a module `specifier` relative to `referrer` (`import.defer`).
+    ///
+    /// Per ECMA-262 `ContinueDynamicImport`, any transitive dependencies that contain
+    /// top-level `await` (and their synchronous dependencies) are evaluated eagerly,
+    /// while the deferred module itself remains unevaluated until first access.
+    pub(crate) fn defer_module_specifier(
+        &mut self,
+        specifier: &str,
+        referrer: &str,
+        import_type: Option<&str>,
+    ) -> EcmaResult<Handle> {
+        let (resolved, proxy_h) = self
+            .resolve_and_defer_module(specifier, referrer, import_type)
+            .map_err(|(_, e)| e)?;
+        if import_type.is_none() {
+            let mut seen = HashSet::new();
+            let mut async_deps = Vec::new();
+            self.gather_async_transitive_deps(&resolved, &mut seen, &mut async_deps)?;
+            for (dep_url, dep_src) in async_deps {
+                self.load_and_eval_module(&dep_url, &dep_src, None)
+                    .map_err(|(_, e)| e)?;
+            }
+        }
+        Ok(proxy_h)
+    }
+
+    fn gather_async_transitive_deps(
+        &self,
+        resolved: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) -> EcmaResult<()> {
+        if !seen.insert(resolved.to_owned()) {
+            return Ok(());
+        }
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if self.modules.contains_key(resolved)
+            || MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned())))
+        {
+            return Ok(());
+        }
+        let Some(loader) = self.module_loader.as_ref() else {
+            return Ok(());
+        };
+        let source = loader.load(resolved, None)?;
+        let program = Parser::parse_module_source(&source)?;
+        if has_top_level_await(&program.body) {
+            out.push((resolved.to_owned(), source));
+            return Ok(());
+        }
+        let mut child_specs: Vec<String> = Vec::new();
+        for stmt in &program.body {
+            match stmt {
+                Stmt::Import(imp) if !imp.deferred && !imp.source_phase => {
+                    child_specs.push(imp.source.clone());
+                }
+                Stmt::Export(ExportDecl::Named {
+                    source: Some(src), ..
+                })
+                | Stmt::Export(ExportDecl::All { source: src, .. }) => {
+                    child_specs.push(src.clone());
+                }
+                _ => {}
+            }
+        }
+        for spec in child_specs {
+            let child_url = loader.resolve(&spec, resolved)?;
+            self.gather_async_transitive_deps(&child_url, seen, out)?;
+        }
+        Ok(())
+    }
+
     fn get_or_alloc_module_namespace(
         &mut self,
         resolved: &str,
@@ -631,6 +703,15 @@ impl Vm {
         let resolved = loader
             .resolve(specifier, referrer)
             .map_err(|e| (EvalPhase::Resolution, e))?;
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if let Some((err, exc_val)) =
+            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.clone())).cloned())
+        {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
         if let Some(existing) = self.modules.get(&resolved).copied() {
             return Ok((resolved, existing));
         }
@@ -1554,5 +1635,128 @@ fn collect_pattern_names(pattern: &crate::ast::Pattern, out: &mut HashMap<String
                 }
             }
         }
+    }
+}
+
+fn has_top_level_await(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_await)
+}
+
+fn stmt_has_await(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_await),
+        Stmt::Labeled { body, .. } => stmt_has_await(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_await(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_await) || has_top_level_await(&c.body)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_await(cond)
+                || stmt_has_await(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_await)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_await(cond) || stmt_has_await(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls
+                    .iter()
+                    .any(|(_, e)| e.as_ref().is_some_and(expr_has_await)),
+                Some(crate::ast::ForInit::Expr(e)) => expr_has_await(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_await)
+                || update.as_ref().is_some_and(expr_has_await)
+                || stmt_has_await(body)
+        }
+        Stmt::ForOf {
+            iterable,
+            body,
+            is_await,
+            ..
+        } => *is_await || expr_has_await(iterable) || stmt_has_await(body),
+        Stmt::ForIn { object, body, .. } => expr_has_await(object) || stmt_has_await(body),
+        Stmt::Try(t) => {
+            has_top_level_await(&t.block)
+                || t.catch_body.as_deref().is_some_and(has_top_level_await)
+                || t.finally_body.as_deref().is_some_and(has_top_level_await)
+        }
+        Stmt::With { object, body } => expr_has_await(object) || stmt_has_await(body),
+        Stmt::Export(ex) => match ex {
+            ExportDecl::Default(e) => expr_has_await(e),
+            ExportDecl::Decl(s) => stmt_has_await(s),
+            ExportDecl::Named { .. } | ExportDecl::All { .. } => false,
+        },
+    }
+}
+
+fn expr_has_await(expr: &crate::ast::Expr) -> bool {
+    expr.any_along_spine(node_has_await)
+}
+
+fn node_has_await(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::{ArrayElem, CallArg, Expr, ObjectProp};
+    match expr {
+        Expr::Await(_) => true,
+        Expr::Function(_) | Expr::Class(_) => false,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::Super
+        | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            ArrayElem::Value(x) | ArrayElem::Spread(x) => expr_has_await(x),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            ObjectProp::KeyValue { key, value, .. } => expr_has_await(key) || expr_has_await(value),
+            ObjectProp::Accessor { key, computed, .. } => *computed && expr_has_await(key),
+            ObjectProp::Spread(x) => expr_has_await(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
+        Expr::Unary { arg, .. } => expr_has_await(arg),
+        Expr::Update { target, .. } => expr_has_await(target),
+        Expr::Binary { right, .. } => expr_has_await(right),
+        Expr::HasPrivate { object, .. } => expr_has_await(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_has_await(cond) || expr_has_await(then_expr) || expr_has_await(else_expr),
+        Expr::Assign { target, value, .. } => expr_has_await(target) || expr_has_await(value),
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_await(index),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            CallArg::Value(x) | CallArg::Spread(x) => expr_has_await(x),
+        }),
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
+        Expr::DynamicImport {
+            spec: e, options, ..
+        } => expr_has_await(e) || options.as_deref().is_some_and(expr_has_await),
     }
 }

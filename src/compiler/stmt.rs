@@ -4134,7 +4134,7 @@ impl Compiler {
                 )?;
                 self.set_local_tdz(r, true);
                 tdz_regs.push(r);
-            } else if !self.cur()?.is_script {
+            } else {
                 let mut names = std::collections::HashSet::new();
                 super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
                 for name in names {
@@ -4254,7 +4254,15 @@ impl Compiler {
             self.emit_sync_local(val_reg)?;
         }
         if item_reg.is_none() {
-            self.emit_bind_pattern(pattern, val_reg, kind)?;
+            let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
+            if flip_script {
+                self.cur_mut()?.is_script = false;
+            }
+            let bind_res = self.emit_bind_pattern(pattern, val_reg, kind);
+            if flip_script {
+                self.cur_mut()?.is_script = true;
+            }
+            bind_res?;
         }
 
         let body_res = match result_reg {
@@ -4327,8 +4335,20 @@ impl Compiler {
     }
 
     fn compile_with(&mut self, object: &Expr, body: &Stmt) -> EcmaResult<()> {
+        self.compile_with_with_result(object, body, None)
+    }
+
+    pub(super) fn compile_with_with_result(
+        &mut self,
+        object: &Expr,
+        body: &Stmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let obj_reg = self.alloc_temp()?;
         self.compile_expr(object, obj_reg)?;
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         self.cur_mut()?.emit(OpCode::PushWith { obj: obj_reg });
         let loop_depth = self.cur()?.loops.len();
         let state = self.cur_mut()?;
@@ -4339,7 +4359,10 @@ impl Compiler {
             loop_depth,
             is_with: true,
         });
-        let res = self.compile_stmt(body);
+        let res = match result_reg {
+            Some(r) => self.compile_script_stmt(body, r),
+            None => self.compile_stmt(body),
+        };
         let state = self.cur_mut()?;
         state.try_stack.pop();
         state.with_depth = state.with_depth.saturating_sub(1);

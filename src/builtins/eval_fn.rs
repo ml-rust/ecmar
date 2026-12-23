@@ -277,7 +277,7 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         if strict && !program.body.is_empty() {
             program.body.insert(1, Vm::void_zero_stmt());
         }
-        if strict {
+        if strict || body_has_use_strict(&eval_src) {
             Vm::isolate_strict_eval_vars(&mut program);
         }
         let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;

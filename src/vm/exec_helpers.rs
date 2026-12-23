@@ -826,7 +826,7 @@ impl Vm {
                 self.bump_proto_epoch();
             }
             if let Some(mut f) = self.heap.func_mut(sub_h) {
-                f.set_super_ctor(None);
+                f.set_super_ctor(self.function_proto);
                 f.set_proto(self.function_proto);
             }
             return Ok(());
@@ -1038,10 +1038,14 @@ impl Vm {
                 }
             }
             HeapKind::Function => {
-                if key == "prototype" || key == "name" {
+                let func = self.heap.func(start);
+                if key == "name"
+                    || (key == "prototype"
+                        && func.is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto()))
+                {
                     return None;
                 }
-                if let Some(f) = self.heap.func(start)
+                if let Some(f) = func
                     && let Some(props) = f.props()
                     && self
                         .heap
@@ -1050,7 +1054,7 @@ impl Vm {
                 {
                     return None;
                 }
-                match self.heap.func(start) {
+                match func {
                     Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
@@ -1115,7 +1119,9 @@ impl Vm {
                     );
                 }
                 Some(CellRef::Function(f)) => {
-                    if key == "prototype" || key == "name" {
+                    if (key == "prototype" && (f.prototype().is_some() || f.has_lazy_proto()))
+                        || key == "name"
+                    {
                         return None;
                     }
                     if let Some(props) = f.props()
@@ -1197,10 +1203,14 @@ impl Vm {
                 self.effective_builtin_proto(handle, self.array_proto)
             }
             HeapKind::Function => {
-                if key == "prototype" || key == "name" {
+                let func = self.heap.func(handle);
+                if key == "name"
+                    || (key == "prototype"
+                        && func.is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto()))
+                {
                     return true;
                 }
-                if let Some(f) = self.heap.func(handle)
+                if let Some(f) = func
                     && let Some(props) = f.props()
                     && self
                         .heap
@@ -1209,7 +1219,7 @@ impl Vm {
                 {
                     return true;
                 }
-                match self.heap.func(handle) {
+                match func {
                     Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
@@ -1348,7 +1358,9 @@ impl Vm {
                     cur = o.proto();
                 }
                 Some(CellRef::Function(f)) => {
-                    if key == "prototype" || key == "name" {
+                    if (key == "prototype" && (f.prototype().is_some() || f.has_lazy_proto()))
+                        || key == "name"
+                    {
                         return true;
                     }
                     if let Some(props) = f.props()
@@ -1561,7 +1573,7 @@ impl Vm {
 
     /// Lazily materializes and caches a non-arrow function's `.prototype` object.
     pub(crate) fn ensure_fn_prototype(&mut self, fn_handle: Handle) -> EcmaResult<Option<Handle>> {
-        let (is_async, is_generator) = match self.heap.func(fn_handle) {
+        let (is_async, is_generator, is_class_ctor) = match self.heap.func(fn_handle) {
             Some(f) => {
                 if f.prototype().is_some() {
                     return Ok(f.prototype());
@@ -1569,7 +1581,11 @@ impl Vm {
                 if !f.has_lazy_proto() {
                     return Ok(None);
                 }
-                (f.is_async(), f.is_generator())
+                let is_class_ctor = self
+                    .protos
+                    .get(f.proto_id() as usize)
+                    .is_some_and(|p| p.is_class_ctor);
+                (f.is_async(), f.is_generator(), is_class_ctor)
             }
             _ => return Ok(None),
         };
@@ -1604,9 +1620,40 @@ impl Vm {
                 &mut self.shapes,
             );
         }
-        if let Some(mut f) = self.heap.func_mut(fn_handle) {
+        let existing_props = if let Some(mut f) = self.heap.func_mut(fn_handle) {
             f.set_prototype(Some(po));
             f.set_has_lazy_proto(false);
+            f.props()
+        } else {
+            None
+        };
+        if is_class_ctor {
+            let bag = match existing_props {
+                Some(p) => p,
+                None => {
+                    let p = self.heap.alloc_object(self.object_proto)?;
+                    if let Some(mut f) = self.heap.func_mut(fn_handle) {
+                        f.set_props(Some(p));
+                    }
+                    p
+                }
+            };
+            if self
+                .heap
+                .get_own_property(bag, "prototype", &self.shapes)
+                .is_none()
+            {
+                let desc = crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(false, false, false),
+                );
+                let _ = self.heap.define_property(
+                    bag,
+                    "prototype",
+                    JsValue::from_handle(po),
+                    desc,
+                    &mut self.shapes,
+                );
+            }
         }
         self.heap.write_barrier(fn_handle.index() as usize);
         Ok(Some(po))
