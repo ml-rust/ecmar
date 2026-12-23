@@ -2,7 +2,6 @@
 
 use crate::builtins::error_builtins::alloc_error_object;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::HeapKind;
 use crate::value::JsValue;
@@ -30,10 +29,10 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
 }
 
 fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
-    let Some(nid) = fn_val.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) else {
+    let Some(nid) = fn_val
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    else {
         return Ok(());
     };
     let bag = match vm.native_props.get(&nid).copied() {

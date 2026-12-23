@@ -45,6 +45,10 @@ use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, Property
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
 
+mod view;
+
+pub use view::{ArrayView, ArrayViewMut, CellMut, CellRef, FnView, FnViewMut, ObjView, ObjViewMut};
+
 /// Minimum combined byte length before concatenation allocates a lazy [`JsString::Cons`] rope node.
 pub const CONS_MIN_BYTES: usize = 32;
 
@@ -2632,8 +2636,10 @@ impl Heap {
     }
 
     /// Borrows a heap object by handle.
+    ///
+    /// Only heap internals use this. Other code goes through the typed views.
     #[inline]
-    pub fn get(&self, handle: Handle) -> Option<&HeapObject> {
+    pub(in crate::heap) fn get(&self, handle: Handle) -> Option<&HeapObject> {
         self.slots.get(handle.index() as usize)?.as_ref()
     }
 
@@ -2642,15 +2648,21 @@ impl Heap {
     /// Invalidates its `fast_meta` entry to [`FAST_META_SLOW`] before returning so callers
     /// cannot leave a stale `data_ptr` or `shape_or_tag` visible to native JIT code.
     #[inline]
-    pub fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
+    pub(in crate::heap) fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
         let idx = handle.index() as usize;
+        self.prepare_write(idx);
+        self.slots.get_mut(idx)?.as_mut()
+    }
+
+    /// Clears the `fast_meta` entry at `idx` and runs the write barrier before a cell write.
+    #[inline]
+    fn prepare_write(&mut self, idx: usize) {
         if self.fast_meta_enabled
             && let Some(fm) = self.fast_meta.get_mut(idx)
         {
             *fm = FastSlotMeta::default();
         }
         self.write_barrier(idx);
-        self.slots.get_mut(idx)?.as_mut()
     }
 
     /// Returns the string contents if `handle` references a string object.

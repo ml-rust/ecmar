@@ -1,7 +1,6 @@
 //! `BigInt` global constructor, `BigInt.asIntN`, `BigInt.asUintN`, and prototype methods.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
@@ -80,10 +79,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 
     let ctor = vm.alloc_builtin(bigint_ctor)?;
     set_fn_meta(vm, ctor, "BigInt", 1)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         let as_int_n = vm.alloc_builtin(bigint_as_int_n)?;
         let as_uint_n = vm.alloc_builtin(bigint_as_uint_n)?;
         set_fn_meta(vm, as_int_n, "asIntN", 2)?;

@@ -1,7 +1,7 @@
 //! Promise settlement, reactions, and FIFO microtask queue execution.
 
 use crate::error::EcmaResult;
-use crate::heap::{HeapObject, PromiseReaction, PromiseState};
+use crate::heap::{PromiseReaction, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{Microtask, Vm};
 
@@ -22,10 +22,10 @@ impl Vm {
     /// Implements ECMA-262 Promise resolution adoption when `value` is a `Promise`
     /// or a custom thenable with a callable `.then` method.
     pub(crate) fn fulfill_promise(&mut self, handle: Handle, value: JsValue) {
-        let is_pending = matches!(
-            self.heap.get(handle),
-            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending)
-        );
+        let is_pending = self
+            .heap
+            .promise(handle)
+            .is_some_and(|p| matches!(p.state, PromiseState::Pending));
         if !is_pending {
             return;
         }
@@ -69,8 +69,8 @@ impl Vm {
                 }
             }
         }
-        let reactions = match self.heap.get_mut(handle) {
-            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending) => {
+        let reactions = match self.heap.promise_mut(handle) {
+            Some(p) if matches!(p.state, PromiseState::Pending) => {
                 p.state = PromiseState::Fulfilled(value);
                 std::mem::take(&mut p.reactions)
             }
@@ -103,8 +103,8 @@ impl Vm {
 
     /// Rejects a promise and enqueues any attached reactions in FIFO order.
     pub(crate) fn reject_promise(&mut self, handle: Handle, reason: JsValue) {
-        let reactions = match self.heap.get_mut(handle) {
-            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending) => {
+        let reactions = match self.heap.promise_mut(handle) {
+            Some(p) if matches!(p.state, PromiseState::Pending) => {
                 p.state = PromiseState::Rejected(reason);
                 std::mem::take(&mut p.reactions)
             }
@@ -148,8 +148,8 @@ impl Vm {
         on_rejected: Option<JsValue>,
     ) -> EcmaResult<JsValue> {
         let result_promise = self.heap.alloc_promise()?;
-        let state = match self.heap.get(promise) {
-            Some(HeapObject::Promise(p)) => p.state.clone(),
+        let state = match self.heap.promise(promise) {
+            Some(p) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
         };
         if on_rejected.is_some() {
@@ -157,7 +157,7 @@ impl Vm {
         }
         match state {
             PromiseState::Pending => {
-                if let Some(HeapObject::Promise(p)) = self.heap.get_mut(promise) {
+                if let Some(p) = self.heap.promise_mut(promise) {
                     p.reactions.push(PromiseReaction::Then {
                         result_promise,
                         on_fulfilled,
@@ -195,7 +195,7 @@ impl Vm {
 
     fn format_rejection_reason(&mut self, reason: JsValue) -> String {
         if let Some(h) = reason.as_handle()
-            && matches!(self.heap.get(h), Some(HeapObject::Object(_)))
+            && self.heap.obj(h).is_some()
         {
             let name = self
                 .get_property(reason, "name")

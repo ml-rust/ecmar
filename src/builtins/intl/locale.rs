@@ -1,7 +1,6 @@
 //! BCP 47 locale parser, canonicalizer, likely-subtags resolver, and `Intl.Locale`.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
@@ -1118,19 +1117,17 @@ fn locale_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn locale_maximize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let loc = extract_locale(vm, this)?;
-    let proto = this.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => o.proto,
-        _ => None,
-    });
+    let proto = this
+        .as_handle()
+        .and_then(|h| vm.heap.obj(h).and_then(|o| o.proto()));
     alloc_locale_obj(vm, proto, &loc.maximized())
 }
 
 fn locale_minimize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let loc = extract_locale(vm, this)?;
-    let proto = this.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => o.proto,
-        _ => None,
-    });
+    let proto = this
+        .as_handle()
+        .and_then(|h| vm.heap.obj(h).and_then(|o| o.proto()));
     alloc_locale_obj(vm, proto, &loc.minimized())
 }
 

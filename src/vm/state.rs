@@ -7,7 +7,7 @@ use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::fxhash::FxHashMap;
-use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
+use crate::heap::{CellRef, DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
@@ -1811,7 +1811,7 @@ impl Vm {
     /// Detaches an `ArrayBuffer`, clearing its backing store and marking it dirty.
     pub fn detach_array_buffer(&mut self, value: JsValue) -> EcmaResult<()> {
         if let Some(handle) = value.as_handle()
-            && let Some(HeapObject::ArrayBuffer(buf)) = self.heap.get_mut(handle)
+            && let Some(buf) = self.heap.array_buffer_mut(handle)
         {
             buf.detached = true;
             buf.data.clear();
@@ -2176,7 +2176,7 @@ impl Vm {
     /// Tags an already-allocated builtin callable with a [`crate::ic::BuiltinId`].
     pub(crate) fn tag_builtin(&mut self, fn_val: JsValue, tag: crate::ic::BuiltinId) {
         if let Some(handle) = fn_val.as_handle()
-            && let Some(HeapObject::NativeFn(id)) = self.heap.get(handle)
+            && let Some(id) = self.heap.native_fn(handle)
             && let Some(NativeCallable::Builtin(_, slot)) = self.natives.get_mut(id.0 as usize)
         {
             *slot = Some(tag);
@@ -2201,13 +2201,13 @@ impl Vm {
         }
         let transitioned = match callee.as_handle() {
             Some(handle) if handle.kind() == HeapKind::Function => {
-                let Some(HeapObject::Function(f)) = self.heap.get(handle) else {
+                let Some(f) = self.heap.func(handle) else {
                     return;
                 };
-                ic.record_js_proto(f.proto_id)
+                ic.record_js_proto(f.proto_id())
             }
             Some(handle) if handle.kind() == HeapKind::NativeFn => {
-                let Some(HeapObject::NativeFn(id)) = self.heap.get(handle) else {
+                let Some(id) = self.heap.native_fn(handle) else {
                     return;
                 };
                 match self.natives.get(id.0 as usize) {
@@ -2384,7 +2384,7 @@ impl Vm {
     pub(crate) fn resolve_prop_target(&mut self, obj: Handle) -> EcmaResult<Handle> {
         match obj.kind() {
             crate::value::HeapKind::NativeFn => {
-                let Some(HeapObject::NativeFn(id)) = self.heap.get(obj) else {
+                let Some(id) = self.heap.native_fn(obj) else {
                     return Ok(obj);
                 };
                 let nid = id.0;
@@ -2397,16 +2397,16 @@ impl Vm {
                 Ok(bag)
             }
             crate::value::HeapKind::Function => {
-                let existing = match self.heap.get(obj) {
-                    Some(HeapObject::Function(f)) => f.props,
+                let existing = match self.heap.func(obj) {
+                    Some(f) => f.props(),
                     _ => return Ok(obj),
                 };
                 if let Some(bag) = existing {
                     return Ok(bag);
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
-                if let Some(HeapObject::Function(f)) = self.heap.get_mut(obj) {
-                    f.props = Some(bag);
+                if let Some(mut f) = self.heap.func_mut(obj) {
+                    f.set_props(Some(bag));
                 }
                 Ok(bag)
             }
@@ -3188,13 +3188,13 @@ impl Vm {
         self.regex_exec_cache = None;
         self.last_regexp_hit = None;
         self.array_props
-            .retain(|arr, _| self.heap.get(*arr).is_some());
+            .retain(|arr, _| self.heap.is_live(*arr));
         self.array_props_len = self.array_props.len() as u64;
         if !self.regexp_match_handles.is_empty() {
             let heap = &self.heap;
             let slots = &mut self.regexp_match_slots;
             self.regexp_match_handles.retain(|&h| {
-                if heap.get(h).is_some() {
+                if heap.is_live(h) {
                     true
                 } else {
                     if let Some(slot) = slots.get_mut(h.index() as usize) {
@@ -3205,21 +3205,21 @@ impl Vm {
             });
         }
         self.instance_protos
-            .retain(|h, _| self.heap.get(*h).is_some());
+            .retain(|h, _| self.heap.is_live(*h));
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
         let jit_active = self.jit_frames_len > 0;
         for (pid, proto) in self.protos.iter_mut().enumerate() {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 if let Some(entry) = ic.proto_entry() {
-                    let holder_dead = self.heap.get(entry.holder_handle).is_none();
+                    let holder_dead = !self.heap.is_live(entry.holder_handle);
                     let expected_proto_dead = entry
                         .expected_proto
-                        .is_some_and(|h| self.heap.get(h).is_none());
+                        .is_some_and(|h| !self.heap.is_live(h));
                     let getter_dead = entry
                         .getter
                         .and_then(JsValue::as_handle)
-                        .is_some_and(|h| self.heap.get(h).is_none());
+                        .is_some_and(|h| !self.heap.is_live(h));
                     if holder_dead || expected_proto_dead || getter_dead {
                         ic.clear_proto();
                         if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
@@ -3236,7 +3236,7 @@ impl Vm {
                     | crate::ic::CallTarget::FastHost { callee_bits, .. } => {
                         JsValue::from_bits(callee_bits)
                             .as_handle()
-                            .is_some_and(|h| self.heap.get(h).is_none())
+                            .is_some_and(|h| !self.heap.is_live(h))
                     }
                     _ => false,
                 };
@@ -3375,7 +3375,7 @@ impl Vm {
             }
         }
         self.template_cache
-            .retain(|_, h| self.heap.get(*h).is_some());
+            .retain(|_, h| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         {
             if reclaimed_any {
@@ -3716,7 +3716,7 @@ impl Vm {
             return s;
         }
         if let Some(h) = key.as_handle()
-            && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
+            && let Some(sym) = self.heap.symbol(h)
         {
             return Cow::Owned(format!("{SYMBOL_KEY_PREFIX}{}", sym.id));
         }
@@ -3732,7 +3732,7 @@ impl Vm {
     /// Records the description of a `Symbol` value by its unique id.
     pub(crate) fn record_symbol_description(&mut self, val: JsValue) {
         if let Some(h) = val.as_handle()
-            && let Some(HeapObject::Symbol(sym)) = self.heap.get(h)
+            && let Some(sym) = self.heap.symbol(h)
         {
             self.symbol_descriptions
                 .entry(sym.id)
@@ -3793,29 +3793,29 @@ impl Vm {
             return format!("{f}");
         }
         if let Some(h) = val.as_handle() {
-            return match self.heap.get(h) {
-                Some(HeapObject::String(_)) => self
+            return match self.heap.cell(h) {
+                Some(CellRef::String(_)) => self
                     .heap
                     .get_string(h)
                     .map(Cow::into_owned)
                     .unwrap_or_default(),
-                Some(HeapObject::Array(elems)) => elems
+                Some(CellRef::Array(elems)) => elems
                     .iter()
                     .map(|e| self.format_value(*e))
                     .collect::<Vec<_>>()
                     .join(","),
-                Some(HeapObject::Object(_)) => "[object Object]".into(),
-                Some(HeapObject::Function(_)) => "function () {}".into(),
-                Some(HeapObject::NativeFn(_)) => "function () { [native code] }".into(),
-                Some(HeapObject::Promise(_)) => "[object Promise]".into(),
-                Some(HeapObject::Map(_)) => "[object Map]".into(),
-                Some(HeapObject::Set(_)) => "[object Set]".into(),
-                Some(HeapObject::Symbol(sym)) => match &sym.description {
+                Some(CellRef::Object(_)) => "[object Object]".into(),
+                Some(CellRef::Function(_)) => "function () {}".into(),
+                Some(CellRef::NativeFn(_)) => "function () { [native code] }".into(),
+                Some(CellRef::Promise(_)) => "[object Promise]".into(),
+                Some(CellRef::Map(_)) => "[object Map]".into(),
+                Some(CellRef::Set(_)) => "[object Set]".into(),
+                Some(CellRef::Symbol(sym)) => match &sym.description {
                     Some(desc) => format!("Symbol({desc})"),
                     None => "Symbol()".into(),
                 },
-                Some(HeapObject::ArrayBuffer(_)) => "[object ArrayBuffer]".into(),
-                Some(HeapObject::TypedArray(ta)) => {
+                Some(CellRef::ArrayBuffer(_)) => "[object ArrayBuffer]".into(),
+                Some(CellRef::TypedArray(ta)) => {
                     let mut parts = Vec::with_capacity(ta.length);
                     for i in 0..ta.length {
                         if let Some(v) = crate::builtins::typed_array_get(&self.heap, h, i) {
@@ -3824,17 +3824,17 @@ impl Vm {
                     }
                     parts.join(",")
                 }
-                Some(HeapObject::RegExp(re)) => format!("/{}/{}", re.source, re.flags),
-                Some(HeapObject::Generator(_)) => "[object Generator]".into(),
-                Some(HeapObject::Proxy(_)) => "[object Proxy]".into(),
-                Some(HeapObject::WeakMap(_)) => "[object WeakMap]".into(),
-                Some(HeapObject::WeakSet(_)) => "[object WeakSet]".into(),
-                Some(HeapObject::WeakRef(_)) => "[object WeakRef]".into(),
-                Some(HeapObject::FinalizationRegistry(_)) => "[object FinalizationRegistry]".into(),
-                Some(HeapObject::BigInt(n)) => n.to_string(),
-                Some(HeapObject::DataView(_)) => "[object DataView]".into(),
-                Some(HeapObject::SharedArrayBuffer(_)) => "[object SharedArrayBuffer]".into(),
-                Some(HeapObject::Iterator(_)) => "[object Iterator]".into(),
+                Some(CellRef::RegExp(re)) => format!("/{}/{}", re.source, re.flags),
+                Some(CellRef::Generator(_)) => "[object Generator]".into(),
+                Some(CellRef::Proxy(_)) => "[object Proxy]".into(),
+                Some(CellRef::WeakMap(_)) => "[object WeakMap]".into(),
+                Some(CellRef::WeakSet(_)) => "[object WeakSet]".into(),
+                Some(CellRef::WeakRef(_)) => "[object WeakRef]".into(),
+                Some(CellRef::FinalizationRegistry(_)) => "[object FinalizationRegistry]".into(),
+                Some(CellRef::BigInt(n)) => n.to_string(),
+                Some(CellRef::DataView(_)) => "[object DataView]".into(),
+                Some(CellRef::SharedArrayBuffer(_)) => "[object SharedArrayBuffer]".into(),
+                Some(CellRef::Iterator(_)) => "[object Iterator]".into(),
                 None => "undefined".into(),
             };
         }
@@ -3866,7 +3866,7 @@ impl Vm {
             if let Some(d) = self.host_data::<crate::builtins::DateData>(h) {
                 return d.0;
             }
-            if let Some(HeapObject::Array(a)) = self.heap.get(h) {
+            if let Some(a) = self.heap.array(h) {
                 if a.is_empty() {
                     return 0.0;
                 }
@@ -4315,8 +4315,8 @@ mod tests {
         let bound_h = bound_val
             .as_handle()
             .ok_or_else(|| EcmaError::TypeError("expected bound fn handle".into()))?;
-        let bound_id = match realm.vm().heap.get(bound_h) {
-            Some(HeapObject::NativeFn(id)) => id.0,
+        let bound_id = match realm.vm().heap.native_fn(bound_h) {
+            Some(id) => id.0,
             _ => return Err(EcmaError::TypeError("expected NativeFn".into())),
         };
 

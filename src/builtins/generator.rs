@@ -146,8 +146,8 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
             .heap
             .define_property(async_iter_proto, &key, method, desc, &mut vm.shapes)?;
     }
-    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(async_gen_proto) {
-        o.proto = Some(async_iter_proto);
+    if let Some(mut o) = vm.heap.obj_mut(async_gen_proto) {
+        o.set_proto(Some(async_iter_proto));
     }
 
     let async_gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
@@ -232,8 +232,8 @@ fn require_generator(this: JsValue) -> EcmaResult<Handle> {
 }
 
 fn require_not_executing(vm: &Vm, gen_h: Handle) -> EcmaResult<bool> {
-    match vm.heap.get(gen_h) {
-        Some(HeapObject::Generator(g)) => {
+    match vm.heap.generator(gen_h) {
+        Some(g) => {
             if g.state == GeneratorState::Executing {
                 return Err(EcmaError::TypeError(
                     "Generator is already executing".into(),
@@ -254,8 +254,8 @@ fn reject_with_type_error(vm: &mut Vm, msg: &str) -> EcmaResult<JsValue> {
 
 fn require_async_generator(vm: &Vm, this: JsValue) -> Option<Handle> {
     let h = this.as_handle()?;
-    match vm.heap.get(h) {
-        Some(HeapObject::Generator(g)) if g.is_async => Some(h),
+    match vm.heap.generator(h) {
+        Some(g) if g.is_async => Some(h),
         _ => None,
     }
 }
@@ -302,7 +302,7 @@ fn is_callable(v: JsValue) -> bool {
 }
 
 fn set_gen_state(vm: &mut Vm, gen_h: Handle, state: GeneratorState) {
-    if let Some(HeapObject::Generator(g)) = vm.heap.get_mut(gen_h) {
+    if let Some(g) = vm.heap.generator_mut(gen_h) {
         g.state = state;
     }
 }
@@ -416,7 +416,7 @@ fn gen_throw_yield_star(
             };
             let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
             if done {
-                if let Some(HeapObject::Generator(g)) = vm.heap.get_mut(gen_h) {
+                if let Some(g) = vm.heap.generator_mut(gen_h) {
                     if let Some(slot) = g.regs.get_mut(step_reg as usize) {
                         *slot = inner_res;
                     }
@@ -589,7 +589,7 @@ fn async_gen_throw_yield_star(
                         };
                         let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
                         if done {
-                            if let Some(HeapObject::Generator(g)) = vm.heap.get_mut(gen_h) {
+                            if let Some(g) = vm.heap.generator_mut(gen_h) {
                                 if let Some(slot) = g.regs.get_mut(step_reg as usize) {
                                     *slot = awaited;
                                 }
@@ -684,8 +684,8 @@ fn gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if is_async
         && matches!(
-            vm.heap.get(gen_h),
-            Some(HeapObject::Generator(g))
+            vm.heap.generator(gen_h),
+            Some(g)
                 if matches!(
                     g.state,
                     GeneratorState::SuspendedStart | GeneratorState::Completed
@@ -756,8 +756,8 @@ fn unwrap_async_gen_result(vm: &mut Vm, gen_h: Handle, res: JsValue) -> EcmaResu
     let Some(p_h) = res.as_handle().filter(|h| h.kind() == HeapKind::Promise) else {
         return Ok(res);
     };
-    let state = match vm.heap.get(p_h) {
-        Some(HeapObject::Promise(p)) => p.state.clone(),
+    let state = match vm.heap.promise(p_h) {
+        Some(p) => p.state.clone(),
         _ => return Ok(res),
     };
     match state {

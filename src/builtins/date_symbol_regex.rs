@@ -55,11 +55,11 @@ fn this_symbol_value(vm: &Vm, this: JsValue) -> EcmaResult<Handle> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Symbol receiver".into()));
     };
-    if matches!(vm.heap.get(h), Some(HeapObject::Symbol(_))) {
+    if vm.heap.symbol(h).is_some() {
         return Ok(h);
     }
     if let Some(sd) = vm.heap.host_data::<SymbolData>(h)
-        && matches!(vm.heap.get(sd.0), Some(HeapObject::Symbol(_)))
+        && vm.heap.symbol(sd.0).is_some()
     {
         return Ok(sd.0);
     }
@@ -87,10 +87,10 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.define_accessor(proto, "description", Some(desc_getter), None, getter_attrs)?;
 
     let ctor = vm.alloc_builtin(symbol_ctor)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         let well_known: [(&str, &str); 15] = [
             ("iterator", "Symbol.iterator"),
             ("asyncIterator", "Symbol.asyncIterator"),
@@ -175,7 +175,7 @@ fn symbol_key_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Symbol.keyFor requires a Symbol".into(),
         ));
     };
-    let Some(HeapObject::Symbol(sym)) = vm.heap.get(h) else {
+    let Some(sym) = vm.heap.symbol(h) else {
         return Err(EcmaError::TypeError(
             "Symbol.keyFor requires a Symbol".into(),
         ));
@@ -202,8 +202,8 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let sym_h = this_symbol_value(vm, this)?;
-    let text = match vm.heap.get(sym_h) {
-        Some(HeapObject::Symbol(sym)) => match &sym.description {
+    let text = match vm.heap.symbol(sym_h) {
+        Some(sym) => match &sym.description {
             Some(desc) => format!("Symbol({desc})"),
             None => "Symbol()".into(),
         },
@@ -224,8 +224,8 @@ fn symbol_to_primitive(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn symbol_get_description(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let sym_h = this_symbol_value(vm, this)?;
-    let desc = match vm.heap.get(sym_h) {
-        Some(HeapObject::Symbol(sym)) => sym.description.clone(),
+    let desc = match vm.heap.symbol(sym_h) {
+        Some(sym) => sym.description.clone(),
         _ => return Err(EcmaError::TypeError("Expected Symbol receiver".into())),
     };
     match desc {
@@ -299,10 +299,9 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(regexp_ctor_id))?);
-    let ctor_nid = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    });
+    let ctor_nid = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0));
     if let Some(nid) = ctor_nid {
         let esc_fn = vm.alloc_builtin(regexp_escape)?;
         set_fn_meta(vm, esc_fn, "escape", 1)?;
@@ -525,8 +524,8 @@ pub(crate) fn escape_regexp_pattern(source: &str) -> String {
 
 fn regexp_get_source(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_object_this(this, "source")?;
-    let src = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => escape_regexp_pattern(&re.source),
+    let src = match vm.heap.regexp(h) {
+        Some(re) => escape_regexp_pattern(&re.source),
         _ if is_regexp_proto(vm, h) => "(?:)".to_owned(),
         _ => {
             return Err(EcmaError::TypeError(
@@ -544,8 +543,8 @@ fn regexp_flag_getter(
     extract: fn(&JsRegExp) -> bool,
 ) -> EcmaResult<JsValue> {
     let h = require_object_this(this, prop)?;
-    match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => Ok(JsValue::from_bool(extract(re))),
+    match vm.heap.regexp(h) {
+        Some(re) => Ok(JsValue::from_bool(extract(re))),
         _ if is_regexp_proto(vm, h) => Ok(JsValue::undefined()),
         _ => Err(EcmaError::TypeError(format!(
             "get RegExp.prototype.{prop} called on incompatible receiver"
@@ -722,8 +721,8 @@ pub(crate) fn extract_regexp(
     val: JsValue,
 ) -> Option<(Arc<regexr::Regex>, bool, usize, Handle)> {
     let h = val.as_handle()?;
-    match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => Some((Arc::clone(&re.regex), re.global, re.last_index, h)),
+    match vm.heap.regexp(h) {
+        Some(re) => Some((Arc::clone(&re.regex), re.global, re.last_index, h)),
         _ => None,
     }
 }
@@ -812,8 +811,8 @@ fn is_regexp_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
     }
     Ok(val
         .as_handle()
-        .and_then(|h| vm.heap.get(h))
-        .is_some_and(|o| matches!(o, HeapObject::RegExp(_))))
+        .and_then(|h| vm.heap.regexp(h))
+        .is_some())
 }
 
 fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -827,10 +826,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             if h.kind() != crate::value::HeapKind::Object {
                 return false;
             }
-            let mut cur = match vm.heap.get(h) {
-                Some(HeapObject::Object(o)) => o.proto,
-                _ => None,
-            };
+            let mut cur = vm.heap.obj(h).and_then(|o| o.proto());
             let mut depth = 0usize;
             while let Some(ph) = cur {
                 if Some(ph) == vm.regexp_proto {
@@ -839,10 +835,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 if depth >= 64 {
                     break;
                 }
-                cur = match vm.heap.get(ph) {
-                    Some(HeapObject::Object(o)) => o.proto,
-                    _ => None,
-                };
+                cur = vm.heap.obj(ph).and_then(|o| o.proto());
                 depth += 1;
             }
             false
@@ -860,8 +853,8 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
     }
     let (source, raw_flags) = if pattern_is_re {
-        let src = match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::RegExp(re)) => re.source.clone(),
+        let src = match pattern.as_handle().and_then(|h| vm.heap.regexp(h)) {
+            Some(re) => re.source.clone(),
             _ => {
                 let s = vm.get_property(pattern, "source")?;
                 to_string_checked(vm, s)?
@@ -870,8 +863,8 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let fl = if !flags_arg.is_undefined() {
             to_string_checked(vm, flags_arg)?
         } else {
-            match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
-                Some(HeapObject::RegExp(re)) => re.flags.clone(),
+            match pattern.as_handle().and_then(|h| vm.heap.regexp(h)) {
+                Some(re) => re.flags.clone(),
                 _ => {
                     let f = vm.get_property(pattern, "flags")?;
                     to_string_checked(vm, f)?
@@ -898,7 +891,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::RegExp(_))))
+        .filter(|h| vm.heap.regexp(*h).is_some())
     else {
         return Err(EcmaError::TypeError(
             "RegExp.prototype.compile called on incompatible receiver".into(),
@@ -914,7 +907,7 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
     let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (source, raw_flags) = if let Some(ph) = pattern.as_handle()
-        && let Some(HeapObject::RegExp(re)) = vm.heap.get(ph)
+        && let Some(re) = vm.heap.regexp(ph)
     {
         if !flags_arg.is_undefined() {
             return Err(EcmaError::TypeError(
@@ -936,8 +929,8 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         (src, fl)
     };
     let compiled = compile_js_regexp(vm, &source, &raw_flags)?;
-    if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(h) {
-        **re = compiled;
+    if let Some(re) = vm.heap.regexp_mut(h) {
+        *re = compiled;
     }
     if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
         && vm
@@ -1224,7 +1217,7 @@ fn get_regexp_last_index_value(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> 
                 },
             };
         }
-        if let Some(HeapObject::RegExp(re)) = vm.heap.get(h) {
+        if let Some(re) = vm.heap.regexp(h) {
             return Ok(Vm::number_to_value(re.last_index as f64));
         }
     }
@@ -6718,7 +6711,7 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         && let Some(ih) = arg0
             .as_handle()
             .filter(|ah| ah.kind() == crate::value::HeapKind::String)
-        && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+        && let Some(re) = vm.heap.regexp(h)
         && !re.global
         && !re.sticky
     {
@@ -6793,8 +6786,8 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             None => {}
         }
     }
-    let raw_last_index = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => re.last_index,
+    let raw_last_index = match vm.heap.regexp(h) {
+        Some(re) => re.last_index,
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -6810,8 +6803,8 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
     // snapshotting internal slots so `compile()` side-effects are observed.
     let last_index = get_regexp_last_index(vm, this, h, raw_last_index)?;
-    let (regex, global, sticky, full_unicode, flags) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => (
+    let (regex, global, sticky, full_unicode, flags) = match vm.heap.regexp(h) {
+        Some(re) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
@@ -7076,7 +7069,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&h);
         let fast_hit = if !has_own_props
-            && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+            && let Some(re) = vm.heap.regexp(h)
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
@@ -7093,7 +7086,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 if hit.has_spans
                     && hit.spans_len > 0
                     && !re.has_named_groups
-                    && let Some(HeapObject::String(js_s)) = vm.heap.get(ih)
+                    && let Some(js_s) = vm.heap.js_string(ih)
                     && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
                     && let Some((m0_start, _m0_end)) = hit.spans[0]
                 {
@@ -7179,7 +7172,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             return Ok(JsValue::from_handle(arr_h));
         }
         if !has_own_props
-            && let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+            && let Some(re) = vm.heap.regexp(h)
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
@@ -7209,8 +7202,8 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
         }
     }
-    let raw_last_index = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => re.last_index,
+    let raw_last_index = match vm.heap.regexp(h) {
+        Some(re) => re.last_index,
         _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -7314,8 +7307,8 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
     // snapshotting internal slots so `compile()` side-effects are observed.
     let raw_li = get_regexp_last_index(vm, this, h, raw_last_index)?;
-    let (regex, global, sticky, has_indices, full_unicode, flags) = match vm.heap.get(h) {
-        Some(HeapObject::RegExp(re)) => (
+    let (regex, global, sticky, has_indices, full_unicode, flags) = match vm.heap.regexp(h) {
+        Some(re) => (
             Arc::clone(&re.regex),
             re.global,
             re.sticky,
@@ -7668,7 +7661,7 @@ pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         };
         items.push(val);
     }
-    let named_indices = if let Some(HeapObject::RegExp(re)) = vm.heap.get(h)
+    let named_indices = if let Some(re) = vm.heap.regexp(h)
         && re.has_named_groups
     {
         collect_named_group_indices(&re.source)
@@ -8131,7 +8124,7 @@ fn collect_named_group_indices(pattern: &str) -> Vec<(String, usize)> {
 }
 
 fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {
-    if let Some(HeapObject::RegExp(re)) = vm.heap.get_mut(handle) {
+    if let Some(re) = vm.heap.regexp_mut(handle) {
         re.last_index = next;
     }
 }

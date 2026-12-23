@@ -135,7 +135,7 @@ pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32)
     let Some(h) = fn_val.as_handle() else {
         return Ok(());
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return Ok(());
     };
     let nid = id.0;
@@ -167,11 +167,11 @@ pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32)
 pub(crate) fn inherits_from(vm: &Vm, val: JsValue, proto: Handle) -> bool {
     let mut cur = val.as_handle();
     while let Some(ch) = cur {
-        if let Some(HeapObject::Object(o)) = vm.heap.get(ch) {
-            if o.proto == Some(proto) {
+        if let Some(o) = vm.heap.obj(ch) {
+            if o.proto() == Some(proto) {
                 return true;
             }
-            cur = o.proto;
+            cur = o.proto();
         } else {
             break;
         }
@@ -184,13 +184,13 @@ pub(crate) fn inherits_from(vm: &Vm, val: JsValue, proto: Handle) -> bool {
 pub(crate) fn ctor_instance(vm: &mut Vm, this: JsValue, proto: Handle) -> EcmaResult<Handle> {
     if vm.active_new_target.is_some_and(|nt| !nt.is_undefined())
         && let Some(h) = this.as_handle()
-        && let Some(HeapObject::Object(_)) = vm.heap.get(h)
+        && vm.heap.obj(h).is_some()
     {
         return Ok(h);
     }
     if let Some(h) = this.as_handle()
-        && let Some(HeapObject::Object(o)) = vm.heap.get(h)
-        && o.proto == Some(proto)
+        && let Some(o) = vm.heap.obj(h)
+        && o.proto() == Some(proto)
     {
         return Ok(h);
     }

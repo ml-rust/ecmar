@@ -171,8 +171,8 @@ fn get_promise_resolve(vm: &mut Vm, ctor: JsValue) -> EcmaResult<JsValue> {
 }
 
 fn iterator_close_silent(vm: &mut Vm, iter_h: Handle) {
-    let raw_iter = match vm.heap.get(iter_h) {
-        Some(HeapObject::Iterator(it)) => match it.source {
+    let raw_iter = match vm.heap.iterator(iter_h) {
+        Some(it) => match it.source {
             IteratorSource::Wrapped(val) => Some(val),
             _ => None,
         },
@@ -286,7 +286,7 @@ fn is_builtin_fn(vm: &Vm, val: JsValue, expected: crate::vm::BuiltinFn) -> bool 
     let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
         return false;
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return false;
     };
     matches!(
@@ -300,7 +300,7 @@ fn is_builtin_promise_ctor(vm: &Vm, val: JsValue) -> bool {
     let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
         return false;
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return false;
     };
     matches!(
@@ -323,8 +323,8 @@ fn well_known_symbol_key_in_buf<'a>(
         return None;
     }
     let sym_h = sym_val.as_handle()?;
-    let sym_id = match vm.heap.get(sym_h) {
-        Some(HeapObject::Symbol(s)) => s.id,
+    let sym_id = match vm.heap.symbol(sym_h) {
+        Some(s) => s.id,
         _ => return None,
     };
     let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
@@ -435,8 +435,8 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     let is_native_builtin = iter_val
         .as_handle()
         .filter(|h| h.kind() == HeapKind::NativeFn)
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => vm.natives.get(id.0 as usize),
+        .and_then(|h| match vm.heap.native_fn(h) {
+            Some(id) => vm.natives.get(id.0 as usize),
             _ => None,
         })
         .is_some_and(|c| matches!(c, crate::vm::NativeCallable::Builtin(_, _)));
@@ -959,10 +959,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         vm.push_root(JsValue::from_handle(ih));
     }
     let initial_len = direct_arr
-        .and_then(|arr_h| match vm.heap.get(arr_h) {
-            Some(HeapObject::Array(a)) => Some(a.len()),
-            _ => None,
-        })
+        .and_then(|arr_h| vm.heap.array_len(arr_h))
         .unwrap_or(0);
     let results_h = match vm.heap.alloc_array(if direct_arr.is_some() {
         vec![JsValue::undefined(); initial_len]
@@ -983,8 +980,8 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let mut lazy_reject_has_meta = false;
     let loop_err: Option<EcmaError> = loop {
         let next_value = if let Some(arr_h) = direct_arr {
-            match vm.heap.get(arr_h) {
-                Some(HeapObject::Array(a)) => match a.get(index).copied() {
+            match vm.heap.array(arr_h) {
+                Some(a) => match a.get(index).copied() {
                     Some(v) => v,
                     None => break None,
                 },
@@ -999,7 +996,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         } else {
             break None;
         };
-        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+        if let Some(mut elems) = vm.heap.array_mut(results_h)
             && index >= elems.len()
         {
             elems.push(JsValue::undefined());
@@ -1073,7 +1070,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         return Ok(JsValue::undefined());
                     }
                     let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                    if let Some(mut elems) = vm.heap.array_mut(results_h)
                         && let Some(slot) = elems.get_mut(idx)
                     {
                         *slot = val;
@@ -1113,7 +1110,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         }
                         let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
                         let mut wrote = false;
-                        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                        if let Some(mut elems) = vm.heap.array_mut(results_h)
                             && let Some(slot) = elems.get_mut(idx)
                         {
                             *slot = val;
@@ -1167,7 +1164,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return reject_promise_all_cap(vm, cap_promise, cap_default_h, &cap_custom, &err);
     }
     if direct_arr.is_some()
-        && let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+        && let Some(mut elems) = vm.heap.array_mut(results_h)
     {
         elems.truncate(index);
     }
@@ -1199,20 +1196,18 @@ fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
     }
     let mut keys = vm.own_keys(target);
     if let Some(h) = target.as_handle()
-        && let Some(HeapObject::Object(o)) = vm.heap.get(h)
+        && let Some(o) = vm.heap.obj(h)
     {
-        if let Some(dict) = o.dict.as_ref() {
+        if let Some(dict) = o.dict() {
             for (k, _, desc) in &dict.entries {
                 if Vm::is_symbol_key(k) && desc.is_none_or(|d| d.attrs.enumerable) {
                     keys.push(k.clone());
                 }
             }
         } else {
-            for (idx, k) in vm.shapes.keys(o.shape).iter().enumerate() {
+            for (idx, k) in vm.shapes.keys(o.shape()).iter().enumerate() {
                 if Vm::is_symbol_key(k)
-                    && o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&(idx as u32)))
+                    && o.descriptor(idx as u32)
                         .is_none_or(|desc| desc.attrs.enumerable)
                 {
                     keys.push(k.to_string());
@@ -1564,7 +1559,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             Ok(None) => break None,
             Err(err) => break Some(err),
         };
-        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h) {
+        if let Some(mut elems) = vm.heap.array_mut(results_h) {
             elems.push(JsValue::undefined());
         }
         let next_promise = match vm.call_value(promise_resolve, this, &[next_value]) {
@@ -1575,7 +1570,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             }
         };
         let already_called = std::rc::Rc::new(std::cell::Cell::new(false));
-        let ac_f = std::rc::Rc::clone(&already_called);
+        let ac_f= std::rc::Rc::clone(&already_called);
         let rem_f = std::rc::Rc::clone(&remaining);
         let cap_resolve_f = cap.resolve;
         let idx = index;
@@ -1591,7 +1586,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
                     .heap
                     .set_property(entry, "status", status, &mut vm.shapes)?;
                 let _ = vm.heap.set_property(entry, "value", val, &mut vm.shapes)?;
-                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                if let Some(mut elems) = vm.heap.array_mut(results_h)
                     && let Some(slot) = elems.get_mut(idx)
                 {
                     *slot = JsValue::from_handle(entry);
@@ -1623,7 +1618,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
                 let _ = vm
                     .heap
                     .set_property(entry, "reason", reason, &mut vm.shapes)?;
-                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                if let Some(mut elems) = vm.heap.array_mut(results_h)
                     && let Some(slot) = elems.get_mut(idx)
                 {
                     *slot = JsValue::from_handle(entry);
@@ -1697,7 +1692,7 @@ fn promise_any(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             Ok(None) => break None,
             Err(err) => break Some(err),
         };
-        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(errors_h) {
+        if let Some(mut elems) = vm.heap.array_mut(errors_h) {
             elems.push(JsValue::undefined());
         }
         let next_promise = match vm.call_value(promise_resolve, this, &[next_value]) {
@@ -1717,7 +1712,7 @@ fn promise_any(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     return Ok(JsValue::undefined());
                 }
                 let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(errors_h)
+                if let Some(mut elems) = vm.heap.array_mut(errors_h)
                     && let Some(slot) = elems.get_mut(idx)
                 {
                     *slot = reason;
@@ -1843,8 +1838,8 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
+    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.native_fn(h) {
+        Some(id) => Some(id.0),
         _ => None,
     }) {
         let group_by_fn = vm.alloc_builtin(map_group_by)?;
@@ -1894,8 +1889,8 @@ fn map_size(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    let len = match vm.heap.get(h) {
-        Some(HeapObject::Map(m)) => m.entries.len(),
+    let len = match vm.heap.map(h) {
+        Some(m) => m.entries.len(),
         _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
     };
     Ok(i32::try_from(len).map_or_else(|_| JsValue::from_f64(len as f64), JsValue::from_int))
@@ -1946,14 +1941,14 @@ fn map_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             vm.push_root(key);
             let existing_arr = {
                 let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-                match vm.heap.get(map_h) {
-                    Some(HeapObject::Map(m)) => m.get_by_key(&lookup),
+                match vm.heap.map(map_h) {
+                    Some(m) => m.get_by_key(&lookup),
                     _ => None,
                 }
             };
             if let Some(arr_val) = existing_arr {
                 if let Some(arr_h) = arr_val.as_handle()
-                    && let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
+                    && let Some(mut a) = vm.heap.array_mut(arr_h)
                 {
                     a.push(elem);
                 }
@@ -1966,7 +1961,7 @@ fn map_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                     lookup.to_owned_key()
                 };
                 vm.heap.grow_accounting(16)?;
-                if let Some(HeapObject::Map(m)) = vm.heap.get_mut(map_h) {
+                if let Some(m) = vm.heap.map_mut(map_h) {
                     m.insert_new_with_key(new_key, key, arr_val);
                 }
             }
@@ -2052,8 +2047,8 @@ fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (existing_idx, new_key) = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => match m.get_slot(&lookup) {
+        match vm.heap.map(h) {
+            Some(m) => match m.get_slot(&lookup) {
                 Some(idx) => (Some(idx), None),
                 None => (None, Some(lookup.to_owned_key())),
             },
@@ -2063,7 +2058,7 @@ fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     if existing_idx.is_none() {
         vm.heap.grow_accounting(16)?;
     }
-    if let Some(HeapObject::Map(m)) = vm.heap.get_mut(h) {
+    if let Some(m) = vm.heap.map_mut(h) {
         if let Some(i) = existing_idx {
             m.set_value_at(i, val);
         } else if let Some(owned) = new_key {
@@ -2079,8 +2074,8 @@ fn map_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-    let found = match vm.heap.get(h) {
-        Some(HeapObject::Map(m)) => m.get_by_key(&lookup),
+    let found = match vm.heap.map(h) {
+        Some(m) => m.get_by_key(&lookup),
         _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
     };
     Ok(found.unwrap_or_else(JsValue::undefined))
@@ -2102,8 +2097,8 @@ fn map_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let default_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (existing, new_key) = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => match m.get_by_key(&lookup) {
+        match vm.heap.map(h) {
+            Some(m) => match m.get_by_key(&lookup) {
                 Some(v) => (Some(v), None),
                 None => (None, Some(lookup.to_owned_key())),
             },
@@ -2114,7 +2109,7 @@ fn map_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(v);
     }
     vm.heap.grow_accounting(16)?;
-    if let Some(HeapObject::Map(m)) = vm.heap.get_mut(h)
+    if let Some(m) = vm.heap.map_mut(h)
         && let Some(owned) = new_key
     {
         m.insert_new_with_key(owned, key, default_val);
@@ -2126,7 +2121,7 @@ fn map_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    if !matches!(vm.heap.get(h), Some(HeapObject::Map(_))) {
+    if vm.heap.map(h).is_none() {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     }
     let key = canonicalize_key(args.first().copied().unwrap_or_else(JsValue::undefined));
@@ -2138,8 +2133,8 @@ fn map_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     }
     let existing = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => m.get_by_key(&lookup),
+        match vm.heap.map(h) {
+            Some(m) => m.get_by_key(&lookup),
             _ => None,
         }
     };
@@ -2154,8 +2149,8 @@ fn map_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     let value = value_res?;
     let (existing_idx, new_key) = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => match m.get_slot(&lookup) {
+        match vm.heap.map(h) {
+            Some(m) => match m.get_slot(&lookup) {
                 Some(idx) => (Some(idx), None),
                 None => (None, Some(lookup.to_owned_key())),
             },
@@ -2165,7 +2160,7 @@ fn map_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     if existing_idx.is_none() {
         vm.heap.grow_accounting(16)?;
     }
-    if let Some(HeapObject::Map(m)) = vm.heap.get_mut(h) {
+    if let Some(m) = vm.heap.map_mut(h) {
         if let Some(idx) = existing_idx {
             m.set_value_at(idx, value);
         } else if let Some(owned) = new_key {
@@ -2181,8 +2176,8 @@ fn map_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-    let has = match vm.heap.get(h) {
-        Some(HeapObject::Map(m)) => m.has_key(&lookup),
+    let has = match vm.heap.map(h) {
+        Some(m) => m.has_key(&lookup),
         _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
     };
     Ok(JsValue::from_bool(has))
@@ -2195,14 +2190,14 @@ fn map_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
     let owned_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.get(h) {
-            Some(HeapObject::Map(m)) => m.get_slot(&lookup).map(|_| lookup.to_owned_key()),
+        match vm.heap.map(h) {
+            Some(m) => m.get_slot(&lookup).map(|_| lookup.to_owned_key()),
             _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
         }
     };
     if let Some(owned) = owned_key {
-        let removed = match vm.heap.get_mut(h) {
-            Some(HeapObject::Map(m)) => m.remove_by_owned_key(&owned),
+        let removed = match vm.heap.map_mut(h) {
+            Some(m) => m.remove_by_owned_key(&owned),
             _ => false,
         };
         if removed {
@@ -2217,8 +2212,8 @@ fn map_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    let len = match vm.heap.get_mut(h) {
-        Some(HeapObject::Map(m)) => {
+    let len = match vm.heap.map_mut(h) {
+        Some(m) => {
             let n = m.entries.len();
             m.clear();
             n
@@ -2234,7 +2229,7 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let Some(map_h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Map(_))))
+        .filter(|h| vm.heap.map(*h).is_some())
     else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
@@ -2249,8 +2244,8 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.push_root(this_arg);
     let mut i = 0usize;
     loop {
-        let entry = match vm.heap.get(map_h) {
-            Some(HeapObject::Map(m)) => m.entries.get(i).copied(),
+        let entry = match vm.heap.map(map_h) {
+            Some(m) => m.entries.get(i).copied(),
             _ => None,
         };
         let Some((k, v)) = entry else {
@@ -2266,7 +2261,7 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             vm.restore_roots(root_mark);
             return Err(err);
         }
-        if let Some(HeapObject::Map(m)) = vm.heap.get(map_h) {
+        if let Some(m) = vm.heap.map(map_h) {
             let at_prev = m
                 .entries
                 .get(i - 1)
@@ -2339,7 +2334,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         .unwrap_or_else(JsValue::undefined);
     let Some(map_h) = map_val
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Map(_))))
+        .filter(|h| vm.heap.map(*h).is_some())
     else {
         if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
             s.exhausted = true;
@@ -2349,7 +2344,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     };
     let mut i = cursor;
     if let Some(prev_bits) = last_key_bits
-        && let Some(HeapObject::Map(m)) = vm.heap.get(map_h)
+        && let Some(m) = vm.heap.map(map_h)
     {
         let at_prev = i > 0
             && m.entries
@@ -2368,8 +2363,8 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             }
         }
     }
-    let entry = match vm.heap.get(map_h) {
-        Some(HeapObject::Map(m)) => m.entries.get(i).copied(),
+    let entry = match vm.heap.map(map_h) {
+        Some(m) => m.entries.get(i).copied(),
         _ => None,
     };
     let Some((k, v)) = entry else {
@@ -2403,7 +2398,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> EcmaResult<JsValue> {
     if !this
         .as_handle()
-        .is_some_and(|h| matches!(vm.heap.get(h), Some(HeapObject::Map(_))))
+        .is_some_and(|h| vm.heap.map(h).is_some())
     {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     }
@@ -2581,8 +2576,8 @@ fn clone_set_entries(vm: &Vm, this: JsValue) -> EcmaResult<Vec<JsValue>> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    match vm.heap.get(h) {
-        Some(HeapObject::Set(s)) => Ok(s.entries.iter().copied().collect()),
+    match vm.heap.js_set(h) {
+        Some(s) => Ok(s.entries.iter().copied().collect()),
         _ => Err(EcmaError::TypeError("Expected Set receiver".into())),
     }
 }
@@ -2667,8 +2662,8 @@ fn get_set_record(vm: &mut Vm, obj: JsValue) -> EcmaResult<SetRecord> {
 }
 
 fn require_set_receiver(vm: &Vm, this: JsValue) -> EcmaResult<()> {
-    match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(_)) => Ok(()),
+    match this.as_handle().and_then(|h| vm.heap.js_set(h)) {
+        Some(_) => Ok(()),
         _ => Err(EcmaError::TypeError("Expected Set receiver".into())),
     }
 }
@@ -2739,8 +2734,8 @@ fn set_union(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
     let (raw_iter, next_fn) = get_keys_iterator(vm, &other_rec)?;
-    let mut set = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(s)) => s.clone(),
+    let mut set = match this.as_handle().and_then(|h| vm.heap.js_set(h)) {
+        Some(s) => s.clone(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     let root_mark = vm.save_roots();
@@ -2758,7 +2753,7 @@ fn set_union(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     })();
     vm.restore_roots(root_mark);
     res?;
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -2780,8 +2775,8 @@ fn set_intersection(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             }
         }
     } else {
-        let this_set = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::Set(s)) => s.clone(),
+        let this_set = match this.as_handle().and_then(|h| vm.heap.js_set(h)) {
+            Some(s) => s.clone(),
             _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
         };
         let (raw_iter, next_fn) = get_keys_iterator(vm, &other_rec)?;
@@ -2809,8 +2804,8 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     require_set_receiver(vm, this)?;
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
-    let mut set = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(s)) => s.clone(),
+    let mut set = match this.as_handle().and_then(|h| vm.heap.js_set(h)) {
+        Some(s) => s.clone(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     let a = clone_set_entries(vm, this)?;
@@ -2837,7 +2832,7 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         vm.restore_roots(root_mark);
         res?;
     }
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -2845,15 +2840,15 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     require_set_receiver(vm, this)?;
     let Some(this_h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+        .filter(|h| vm.heap.js_set(*h).is_some())
     else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
     let (raw_iter, next_fn) = get_keys_iterator(vm, &other_rec)?;
-    let mut set = match vm.heap.get(this_h) {
-        Some(HeapObject::Set(s)) => s.clone(),
+    let mut set = match vm.heap.js_set(this_h) {
+        Some(s) => s.clone(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     let root_mark = vm.save_roots();
@@ -2865,8 +2860,8 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             let norm = canonicalize_key(v);
             let lookup = CollectionKeyRef::from_value(&vm.heap, norm);
             let in_result = set.has_key(&lookup);
-            let in_this = match vm.heap.get(this_h) {
-                Some(HeapObject::Set(s)) => s.has_key(&lookup),
+            let in_this = match vm.heap.js_set(this_h) {
+                Some(s) => s.has_key(&lookup),
                 _ => false,
             };
             if in_this {
@@ -2882,7 +2877,7 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     })();
     vm.restore_roots(root_mark);
     res?;
-    let h = vm.heap.alloc(HeapObject::Set(set))?;
+    let h = vm.heap.alloc(HeapObject::Set(Box::new(set)))?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -2890,14 +2885,14 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     require_set_receiver(vm, this)?;
     let Some(this_h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+        .filter(|h| vm.heap.js_set(*h).is_some())
     else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
-    let this_len = match vm.heap.get(this_h) {
-        Some(HeapObject::Set(s)) => s.entries.len(),
+    let this_len = match vm.heap.js_set(this_h) {
+        Some(s) => s.entries.len(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     if (this_len as f64) > other_rec.size {
@@ -2911,8 +2906,8 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let mut ok = true;
     let res = (|| -> EcmaResult<()> {
         loop {
-            let entry = match vm.heap.get(this_h) {
-                Some(HeapObject::Set(s)) => s.entries.get(i).copied(),
+            let entry = match vm.heap.js_set(this_h) {
+                Some(s) => s.entries.get(i).copied(),
                 _ => None,
             };
             let Some(v) = entry else {
@@ -2927,7 +2922,7 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
                 ok = false;
                 break;
             }
-            if let Some(HeapObject::Set(s)) = vm.heap.get(this_h) {
+            if let Some(s) = vm.heap.js_set(this_h) {
                 let at_prev = s
                     .entries
                     .get(i - 1)
@@ -2957,8 +2952,8 @@ fn set_is_superset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     require_set_receiver(vm, this)?;
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
-    let a = match this.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Set(s)) => s.clone(),
+    let a = match this.as_handle().and_then(|h| vm.heap.js_set(h)) {
+        Some(s) => s.clone(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     if (a.entries.len() as f64) < other_rec.size {
@@ -2989,14 +2984,14 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     require_set_receiver(vm, this)?;
     let Some(this_h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+        .filter(|h| vm.heap.js_set(*h).is_some())
     else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let other_rec = get_set_record(vm, other_arg)?;
-    let this_len = match vm.heap.get(this_h) {
-        Some(HeapObject::Set(s)) => s.entries.len(),
+    let this_len = match vm.heap.js_set(this_h) {
+        Some(s) => s.entries.len(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     if (this_len as f64) <= other_rec.size {
@@ -3008,8 +3003,8 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let mut ok = true;
         let res = (|| -> EcmaResult<()> {
             loop {
-                let entry = match vm.heap.get(this_h) {
-                    Some(HeapObject::Set(s)) => s.entries.get(i).copied(),
+                let entry = match vm.heap.js_set(this_h) {
+                    Some(s) => s.entries.get(i).copied(),
                     _ => None,
                 };
                 let Some(v) = entry else {
@@ -3024,7 +3019,7 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                     ok = false;
                     break;
                 }
-                if let Some(HeapObject::Set(s)) = vm.heap.get(this_h) {
+                if let Some(s) = vm.heap.js_set(this_h) {
                     let at_prev = s
                         .entries
                         .get(i - 1)
@@ -3058,8 +3053,8 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let res = (|| -> EcmaResult<()> {
             while let Some(v) = next_keys_iter_value(vm, raw_iter, next_fn)? {
                 let lookup = CollectionKeyRef::from_value(&vm.heap, v);
-                let in_this = match vm.heap.get(this_h) {
-                    Some(HeapObject::Set(s)) => s.has_key(&lookup),
+                let in_this = match vm.heap.js_set(this_h) {
+                    Some(s) => s.has_key(&lookup),
                     _ => false,
                 };
                 if in_this {
@@ -3083,8 +3078,8 @@ fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let new_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, val);
-        match vm.heap.get(h) {
-            Some(HeapObject::Set(s)) => {
+        match vm.heap.js_set(h) {
+            Some(s) => {
                 if s.has_key(&lookup) {
                     None
                 } else {
@@ -3096,7 +3091,7 @@ fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     };
     if let Some(owned) = new_key {
         vm.heap.grow_accounting(8)?;
-        if let Some(HeapObject::Set(s)) = vm.heap.get_mut(h) {
+        if let Some(s) = vm.heap.js_set_mut(h) {
             s.insert_new_with_key(owned, val);
         }
     }
@@ -3107,8 +3102,8 @@ fn set_size(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    let len = match vm.heap.get(h) {
-        Some(HeapObject::Set(s)) => s.entries.len(),
+    let len = match vm.heap.js_set(h) {
+        Some(s) => s.entries.len(),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     Ok(i32::try_from(len).map_or_else(|_| JsValue::from_f64(len as f64), JsValue::from_int))
@@ -3120,8 +3115,8 @@ fn set_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     };
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let lookup = CollectionKeyRef::from_value(&vm.heap, val);
-    let has = match vm.heap.get(h) {
-        Some(HeapObject::Set(s)) => s.has_key(&lookup),
+    let has = match vm.heap.js_set(h) {
+        Some(s) => s.has_key(&lookup),
         _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
     };
     Ok(JsValue::from_bool(has))
@@ -3134,8 +3129,8 @@ fn set_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let owned_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, val);
-        match vm.heap.get(h) {
-            Some(HeapObject::Set(s)) => {
+        match vm.heap.js_set(h) {
+            Some(s) => {
                 if s.has_key(&lookup) {
                     Some(lookup.to_owned_key())
                 } else {
@@ -3146,8 +3141,8 @@ fn set_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         }
     };
     if let Some(owned) = owned_key {
-        let removed = match vm.heap.get_mut(h) {
-            Some(HeapObject::Set(s)) => s.remove_by_owned_key(&owned),
+        let removed = match vm.heap.js_set_mut(h) {
+            Some(s) => s.remove_by_owned_key(&owned),
             _ => false,
         };
         if removed {
@@ -3162,8 +3157,8 @@ fn set_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    let len = match vm.heap.get_mut(h) {
-        Some(HeapObject::Set(s)) => {
+    let len = match vm.heap.js_set_mut(h) {
+        Some(s) => {
             let n = s.entries.len();
             s.clear();
             n
@@ -3179,7 +3174,7 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let Some(set_h) = this
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+        .filter(|h| vm.heap.js_set(*h).is_some())
     else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
@@ -3194,8 +3189,8 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.push_root(this_arg);
     let mut i = 0usize;
     loop {
-        let entry = match vm.heap.get(set_h) {
-            Some(HeapObject::Set(s)) => s.entries.get(i).copied(),
+        let entry = match vm.heap.js_set(set_h) {
+            Some(s) => s.entries.get(i).copied(),
             _ => None,
         };
         let Some(v) = entry else {
@@ -3210,7 +3205,7 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             vm.restore_roots(root_mark);
             return Err(err);
         }
-        if let Some(HeapObject::Set(s)) = vm.heap.get(set_h) {
+        if let Some(s) = vm.heap.js_set(set_h) {
             let at_prev = s
                 .entries
                 .get(i - 1)
@@ -3279,7 +3274,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         .unwrap_or_else(JsValue::undefined);
     let Some(set_h) = set_val
         .as_handle()
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Set(_))))
+        .filter(|h| vm.heap.js_set(*h).is_some())
     else {
         if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
             s.exhausted = true;
@@ -3289,7 +3284,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     };
     let mut i = cursor;
     if let Some(prev_bits) = last_val_bits
-        && let Some(HeapObject::Set(s)) = vm.heap.get(set_h)
+        && let Some(s) = vm.heap.js_set(set_h)
     {
         let at_prev = i > 0
             && s.entries
@@ -3308,8 +3303,8 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             }
         }
     }
-    let entry = match vm.heap.get(set_h) {
-        Some(HeapObject::Set(s)) => s.entries.get(i).copied(),
+    let entry = match vm.heap.js_set(set_h) {
+        Some(s) => s.entries.get(i).copied(),
         _ => None,
     };
     let Some(v) = entry else {
@@ -3342,7 +3337,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> EcmaResult<JsValue> {
     if !this
         .as_handle()
-        .is_some_and(|h| matches!(vm.heap.get(h), Some(HeapObject::Set(_))))
+        .is_some_and(|h| vm.heap.js_set(h).is_some())
     {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     }

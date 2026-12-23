@@ -5768,11 +5768,11 @@ fn ctor_target(vm: &mut Vm, this: JsValue, type_name: &str) -> EcmaResult<Handle
     if let Some(h) = this.as_handle() {
         let mut cur = Some(h);
         while let Some(ch) = cur {
-            if let Some(HeapObject::Object(o)) = vm.heap.get(ch) {
-                if o.proto == Some(proto) {
+            if let Some(o) = vm.heap.obj(ch) {
+                if o.proto() == Some(proto) {
                     return Ok(h);
                 }
-                cur = o.proto;
+                cur = o.proto();
             } else {
                 break;
             }

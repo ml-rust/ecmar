@@ -128,10 +128,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, ctor_desc, &mut vm.shapes)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(crate::heap::HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         let from_cc = vm.alloc_builtin(str_from_char_code)?;
         let from_cp = vm.alloc_builtin(str_from_code_point)?;
         let raw_fn = vm.alloc_builtin(str_raw)?;
@@ -189,22 +189,17 @@ fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) ->
     if h.kind() != HeapKind::Object {
         return None;
     }
-    let crate::heap::HeapObject::Object(obj) = vm.heap.get(h)? else {
-        return None;
-    };
-    if obj.host_data.is_some() {
+    let obj = vm.heap.obj(h)?;
+    if obj.has_host_data() {
         return None;
     }
-    let mut cur = obj.proto;
+    let mut cur = obj.proto();
     for _ in 0..32 {
         let p = cur?;
         if p == target {
             return Some(h);
         }
-        cur = match vm.heap.get(p) {
-            Some(crate::heap::HeapObject::Object(po)) => po.proto,
-            _ => None,
-        };
+        cur = vm.heap.obj(p).and_then(|po| po.proto());
     }
     None
 }
@@ -1771,7 +1766,7 @@ pub(crate) fn str_replace_plain(
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     if let Some(handle) = search.as_handle().filter(|h| h.kind() == HeapKind::RegExp)
-        && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
+        && let Some(re) = vm.heap.regexp(handle)
     {
         // The paths below do not pass named groups to `$<name>` or to a replacer function,
         // slice `&s[pos..]` on global iterations which breaks left-context assertions,
@@ -1798,14 +1793,14 @@ pub(crate) fn str_replace_plain(
             };
             let max_len = vm.heap.max_heap_bytes();
             let (out, cache_update) = {
-                let regex_arc = match vm.heap.get(handle) {
-                    Some(crate::heap::HeapObject::RegExp(re)) => &re.regex,
+                let regex_arc = match vm.heap.regexp(handle) {
+                    Some(re) => &re.regex,
                     _ => {
                         return Err(EcmaError::TypeError("Expected RegExp search value".into()));
                     }
                 };
-                let s_flat = match vm.heap.get(receiver_handle) {
-                    Some(crate::heap::HeapObject::String(js_s)) => js_s.as_flat_str(),
+                let s_flat = match vm.heap.js_string(receiver_handle) {
+                    Some(js_s) => js_s.as_flat_str(),
                     _ => None,
                 };
                 let s_cow =
@@ -1824,8 +1819,8 @@ pub(crate) fn str_replace_plain(
                     }
                 };
                 let rep_flat = if owned_rep.is_none() {
-                    match rep_arg.as_handle().and_then(|rh| vm.heap.get(rh)) {
-                        Some(crate::heap::HeapObject::String(js_rep)) => js_rep.as_flat_str(),
+                    match rep_arg.as_handle().and_then(|rh| vm.heap.js_string(rh)) {
+                        Some(js_rep) => js_rep.as_flat_str(),
                         _ => None,
                     }
                 } else {
@@ -1910,8 +1905,8 @@ pub(crate) fn str_replace_plain(
                 None => Ok(this),
             };
         }
-        let regex = match vm.heap.get(handle) {
-            Some(crate::heap::HeapObject::RegExp(re)) => std::sync::Arc::clone(&re.regex),
+        let regex = match vm.heap.regexp(handle) {
+            Some(re) => std::sync::Arc::clone(&re.regex),
             _ => return Err(EcmaError::TypeError("Expected RegExp search value".into())),
         };
         if global {
@@ -2008,13 +2003,13 @@ pub(crate) fn str_replace_plain(
         && owned_rep.is_none()
         && let (Some(sh), Some(rh)) = (search.as_handle(), rep_arg.as_handle())
         && let (
-            Some(crate::heap::HeapObject::String(js_s)),
-            Some(crate::heap::HeapObject::String(js_needle)),
-            Some(crate::heap::HeapObject::String(js_rep)),
+            Some(js_s),
+            Some(js_needle),
+            Some(js_rep),
         ) = (
-            vm.heap.get(receiver_handle),
-            vm.heap.get(sh),
-            vm.heap.get(rh),
+            vm.heap.js_string(receiver_handle),
+            vm.heap.js_string(sh),
+            vm.heap.js_string(rh),
         )
         && let (Some(s), Some(needle), Some(rep)) = (
             js_s.as_flat_str(),
@@ -2469,8 +2464,8 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     }
     let this = require_string_this(vm, this)?;
     let rx_val = if let Some((_, _, _, handle)) = extract_regexp(vm, arg) {
-        let (source, flags) = match vm.heap.get(handle) {
-            Some(crate::heap::HeapObject::RegExp(re)) => (re.source.clone(), re.flags.clone()),
+        let (source, flags) = match vm.heap.regexp(handle) {
+            Some(re) => (re.source.clone(), re.flags.clone()),
             _ => (String::new(), String::new()),
         };
         alloc_regexp(vm, &source, &flags)?

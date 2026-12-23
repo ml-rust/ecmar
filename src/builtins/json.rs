@@ -7,7 +7,6 @@ use crate::builtins::{
     unwrap_array_handle,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -111,8 +110,8 @@ fn is_callable(vm: &Vm, mut val: JsValue) -> bool {
         };
         match h.kind() {
             HeapKind::Function | HeapKind::NativeFn => return true,
-            HeapKind::Proxy => match vm.heap.get(h) {
-                Some(HeapObject::Proxy(px)) if !px.revoked => val = px.target,
+            HeapKind::Proxy => match vm.heap.proxy(h) {
+                Some(px) if !px.revoked => val = px.target,
                 _ => return false,
             },
             _ => return false,
@@ -287,7 +286,7 @@ fn create_data_property_reviver(
                 return Ok(());
             }
             if let Some(idx) = parse_array_index_key(key)
-                && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+                && let Some(mut a) = vm.heap.array_mut(h)
             {
                 let i = idx as usize;
                 if i < a.len() {
@@ -344,7 +343,7 @@ fn delete_property_reviver(vm: &mut Vm, h: Handle, key: &str) -> EcmaResult<()> 
                 let _ = vm.heap.remove_property(bag, key, &mut vm.shapes)?;
             }
             if let Some(idx) = parse_array_index_key(key)
-                && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+                && let Some(mut a) = vm.heap.array_mut(h)
                 && let Some(slot) = a.get_mut(idx as usize)
             {
                 *slot = JsValue::empty();

@@ -170,22 +170,17 @@ fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) ->
     if h.kind() != HeapKind::Object {
         return None;
     }
-    let HeapObject::Object(obj) = vm.heap.get(h)? else {
-        return None;
-    };
-    if obj.host_data.is_some() {
+    let obj = vm.heap.obj(h)?;
+    if obj.has_host_data() {
         return None;
     }
-    let mut cur = obj.proto;
+    let mut cur = obj.proto();
     for _ in 0..32 {
         let p = cur?;
         if p == target {
             return Some(h);
         }
-        cur = match vm.heap.get(p) {
-            Some(HeapObject::Object(po)) => po.proto,
-            _ => None,
-        };
+        cur = vm.heap.obj(p).and_then(|po| po.proto());
     }
     None
 }

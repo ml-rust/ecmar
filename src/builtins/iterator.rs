@@ -87,8 +87,8 @@ fn alloc_iter_sub_proto(
 /// Returns the ECMAScript `[[Prototype]]` for a `HeapKind::Iterator` handle.
 pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
     let iter_proto = vm.iterator_proto?;
-    let key = match vm.heap.get(h) {
-        Some(HeapObject::Iterator(it)) => match it.source {
+    let key = match vm.heap.iterator(h) {
+        Some(it) => match it.source {
             IteratorSource::Array { .. }
             | IteratorSource::ArrayLike { .. }
             | IteratorSource::TypedArray { .. } => ARRAY_ITER_PROTO_KEY,
@@ -299,8 +299,8 @@ fn iterator_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             "Iterator is not directly constructible".into(),
         ));
     };
-    let this_proto = match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => o.proto,
+    let this_proto = match vm.heap.obj(h) {
+        Some(o) => o.proto(),
         _ => None,
     };
     if this_proto.is_none() || this_proto == vm.iterator_proto {
@@ -386,10 +386,7 @@ fn typed_array_iter_length(
     heap: &crate::heap::Heap,
     ta: crate::heap::JsTypedArray,
 ) -> EcmaResult<usize> {
-    let detached = matches!(
-        heap.get(ta.buffer),
-        Some(HeapObject::ArrayBuffer(b)) if b.detached
-    );
+    let detached = heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
     if detached {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
     }
@@ -532,7 +529,7 @@ fn is_intrinsic_iter_next(vm: &Vm, val: JsValue) -> bool {
     let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
         return false;
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return false;
     };
     matches!(
@@ -574,8 +571,8 @@ pub(crate) fn try_array_iter_next(
     iter_h: Handle,
     input: JsValue,
 ) -> EcmaResult<Option<JsValue>> {
-    let (array, index) = match vm.heap.get(iter_h) {
-        Some(HeapObject::Iterator(it)) => match it.source {
+    let (array, index) = match vm.heap.iterator(iter_h) {
+        Some(it) => match it.source {
             IteratorSource::Array { array, index } => (array, index),
             _ => return Ok(None),
         },
@@ -585,12 +582,12 @@ pub(crate) fn try_array_iter_next(
         let step = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[input])?;
         return Ok(Some(step));
     }
-    let elem = match vm.heap.get(array) {
-        Some(HeapObject::Array(a)) => a.get(index).copied().map(JsValue::or_undefined),
+    let elem = match vm.heap.array(array) {
+        Some(a) => a.get(index).copied().map(JsValue::or_undefined),
         _ => None,
     };
     let step = if let Some(v) = elem {
-        if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+        if let Some(it) = vm.heap.iterator_mut(iter_h) {
             it.source = IteratorSource::Array {
                 array,
                 index: index + 1,
@@ -612,8 +609,8 @@ pub(crate) fn try_array_iter_next_raw(
     vm: &mut Vm,
     iter_h: Handle,
 ) -> EcmaResult<Option<(JsValue, bool)>> {
-    let (array, index) = match vm.heap.get(iter_h) {
-        Some(HeapObject::Iterator(it)) => match it.source {
+    let (array, index) = match vm.heap.iterator(iter_h) {
+        Some(it) => match it.source {
             IteratorSource::Array { array, index } => (array, index),
             _ => return Ok(None),
         },
@@ -622,12 +619,12 @@ pub(crate) fn try_array_iter_next_raw(
     if array_iter_next_override(vm, iter_h)?.is_some() {
         return Ok(None);
     }
-    let elem = match vm.heap.get(array) {
-        Some(HeapObject::Array(a)) => a.get(index).copied().map(JsValue::or_undefined),
+    let elem = match vm.heap.array(array) {
+        Some(a) => a.get(index).copied().map(JsValue::or_undefined),
         _ => None,
     };
     if let Some(v) = elem {
-        if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+        if let Some(it) = vm.heap.iterator_mut(iter_h) {
             it.source = IteratorSource::Array {
                 array,
                 index: index + 1,
@@ -651,17 +648,17 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
         ));
     }
     if let Some(sh) = step.as_handle()
-        && let Some(HeapObject::Object(o)) = vm.heap.get(sh)
-        && o.dict.is_none()
-        && o.descriptors.is_none()
+        && let Some(o) = vm.heap.obj(sh)
+        && !o.is_dict()
+        && !o.has_descriptors()
     {
-        let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape) {
+        let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape()) {
             (
                 vm.heap.get_object_slot(sh, 1),
                 vm.heap.get_object_slot(sh, 0),
             )
         } else {
-            let shape = o.shape;
+            let shape = o.shape();
             (
                 vm.shapes
                     .lookup(shape, "done")
@@ -694,8 +691,8 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
 /// (or `Iterator.prototype.next`).
 pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
     let is_array = matches!(
-        vm.heap.get(iter_h),
-        Some(HeapObject::Iterator(it)) if matches!(it.source, IteratorSource::Array { .. })
+        vm.heap.iterator(iter_h),
+        Some(it) if matches!(it.source, IteratorSource::Array { .. })
     );
     if is_array && let Some(next_fn) = array_iter_next_override(vm, iter_h)? {
         let res = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[])?;
@@ -705,18 +702,18 @@ pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opt
 }
 
 fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
-    let src = match vm.heap.get(iter_h) {
-        Some(HeapObject::Iterator(it)) => it.source.clone(),
+    let src = match vm.heap.iterator(iter_h) {
+        Some(it) => it.source.clone(),
         _ => return Ok(None),
     };
     match src {
         IteratorSource::Array { array, index } => {
-            let elem = match vm.heap.get(array) {
-                Some(HeapObject::Array(a)) => a.get(index).copied(),
+            let elem = match vm.heap.array(array) {
+                Some(a) => a.get(index).copied(),
                 _ => None,
             };
             if let Some(v) = elem {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::Array {
                         array,
                         index: index + 1,
@@ -728,15 +725,15 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             }
         }
         IteratorSource::TypedArray { array, index } => {
-            let ta = match vm.heap.get(array) {
-                Some(HeapObject::TypedArray(ta)) => *ta,
+            let ta = match vm.heap.typed_array(array) {
+                Some(ta) => *ta,
                 _ => return Ok(None),
             };
             let len = typed_array_iter_length(&vm.heap, ta)?;
             if index < len {
                 let v = crate::builtins::typed_array_get_mut(&mut vm.heap, array, index)
                     .unwrap_or_else(JsValue::undefined);
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::TypedArray {
                         array,
                         index: index + 1,
@@ -757,7 +754,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 return Ok(None);
             }
             let len = if let Some(h) = target.as_handle()
-                && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
+                && let Some(ta) = vm.heap.typed_array(h)
             {
                 let ta = *ta;
                 typed_array_iter_length(&vm.heap, ta)?
@@ -773,7 +770,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 }
             };
             if next_index >= len {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::ArrayLike {
                         target: JsValue::undefined(),
                         next_index,
@@ -783,7 +780,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 }
                 return Ok(None);
             }
-            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            if let Some(it) = vm.heap.iterator_mut(iter_h) {
                 it.source = IteratorSource::ArrayLike {
                     target,
                     next_index: next_index + 1,
@@ -806,7 +803,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
         IteratorSource::String { text, index } => {
             if let Some(ch) = text.chars().nth(index) {
                 let s = vm.heap.alloc_string(ch.to_string())?;
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::String {
                         text,
                         index: index + 1,
@@ -818,13 +815,13 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             }
         }
         IteratorSource::Map { map, index } => {
-            let pair = match vm.heap.get(map) {
-                Some(HeapObject::Map(m)) => m.entries.get(index).copied(),
+            let pair = match vm.heap.map(map) {
+                Some(m) => m.entries.get(index).copied(),
                 _ => None,
             };
             if let Some((k, v)) = pair {
                 let arr = vm.heap.alloc_array(vec![k, v])?;
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::Map {
                         map,
                         index: index + 1,
@@ -836,12 +833,12 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             }
         }
         IteratorSource::Set { set, index } => {
-            let elem = match vm.heap.get(set) {
-                Some(HeapObject::Set(s)) => s.entries.get(index).copied(),
+            let elem = match vm.heap.js_set(set) {
+                Some(s) => s.entries.get(index).copied(),
                 _ => None,
             };
             if let Some(v) = elem {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::Set {
                         set,
                         index: index + 1,
@@ -862,8 +859,8 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             }
             let step = if wh.kind() == HeapKind::Generator
                 && matches!(
-                    vm.heap.get(wh),
-                    Some(HeapObject::Generator(g)) if g.is_async
+                    vm.heap.generator(wh),
+                    Some(g) if g.is_async
                 ) {
                 vm.resume_generator(wh, JsValue::undefined(), None)?
             } else {
@@ -885,7 +882,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             let Some(v) = next_iterator_value(vm, source)? else {
                 return Ok(None);
             };
-            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            if let Some(it) = vm.heap.iterator_mut(iter_h) {
                 it.source = IteratorSource::MapOp {
                     source,
                     callback,
@@ -907,7 +904,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             mut index,
         } => loop {
             let Some(v) = next_iterator_value(vm, source)? else {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::FilterOp {
                         source,
                         callback,
@@ -927,7 +924,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
             };
             if vm.is_truthy(keep) {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::FilterOp {
                         source,
                         callback,
@@ -945,7 +942,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             let Some(v) = next_iterator_value(vm, source)? else {
                 return Ok(None);
             };
-            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            if let Some(it) = vm.heap.iterator_mut(iter_h) {
                 it.source = IteratorSource::TakeOp {
                     source,
                     remaining: remaining - 1,
@@ -958,8 +955,8 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             mut remaining,
         } => {
             while remaining > 0 {
-                let wrapped_non_gen = match vm.heap.get(source) {
-                    Some(HeapObject::Iterator(it)) => match it.source {
+                let wrapped_non_gen = match vm.heap.iterator(source) {
+                    Some(it) => match it.source {
                         IteratorSource::Wrapped(val) => val
                             .as_handle()
                             .filter(|wh| wh.kind() != HeapKind::Generator)
@@ -987,7 +984,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                     next_iterator_value(vm, source)?.is_some()
                 };
                 if !has_more {
-                    if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                    if let Some(it) = vm.heap.iterator_mut(iter_h) {
                         it.source = IteratorSource::DropOp {
                             source,
                             remaining: 0,
@@ -997,7 +994,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 }
                 remaining -= 1;
             }
-            if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            if let Some(it) = vm.heap.iterator_mut(iter_h) {
                 it.source = IteratorSource::DropOp {
                     source,
                     remaining: 0,
@@ -1018,7 +1015,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 };
                 match next_iterator_value(vm, in_h) {
                     Ok(Some(v)) => {
-                        if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                        if let Some(it) = vm.heap.iterator_mut(iter_h) {
                             it.source = IteratorSource::FlatMapOp {
                                 source,
                                 callback,
@@ -1033,7 +1030,7 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 }
             }
             let Some(outer_v) = next_iterator_value(vm, source)? else {
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+                if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::FlatMapOp {
                         source,
                         callback,
@@ -1151,8 +1148,8 @@ fn is_iterator_instance(vm: &Vm, h: Handle) -> bool {
     let Some(iter_proto) = vm.iterator_proto else {
         return false;
     };
-    let mut cur = match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => o.proto,
+    let mut cur = match vm.heap.obj(h) {
+        Some(o) => o.proto(),
         _ => return false,
     };
     for _ in 0..64 {
@@ -1162,8 +1159,8 @@ fn is_iterator_instance(vm: &Vm, h: Handle) -> bool {
         if p == iter_proto {
             return true;
         }
-        cur = match vm.heap.get(p) {
-            Some(HeapObject::Object(o)) => o.proto,
+        cur = match vm.heap.obj(p) {
+            Some(o) => o.proto(),
             _ => return false,
         };
     }
@@ -1567,12 +1564,12 @@ fn iterator_concat_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             .get_prop_ic(this, ITER_CONCAT_INDEX, u32::MAX, 0)
             .map(|v| vm.to_number(v) as usize)
             .unwrap_or(0);
-        let item = match vm.heap.get(items_h) {
-            Some(HeapObject::Array(a)) => a.get(idx).copied(),
+        let item = match vm.heap.array(items_h) {
+            Some(a) => a.get(idx).copied(),
             _ => None,
         };
-        let method = match vm.heap.get(methods_h) {
-            Some(HeapObject::Array(a)) => a.get(idx).copied(),
+        let method = match vm.heap.array(methods_h) {
+            Some(a) => a.get(idx).copied(),
             _ => None,
         };
         let (Some(item), Some(method)) = (item, method) else {
@@ -1659,8 +1656,8 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
     };
     if th.kind() == HeapKind::Iterator {
         let is_builtin_no_return = matches!(
-            vm.heap.get(th),
-            Some(HeapObject::Iterator(it))
+            vm.heap.iterator(th),
+            Some(it)
                 if matches!(
                     it.source,
                     IteratorSource::Array { .. }
@@ -1672,8 +1669,8 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
                 )
         );
         if !is_builtin_no_return {
-            let src = match vm.heap.get_mut(th) {
-                Some(HeapObject::Iterator(it)) => std::mem::replace(
+            let src = match vm.heap.iterator_mut(th) {
+                Some(it) => std::mem::replace(
                     &mut it.source,
                     IteratorSource::Wrapped(JsValue::undefined()),
                 ),
@@ -1711,8 +1708,7 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
     }
     let return_method = vm.get_prop_ic(target, "return", u32::MAX, 0)?;
     if !return_method.is_nullish() {
-        if let Some(HeapObject::NativeFn(id)) =
-            return_method.as_handle().and_then(|h| vm.heap.get(h))
+        if let Some(id) = return_method.as_handle().and_then(|h| vm.heap.native_fn(h))
             && let Some(crate::vm::NativeCallable::Builtin(f, _)) = vm.natives.get(id.0 as usize)
             && std::ptr::fn_addr_eq(*f, iter_return_method as crate::vm::BuiltinFn)
         {
@@ -1779,8 +1775,8 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         ));
     }
     let is_helper = matches!(
-        vm.heap.get(h),
-        Some(HeapObject::Iterator(it)) if is_iter_helper(&it.source)
+        vm.heap.iterator(h),
+        Some(it) if is_iter_helper(&it.source)
     );
     let _exec_guard = if is_helper {
         Some(ActiveIterHelperGuard::enter(h)?)
@@ -1797,7 +1793,7 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         Ok(None) => {
             if is_helper {
                 clear_iter_helper_started(h);
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
+                if let Some(it) = vm.heap.iterator_mut(h) {
                     it.source = IteratorSource::Wrapped(JsValue::undefined());
                 }
             }
@@ -1806,7 +1802,7 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         Err(e) => {
             if is_helper {
                 clear_iter_helper_started(h);
-                if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(h) {
+                if let Some(it) = vm.heap.iterator_mut(h) {
                     it.source = IteratorSource::Wrapped(JsValue::undefined());
                 }
             }
@@ -1835,8 +1831,8 @@ fn iter_return_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
         ));
     }
     let is_helper = matches!(
-        vm.heap.get(h),
-        Some(HeapObject::Iterator(it)) if is_iter_helper(&it.source)
+        vm.heap.iterator(h),
+        Some(it) if is_iter_helper(&it.source)
     );
     let was_started = is_helper && STARTED_ITER_HELPERS.with(|s| s.borrow().contains(&h));
     let _exec_guard = if was_started {
@@ -2502,10 +2498,7 @@ fn iterator_windows_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         .unwrap_or(false);
     let mut buf = buf_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     if size == 0 {
         let _ = vm.heap.set_property(
@@ -2559,9 +2552,9 @@ fn iterator_windows_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
     let window = buf.clone();
     let _ = buf.remove(0);
     if let Some(bh) = buf_val.as_handle()
-        && let Some(HeapObject::Array(a)) = vm.heap.get_mut(bh)
+        && let Some(mut a) = vm.heap.array_mut(bh)
     {
-        *a = buf;
+        a.replace_all(buf);
     }
     let arr = vm.heap.alloc_array(window)?;
     make_iter_result(vm, JsValue::from_handle(arr), false)
@@ -2925,8 +2918,8 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
     if h.kind() == HeapKind::Proxy {
         return crate::builtins::proxy_own_keys(vm, h);
     }
-    if let Some(HeapObject::Object(o)) = vm.heap.get(h) {
-        let raw = if let Some(dict) = o.dict.as_ref() {
+    if let Some(o) = vm.heap.obj(h) {
+        let raw = if let Some(dict) = o.dict() {
             dict.entries
                 .iter()
                 .map(|(k, _, _)| k)
@@ -2940,7 +2933,7 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
                 .collect()
         } else {
             vm.shapes
-                .keys(o.shape)
+                .keys(o.shape())
                 .iter()
                 .filter(|k| {
                     !k.starts_with('\0')
@@ -3073,10 +3066,7 @@ fn finish_zip_result(vm: &mut Vm, results: Vec<JsValue>, keys_val: JsValue) -> E
     }
     let key_vals = keys_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     let obj = vm.heap.alloc_object(None)?;
     let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
@@ -3093,9 +3083,9 @@ fn finish_zip_result(vm: &mut Vm, results: Vec<JsValue>, keys_val: JsValue) -> E
 
 fn store_zip_iters(vm: &mut Vm, iters_val: JsValue, iters: Vec<JsValue>) {
     if let Some(h) = iters_val.as_handle()
-        && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+        && let Some(mut a) = vm.heap.array_mut(h)
     {
-        *a = iters;
+        a.replace_all(iters);
     }
 }
 
@@ -3126,24 +3116,15 @@ fn iterator_zip_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     let keys_val = vm.get_prop_ic(this, ITER_ZIP_KEYS, u32::MAX, 0)?;
     let mut iters = iters_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     let nexts = nexts_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     let padding = pad_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     let mode = mode_val
         .as_handle()
@@ -3294,10 +3275,7 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let iters_val = vm.get_prop_ic(this, ITER_ZIP_ITERS, u32::MAX, 0)?;
     let iters = iters_val
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => Some(a.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|a| a.to_vec()))
         .unwrap_or_default();
     // ES2025 %IteratorHelperPrototype%.return step 4: suspended-start transitions
     // to completed BEFORE IteratorCloseAll, so re-entrant next()/return() sees completed.
