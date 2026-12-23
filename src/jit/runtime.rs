@@ -211,6 +211,8 @@ pub struct JitHelpers {
     pub to_int32: extern "C" fn(f64) -> i32,
     /// Resumes or propagates status when a direct native-to-native child returns non-OK.
     pub resume_child: extern "C" fn(*mut JitContext, *mut JitContext, i32) -> u64,
+    /// Resumes or propagates status when an in-place baseline child returns non-OK.
+    pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
     /// Pushes one value onto a plain dense array without allocating a `CallFrame`.
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Pops one value from a plain dense array without allocating a `CallFrame`.
@@ -268,6 +270,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
     resume_child: jit_resume_child,
+    resume_child_in_place: jit_resume_child_in_place,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
     object_assign_one: jit_object_assign_one,
@@ -1662,6 +1665,95 @@ pub extern "C" fn jit_resume_child(
                 Ok(v) => v.to_bits(),
                 Err(err) => {
                     record_error(parent_ctx, err);
+                    JsValue::undefined().to_bits()
+                }
+            }
+        }
+    }
+}
+
+/// Resumes or propagates status when a direct native-to-native Baseline child returns non-OK
+/// while reusing the caller's `JitContext` in place.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_resume_child_in_place(
+    ctx: *mut JitContext,
+    status: i32,
+    child_proto_id: u32,
+    child_reg_base: usize,
+    child_reg_count: u32,
+    child_this_bits: u64,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: `ctx` is valid, live, and exclusively accessed during this synchronous call.
+    // Caller fields have already been restored on `ctx`, while `resume_pc`, `fuel`, `ic_hits`,
+    // and `pending_error` still reflect the child's exit state.
+    let (vm_ptr, child_resume_pc, child_fuel, child_ic_hits) =
+        unsafe { ((*ctx).vm, (*ctx).resume_pc, (*ctx).fuel, (*ctx).ic_hits) };
+    if vm_ptr.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    vm.fuel = child_fuel;
+    vm.stats.ic_hits += child_ic_hits;
+
+    match status {
+        crate::jit::JIT_STATUS_ERROR => {
+            // SAFETY: `ctx` is valid and exclusively accessed.
+            unsafe {
+                if (*ctx).pending_error.is_none() {
+                    (*ctx).pending_error = Some(EcmaError::TypeError("JIT runtime error".into()));
+                }
+                (*ctx).has_error = 1;
+            }
+            JsValue::undefined().to_bits()
+        }
+        crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
+            record_error(ctx, EcmaError::FuelExhausted);
+            JsValue::undefined().to_bits()
+        }
+        _ => {
+            let res = vm.resume_direct_child_bailout(
+                child_proto_id,
+                child_reg_base,
+                child_reg_count,
+                child_resume_pc,
+                JsValue::from_bits(child_this_bits),
+            );
+            let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+            let inline_slots_ptr = vm.heap.inline_slots_raw();
+            let slot_gen_ptr = vm.heap.slot_gen_raw();
+            // SAFETY: `ctx` is valid and exclusively accessed.
+            let parent_proto_id = unsafe { (*ctx).proto_id };
+            let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
+            let dt_ptr = vm.jit_direct_targets.as_ptr();
+            let dt_len = vm.jit_direct_targets.len();
+            let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+            let rs_cap = vm.reg_stack.len();
+            // SAFETY: Refresh cached pointers in case the resumed interpreter reallocated.
+            unsafe {
+                (*ctx).fuel = vm.fuel;
+                (*ctx).fast_meta_ptr = fm_ptr;
+                (*ctx).fast_meta_len = fm_len;
+                (*ctx).inline_slots_ptr = inline_slots_ptr;
+                (*ctx).slot_gen_ptr = slot_gen_ptr;
+                (*ctx).global_ics_ptr = gic_ptr;
+                (*ctx).global_ics_len = gic_len;
+                (*ctx).direct_targets_ptr = dt_ptr;
+                (*ctx).direct_targets_len = dt_len;
+                (*ctx).reg_stack_base_ptr = rs_base;
+                (*ctx).reg_stack_cap = rs_cap;
+                let p_base = (*ctx).reg_base;
+                if p_base <= rs_cap {
+                    (*ctx).regs_ptr = rs_base.add(p_base);
+                }
+            }
+            match res {
+                Ok(v) => v.to_bits(),
+                Err(err) => {
+                    record_error(ctx, err);
                     JsValue::undefined().to_bits()
                 }
             }

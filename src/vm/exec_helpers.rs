@@ -4941,6 +4941,48 @@ mod jit_deopt_tests {
     }
 
     #[test]
+    fn jit_baseline_direct_call_child_bailout_does_not_reexecute_side_effects() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig {
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            baseline_threshold: 4,
+            ..VmConfig::default()
+        });
+        if vm.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let val = run_script(
+            &mut vm,
+            "let calls = 0;
+             function parseRow(n) {
+                 calls = calls + 1;
+                 if (typeof n.date === 'string') {
+                     n.date = { raw: n.date };
+                 } else {
+                     throw new Error('double execution');
+                 }
+                 // Trigger mid-body bailout via dynamic eval after mutating n.date.
+                 eval('0');
+                 return n;
+             }
+             function run(rows) {
+                 let out = 0;
+                 for (let i = 0; i < rows.length; i++) {
+                     const r = parseRow(rows[i]);
+                     if (r.date && r.date.raw === 'd' + i) out++;
+                 }
+                 return out;
+             }
+             const rows = [];
+             for (let i = 0; i < 20; i++) rows.push({ date: 'd' + i });
+             const ok = run(rows);
+             calls * 1000 + ok;",
+        )?;
+        assert_eq!(val.as_number(), Some(20_020.0));
+        Ok(())
+    }
+
+    #[test]
     fn jit_final_shape_object_literal_init_and_proto_setter_fallback() -> EcmaResult<()> {
         let mut realm = crate::Realm::with_config(VmConfig {
             max_heap_bytes: 2 * 1024 * 1024,

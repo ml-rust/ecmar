@@ -246,6 +246,7 @@ mod x86_64_impl {
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
     const OFF_CALL_FAST_GETTER: i32 = offset_of!(JitHelpers, call_fast_getter) as i32;
+    const OFF_RESUME_CHILD_IN_PLACE: i32 = offset_of!(JitHelpers, resume_child_in_place) as i32;
     const OFF_TYPEOF_VAL: i32 = offset_of!(JitHelpers, typeof_val) as i32;
     const OFF_NEW_OBJECT: i32 = offset_of!(JitHelpers, new_object) as i32;
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
@@ -1624,7 +1625,11 @@ mod x86_64_impl {
                 self.a.mov_ri32(Reg::Rsi, 0);
                 self.a.call_r(Reg::Rax);
 
-                // Restore jit_frames_len, reg_top, and caller JitContext fields.
+                // Check status BEFORE overwriting child fields on `CTX`.
+                self.a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_UNDEF);
+                let j_non_ok = self.a.jcc_rel32(Cond::A);
+
+                // Fast path: restore jit_frames_len, reg_top, and caller JitContext fields.
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
@@ -1661,18 +1666,70 @@ mod x86_64_impl {
                 self.a.add_ri64(Reg::Rsp, 128);
 
                 reload_cached_ptrs(&mut self.a);
-                // If status <= JIT_STATUS_OK_UNDEF, read out_bits and store to dst.
-                self.a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_UNDEF);
-                let j_ok = self.a.jcc_rel32(Cond::Be);
-                self.emit_check_has_error(pc);
-                self.a.mov_ri32(Reg::Rcx, pc);
-                self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
-                self.exit_bailout_patches.push(self.a.jmp_rel32());
-
-                let ok_pos = self.a.pos();
-                self.a.patch_rel32(j_ok, ok_pos);
                 self.a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                let j_ok_done = self.a.jmp_rel32();
+
+                // Slow path: child returned non-OK (bailout / error / fuel exhausted).
+                // Keep `reg_top` elevated while `jit_resume_child_in_place` finishes the child.
+                let non_ok_pos = self.a.pos();
+                self.a.patch_rel32(j_non_ok, non_ok_pos);
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
+
+                // Save child status + callee identity in SysV arg regs before restoring caller CTX.
+                self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                self.a.mov_rm32(Reg::Rdx, CTX, OFF_PROTO_ID);
+                self.a.mov_rm(Reg::Rcx, CTX, OFF_REG_BASE);
+                self.a.mov_rm32(Reg::R8, CTX, OFF_REG_COUNT);
+                self.a.mov_rm(Reg::R9, CTX, OFF_THIS_BITS);
+                self.a.mov_rr(Reg::Rdi, CTX);
+
+                // Restore caller JitContext fields using R10/R11 only.
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 0);
+                self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 8);
+                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 16);
+                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 24);
+                self.a.mov_mr(CTX, OFF_REG_BASE, Reg::R10);
+                self.a.shl_ri8(Reg::R10, 3);
+                self.a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_BASE_PTR);
+                self.a.add_rr(Reg::R10, Reg::R11);
+                self.a.mov_mr(CTX, OFF_REGS_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 32);
+                self.a.mov_mr(CTX, OFF_FRAME_IDX, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 40);
+                self.a.mov_mr(CTX, OFF_REG_COUNT, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 48);
+                self.a.mov_mr(CTX, OFF_THIS_BITS, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 56);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 64);
+                self.a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::R10);
+                self.a.mov_rm(Reg::R10, Reg::Rsp, 104);
+                self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::R10);
+
+                // Call jit_resume_child_in_place(ctx, status, child_proto_id, child_reg_base,
+                //                                child_reg_count, child_this_bits).
+                self.a.mov_rm(Reg::R10, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::R10, Reg::R10, OFF_RESUME_CHILD_IN_PLACE);
+                self.a.call_r(Reg::R10);
+
+                // Restore caller reg_top now that child bailout has completed.
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 88);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 96);
+                self.a.mov_mr(Reg::R8, 0, Reg::R9);
+                self.a.add_ri64(Reg::Rsp, 128);
+
+                reload_cached_ptrs(&mut self.a);
+                self.emit_check_has_error(pc);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+                let ok_done_pos = self.a.pos();
+                self.a.patch_rel32(j_ok_done, ok_done_pos);
                 j_after_fast_host = Some(self.a.jmp_rel32());
             }
 
