@@ -575,6 +575,7 @@ const OFF_GET_GLOBAL: usize = offset_of!(JitHelpers, get_global);
 const OFF_SET_GLOBAL: usize = offset_of!(JitHelpers, set_global);
 const OFF_GET_PROP: usize = offset_of!(JitHelpers, get_prop);
 const OFF_SET_PROP: usize = offset_of!(JitHelpers, set_prop);
+const OFF_DEFINE_OWN_PROP: usize = offset_of!(JitHelpers, define_own_prop);
 const OFF_GET_INDEX: usize = offset_of!(JitHelpers, get_index);
 const OFF_SET_INDEX: usize = offset_of!(JitHelpers, set_index);
 const OFF_CALL: usize = offset_of!(JitHelpers, call);
@@ -1404,6 +1405,7 @@ impl Arm64BaselineEmitter {
         name_idx: u16,
         val: u16,
         ic_idx: u16,
+        define_own: bool,
     ) {
         let mut j_done = None;
         let mut miss = Vec::new();
@@ -1458,7 +1460,15 @@ impl Arm64BaselineEmitter {
         self.a.mov_imm64(Reg::X2, u64::from(name_idx));
         self.a.mov_imm64(Reg::X4, u64::from(ic_idx));
         self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
-        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_SET_PROP);
+        self.a.ldr_u64(
+            Reg::X16,
+            Reg::X16,
+            if define_own {
+                OFF_DEFINE_OWN_PROP
+            } else {
+                OFF_SET_PROP
+            },
+        );
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         self.emit_check_i32_error(pc);
@@ -2061,7 +2071,13 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 name_idx,
                 val,
                 ic_idx,
-            } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx),
+            } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, false),
+            OpCode::DefineOwnPropIc {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, true),
             OpCode::PrepareIndexKey { .. } => e.emit_single_op(pc),
             OpCode::GetIndex { dst, obj, key } => e.emit_get_index(pc, dst, obj, key),
             OpCode::SetIndex { obj, key, val } => e.emit_set_index(pc, obj, key, val),

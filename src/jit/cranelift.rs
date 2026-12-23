@@ -659,7 +659,9 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::Typeof { dst, src }
         | OpCode::ToString { dst, src } => valid_reg(dst) && valid_reg(src),
         OpCode::GetPropIc { dst, obj, .. } => valid_reg(dst) && valid_reg(obj),
-        OpCode::SetPropIc { obj, val, .. } => valid_reg(obj) && valid_reg(val),
+        OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
+            valid_reg(obj) && valid_reg(val)
+        }
         OpCode::GetIndex { dst, obj, key } => valid_reg(dst) && valid_reg(obj) && valid_reg(key),
         OpCode::SetIndex { obj, key, val } => valid_reg(obj) && valid_reg(key) && valid_reg(val),
         OpCode::Call {
@@ -2031,6 +2033,7 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         }
 
         OpCode::SetPropIc { obj, val, .. }
+        | OpCode::DefineOwnPropIc { obj, val, .. }
         | OpCode::SetPrivate { obj, val, .. }
         | OpCode::InitPrivate { obj, val, .. }
         | OpCode::ArrayPush { arr: obj, val }
@@ -3383,7 +3386,13 @@ fn emit_op(
             name_idx,
             val,
             ic_idx,
-        } => emit_set_prop(builder, state, pc, obj, name_idx, val, ic_idx),
+        } => emit_set_prop(builder, state, pc, obj, name_idx, val, ic_idx, false),
+        OpCode::DefineOwnPropIc {
+            obj,
+            name_idx,
+            val,
+            ic_idx,
+        } => emit_set_prop(builder, state, pc, obj, name_idx, val, ic_idx, true),
         OpCode::GetIndex { dst, obj, key } => emit_get_index(builder, state, pc, dst, obj, key),
         OpCode::SetIndex { obj, key, val } => emit_set_index(builder, state, pc, obj, key, val),
         OpCode::Call {
@@ -6492,6 +6501,7 @@ fn emit_set_prop(
     name_idx: u16,
     val: u16,
     ic_idx: u16,
+    define_own: bool,
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
@@ -6502,6 +6512,11 @@ fn emit_set_prop(
     } else {
         raw_ic_entries
     };
+    let helper_off = if define_own {
+        offset_of!(JitHelpers, define_own_prop)
+    } else {
+        offset_of!(JitHelpers, set_prop)
+    };
     let transition_entry = if state.object_proto_clean {
         ic.and_then(|ic| ic.transition_entry())
     } else {
@@ -6511,7 +6526,7 @@ fn emit_set_prop(
     if ic_entries.is_empty() && transition_entry.is_none() {
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
-        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
+        let fn_ptr = state.load_helper_fn(builder, helper_off);
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
         let _ = builder.ins().call_indirect(
@@ -6631,7 +6646,7 @@ fn emit_set_prop(
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
-    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop));
+    let fn_ptr = state.load_helper_fn(builder, helper_off);
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
     let _ = builder.ins().call_indirect(

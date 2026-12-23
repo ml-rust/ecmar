@@ -164,6 +164,8 @@ pub struct JitHelpers {
     pub get_prop: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
     /// Writes a named property via `Vm::set_prop_ic`.
     pub set_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> i32,
+    /// Defines an own writable/enumerable/configurable data property via `Vm::define_own_prop_ic`.
+    pub define_own_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> i32,
     /// Reads a computed property via `Vm::get_index`.
     pub get_index: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Writes a computed property via `Vm::set_index`.
@@ -247,6 +249,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     set_global: jit_set_global,
     get_prop: jit_get_prop,
     set_prop: jit_set_prop,
+    define_own_prop: jit_define_own_prop,
     get_index: jit_get_index,
     set_index: jit_set_index,
     call: jit_call,
@@ -599,6 +602,35 @@ pub extern "C" fn jit_set_prop(
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             vm.set_prop_ic(obj, name, val, proto_id, ic_idx as u16)?;
+            if let Some(h) = obj.as_handle()
+                && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
+            Ok(0)
+        })
+    })
+}
+
+/// Defines an own writable/enumerable/configurable data property using the inline cache
+/// at `(proto_id, ic_idx)` (`CreateDataPropertyOrThrow` semantics).
+pub extern "C" fn jit_define_own_prop(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    name_idx: u32,
+    val_bits: u64,
+    ic_idx: u32,
+) -> i32 {
+    let obj = JsValue::from_bits(obj_bits);
+    let val = JsValue::from_bits(val_bits);
+    with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
+        vm.with_temp_roots(&[obj, val], |vm| {
+            if vm.heap.should_collect() {
+                vm.collect_garbage_auto();
+            }
+            let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+            let name = name_arc.as_deref().unwrap_or("");
+            vm.define_own_prop_ic(obj, name, val, proto_id, ic_idx as u16)?;
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {

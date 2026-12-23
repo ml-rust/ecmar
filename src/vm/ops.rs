@@ -1929,6 +1929,151 @@ impl Vm {
         false
     }
 
+    /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
+    /// using the inline cache at `(proto_id, ic_idx)`. Never invokes prototype setters.
+    pub(crate) fn define_own_prop_ic(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<()> {
+        let Some(handle) = obj.as_handle() else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property '{name}' on primitive{}",
+                self.format_stack_suffix()
+            )));
+        };
+        match handle.kind() {
+            HeapKind::Object => {
+                let (is_dict, shape, has_descriptors, frozen, is_prototype, pre_transition) =
+                    match self.heap.get(handle) {
+                        Some(HeapObject::Object(o)) => {
+                            let pre = (o.dict.is_none()
+                                && o.descriptors.is_none()
+                                && o.extensible
+                                && !o.frozen
+                                && !o.is_prototype
+                                && o.proto == self.object_proto)
+                                .then_some((o.shape, o.slot_len));
+                            (
+                                o.dict.is_some(),
+                                o.shape,
+                                o.descriptors.is_some(),
+                                o.frozen,
+                                o.is_prototype,
+                                pre,
+                            )
+                        }
+                        _ => return Ok(()),
+                    };
+                if !is_dict
+                    && !has_descriptors
+                    && !frozen
+                    && let Some(slot) = self
+                        .protos
+                        .get_mut(proto_id as usize)
+                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .and_then(|ic| ic.lookup(shape))
+                {
+                    self.stats.ic_hits += 1;
+                    if self.heap.set_object_slot_in_place(handle, slot, val) {
+                        if is_prototype {
+                            self.bump_proto_epoch();
+                        }
+                        self.sync_global_this_write(handle, name, val);
+                        return Ok(());
+                    }
+                }
+                if pre_transition.is_some()
+                    && let Some(tr) = self
+                        .protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.ics.get(ic_idx as usize))
+                        .and_then(|ic| ic.transition_entry())
+                    && tr.old_shape == shape
+                    && let Some(obj_proto) = self.object_proto
+                    && self.heap.transition_object_inline_slot(
+                        handle,
+                        tr.old_shape,
+                        tr.new_shape,
+                        tr.slot,
+                        val,
+                        obj_proto,
+                    )
+                {
+                    self.stats.ic_hits += 1;
+                    self.sync_global_this_write(handle, name, val);
+                    return Ok(());
+                }
+                self.stats.ic_misses += 1;
+                let desc = crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(true, true, true),
+                );
+                let slot = self
+                    .heap
+                    .define_property(handle, name, val, desc, &mut self.shapes)?;
+                self.sync_global_this_write(handle, name, val);
+                let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
+                    match self.heap.get(handle) {
+                        Some(HeapObject::Object(o)) => {
+                            let plain = o.dict.is_none()
+                                && o.descriptors.is_none()
+                                && o.extensible
+                                && !o.frozen
+                                && !o.is_prototype
+                                && o.proto == self.object_proto;
+                            (
+                                o.shape,
+                                o.slot_len,
+                                o.dict.is_none() && o.descriptors.is_none() && !o.frozen,
+                                o.is_prototype,
+                                plain,
+                            )
+                        }
+                        _ => (shape, 0, false, false, false),
+                    };
+                if bump_proto {
+                    self.bump_proto_epoch();
+                }
+                if cacheable
+                    && !bump_proto
+                    && let Some(proto) = self.protos.get_mut(proto_id as usize)
+                    && let Some(ic) = proto.ics.get_mut(ic_idx as usize)
+                {
+                    let mut changed = ic.record(new_shape, slot);
+                    if still_plain
+                        && name != "__proto__"
+                        && let Some((old_shape, old_slot_len)) = pre_transition
+                        && new_shape != old_shape
+                        && new_slot_len == old_slot_len + 1
+                        && (old_slot_len as usize) < crate::heap::INLINE_PROP_SLOTS
+                    {
+                        changed |= ic.record_transition(crate::ic::TransitionIcEntry {
+                            old_shape,
+                            new_shape,
+                            slot: old_slot_len,
+                        });
+                    }
+                    if changed {
+                        proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let bag = self.resolve_prop_target(handle)?;
+                let desc = crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(true, true, true),
+                );
+                let _ = self
+                    .heap
+                    .define_property(bag, name, val, desc, &mut self.shapes)?;
+                Ok(())
+            }
+        }
+    }
     /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
     pub(crate) fn set_prop_ic(
         &mut self,

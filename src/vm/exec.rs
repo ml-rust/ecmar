@@ -86,6 +86,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::BoxLocal { .. }
         | OpCode::CloseLocal { .. }
         | OpCode::SetPropIc { .. }
+        | OpCode::DefineOwnPropIc { .. }
         | OpCode::SetIndex { .. }
         | OpCode::ArrayPush { .. }
         | OpCode::ArraySpread { .. }
@@ -1334,6 +1335,12 @@ impl Vm {
                         ip = self.frames[frame_idx].ip;
                         r
                     }
+                }
+                OpCode::DefineOwnPropIc { .. } => {
+                    self.frames[frame_idx].ip = ip;
+                    let r = self.exec_one(frame_idx, proto_id, op);
+                    ip = self.frames[frame_idx].ip;
+                    r
                 }
                 OpCode::GetIndex { dst, obj, key } => {
                     let (o, k) = if !self.frames[frame_idx].has_boxed {
@@ -2964,6 +2971,18 @@ impl Vm {
                     let name = name_arc.as_deref().unwrap_or("");
                     self.set_prop_ic(receiver, name, v, proto_id, ic_idx)?;
                 }
+            }
+            OpCode::DefineOwnPropIc {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            } => {
+                let receiver = self.read_reg(frame_idx, obj);
+                let v = self.read_reg(frame_idx, val);
+                let name_arc = self.read_const_str_arc(proto_id, name_idx);
+                let name = name_arc.as_deref().unwrap_or("");
+                self.define_own_prop_ic(receiver, name, v, proto_id, ic_idx)?;
             }
             OpCode::GetIndex { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);

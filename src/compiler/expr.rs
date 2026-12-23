@@ -817,34 +817,13 @@ impl Compiler {
                             });
                         } else {
                             let name_idx = self.cur_mut()?.add_string_const(name)?;
-                            let key_str_reg = self.alloc_temp()?;
-                            self.cur_mut()?.emit(OpCode::LoadConst {
-                                dst: key_str_reg,
-                                idx: name_idx,
-                            });
-                            let has_reg = self.alloc_temp()?;
-                            self.cur_mut()?.emit(OpCode::In {
-                                dst: has_reg,
-                                a: key_str_reg,
-                                b: dst,
-                            });
-                            let j_fast = self.cur_mut()?.emit(OpCode::JumpIfFalse {
-                                cond: has_reg,
-                                target: 0,
-                            });
-                            self.emit_define_data_prop(dst, name, val_reg, true, true, true)?;
-                            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                            let fast_pc = self.cur()?.code.len() as u32;
-                            self.cur_mut()?.patch_jump(j_fast, fast_pc);
                             let ic_idx = self.cur_mut()?.add_ic()?;
-                            self.cur_mut()?.emit(OpCode::SetPropIc {
+                            self.cur_mut()?.emit(OpCode::DefineOwnPropIc {
                                 obj: dst,
                                 name_idx,
                                 val: val_reg,
                                 ic_idx,
                             });
-                            let end_pc = self.cur()?.code.len() as u32;
-                            self.cur_mut()?.patch_jump(j_end, end_pc);
                         }
                     } else {
                         // ECMA-262 13.2.5.5: evaluate computed key and run ToPropertyKey

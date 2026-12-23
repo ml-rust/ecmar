@@ -170,6 +170,18 @@ pub enum OpCode {
         /// Inline cache slot index in `FunctionProto::ics`.
         ic_idx: u16,
     },
+    /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
+    /// on `obj` with constant name `name_idx` using inline cache `ic_idx`.
+    DefineOwnPropIc {
+        /// Target object register.
+        obj: u16,
+        /// Constant-pool string index for property name.
+        name_idx: u16,
+        /// Value register.
+        val: u16,
+        /// Inline-cache slot index.
+        ic_idx: u16,
+    },
     /// Reads a computed property `obj[key]`.
     GetIndex {
         /// Destination register.

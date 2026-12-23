@@ -5302,11 +5302,11 @@ mod jit_deopt_tests {
                 set(v) { hits += v; }, \
                 configurable: true \
             }); \
-            make(5); \
+            const res = make(5); \
             delete Object.prototype.b; \
-            hits;",
+            res === 25 ? hits : -1;",
         )?;
-        assert_eq!(setter_hits.as_number(), Some(15.0));
+        assert_eq!(setter_hits.as_number(), Some(0.0));
 
         // Self-mutating initializer (`x += 2`) must not be rewound twice on proto setter bailout.
         let x_after = realm.eval(

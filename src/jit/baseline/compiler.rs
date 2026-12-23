@@ -75,6 +75,9 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::GetPropIc { dst, obj: src, .. }
         | OpCode::SetPropIc {
             obj: dst, val: src, ..
+        }
+        | OpCode::DefineOwnPropIc {
+            obj: dst, val: src, ..
         } => has(dst) || has(src),
         OpCode::Add { dst, a, b }
         | OpCode::AddInt { dst, a, b }
@@ -240,6 +243,7 @@ mod x86_64_impl {
     const OFF_SET_GLOBAL: i32 = offset_of!(JitHelpers, set_global) as i32;
     const OFF_GET_PROP: i32 = offset_of!(JitHelpers, get_prop) as i32;
     const OFF_SET_PROP: i32 = offset_of!(JitHelpers, set_prop) as i32;
+    const OFF_DEFINE_OWN_PROP: i32 = offset_of!(JitHelpers, define_own_prop) as i32;
     const OFF_GET_INDEX: i32 = offset_of!(JitHelpers, get_index) as i32;
     const OFF_SET_INDEX: i32 = offset_of!(JitHelpers, set_index) as i32;
     const OFF_CALL: i32 = offset_of!(JitHelpers, call) as i32;
@@ -867,6 +871,7 @@ mod x86_64_impl {
             name_idx: u16,
             val: u16,
             ic_idx: u16,
+            define_own: bool,
         ) {
             let mut j_done = Vec::new();
             let mut miss = Vec::new();
@@ -942,7 +947,15 @@ mod x86_64_impl {
             self.a.mov_ri32(Reg::Rdx, u32::from(name_idx));
             self.a.mov_ri32(Reg::R8, u32::from(ic_idx));
             self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_PROP);
+            self.a.mov_rm(
+                Reg::Rax,
+                Reg::Rax,
+                if define_own {
+                    OFF_DEFINE_OWN_PROP
+                } else {
+                    OFF_SET_PROP
+                },
+            );
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.emit_check_i32_error(pc);
@@ -2540,7 +2553,13 @@ mod x86_64_impl {
                     name_idx,
                     val,
                     ic_idx,
-                } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx),
+                } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, false),
+                OpCode::DefineOwnPropIc {
+                    obj,
+                    name_idx,
+                    val,
+                    ic_idx,
+                } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, true),
                 OpCode::PrepareIndexKey { .. } => e.emit_single_op(pc),
                 OpCode::GetIndex { dst, obj, key } => e.emit_get_index(proto, pc, dst, obj, key),
                 OpCode::SetIndex { obj, key, val } => e.emit_set_index(proto, pc, obj, key, val),

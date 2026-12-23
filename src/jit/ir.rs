@@ -393,6 +393,7 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::SetGlobal { .. }
         | OpCode::SetUpvalue { .. }
         | OpCode::SetPropIc { .. }
+        | OpCode::DefineOwnPropIc { .. }
         | OpCode::SetIndex { .. } => None,
         OpCode::LoadConst { dst, .. }
         | OpCode::LoadSmi { dst, .. }
@@ -614,7 +615,9 @@ fn classify_virtual_window_op(op: OpCode, constants: &[Constant]) -> Option<(boo
             }
             (true, um, reg_bit(dst))
         }
-        OpCode::SetPropIc { obj, val, .. } => (false, reg_bit(obj) | reg_bit(val), 0),
+        OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
+            (false, reg_bit(obj) | reg_bit(val), 0)
+        }
         OpCode::GetPropIc { dst, obj, .. } => (false, reg_bit(obj), reg_bit(dst)),
         OpCode::SetIndex { obj, key, val } => {
             (false, reg_bit(obj) | reg_bit(key) | reg_bit(val), 0)
@@ -678,6 +681,7 @@ fn find_virtual_allocs(
                     op,
                     OpCode::Nop
                         | OpCode::SetPropIc { .. }
+                        | OpCode::DefineOwnPropIc { .. }
                         | OpCode::SetIndex { .. }
                         | OpCode::SetGlobal { .. }
                         | OpCode::SetUpvalue { .. }
@@ -891,6 +895,9 @@ fn find_virtual_allocs(
                 match op {
                     OpCode::SetPropIc {
                         obj, name_idx, val, ..
+                    }
+                    | OpCode::DefineOwnPropIc {
+                        obj, name_idx, val, ..
                     } if (alias_mask & reg_bit(obj)) != 0 => {
                         if (alias_mask & reg_bit(val)) != 0 {
                             valid = false;
@@ -1097,6 +1104,7 @@ fn find_virtual_allocs(
                     }
                     OpCode::GetPropIc { .. }
                     | OpCode::SetPropIc { .. }
+                    | OpCode::DefineOwnPropIc { .. }
                     | OpCode::GetIndex { .. }
                     | OpCode::SetIndex { .. }
                         if !access_pcs.contains(&pc) =>
@@ -1169,7 +1177,12 @@ fn find_virtual_allocs(
                 candidates[idx].alloc_pc == pc || candidates[idx].skip_pcs.contains(&pc)
             });
             if !is_virtual_skip_or_alloc
-                && !matches!(code[pc], OpCode::SetPropIc { .. } | OpCode::SetIndex { .. })
+                && !matches!(
+                    code[pc],
+                    OpCode::SetPropIc { .. }
+                        | OpCode::DefineOwnPropIc { .. }
+                        | OpCode::SetIndex { .. }
+                )
             {
                 if (def_mask & boxed_64) != 0 {
                     group_ok = false;
@@ -1546,7 +1559,8 @@ pub fn analyze(
                         | OpCode::GetPropIc { dst, obj: src, .. } => {
                             ta_other_use |= reg_bit(dst) | reg_bit(src);
                         }
-                        OpCode::SetPropIc { obj, val, .. } => {
+                        OpCode::SetPropIc { obj, val, .. }
+                        | OpCode::DefineOwnPropIc { obj, val, .. } => {
                             ta_other_use |= reg_bit(obj) | reg_bit(val);
                         }
                         OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => {
@@ -1723,7 +1737,8 @@ pub fn analyze(
                         reads_other_ctx |= reg_bit(obj) | reg_bit(key);
                     }
                 }
-                OpCode::SetPropIc { obj, val, .. } => {
+                OpCode::SetPropIc { obj, val, .. }
+                | OpCode::DefineOwnPropIc { obj, val, .. } => {
                     reads_other_ctx |= reg_bit(obj) | reg_bit(val);
                 }
                 OpCode::SetIndex { obj, key, val } => {
@@ -2116,6 +2131,9 @@ fn find_object_literal_inits(
             }
             let op = code[scan_pc];
             if let OpCode::SetPropIc {
+                obj, val, ic_idx, ..
+            }
+            | OpCode::DefineOwnPropIc {
                 obj, val, ic_idx, ..
             } = op
             {
