@@ -3,13 +3,73 @@
 //! Run with:
 //! - `cargo run --release --example perf_bench`
 //! - `cargo run --release --features jit --example perf_bench`
-//! - Optional flags: `--jit`, `--no-jit`, `--sync-jit`, `--fresh`, `--warm`, `--filter <substr>`
+//! - Optional flags: `--jit`, `--no-jit`, `--sync-jit`, `--fresh`, `--warm`, `--filter <substr>`, `--profile`, `--count-allocs`
+//!
+//! `--count-allocs` adds `allocs` and `alloc_kb` columns (median allocation calls and
+//! allocated KiB per run) and a final `SUM_ALLOCS=<n>` line. The counts are deterministic.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ecmar::vm::{VmConfig, VmStats};
 use ecmar::{DEFAULT_MAX_HEAP_BYTES, EcmaError, EcmaResult, JsValue, Realm};
+
+/// Global allocator that forwards to `System` and counts calls and bytes.
+struct CountingAlloc;
+
+static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the `GlobalAlloc`
+// contract. The counters are atomics and never touch the allocated memory.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Returns the running `(calls, bytes)` allocation totals.
+fn alloc_snapshot() -> (u64, u64) {
+    (
+        ALLOC_CALLS.load(Ordering::Relaxed),
+        ALLOC_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns the allocation `(calls, bytes)` since `before`.
+fn alloc_delta(before: (u64, u64)) -> (u64, u64) {
+    let now = alloc_snapshot();
+    (now.0.wrapping_sub(before.0), now.1.wrapping_sub(before.1))
+}
+
+/// Returns the median of `samples`, or 0 when empty.
+fn median_u64(samples: &mut [u64]) -> u64 {
+    samples.sort_unstable();
+    samples.get(samples.len() / 2).copied().unwrap_or(0)
+}
 
 const WARMUP_RUNS: usize = 1;
 const MEASURED_RUNS: usize = 5;
@@ -1605,12 +1665,13 @@ fn format_checksum(val: ecmar::JsValue) -> String {
     }
 }
 
-fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool), String> {
+fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool, bool), String> {
     let mut jit_enabled = cfg!(feature = "jit");
     let mut mode = BenchMode::Fresh;
     let mut filter: Option<String> = None;
     let mut profile = false;
     let mut sync_jit = false;
+    let mut count_allocs = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -1628,6 +1689,7 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool), String>
             "--fresh" => mode = BenchMode::Fresh,
             "--warm" => mode = BenchMode::Warm,
             "--profile" => profile = true,
+            "--count-allocs" => count_allocs = true,
             "--filter" => {
                 let value = args
                     .next()
@@ -1640,11 +1702,11 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool), String>
         }
     }
 
-    Ok((jit_enabled, mode, filter, profile, sync_jit))
+    Ok((jit_enabled, mode, filter, profile, sync_jit, count_allocs))
 }
 
 fn main() -> Result<(), String> {
-    let (jit_enabled, mode, filter, profile, sync_jit) = parse_args()?;
+    let (jit_enabled, mode, filter, profile, sync_jit, count_allocs) = parse_args()?;
     let benchmarks = build_benchmarks();
 
     println!(
@@ -1675,6 +1737,10 @@ fn main() -> Result<(), String> {
             "disc",
             "fail"
         );
+        if count_allocs {
+            print!(" {:>12} {:>10}", "allocs", "alloc_kb");
+        }
+        println!();
     } else {
         println!(
             "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
@@ -1691,12 +1757,17 @@ fn main() -> Result<(), String> {
             "live_kb",
             "checksum"
         );
+        if count_allocs {
+            print!(" {:>12} {:>10}", "allocs", "alloc_kb");
+        }
+        println!();
     }
 
     let mut sum_median_ms = 0.0_f64;
     let mut sum_jit_ms = 0.0_f64;
     let mut sum_fg_ms = 0.0_f64;
     let mut sum_bg_ms = 0.0_f64;
+    let mut sum_allocs = 0_u64;
 
     let mut selected = 0;
     let mut failures = 0;
@@ -1715,13 +1786,18 @@ fn main() -> Result<(), String> {
         let mut samples_ms = Vec::with_capacity(MEASURED_RUNS);
         let mut last_stats = None;
         let mut last_live_bytes = 0usize;
+        let mut alloc_calls_samples: Vec<u64> = Vec::with_capacity(MEASURED_RUNS);
+        let mut alloc_bytes_samples: Vec<u64> = Vec::with_capacity(MEASURED_RUNS);
 
         if spec.id == "B25" {
             let sources: Vec<String> = (0..IFRAME_CHURN_COUNT)
                 .map(build_iframe_churn_source)
                 .collect();
             for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                match run_iframe_churn(spec, &sources, jit_enabled, sync_jit)? {
+                let alloc_before = alloc_snapshot();
+                let churn = run_iframe_churn(spec, &sources, jit_enabled, sync_jit)?;
+                let alloc_used = alloc_delta(alloc_before);
+                match churn {
                     Ok(run) => {
                         let bits = run.checksum.to_bits();
                         if let Some(expected) = expected_bits {
@@ -1735,6 +1811,8 @@ fn main() -> Result<(), String> {
                         }
                         if run_idx >= WARMUP_RUNS {
                             samples_ms.push(run.elapsed_ms);
+                            alloc_calls_samples.push(alloc_used.0);
+                            alloc_bytes_samples.push(alloc_used.1);
                             last_stats = Some(run.stats);
                             last_live_bytes = run.peak_live_bytes;
                         }
@@ -1755,9 +1833,11 @@ fn main() -> Result<(), String> {
                         })?;
                         realm.set_jit_enabled(jit_enabled);
 
+                        let alloc_before = alloc_snapshot();
                         let start = Instant::now();
                         let res = realm.eval(&spec.source);
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let alloc_used = alloc_delta(alloc_before);
 
                         match res {
                             Ok(val) => {
@@ -1773,6 +1853,8 @@ fn main() -> Result<(), String> {
                                 }
                                 if run_idx >= WARMUP_RUNS {
                                     samples_ms.push(elapsed_ms);
+                                    alloc_calls_samples.push(alloc_used.0);
+                                    alloc_bytes_samples.push(alloc_used.1);
                                     last_stats = Some(realm.stats());
                                     last_live_bytes = realm.live_bytes();
                                 }
@@ -1806,9 +1888,11 @@ fn main() -> Result<(), String> {
                             if let Some(f) = fuel {
                                 realm.set_fuel(f);
                             }
+                            let alloc_before = alloc_snapshot();
                             let start = Instant::now();
                             let res = realm.eval("run();");
                             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                            let alloc_used = alloc_delta(alloc_before);
 
                             match res {
                                 Ok(val) => {
@@ -1820,6 +1904,8 @@ fn main() -> Result<(), String> {
                                         break;
                                     }
                                     samples_ms.push(elapsed_ms);
+                                    alloc_calls_samples.push(alloc_used.0);
+                                    alloc_bytes_samples.push(alloc_used.1);
                                     last_stats = Some(realm.stats());
                                     last_live_bytes = realm.live_bytes();
                                 }
@@ -1848,6 +1934,9 @@ fn main() -> Result<(), String> {
 
         let stats = last_stats.unwrap_or_default();
         let live_kb = last_live_bytes as f64 / 1024.0;
+        let median_allocs = median_u64(&mut alloc_calls_samples);
+        let median_alloc_kb = median_u64(&mut alloc_bytes_samples) as f64 / 1024.0;
+        sum_allocs += median_allocs;
 
         if profile {
             let jit_ms = stats.jit_compile_ns as f64 / 1e6;
@@ -1879,6 +1968,10 @@ fn main() -> Result<(), String> {
                 stats.jit_bg_discarded,
                 stats.jit_compile_failures
             );
+            if count_allocs {
+                print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
+            }
+            println!();
         } else {
             println!(
                 "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
@@ -1895,6 +1988,10 @@ fn main() -> Result<(), String> {
                 live_kb,
                 checksum
             );
+            if count_allocs {
+                print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
+            }
+            println!();
         }
     }
 
@@ -1909,6 +2006,9 @@ fn main() -> Result<(), String> {
         println!("SUM_JIT_MS={sum_jit_ms:.3}");
         println!("SUM_FG_MS={sum_fg_ms:.3}");
         println!("SUM_BG_MS={sum_bg_ms:.3}");
+    }
+    if count_allocs {
+        println!("SUM_ALLOCS={sum_allocs}");
     }
     Ok(())
 }
