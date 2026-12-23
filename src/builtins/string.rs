@@ -259,7 +259,7 @@ fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
         } else {
             for unit in s.encode_utf16() {
-                let ch_str = vm.heap.alloc_string(String::from_utf16_lossy(&[unit]))?;
+                let ch_str = JsValue::from_handle(vm.heap.alloc_utf16_string(&[unit])?);
                 let key = idx.to_string();
                 let _ = vm
                     .heap
@@ -297,8 +297,9 @@ fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         };
         units.push(cu);
     }
-    let s = String::from_utf16_lossy(&units);
-    vm.heap.alloc_string(s)
+    vm.heap
+        .alloc_utf16_string_vec(units)
+        .map(JsValue::from_handle)
 }
 
 fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -317,8 +318,9 @@ fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             units.push(((v & 0x3FF) + 0xDC00) as u16);
         }
     }
-    let s = String::from_utf16_lossy(&units);
-    vm.heap.alloc_string(s)
+    vm.heap
+        .alloc_utf16_string_vec(units)
+        .map(JsValue::from_handle)
 }
 
 const MAX_SAFE_LENGTH: f64 = 9_007_199_254_740_991.0;
@@ -492,16 +494,26 @@ pub(crate) fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsVa
 #[inline]
 fn receiver_str(vm: &Vm, this: JsValue) -> EcmaResult<String> {
     vm.heap
-        .as_str(this)
+        .as_str_lossy(this)
         .map(Cow::into_owned)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
 }
 
 #[inline]
 fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)> {
-    vm.heap
-        .as_str_info(this)
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+    let h = this
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let is_ascii = vm
+        .heap
+        .js_string(h)
+        .is_some_and(crate::heap::JsString::is_ascii);
+    let s = vm
+        .heap
+        .get_string_lossy(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    Ok((s, is_ascii))
 }
 
 /// Flattens a rope in place so that later reads borrow its bytes instead of copying them.
@@ -589,15 +601,6 @@ pub(crate) fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// UTF-16 code unit length of valid UTF-8 bytes.
-#[inline]
-fn utf16_len_bytes(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .map(|&b| usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0))
-        .sum()
-}
-
 /// Allocates a string of at most [`INLINE`] UTF-8 bytes from a stack copy.
 #[inline]
 fn alloc_short(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<JsValue> {
@@ -627,6 +630,24 @@ pub(super) fn alloc_substring(
         return vm.heap.alloc_str("").map(JsValue::from_handle);
     }
     flatten_rope(vm, h);
+    if vm.heap.string_has_lone_surrogate(h) {
+        let (u_start, u_end) = vm.heap.get_string_lossy(h).map_or((0, 0), |s| {
+            (
+                byte_to_utf16_offset(&s, false, start),
+                byte_to_utf16_offset(&s, false, end),
+            )
+        });
+        let units = vm.heap.collect_utf16_units(h);
+        let u_end = u_end.min(units.len());
+        let u_start = u_start.min(u_end);
+        if u_start == 0 && u_end == units.len() {
+            return Ok(this);
+        }
+        return vm
+            .heap
+            .alloc_utf16_string(&units[u_start..u_end])
+            .map(JsValue::from_handle);
+    }
     let (bytes, _) = receiver_bytes(vm, this)?;
     if start == 0 && end == bytes.len() {
         return Ok(this);
@@ -699,35 +720,6 @@ fn value_as_cow<'a>(vm: &'a Vm, val: JsValue) -> Cow<'a, str> {
     }
 }
 
-/// Returns the UTF-16 code unit length of `s`.
-#[inline]
-fn utf16_len(s: &str, is_ascii: bool) -> usize {
-    if is_ascii {
-        s.len()
-    } else {
-        s.encode_utf16().count()
-    }
-}
-
-/// Maps a UTF-16 code unit offset in a non-ASCII UTF-8 string to a byte boundary.
-///
-/// If `target_u16` falls inside a surrogate pair, snaps to the start byte of that
-/// scalar value so slicing always yields valid UTF-8.
-fn utf16_offset_to_byte(s: &str, target_u16: usize) -> usize {
-    let mut u16_pos = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if u16_pos >= target_u16 {
-            return byte_idx;
-        }
-        let width = ch.len_utf16();
-        if u16_pos + width > target_u16 {
-            return byte_idx;
-        }
-        u16_pos += width;
-    }
-    s.len()
-}
-
 pub(crate) fn utf16_offset_to_byte_ceil(s: &str, target_u16: usize) -> usize {
     let mut u16_pos = 0usize;
     for (byte_idx, ch) in s.char_indices() {
@@ -747,19 +739,6 @@ pub(crate) fn byte_to_utf16_offset(s: &str, is_ascii: bool, byte_idx: usize) -> 
     } else {
         s[..byte_idx].encode_utf16().count()
     }
-}
-
-/// Extracts the scalar value covering UTF-16 offset `idx` in a non-ASCII string.
-pub(crate) fn non_ascii_char_at_utf16(s: &str, idx: usize) -> Option<char> {
-    let mut u16_pos = 0usize;
-    for ch in s.chars() {
-        let width = ch.len_utf16();
-        if u16_pos <= idx && idx < u16_pos + width {
-            return Some(ch);
-        }
-        u16_pos += width;
-    }
-    None
 }
 
 fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -823,16 +802,16 @@ fn substring_utf16(
     if start >= end {
         return alloc_substring(vm, this, 0, 0);
     }
-    let (start, end) = if is_ascii {
-        (start, end)
-    } else {
-        let (s, _) = receiver_str_info(vm, this)?;
-        (
-            utf16_offset_to_byte(&s, start),
-            utf16_offset_to_byte(&s, end),
-        )
-    };
-    alloc_substring(vm, this, start, end)
+    if is_ascii {
+        return alloc_substring(vm, this, start, end);
+    }
+    let h = string_handle(this)?;
+    let units = vm.heap.collect_utf16_units(h);
+    let end = end.min(units.len());
+    let start = start.min(end);
+    vm.heap
+        .alloc_utf16_string(&units[start..end])
+        .map(JsValue::from_handle)
 }
 
 fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
@@ -999,30 +978,80 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let h = vm.heap.alloc_array(items)?;
         return Ok(JsValue::from_handle(h));
     }
-    let sep = arg_str(vm, sep_arg)?;
+    let sep_val = {
+        let prim = vm.to_primitive_hint(sep_arg, "string")?;
+        if prim
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String) {
+            JsValue::from_handle(h)
+        } else {
+            let s = vm.format_value(prim);
+            vm.heap.alloc_string(s)?
+        }
+    };
     if lim == 0 {
         let h = vm.heap.alloc_array(Vec::new())?;
         return Ok(JsValue::from_handle(h));
     }
     let lim_usize = lim as usize;
-    let sep_len = arg_bytes(vm, &sep).len();
+    let this_h = string_handle(this)?;
+    let sep_h = string_handle(sep_val)?;
+    let (_, this_is_ascii) = string_len(vm, this_h)?;
+    let (sep_u16_len, sep_is_ascii) = string_len(vm, sep_h)?;
     let mut vals = vm.heap.take_reusable_array_vec(4);
+    if !this_is_ascii || !sep_is_ascii {
+        let units = vm.heap.collect_utf16_units(this_h);
+        if sep_u16_len == 0 {
+            for &u in units.iter().take(lim_usize) {
+                let v = if u < 128 {
+                    vm.get_or_alloc_ascii_char(u as u8)?
+                } else {
+                    JsValue::from_handle(vm.heap.alloc_utf16_string(&[u])?)
+                };
+                vals.push(v);
+            }
+        } else {
+            let sep_units = vm.heap.collect_utf16_units(sep_h);
+            let mut pos = 0usize;
+            while vals.len() < lim_usize {
+                let tail = &units[pos..];
+                let found = tail
+                    .windows(sep_units.len())
+                    .position(|w| w == sep_units.as_slice());
+                let (end, next) = match found {
+                    Some(i) => (pos + i, Some(pos + i + sep_units.len())),
+                    None => (units.len(), None),
+                };
+                vals.push(JsValue::from_handle(
+                    vm.heap.alloc_utf16_string(&units[pos..end])?,
+                ));
+                match next {
+                    Some(n) => pos = n,
+                    None => break,
+                }
+            }
+        }
+        let h = vm.heap.alloc_array(vals)?;
+        return Ok(JsValue::from_handle(h));
+    }
+    let sep = arg_str(vm, sep_val)?;
+    let sep_len = arg_bytes(vm, &sep).len();
     let mut pos = 0usize;
     while vals.len() < lim_usize {
         // Borrow again on each turn: allocating a part can move string table entries.
         let (end, next) = {
             let (s, _) = receiver_bytes(vm, this)?;
             if sep_len == 0 {
-                let Some(&lead) = s.get(pos) else {
+                if pos >= s.len() {
                     break;
-                };
-                let width = match lead {
-                    0..=0x7F => 1,
-                    0x80..=0xDF => 2,
-                    0xE0..=0xEF => 3,
-                    _ => 4,
-                };
-                (pos + width, Some(pos + width))
+                }
+                (pos + 1, Some(pos + 1))
             } else {
                 let tail = s.get(pos..).unwrap_or_default();
                 match find_bytes(tail, &arg_bytes(vm, &sep)) {
@@ -1399,7 +1428,20 @@ fn str_to_locale_upper(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 fn str_locale_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this_str = require_string_this(vm, this)?;
     let that = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let that_str = to_string_checked(vm, that)?;
+    let this_h = string_handle(this_str)?;
+    let (that_units, that_is_ascii) = to_utf16_units_checked(vm, that)?;
+    let this_lone = vm.heap.string_has_lone_surrogate(this_h);
+    let that_lone = !that_is_ascii && crate::heap::has_lone_surrogate_u16(&that_units);
+    if this_lone || that_lone {
+        let this_units = vm.heap.collect_utf16_units(this_h);
+        let ord = match this_units.cmp(&that_units) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        return Ok(JsValue::from_int(ord));
+    }
+    let that_str = String::from_utf16_lossy(&that_units);
     let s = receiver_str_info(vm, this_str)?.0.into_owned();
     let locales = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let options = args.get(2).copied().unwrap_or_else(JsValue::undefined);
@@ -1446,6 +1488,42 @@ fn is_regexp_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
     Ok(h.kind() == HeapKind::RegExp)
 }
 
+fn to_utf16_units_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<(Vec<u16>, bool)> {
+    let prim = vm.to_primitive_hint(val, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String) {
+        let is_ascii = vm
+            .heap
+            .js_string(h)
+            .is_some_and(crate::heap::JsString::is_ascii);
+        return Ok((vm.heap.collect_utf16_units(h), is_ascii));
+    }
+    let s = vm.format_value(prim);
+    let is_ascii = s.is_ascii();
+    Ok((s.encode_utf16().collect(), is_ascii))
+}
+
+fn find_u16_subslice(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_u16_subslice(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(haystack.len());
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
 fn str_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -1454,30 +1532,28 @@ fn str_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             "First argument to String.prototype.includes must not be a regular expression".into(),
         ));
     }
-    let needle = arg_str(vm, search)?;
+    let this_h = string_handle(this)?;
+    let (this_len, this_is_ascii) = string_len(vm, this_h)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let (needle_units, needle_is_ascii) = to_utf16_units_checked(vm, search)?;
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let b_start = byte_position(vm, this, raw_pos)?;
-    let (s, _) = receiver_bytes(vm, this)?;
-    let tail = s.get(b_start..).unwrap_or_default();
-    Ok(JsValue::from_bool(
-        find_bytes(tail, &arg_bytes(vm, &needle)).is_some(),
-    ))
-}
-
-/// Clamps a UTF-16 search position and maps it up to a byte boundary.
-fn byte_position(vm: &Vm, this: JsValue, raw_pos: f64) -> EcmaResult<usize> {
-    let (len, is_ascii) = string_len(vm, string_handle(this)?)?;
-    let pos = clamp_to_len(raw_pos, len);
-    if is_ascii || pos == 0 {
-        return Ok(pos);
+    let pos = clamp_to_len(raw_pos, this_len);
+    if !this_is_ascii || !needle_is_ascii {
+        let hay = vm.heap.collect_utf16_units(this_h);
+        return Ok(JsValue::from_bool(
+            find_u16_subslice(&hay[pos..], &needle_units).is_some(),
+        ));
     }
-    let (s, _) = receiver_str_info(vm, this)?;
-    Ok(utf16_offset_to_byte_ceil(&s, pos))
+    let needle_bytes: Vec<u8> = needle_units.iter().map(|&u| u as u8).collect();
+    let (s, _) = receiver_bytes(vm, this)?;
+    let tail = s.get(pos..).unwrap_or_default();
+    Ok(JsValue::from_bool(
+        find_bytes(tail, &needle_bytes).is_some(),
+    ))
 }
 
 fn is_callable(val: JsValue) -> bool {
@@ -1853,9 +1929,20 @@ fn str_is_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let _ = to_string_checked(vm, this)?;
-    // Strings in ecmar are valid UTF-8, so they never contain lone surrogates.
-    Ok(JsValue::from_bool(true))
+    let prim = vm.to_primitive_hint(this, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let well_formed = match prim.as_handle().filter(|h| h.kind() == HeapKind::String) {
+        Some(h) => !vm.heap.string_has_lone_surrogate(h),
+        None => true,
+    };
+    Ok(JsValue::from_bool(well_formed))
 }
 
 fn str_to_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1864,8 +1951,16 @@ fn str_to_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let s = to_string_checked(vm, this)?;
-    // Strings in ecmar are valid UTF-8, so they are already well-formed UTF-16.
+    let prim = vm.to_primitive_hint(this, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    let s = vm.format_value(prim);
     vm.heap.alloc_string(s)
 }
 
@@ -2211,30 +2306,30 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 
 fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
+    let this_h = string_handle(this)?;
+    let (len, this_is_ascii) = string_len(vm, this_h)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let needle = arg_str(vm, search)?;
+    let (needle_units, needle_is_ascii) = to_utf16_units_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let needle = arg_bytes(vm, &needle);
-    if needle.is_empty() {
-        let (len, _) = string_len(vm, string_handle(this)?)?;
-        return Ok(JsValue::from_int(clamp_to_len(raw_pos, len) as i32));
+    let pos = clamp_to_len(raw_pos, len);
+    if needle_units.is_empty() {
+        return Ok(JsValue::from_int(pos as i32));
     }
-    let b_start = byte_position(vm, this, raw_pos)?;
-    let (s, is_ascii) = receiver_bytes(vm, this)?;
-    let tail = s.get(b_start..).unwrap_or_default();
-    let idx = find_bytes(tail, &needle).map_or(-1, |rel| {
-        let at = b_start + rel;
-        if is_ascii {
-            at as i32
-        } else {
-            utf16_len_bytes(s.get(..at).unwrap_or_default()) as i32
-        }
-    });
+    if !this_is_ascii || !needle_is_ascii {
+        let hay = vm.heap.collect_utf16_units(this_h);
+        let idx =
+            find_u16_subslice(&hay[pos..], &needle_units).map_or(-1, |rel| (pos + rel) as i32);
+        return Ok(JsValue::from_int(idx));
+    }
+    let needle_bytes: Vec<u8> = needle_units.iter().map(|&u| u as u8).collect();
+    let (s, _) = receiver_bytes(vm, this)?;
+    let tail = s.get(pos..).unwrap_or_default();
+    let idx = find_bytes(tail, &needle_bytes).map_or(-1, |rel| (pos + rel) as i32);
     Ok(JsValue::from_int(idx))
 }
 
@@ -2246,19 +2341,24 @@ fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "First argument to String.prototype.startsWith must not be a regular expression".into(),
         ));
     }
-    let needle = arg_str(vm, search)?;
+    let this_h = string_handle(this)?;
+    let (len, this_is_ascii) = string_len(vm, this_h)?;
+    let (needle_units, needle_is_ascii) = to_utf16_units_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let b_start = byte_position(vm, this, raw_pos)?;
+    let pos = clamp_to_len(raw_pos, len);
+    if !this_is_ascii || !needle_is_ascii {
+        let hay = vm.heap.collect_utf16_units(this_h);
+        return Ok(JsValue::from_bool(hay[pos..].starts_with(&needle_units)));
+    }
+    let needle_bytes: Vec<u8> = needle_units.iter().map(|&u| u as u8).collect();
     let (s, _) = receiver_bytes(vm, this)?;
-    let tail = s.get(b_start..).unwrap_or_default();
-    Ok(JsValue::from_bool(
-        tail.starts_with(&arg_bytes(vm, &needle)),
-    ))
+    let tail = s.get(pos..).unwrap_or_default();
+    Ok(JsValue::from_bool(tail.starts_with(&needle_bytes)))
 }
 
 fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2269,26 +2369,24 @@ fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "First argument to String.prototype.endsWith must not be a regular expression".into(),
         ));
     }
-    let needle = arg_str(vm, search)?;
+    let this_h = string_handle(this)?;
+    let (len, this_is_ascii) = string_len(vm, this_h)?;
+    let (needle_units, needle_is_ascii) = to_utf16_units_checked(vm, search)?;
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_end = if end_arg.is_undefined() {
         None
     } else {
         Some(vm.to_number_checked(end_arg)?)
     };
-    let (len, is_ascii) = string_len(vm, string_handle(this)?)?;
     let end_pos = raw_end.map_or(len, |n| clamp_to_len(n, len));
+    if !this_is_ascii || !needle_is_ascii {
+        let hay = vm.heap.collect_utf16_units(this_h);
+        return Ok(JsValue::from_bool(hay[..end_pos].ends_with(&needle_units)));
+    }
+    let needle_bytes: Vec<u8> = needle_units.iter().map(|&u| u as u8).collect();
     let (s, _) = receiver_bytes(vm, this)?;
-    let b_end = if end_pos == len {
-        s.len()
-    } else if is_ascii {
-        end_pos
-    } else {
-        let (s, _) = receiver_str_info(vm, this)?;
-        utf16_offset_to_byte(&s, end_pos)
-    };
-    let head = s.get(..b_end).unwrap_or_default();
-    Ok(JsValue::from_bool(head.ends_with(&arg_bytes(vm, &needle))))
+    let head = s.get(..end_pos).unwrap_or_default();
+    Ok(JsValue::from_bool(head.ends_with(&needle_bytes)))
 }
 
 fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2305,18 +2403,13 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         t as usize
     };
-    let ch = {
-        let (bytes, is_ascii) = receiver_bytes(vm, this)?;
-        if is_ascii {
-            bytes.get(idx).copied().map(Ok)
-        } else {
-            let (s, _) = receiver_str_info(vm, this)?;
-            non_ascii_char_at_utf16(&s, idx).map(Err)
-        }
-    };
-    match ch {
-        Some(Ok(byte)) => vm.get_or_alloc_ascii_char(byte),
-        Some(Err(c)) => alloc_short(vm, c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+    let h = string_handle(this)?;
+    match vm.heap.string_code_unit_at(h, idx) {
+        Some(unit) if unit < 128 => vm.get_or_alloc_ascii_char(unit as u8),
+        Some(unit) => vm
+            .heap
+            .alloc_utf16_string(&[unit])
+            .map(JsValue::from_handle),
         None => vm.heap.alloc_str("").map(JsValue::from_handle),
     }
 }
@@ -2343,21 +2436,36 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     } else {
         target_f.trunc() as usize
     };
-    let (current_len, _) = string_len(vm, string_handle(this)?)?;
+    let this_h = string_handle(this)?;
+    let (current_len, this_is_ascii) = string_len(vm, this_h)?;
     if target_len <= current_len {
         return Ok(this);
     }
-    let pad = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => arg_str(vm, v)?,
-        _ => ArgStr::Owned(" ".to_owned()),
-    };
     let fill_len = target_len - current_len;
-    let (s, _) = receiver_bytes(vm, this)?;
-    let pad = arg_bytes(vm, &pad);
-    if pad.is_empty() {
+    let pad_units: Vec<u16> = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => {
+            let prim = vm.to_primitive_hint(v, "string")?;
+            if prim
+                .as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+            {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
+            }
+            if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String) {
+                vm.heap.collect_utf16_units(h)
+            } else {
+                vm.format_value(prim).encode_utf16().collect()
+            }
+        }
+        _ => vec![b' ' as u16],
+    };
+    if pad_units.is_empty() {
         return Ok(this);
     }
-    if pad.is_ascii() {
+    if this_is_ascii && pad_units.iter().all(|&u| u < 128) {
+        let (s, _) = receiver_bytes(vm, this)?;
         let total = s.len() + fill_len;
         let (fill_at, text_at) = if is_start {
             (0, fill_len)
@@ -2366,11 +2474,11 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
         };
         let write = |out: &mut [u8]| {
             out[text_at..text_at + s.len()].copy_from_slice(&s);
-            for (dst, &b) in out[fill_at..fill_at + fill_len]
+            for (dst, &u) in out[fill_at..fill_at + fill_len]
                 .iter_mut()
-                .zip(pad.iter().cycle())
+                .zip(pad_units.iter().cycle())
             {
-                *dst = b;
+                *dst = u as u8;
             }
         };
         if total <= INLINE {
@@ -2384,20 +2492,18 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
             .map_err(|_| EcmaError::RangeError("Invalid UTF-8 string".into()))?;
         return vm.heap.alloc_string(out);
     }
-    let pad_units: Vec<u16> = String::from_utf8_lossy(&pad).encode_utf16().collect();
-    let fill_units: Vec<u16> = pad_units.iter().copied().cycle().take(fill_len).collect();
-    let filler = String::from_utf16_lossy(&fill_units);
-    let text = String::from_utf8_lossy(&s);
-    let out = if is_start {
-        let mut buf = filler;
-        buf.push_str(&text);
-        buf
+    let this_units = vm.heap.collect_utf16_units(this_h);
+    let mut out = Vec::with_capacity(target_len);
+    if is_start {
+        out.extend(pad_units.iter().copied().cycle().take(fill_len));
+        out.extend_from_slice(&this_units);
     } else {
-        let mut buf = text.into_owned();
-        buf.push_str(&filler);
-        buf
-    };
-    vm.heap.alloc_string(out)
+        out.extend_from_slice(&this_units);
+        out.extend(pad_units.iter().copied().cycle().take(fill_len));
+    }
+    vm.heap
+        .alloc_utf16_string_vec(out)
+        .map(JsValue::from_handle)
 }
 
 fn str_pad_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2420,10 +2526,28 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return Err(EcmaError::RangeError("Invalid count value".into()));
     }
     let count = n.trunc() as usize;
-    let (bytes, _) = receiver_bytes(vm, this)?;
-    if bytes.is_empty() || count == 0 {
+    let this_h = string_handle(this)?;
+    let (u16_len, is_ascii) = string_len(vm, this_h)?;
+    if u16_len == 0 || count == 0 {
         return vm.heap.alloc_str("").map(JsValue::from_handle);
     }
+    if !is_ascii && vm.heap.string_has_lone_surrogate(this_h) {
+        let units = vm.heap.collect_utf16_units(this_h);
+        let total_u16 = units
+            .len()
+            .checked_mul(count)
+            .filter(|&t| t.saturating_mul(2) <= MAX_REPEAT_BYTES)
+            .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
+        let mut out = Vec::with_capacity(total_u16);
+        for _ in 0..count {
+            out.extend_from_slice(&units);
+        }
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
+    let (bytes, _) = receiver_bytes(vm, this)?;
     let total = bytes
         .len()
         .checked_mul(count)
@@ -2470,52 +2594,40 @@ fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
         _ => None,
     };
-    let out = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(&s, is_ascii);
-        let len_i = len as isize;
-        let raw_start = match a0 {
-            None => 0isize,
-            Some(n) => {
-                if n.is_nan() {
-                    0
-                } else if n.is_infinite() {
-                    if n < 0.0 { 0 } else { len_i }
-                } else {
-                    n.trunc().clamp(-(len_i as f64), len_i as f64) as isize
-                }
-            }
-        };
-        let start = if raw_start < 0 {
-            (len_i + raw_start).max(0) as usize
-        } else {
-            raw_start.min(len_i) as usize
-        };
-        let count = match a1 {
-            None => len,
-            Some(n) => {
-                if n.is_nan() || n <= 0.0 {
-                    0
-                } else if n.is_infinite() || n >= len as f64 {
-                    len
-                } else {
-                    n.trunc() as usize
-                }
-            }
-        };
-        let end = start.saturating_add(count).min(len);
-        if start < end {
-            if is_ascii {
-                String::from(&s[start..end])
+    let h = string_handle(this)?;
+    let (len, is_ascii) = string_len(vm, h)?;
+    let len_i = len as isize;
+    let raw_start = match a0 {
+        None => 0isize,
+        Some(n) => {
+            if n.is_nan() {
+                0
+            } else if n.is_infinite() {
+                if n < 0.0 { 0 } else { len_i }
             } else {
-                let units: Vec<u16> = s.encode_utf16().skip(start).take(end - start).collect();
-                String::from_utf16_lossy(&units)
+                n.trunc().clamp(-(len_i as f64), len_i as f64) as isize
             }
-        } else {
-            String::new()
         }
     };
-    vm.heap.alloc_string(out)
+    let start = if raw_start < 0 {
+        (len_i + raw_start).max(0) as usize
+    } else {
+        raw_start.min(len_i) as usize
+    };
+    let count = match a1 {
+        None => len,
+        Some(n) => {
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() || n >= len as f64 {
+                len
+            } else {
+                n.trunc() as usize
+            }
+        }
+    };
+    let end = start.saturating_add(count).min(len);
+    substring_utf16(vm, this, start, end, is_ascii)
 }
 
 fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2532,15 +2644,8 @@ fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     } else {
         t as usize
     };
-    let (bytes, is_ascii) = receiver_bytes(vm, this)?;
-    if is_ascii {
-        return match bytes.get(idx) {
-            Some(&b) => Ok(JsValue::from_int(i32::from(b))),
-            None => Ok(JsValue::from_f64(f64::NAN)),
-        };
-    }
-    let (s, _) = receiver_str_info(vm, this)?;
-    match s.encode_utf16().nth(idx) {
+    let h = string_handle(this)?;
+    match vm.heap.string_code_unit_at(h, idx) {
         Some(u) => Ok(JsValue::from_int(i32::from(u))),
         None => Ok(JsValue::from_f64(f64::NAN)),
     }
@@ -2560,20 +2665,13 @@ fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     } else {
         t as usize
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    if is_ascii {
-        return match s.as_bytes().get(idx) {
-            Some(&b) => Ok(JsValue::from_int(i32::from(b))),
-            None => Ok(JsValue::undefined()),
-        };
-    }
-    let mut iter = s.encode_utf16().skip(idx);
-    let Some(first) = iter.next() else {
+    let h = string_handle(this)?;
+    let Some(first) = vm.heap.string_code_unit_at(h, idx) else {
         return Ok(JsValue::undefined());
     };
-    if (0xD800..=0xDBFF).contains(&first)
-        && let Some(second) = iter.next()
-        && (0xDC00..=0xDFFF).contains(&second)
+    if crate::heap::is_high_surrogate(first)
+        && let Some(second) = vm.heap.string_code_unit_at(h, idx + 1)
+        && crate::heap::is_low_surrogate(second)
     {
         let cp = ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00) + 0x10000;
         return Ok(JsValue::from_int(cp as i32));
@@ -2583,16 +2681,16 @@ fn str_code_point_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 
 fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
+    let this_h = string_handle(this)?;
+    let (s_len, this_is_ascii) = string_len(vm, this_h)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let needle = to_string_checked(vm, search)?;
+    let (needle_units, needle_is_ascii) = to_utf16_units_checked(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         None
     } else {
         Some(vm.to_number_checked(pos_arg)?)
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    let s_len = utf16_len(&s, is_ascii);
     let max_pos = match raw_pos {
         None => s_len,
         Some(n) if n.is_nan() || (n.is_infinite() && n > 0.0) => s_len,
@@ -2600,40 +2698,29 @@ fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         Some(n) if n >= s_len as f64 => s_len,
         Some(n) => n.trunc() as usize,
     };
-    if needle.is_empty() {
+    if needle_units.is_empty() {
         return Ok(JsValue::from_int(max_pos as i32));
     }
-    if is_ascii {
-        if needle.len() > s.len() {
+    if !this_is_ascii || !needle_is_ascii {
+        let hay = vm.heap.collect_utf16_units(this_h);
+        if needle_units.len() > hay.len() {
             return Ok(JsValue::from_int(-1));
         }
-        let search_end = max_pos.saturating_add(needle.len()).min(s.len());
-        let idx = s[..search_end]
-            .rfind(&needle)
-            .map(|i| i as i32)
-            .unwrap_or(-1);
+        let search_end = max_pos.saturating_add(needle_units.len()).min(hay.len());
+        let idx = rfind_u16_subslice(&hay[..search_end], &needle_units).map_or(-1, |i| i as i32);
         return Ok(JsValue::from_int(idx));
     }
-    let needle_is_ascii = needle.is_ascii();
-    if utf16_len(&needle, needle_is_ascii) > s_len {
+    let needle_str = String::from_utf16_lossy(&needle_units);
+    let (s, _) = receiver_str_info(vm, this)?;
+    if needle_str.len() > s.len() {
         return Ok(JsValue::from_int(-1));
     }
-    let max_start_byte = utf16_offset_to_byte(&s, max_pos);
-    let mut end = ceil_char_boundary(&s, max_start_byte.saturating_add(needle.len()).min(s.len()));
-    while let Some(pos) = s[..end].rfind(&needle) {
-        if pos <= max_start_byte {
-            let u16_idx = byte_to_utf16_offset(&s, false, pos);
-            return Ok(JsValue::from_int(u16_idx as i32));
-        }
-        if pos == 0 {
-            break;
-        }
-        end = pos + needle.len().saturating_sub(1);
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-    }
-    Ok(JsValue::from_int(-1))
+    let search_end = max_pos.saturating_add(needle_str.len()).min(s.len());
+    let idx = s[..search_end]
+        .rfind(&needle_str)
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    Ok(JsValue::from_int(idx))
 }
 
 fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2647,36 +2734,45 @@ fn str_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     } else {
         n as isize
     };
-    let out = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(&s, is_ascii) as isize;
-        let k = if rel >= 0 { rel } else { len + rel };
-        if k < 0 || k >= len {
-            return Ok(JsValue::undefined());
-        }
-        let idx = k as usize;
-        if is_ascii {
-            idx.checked_add(1)
-                .and_then(|end| s.get(idx..end))
-                .map(str::to_owned)
-        } else {
-            non_ascii_char_at_utf16(&s, idx).map(|c| c.to_string())
-        }
-    };
-    match out {
-        Some(text) => vm.heap.alloc_string(text),
+    let h = string_handle(this)?;
+    let len = vm.heap.str_utf16_len(h).unwrap_or(0) as isize;
+    let k = if rel >= 0 { rel } else { len + rel };
+    if k < 0 || k >= len {
+        return Ok(JsValue::undefined());
+    }
+    let idx = k as usize;
+    match vm.heap.string_code_unit_at(h, idx) {
+        Some(unit) if unit < 128 => vm.get_or_alloc_ascii_char(unit as u8),
+        Some(unit) => vm
+            .heap
+            .alloc_utf16_string(&[unit])
+            .map(JsValue::from_handle),
         None => Ok(JsValue::undefined()),
     }
 }
 
 fn str_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let mut out = receiver_str(vm, this)?;
+    let mut acc = string_handle(this)?;
     for &v in args {
-        let s = to_string_checked(vm, v)?;
-        out.push_str(&s);
+        let s_val = vm.to_primitive_hint(v, "string")?;
+        if s_val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return Err(EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        let rhs = if let Some(h) = s_val.as_handle().filter(|h| h.kind() == HeapKind::String) {
+            h
+        } else {
+            let formatted = vm.format_value(s_val);
+            vm.heap.alloc_str(&formatted)?
+        };
+        acc = vm.heap.alloc_cons_string(acc, rhs)?;
     }
-    vm.heap.alloc_string(out)
+    Ok(JsValue::from_handle(acc))
 }
 
 #[derive(Clone, Copy)]
@@ -4153,6 +4249,50 @@ fn str_normalize(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             }
         }
     };
+    let this_h = string_handle(this)?;
+    if vm.heap.string_has_lone_surrogate(this_h) {
+        let units = vm.heap.collect_utf16_units(this_h);
+        let mut out = Vec::with_capacity(units.len());
+        let mut chunk = Vec::new();
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if crate::heap::is_high_surrogate(u) {
+                if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                    chunk.push(u);
+                    chunk.push(units[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if !chunk.is_empty() {
+                    let norm = unicode_normalize(&String::from_utf16_lossy(&chunk), form);
+                    out.extend(norm.encode_utf16());
+                    chunk.clear();
+                }
+                out.push(u);
+                i += 1;
+            } else if crate::heap::is_low_surrogate(u) {
+                if !chunk.is_empty() {
+                    let norm = unicode_normalize(&String::from_utf16_lossy(&chunk), form);
+                    out.extend(norm.encode_utf16());
+                    chunk.clear();
+                }
+                out.push(u);
+                i += 1;
+            } else {
+                chunk.push(u);
+                i += 1;
+            }
+        }
+        if !chunk.is_empty() {
+            let norm = unicode_normalize(&String::from_utf16_lossy(&chunk), form);
+            out.extend(norm.encode_utf16());
+        }
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
     let (s, is_ascii) = receiver_str_info(vm, this)?;
     if is_ascii || s.is_ascii() {
         return Ok(this);
@@ -4246,15 +4386,15 @@ mod tests {
         );
         assert_eq!(
             eval_str(
-                "'a😀b'.charAt(0) + '|' + 'a😀b'.charAt(1) + '|' + 'a😀b'.charAt(3) + '|' + 'a😀b'.charAt(4)"
+                "'a😀b'.charAt(0) + '|' + 'a😀b'.charAt(1).charCodeAt(0) + '|' + 'a😀b'.charAt(2).charCodeAt(0) + '|' + 'a😀b'.charAt(3) + '|' + 'a😀b'.charAt(4)"
             ),
-            "a|😀|b|"
+            "a|55357|56832|b|"
         );
         assert_eq!(
             eval_str(
-                "'a😀b'.at(0) + '|' + 'a😀b'.at(1) + '|' + 'a😀b'.at(-1) + '|' + 'a😀b'.at(4)"
+                "'a😀b'.at(0) + '|' + 'a😀b'.at(1).charCodeAt(0) + '|' + 'a😀b'.at(-2).charCodeAt(0) + '|' + 'a😀b'.at(-1) + '|' + 'a😀b'.at(4)"
             ),
-            "a|😀|b|undefined"
+            "a|55357|56832|b|undefined"
         );
         assert_eq!(
             eval_str(
@@ -4471,7 +4611,7 @@ mod tests {
 
     #[test]
     fn byte_kernels_match_str_semantics() {
-        use super::{find_bytes, utf16_len_bytes};
+        use super::find_bytes;
         let hay = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
         for needle in [
             "",
@@ -4487,11 +4627,6 @@ mod tests {
                 "{needle}"
             );
         }
-        let text = "h\u{e9}\u{1F680}x";
-        assert_eq!(
-            utf16_len_bytes(text.as_bytes()),
-            text.encode_utf16().count()
-        );
     }
 
     #[test]

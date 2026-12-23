@@ -668,6 +668,15 @@ impl<'a> FnView<'a> {
             .map(|stack| stack.values.as_slice())
     }
 
+    /// Returns the captured active constructor handle for an arrow inside a derived constructor.
+    #[inline]
+    pub fn active_fn(self) -> Option<Handle> {
+        if !self.has(fn_cell::HAS_ACTIVE_FN) {
+            return None;
+        }
+        self.tables.active_fns.get(&self.cell).copied()
+    }
+
     /// Returns a copy of the closure record.
     #[inline]
     pub fn to_closure(self) -> JsClosure {
@@ -826,6 +835,12 @@ impl FnViewMut<'_> {
     #[inline]
     pub fn set_captured_with_stack(&mut self, stack: Option<Vec<JsValue>>) {
         fn_cell::set_with_stack(self.gc, self.tables, self.cell, stack, 0);
+    }
+
+    /// Installs or clears the captured active constructor handle for an arrow inside a derived constructor.
+    #[inline]
+    pub fn set_active_fn(&mut self, active_fn: Option<Handle>) {
+        fn_cell::set_active_fn(self.gc, self.tables, self.cell, active_fn);
     }
 
     /// Sets the captured heap context handle.

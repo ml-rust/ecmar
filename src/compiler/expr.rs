@@ -421,54 +421,14 @@ impl Compiler {
     }
 
     fn emit_super_base(&mut self, super_ctx: &(String, bool), dst: u16) -> EcmaResult<()> {
-        if super_ctx.0.starts_with("__ecmar_home_") {
-            let saved_regs = self.cur()?.next_reg;
-            let home_reg = self.alloc_temp()?;
-            self.emit_read_ident(&super_ctx.0, home_reg)?;
-            let obj_ctor = self.alloc_temp()?;
-            let obj_name = self.cur_mut()?.add_string_const("Object")?;
-            self.cur_mut()?.emit(OpCode::GetGlobal {
-                dst: obj_ctor,
-                name_idx: obj_name,
-            });
-            let get_proto = self.alloc_temp()?;
-            let gp_name = self.cur_mut()?.add_string_const("getPrototypeOf")?;
-            let gp_ic = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst: get_proto,
-                obj: obj_ctor,
-                name_idx: gp_name,
-                ic_idx: gp_ic,
-            });
-            let base = self.cur()?.next_reg;
-            let arg_reg = self.alloc_temp()?;
-            self.cur_mut()?.emit(OpCode::Move {
-                dst: arg_reg,
-                src: home_reg,
-            });
-            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-            self.cur_mut()?.emit(OpCode::CallMethod {
-                dst,
-                this_reg: obj_ctor,
-                callee: get_proto,
-                base,
-                argc: 1,
-                call_ic_idx,
-            });
-            self.cur_mut()?.restore_regs(saved_regs);
-            return Ok(());
-        }
-        self.emit_read_ident(&super_ctx.0, dst)?;
-        if !super_ctx.1 {
-            let name_idx = self.cur_mut()?.add_string_const("prototype")?;
-            let ic_idx = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst,
-                obj: dst,
-                name_idx,
-                ic_idx,
-            });
-        }
+        let saved_regs = self.cur()?.next_reg;
+        let home_reg = self.alloc_temp()?;
+        self.emit_read_ident(&super_ctx.0, home_reg)?;
+        self.cur_mut()?.emit(OpCode::GetSuperBase {
+            dst,
+            home: home_reg,
+        });
+        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -479,48 +439,12 @@ impl Compiler {
         this_reg: u16,
         dst: u16,
     ) -> EcmaResult<()> {
-        let saved_regs = self.cur()?.next_reg;
-        let reflect_reg = self.alloc_temp()?;
-        let r_name = self.cur_mut()?.add_string_const("Reflect")?;
-        self.cur_mut()?.emit(OpCode::GetGlobal {
-            dst: reflect_reg,
-            name_idx: r_name,
-        });
-        let get_fn = self.alloc_temp()?;
-        let g_name = self.cur_mut()?.add_string_const("get")?;
-        let g_ic = self.cur_mut()?.add_ic()?;
-        self.cur_mut()?.emit(OpCode::GetPropIc {
-            dst: get_fn,
-            obj: reflect_reg,
-            name_idx: g_name,
-            ic_idx: g_ic,
-        });
-        let base = self.cur()?.next_reg;
-        let a0 = self.alloc_temp()?;
-        let a1 = self.alloc_temp()?;
-        let a2 = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a0,
-            src: base_reg,
-        });
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a1,
-            src: key_reg,
-        });
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a2,
-            src: this_reg,
-        });
-        let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-        self.cur_mut()?.emit(OpCode::CallMethod {
+        self.cur_mut()?.emit(OpCode::GetSuperProp {
             dst,
-            this_reg: reflect_reg,
-            callee: get_fn,
-            base,
-            argc: 3,
-            call_ic_idx,
+            base: base_reg,
+            key: key_reg,
+            receiver: this_reg,
         });
-        self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }
 
@@ -532,51 +456,13 @@ impl Compiler {
         val_reg: u16,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let reflect_reg = self.alloc_temp()?;
-        let r_name = self.cur_mut()?.add_string_const("Reflect")?;
-        self.cur_mut()?.emit(OpCode::GetGlobal {
-            dst: reflect_reg,
-            name_idx: r_name,
-        });
-        let set_fn = self.alloc_temp()?;
-        let s_name = self.cur_mut()?.add_string_const("set")?;
-        let s_ic = self.cur_mut()?.add_ic()?;
-        self.cur_mut()?.emit(OpCode::GetPropIc {
-            dst: set_fn,
-            obj: reflect_reg,
-            name_idx: s_name,
-            ic_idx: s_ic,
-        });
         let ok_reg = self.alloc_temp()?;
-        let base = self.cur()?.next_reg;
-        let a0 = self.alloc_temp()?;
-        let a1 = self.alloc_temp()?;
-        let a2 = self.alloc_temp()?;
-        let a3 = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a0,
-            src: base_reg,
-        });
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a1,
-            src: key_reg,
-        });
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a2,
-            src: val_reg,
-        });
-        self.cur_mut()?.emit(OpCode::Move {
-            dst: a3,
-            src: this_reg,
-        });
-        let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-        self.cur_mut()?.emit(OpCode::CallMethod {
+        self.cur_mut()?.emit(OpCode::SetSuperProp {
             dst: ok_reg,
-            this_reg: reflect_reg,
-            callee: set_fn,
-            base,
-            argc: 4,
-            call_ic_idx,
+            base: base_reg,
+            key: key_reg,
+            val: val_reg,
+            receiver: this_reg,
         });
         if self.cur()?.is_strict {
             let j_ok = self.cur_mut()?.emit(OpCode::JumpIfTrue {
@@ -2655,15 +2541,17 @@ impl Compiler {
         {
             let this_reg = self.alloc_temp()?;
             self.emit_load_this(this_reg)?;
-            let obj_reg = self.alloc_temp()?;
-            self.emit_super_base(&super_ctx, obj_reg)?;
-            let key_reg = self.alloc_temp()?;
-            let name_idx = self.cur_mut()?.add_string_const(property)?;
-            self.cur_mut()?.emit(OpCode::LoadConst {
-                dst: key_reg,
-                idx: name_idx,
+            let home_reg = self.alloc_temp()?;
+            self.emit_read_ident(&super_ctx.0, home_reg)?;
+            let key_idx = self.cur_mut()?.add_string_const(property)?;
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetSuperPropIc {
+                dst,
+                home: home_reg,
+                key_idx,
+                receiver: this_reg,
+                ic_idx,
             });
-            self.emit_super_get_from_base(obj_reg, key_reg, this_reg, dst)?;
             self.cur_mut()?.restore_regs(saved_regs);
             return Ok(());
         }
@@ -3219,38 +3107,66 @@ impl Compiler {
                 optional: mem_opt,
             } => {
                 let this_reg = self.alloc_temp()?;
-                let lookup_reg = if matches!(object.as_ref(), Expr::Super)
+                let super_static_home = if matches!(object.as_ref(), Expr::Super)
+                    && !property.starts_with('#')
+                    && !*mem_opt
+                    && !optional
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
                 {
-                    let base_reg = self.alloc_temp()?;
-                    self.emit_super_base(&super_ctx, base_reg)?;
+                    let home_reg = self.alloc_temp()?;
+                    self.emit_read_ident(&super_ctx.0, home_reg)?;
                     self.emit_load_this(this_reg)?;
-                    base_reg
-                } else {
-                    self.compile_expr(object, this_reg)?;
-                    this_reg
-                };
-                let j_null = if *mem_opt || optional {
-                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                        val: lookup_reg,
-                        target: 0,
-                    }))
+                    Some(home_reg)
                 } else {
                     None
                 };
-                let fn_reg = self.alloc_temp()?;
-                if property.starts_with('#') {
-                    self.emit_get_private(fn_reg, lookup_reg, property)?;
-                } else {
-                    let name_idx = self.cur_mut()?.add_string_const(property)?;
+                let (j_null, fn_reg) = if let Some(home_reg) = super_static_home {
+                    let fn_reg = self.alloc_temp()?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                    self.cur_mut()?.emit(OpCode::GetSuperPropIc {
                         dst: fn_reg,
-                        obj: lookup_reg,
-                        name_idx,
+                        home: home_reg,
+                        key_idx,
+                        receiver: this_reg,
                         ic_idx,
                     });
-                }
+                    (None, fn_reg)
+                } else {
+                    let lookup_reg = if matches!(object.as_ref(), Expr::Super)
+                        && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    {
+                        let base_reg = self.alloc_temp()?;
+                        self.emit_super_base(&super_ctx, base_reg)?;
+                        self.emit_load_this(this_reg)?;
+                        base_reg
+                    } else {
+                        self.compile_expr(object, this_reg)?;
+                        this_reg
+                    };
+                    let j_null = if *mem_opt || optional {
+                        Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: lookup_reg,
+                            target: 0,
+                        }))
+                    } else {
+                        None
+                    };
+                    let fn_reg = self.alloc_temp()?;
+                    if property.starts_with('#') {
+                        self.emit_get_private(fn_reg, lookup_reg, property)?;
+                    } else {
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
+                        let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.emit(OpCode::GetPropIc {
+                            dst: fn_reg,
+                            obj: lookup_reg,
+                            name_idx,
+                            ic_idx,
+                        });
+                    }
+                    (j_null, fn_reg)
+                };
                 let j_call_null = if optional {
                     Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                         val: fn_reg,

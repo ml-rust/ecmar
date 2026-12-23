@@ -166,11 +166,25 @@ impl Compiler {
         let val_name = self.cur_mut()?.add_string_const("value")?;
         let val_ic = self.cur_mut()?.add_ic()?;
 
-        let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
-            catch_target: u32::MAX,
-            catch_reg,
-            finally_target: u32::MAX,
-        });
+        let needs_try = self.cur()?.is_script
+            || self.cur()?.is_generator
+            || kind.is_none()
+            || elems.iter().any(|e| {
+                e.is_rest
+                    || e.default.is_some()
+                    || !matches!(e.pattern, None | Some(Pattern::Ident(_)))
+            });
+        let push_idx = needs_try
+            .then(|| {
+                self.cur_mut().map(|cur| {
+                    cur.emit(OpCode::PushTry {
+                        catch_target: u32::MAX,
+                        catch_reg,
+                        finally_target: u32::MAX,
+                    })
+                })
+            })
+            .transpose()?;
 
         let mut has_rest = false;
         for elem in elems {
@@ -311,9 +325,14 @@ impl Compiler {
             self.emit_bind_pattern(pat, elem_reg, kind)?;
         }
 
-        self.emit_array_iter_close_handlers(
-            push_idx, iter_reg, done_reg, step_reg, catch_reg, has_rest,
-        )?;
+        if let Some(push_idx) = push_idx {
+            self.emit_array_iter_close_handlers(
+                push_idx, iter_reg, done_reg, step_reg, catch_reg, has_rest,
+            )?;
+        } else {
+            let ret_name = self.cur_mut()?.add_string_const("return")?;
+            self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
+        }
         self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
     }

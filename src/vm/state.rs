@@ -147,6 +147,35 @@ pub struct VmStats {
     pub lazy_compilations: u64,
 }
 
+/// Read-only snapshot of internal VM and GC memory usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryBreakdown {
+    /// Number of usable arena blocks currently backing allocated cells.
+    pub arena_blocks_count: u32,
+    /// Total number of block metadata slots in the arena.
+    pub arena_total_blocks: u32,
+    /// Virtual capacity of the word arena in bytes.
+    pub arena_capacity_bytes: u64,
+    /// Bytes covered by currently active arena blocks (`arena_blocks_count * BLOCK_BYTES`).
+    pub arena_committed_bytes: u64,
+    /// Allocated capacity of the GC block metadata table in bytes.
+    pub arena_meta_bytes: u64,
+    /// Exact bytes held by allocated cells inside the arena.
+    pub arena_live_bytes: u64,
+    /// Tracked non-arena side-table bytes (arrays, strings, buffers, maps, sets, dicts).
+    pub side_tables_bytes: usize,
+    /// Allocated capacity of the embedder slot table in bytes (`0` until first use).
+    pub embedder_slots_cap_bytes: usize,
+    /// Allocated capacity of the VM register stack in bytes.
+    pub reg_stack_cap_bytes: usize,
+    /// Executable JIT code bytes allocated in the VM's code arena (`0` without `jit`).
+    pub compiled_code_bytes: usize,
+    /// Number of hidden-class shapes registered in the VM's shape table.
+    pub shapes_count: usize,
+    /// Total number of completed full garbage collections.
+    pub gc_count: u64,
+}
+
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
 pub struct VmConfig {
     /// Maximum heap limit in bytes, enforced at GC safepoints after collection.
@@ -445,6 +474,7 @@ pub(crate) struct TryHandler {
 pub(crate) struct DirectEvalCtx {
     pub(crate) strict: bool,
     pub(crate) allow_super_property: bool,
+    pub(crate) allow_super_call: bool,
     pub(crate) allow_new_target: bool,
     pub(crate) in_class_field_init: bool,
     pub(crate) param_names: Vec<String>,
@@ -1332,6 +1362,10 @@ impl Vm {
             .iter()
             .map(|c| match c {
                 crate::bytecode::Constant::String(s) => Some(self.shapes.atoms.key(s)),
+                crate::bytecode::Constant::Utf16String(units) => {
+                    let encoded = crate::heap::encode_utf16_key(units);
+                    Some(self.shapes.atoms.key(&encoded))
+                }
                 crate::bytecode::Constant::Number(_) | crate::bytecode::Constant::BigInt(_) => None,
             })
             .collect()
@@ -1763,7 +1797,26 @@ impl Vm {
             extras.new_target = new_target;
         }
         let res = self.run_frame_loop(frame_idx);
+        let updated_this = self.frames.get(frame_idx).map(|f| f.this_val);
         let _ = self.pop_frame();
+        if this_val.is_empty()
+            && let Some(ut) = updated_this
+            && !ut.is_empty()
+        {
+            let target_fn = callee.as_handle();
+            for i in (0..self.frames.len()).rev() {
+                let matches_target = target_fn.is_some()
+                    && self.frames.get(i).and_then(|f| f.callee.as_handle()) == target_fn;
+                if let Some(f) = self.frames.get_mut(i)
+                    && f.this_val.is_empty()
+                {
+                    f.this_val = ut;
+                }
+                if matches_target {
+                    break;
+                }
+            }
+        }
         match res {
             Ok(FrameExit::Return(v)) => Ok(v),
             Ok(FrameExit::SuspendedYield { value, .. }) => Ok(value),
@@ -1797,7 +1850,7 @@ impl Vm {
             eval_src,
             strict,
             c.is_some_and(|c| c.allow_super_property),
-            false,
+            c.is_some_and(|c| c.allow_super_call),
             c.is_some_and(|c| c.allow_new_target),
             c.is_some_and(|c| c.in_class_field_init),
             c.map_or(&[], |c| c.param_names.as_slice()),
@@ -1830,12 +1883,41 @@ impl Vm {
             self.predeclare_script_vars(&program, false)?;
         }
         if let Some(c) = direct {
-            let callee = if c.class_env.is_some() {
+            let derived_this_slots = c.class_env.as_ref().and_then(|env| env.derived_this_slots);
+            let callee = if c.class_env.is_some() || c.allow_super_call {
                 c.callee
             } else {
                 JsValue::undefined()
             };
-            self.run_script_with_this(base_id + entry_id, c.this_val, c.new_target, callee)
+            let out =
+                self.run_script_with_this(base_id + entry_id, c.this_val, c.new_target, callee);
+            if c.allow_super_call
+                && c.this_val.is_empty()
+                && let Some((init_reg, init_ctx, this_reg, this_ctx)) = derived_this_slots
+                && let Some(target_fn) = callee.as_handle()
+                && let Some(ctor_idx) = (0..self.frames.len()).rev().find(|&i| {
+                    self.frames.get(i).and_then(|f| f.callee.as_handle()) == Some(target_fn)
+                })
+                && let Some(ut) = self.frames.get(ctor_idx).map(|f| f.this_val)
+                && !ut.is_empty()
+            {
+                let regs = self.frame_regs_mut(ctor_idx);
+                if let Some(slot) = regs.get_mut(init_reg as usize) {
+                    *slot = JsValue::from_bool(true);
+                }
+                if let Some(slot) = regs.get_mut(this_reg as usize) {
+                    *slot = ut;
+                }
+                if let Some(ctx) = self.frames.get(ctor_idx).and_then(|f| f.context()) {
+                    if let Some(s) = init_ctx {
+                        self.heap.set_context_slot(ctx, s, JsValue::from_bool(true));
+                    }
+                    if let Some(s) = this_ctx {
+                        self.heap.set_context_slot(ctx, s, ut);
+                    }
+                }
+            }
+            out
         } else {
             self.run_script(base_id + entry_id)
         }
@@ -2622,45 +2704,39 @@ impl Vm {
         }
     }
 
-    /// Lazily caches the built-in `Function.prototype.call` and `Function.prototype.apply`
+    /// Caches the built-in `Function.prototype.call` and `Function.prototype.apply`
     /// handles so JIT call guards can identify them with a single compare.
     #[cfg(feature = "jit")]
     pub(crate) fn sync_fn_call_apply_bits(&mut self) {
-        if self.fn_call_bits != 0 && self.fn_apply_bits != 0 {
-            return;
-        }
         let Some(fp) = self.function_proto else {
             return;
         };
-        if self.fn_call_bits == 0
-            && let Some(v) = self.heap.get_own_property(fp, "call", &self.shapes)
-            && let Some(h) = v.as_handle()
-            && let Some(id) = self.heap.native_fn(h)
-            && matches!(
-                self.natives.get(id.0 as usize),
-                Some(NativeCallable::Builtin(f, _))
-                    if std::ptr::fn_addr_eq(*f, crate::builtins::fn_call as BuiltinFn)
-            )
-        {
-            self.fn_call_bits = v.to_bits();
-            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-                ctx.fn_call_bits = self.fn_call_bits;
+        let lookup_builtin = |this: &Self, name: &str, target: BuiltinFn| -> u64 {
+            let key = this.shapes.atoms.lookup_key(name);
+            match this.own_property_of_handle(fp, name, key) {
+                super::ops::OwnPropLookup::Data { value, .. } => {
+                    if let Some(h) = value.as_handle()
+                        && let Some(id) = this.heap.native_fn(h)
+                        && matches!(
+                            this.natives.get(id.0 as usize),
+                            Some(NativeCallable::Builtin(f, _))
+                                if std::ptr::fn_addr_eq(*f, target)
+                        )
+                    {
+                        return value.to_bits();
+                    }
+                    0
+                }
+                _ => 0,
             }
-        }
-        if self.fn_apply_bits == 0
-            && let Some(v) = self.heap.get_own_property(fp, "apply", &self.shapes)
-            && let Some(h) = v.as_handle()
-            && let Some(id) = self.heap.native_fn(h)
-            && matches!(
-                self.natives.get(id.0 as usize),
-                Some(NativeCallable::Builtin(f, _))
-                    if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
-            )
-        {
-            self.fn_apply_bits = v.to_bits();
-            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-                ctx.fn_apply_bits = self.fn_apply_bits;
-            }
+        };
+        let call_bits = lookup_builtin(self, "call", crate::builtins::fn_call as BuiltinFn);
+        let apply_bits = lookup_builtin(self, "apply", crate::builtins::fn_apply as BuiltinFn);
+        self.fn_call_bits = call_bits;
+        self.fn_apply_bits = apply_bits;
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.fn_call_bits = call_bits;
+            ctx.fn_apply_bits = apply_bits;
         }
     }
 
@@ -2985,6 +3061,49 @@ impl Vm {
         if self.heap.is_iter_watched(handle) {
             self.recompute_iteration_intact();
         }
+        #[cfg(feature = "jit")]
+        if let Some(fp) = self.function_proto {
+            let is_fp = handle == fp
+                || self
+                    .heap
+                    .native_fn(fp)
+                    .and_then(|id| self.native_props.get(&id.0).copied())
+                    == Some(handle);
+            if is_fp {
+                self.sync_fn_call_apply_bits();
+            }
+        }
+    }
+
+    /// Marks `start` and every reachable ancestor on its `[[Prototype]]` chain as a prototype.
+    ///
+    /// Also marks attached property bags (for `Function`, `NativeFn`, `Array`, etc.) so
+    /// mutations to those bags invalidate prototype-chain inline caches.
+    pub(crate) fn mark_proto_chain_as_prototype(&mut self, start: Handle) {
+        let mut cur_opt = Some(start);
+        let mut guard = 0usize;
+        while let Some(cur) = cur_opt {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            self.heap.mark_as_prototype(cur);
+            if cur.kind() == HeapKind::Function
+                && let Some(props) = self.heap.func(cur).and_then(|f| f.props())
+            {
+                self.heap.mark_as_prototype(props);
+            }
+            if cur.kind() == HeapKind::NativeFn
+                && let Some(id) = self.heap.native_fn(cur)
+                && let Some(bag) = self.native_props.get(&id.0).copied()
+            {
+                self.heap.mark_as_prototype(bag);
+            }
+            if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&cur).copied() {
+                self.heap.mark_as_prototype(bag);
+            }
+            cur_opt = self.direct_proto_of_handle(cur);
+        }
     }
 
     /// Initializes the iteration-intact guard on first use.
@@ -3044,10 +3163,10 @@ impl Vm {
             self.iteration_intact = Self::ITER_GUARD_INIT;
             return;
         };
-        let base_next_intact = self
+        let base_next_clean = self
             .heap
             .get_own_property_key(ip, self.wk.next, &self.shapes)
-            .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::iter_next_method));
+            .is_none();
 
         let sub_proto_clean = |sub: Option<Handle>| -> bool {
             let Some(sp) = sub else {
@@ -3057,11 +3176,11 @@ impl Vm {
                 && self
                     .heap
                     .get_own_property_key(sp, self.wk.next, &self.shapes)
-                    .is_none()
+                    .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::iter_next_method))
         };
 
         let mut bits = Self::ITER_GUARD_INIT;
-        if base_next_intact {
+        if base_next_clean {
             if sub_proto_clean(arr_iter_proto)
                 && self.array_proto.is_some_and(|ap| {
                     self.heap
@@ -3278,6 +3397,9 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(nid, bag);
+                if self.heap.is_prototype_cell(obj) {
+                    self.heap.mark_as_prototype(bag);
+                }
                 self.bump_proto_epoch();
                 Ok(bag)
             }
@@ -3292,6 +3414,10 @@ impl Vm {
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 if let Some(mut f) = self.heap.func_mut(obj) {
                     f.set_props(Some(bag));
+                }
+                if self.heap.is_prototype_cell(obj) {
+                    self.heap.mark_as_prototype(bag);
+                    self.bump_proto_epoch();
                 }
                 Ok(bag)
             }
@@ -3590,7 +3716,7 @@ impl Vm {
         // so the caller guard rejects them. Native code cannot run the watchdog closure.
         let mut has_try_or_with = false;
         let mut has_super_call = proto.eval_allow_super_call;
-        let mut has_new_target = false;
+        let mut has_new_target = proto.eval_allow_new_target;
         for op in proto.code.iter() {
             match op {
                 OpCode::PushTry { .. }
@@ -3604,7 +3730,7 @@ impl Vm {
                 OpCode::SuperCall { .. } | OpCode::SuperCallSpread { .. } => {
                     has_super_call = true;
                 }
-                OpCode::LoadNewTarget { .. } => {
+                OpCode::LoadNewTarget { .. } | OpCode::MakeClosure { .. } => {
                     has_new_target = true;
                 }
                 _ => {}
@@ -3660,6 +3786,7 @@ impl Vm {
     pub(crate) fn disable_direct_call_target(&mut self, proto_id: u32) {
         if let Some(slot) = self.jit_direct_targets.get_mut(proto_id as usize) {
             slot.fn_ptr = std::ptr::null();
+            slot.construct_fn_ptr = std::ptr::null();
         }
     }
 
@@ -4122,6 +4249,15 @@ impl Vm {
                     }
                     cleared_proto_ic = true;
                 }
+                let tr_dead = ic.transition_entries()[..ic.transition_count()]
+                    .iter()
+                    .any(|slot| {
+                        slot.is_some_and(|entry| entry.proto.is_some_and(|h| !self.heap.is_live(h)))
+                    });
+                if tr_dead {
+                    ic.clear_transitions();
+                    cleared_proto_ic = true;
+                }
             }
             let mut cleared_call_ic = false;
             for call_ic in &mut proto.call_ics {
@@ -4361,6 +4497,29 @@ impl Vm {
         self.heap.audit_side_bytes()
     }
 
+    /// Returns a read-only snapshot of internal VM and GC memory usage.
+    pub fn memory_breakdown(&self) -> MemoryBreakdown {
+        #[cfg(feature = "jit")]
+        let compiled_code_bytes = self.code_arena.allocated_bytes();
+        #[cfg(not(feature = "jit"))]
+        let compiled_code_bytes = 0;
+
+        MemoryBreakdown {
+            arena_blocks_count: self.heap.arena_blocks_count(),
+            arena_total_blocks: self.heap.arena_total_blocks(),
+            arena_capacity_bytes: self.heap.arena_capacity_bytes(),
+            arena_committed_bytes: self.heap.arena_committed_bytes(),
+            arena_meta_bytes: self.heap.arena_meta_bytes(),
+            arena_live_bytes: self.heap.arena_live_bytes(),
+            side_tables_bytes: self.heap.side_tables_bytes(),
+            embedder_slots_cap_bytes: self.heap.embedder_slots_cap_bytes(),
+            reg_stack_cap_bytes: self.reg_stack.capacity() * std::mem::size_of::<JsValue>(),
+            compiled_code_bytes,
+            shapes_count: self.shapes.len(),
+            gc_count: self.heap.gc_runs(),
+        }
+    }
+
     /// Collects all GC roots and runs a full major mark-sweep collection, also reclaiming
     /// unreachable `FunctionProto`s, `proto_str_cache` rows, `template_cache` entries,
     /// and dead `NativeCallable` / `native_props` / `native_protos` entries.
@@ -4571,6 +4730,10 @@ impl Vm {
                     self.heap.alloc_string(s)?
                 }
             }
+            Some(Constant::Utf16String(units)) => {
+                let units = units.clone();
+                JsValue::from_handle(self.heap.alloc_utf16_string(&units)?)
+            }
             _ => self.heap.alloc_string(String::new())?,
         };
         let handle = val
@@ -4669,7 +4832,7 @@ impl Vm {
     /// Symbols are encoded with [`SYMBOL_KEY_PREFIX`] and their unique numeric id so
     /// distinct symbols with identical descriptions never collide with each other or strings.
     pub(crate) fn to_property_key(&self, key: JsValue) -> Cow<'_, str> {
-        if let Some(s) = self.heap.as_str(key) {
+        if let Some(s) = self.heap.as_str_key(key) {
             return s;
         }
         if let Some(h) = key.as_handle()
@@ -4772,7 +4935,7 @@ impl Vm {
             return match self.heap.cell(h) {
                 Some(CellRef::String(_)) => self
                     .heap
-                    .get_string(h)
+                    .get_string_lossy(h)
                     .map(Cow::into_owned)
                     .unwrap_or_default(),
                 Some(CellRef::Array(elems)) => elems
@@ -4832,7 +4995,7 @@ impl Vm {
         if val.is_undefined() || val.is_empty() {
             return f64::NAN;
         }
-        if let Some(s) = self.heap.as_str(val) {
+        if let Some(s) = self.heap.as_str_lossy(val) {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 return 0.0;
@@ -4866,8 +5029,10 @@ impl Vm {
         if self.is_html_dda_value(val) {
             return false;
         }
-        if let Some(s) = self.heap.as_str(val) {
-            !s.is_empty()
+        if let Some(h) = val.as_handle()
+            && h.kind() == HeapKind::String
+        {
+            self.heap.str_utf16_len(h).unwrap_or(0) > 0
         } else if let Some(h) = val.as_handle()
             && h.kind() == HeapKind::BigInt
         {
@@ -5708,6 +5873,15 @@ mod tests {
         assert_eq!(realm.vm().get_global("additionalStyleSheet"), None);
         let v3 = realm.eval("const additionalStyleSheet = 3; additionalStyleSheet")?;
         assert_eq!(v3, JsValue::from_int(3));
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn fn_call_apply_bits_populated_after_realm_new() -> EcmaResult<()> {
+        let realm = crate::Realm::new()?;
+        assert_ne!(realm.vm().fn_call_bits, 0);
+        assert_ne!(realm.vm().fn_apply_bits, 0);
         Ok(())
     }
 }

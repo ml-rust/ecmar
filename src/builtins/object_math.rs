@@ -707,7 +707,7 @@ fn obj_proto_property_is_enumerable(
                     vm.heap.alloc_string(key.clone())?
                 }
             } else {
-                vm.heap.alloc_string(key.clone())?
+                vm.heap.alloc_string_from_key(&key)?
             };
             let desc = crate::builtins::proxy::proxy_get_own_descriptor(vm, h, key_val)?;
             if desc.is_undefined() {
@@ -804,6 +804,9 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         &mut vm.shapes,
     )?;
     vm.function_proto = Some(fn_proto);
+    vm.heap.mark_as_prototype(fn_proto);
+    #[cfg(feature = "jit")]
+    vm.sync_fn_call_apply_bits();
     Ok(())
 }
 
@@ -1062,13 +1065,20 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             vm.effective_builtin_proto(h, default)
         }
         HeapKind::RegExp => vm.effective_builtin_proto(h, vm.regexp_proto),
-        HeapKind::Generator => match vm.heap.generator(h) {
-            Some(g) if g.is_async => vm.async_generator_proto,
-            _ => vm.generator_proto,
-        },
-        HeapKind::ArrayBuffer => vm.effective_builtin_proto(h, vm.array_buffer_proto),
-        HeapKind::SharedArrayBuffer => vm.effective_builtin_proto(h, vm.shared_array_buffer_proto),
-        HeapKind::DataView => vm.effective_builtin_proto(h, vm.data_view_proto),
+        HeapKind::Generator => {
+            let default = match vm.heap.generator(h) {
+                Some(g) if g.is_async => vm.async_generator_proto,
+                _ => vm.generator_proto,
+            };
+            vm.effective_builtin_proto(h, default)
+        }
+        HeapKind::ArrayBuffer => {
+            vm.effective_builtin_proto(h, vm.array_buffer_proto.or(vm.object_proto))
+        }
+        HeapKind::SharedArrayBuffer => {
+            vm.effective_builtin_proto(h, vm.shared_array_buffer_proto.or(vm.object_proto))
+        }
+        HeapKind::DataView => vm.effective_builtin_proto(h, vm.data_view_proto.or(vm.object_proto)),
         HeapKind::WeakMap => vm.effective_builtin_proto(h, vm.weak_map_proto),
         HeapKind::WeakSet => vm.effective_builtin_proto(h, vm.weak_set_proto),
         HeapKind::WeakRef => vm.effective_builtin_proto(h, vm.weak_ref_proto),
@@ -1076,7 +1086,10 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             vm.effective_builtin_proto(h, vm.finalization_registry_proto)
         }
         HeapKind::BigInt => vm.bigint_proto,
-        HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
+        HeapKind::Iterator => {
+            let default = crate::builtins::iterator::iterator_instance_proto(vm, h);
+            vm.effective_builtin_proto(h, default)
+        }
         HeapKind::Context => None,
         HeapKind::Function => match vm.heap.func(h) {
             Some(f) => {
@@ -1596,7 +1609,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let mut vals = vm.heap.take_reusable_array_vec(len);
         for key in &vm.shapes.keys(shape)[..len] {
             vals.push(JsValue::from_handle(
-                vm.heap.alloc_str(&vm.shapes.key_name(*key))?,
+                vm.heap.alloc_str_from_key(&vm.shapes.key_name(*key))?,
             ));
         }
         let arr = vm.heap.alloc_array(vals)?;
@@ -1606,10 +1619,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_enumerable_own_keys(vm, h)?,
             HeapKind::String => {
-                let len = vm
-                    .heap
-                    .get_string(h)
-                    .map_or(0, |s| s.encode_utf16().count());
+                let len = vm.heap.str_utf16_len(h).unwrap_or(0);
                 (0..len).map(|i| i.to_string()).collect()
             }
             HeapKind::TypedArray => {
@@ -1641,7 +1651,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     };
     let mut vals = vm.heap.take_reusable_array_vec(keys.len());
     for k in keys {
-        vals.push(JsValue::from_handle(vm.heap.alloc_str(&k)?));
+        vals.push(JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?));
     }
     let h = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(h))
@@ -1741,7 +1751,7 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 .heap
                 .get_object_slot(h, i as u32)
                 .unwrap_or_else(JsValue::undefined);
-            let kv = JsValue::from_handle(vm.heap.alloc_str(&vm.shapes.key_name(*key))?);
+            let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&vm.shapes.key_name(*key))?);
             let mut pair_vec = vm.heap.take_reusable_array_vec(2);
             pair_vec.push(kv);
             pair_vec.push(v);
@@ -1770,7 +1780,7 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     continue;
                 }
                 let v = vm.get_property(target, &k)?;
-                let kv = JsValue::from_handle(vm.heap.alloc_str(&k)?);
+                let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
                 let mut pair_vec = vm.heap.take_reusable_array_vec(2);
                 pair_vec.push(kv);
                 pair_vec.push(v);
@@ -1811,7 +1821,7 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     continue;
                 }
                 let v = vm.get_property(target, &k)?;
-                let kv = JsValue::from_handle(vm.heap.alloc_str(&k)?);
+                let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
                 let mut pair_vec = vm.heap.take_reusable_array_vec(2);
                 pair_vec.push(kv);
                 pair_vec.push(v);
@@ -2530,7 +2540,7 @@ fn apply_define_property_with_array(
             .heap
             .remove_property(target, "__ecmar_del_length", &mut vm.shapes)?;
     }
-    if vm.heap.obj(target).is_some_and(|o| o.is_prototype()) {
+    if vm.heap.is_prototype_cell(target) {
         vm.on_proto_mutated(target);
     }
     Ok(())
@@ -2908,7 +2918,7 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         {
             raw_key
         } else {
-            vm.heap.alloc_string(key.clone())?
+            vm.heap.alloc_string_from_key(&key)?
         };
         let ok = crate::builtins::proxy::proxy_define_property(vm, h, key_arg, normalized_desc)?;
         if !ok {
@@ -3871,7 +3881,7 @@ fn obj_get_own_property_names(
     };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {
-        vals.push(vm.heap.alloc_string(k)?);
+        vals.push(vm.heap.alloc_string_from_key(&k)?);
     }
     let out = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(out))
@@ -4086,7 +4096,8 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 fn close_iterator(vm: &mut Vm, iter_h: Handle) {
     let target = match vm.heap.iterator(iter_h) {
         Some(it) => match &it.source {
-            crate::heap::IteratorSource::Wrapped(v) => *v,
+            crate::heap::IteratorSource::Wrapped(v)
+            | crate::heap::IteratorSource::Record { iter: v, .. } => *v,
             _ => return,
         },
         _ => return,
@@ -4371,7 +4382,7 @@ fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
         let description = vm.symbol_description(id);
         return vm.symbol_for_id(id, description).map(JsValue::from_handle);
     }
-    vm.heap.alloc_string(key.to_string())
+    vm.heap.alloc_string_from_key(key)
 }
 
 fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -4430,6 +4441,9 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                     )?;
                 }
                 vm.heap.seal_object(bag, &mut vm.shapes)?;
+                if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
+                    vm.on_proto_mutated(th);
+                }
                 if Some(bag) == vm.global_this.as_handle() {
                     vm.global_this_sealed = true;
                     vm.bump_global_epoch();
@@ -4473,6 +4487,9 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             | HeapKind::Iterator => {
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.prevent_extensions(bag);
+                if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
+                    vm.on_proto_mutated(th);
+                }
                 if Some(bag) == vm.global_this.as_handle() {
                     vm.global_this_sealed = true;
                     vm.bump_global_epoch();
@@ -4635,7 +4652,7 @@ fn obj_create(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let proto_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let proto = validate_proto_arg(proto_val)?;
     if let Some(p) = proto {
-        vm.heap.mark_as_prototype(p);
+        vm.mark_proto_chain_as_prototype(p);
     }
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(props) = args.get(1).copied().filter(|v| !v.is_undefined()) {
@@ -4765,7 +4782,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             walk = get_proto_handle(vm, p);
         }
         if let Some(p) = proto {
-            vm.heap.mark_as_prototype(p);
+            vm.mark_proto_chain_as_prototype(p);
         }
         vm.on_proto_mutated(th);
         match vm.heap.cell_mut(th) {
@@ -4932,6 +4949,9 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     &mut vm.shapes,
                 )?;
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
+                if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
+                    vm.on_proto_mutated(th);
+                }
             }
             HeapKind::Object | HeapKind::RegExp | HeapKind::Function | HeapKind::NativeFn => {
                 let bag = vm.resolve_prop_target(th)?;
@@ -4954,6 +4974,9 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     )?;
                 }
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
+                if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
+                    vm.on_proto_mutated(th);
+                }
                 if Some(bag) == vm.global_this.as_handle() {
                     vm.global_this_sealed = true;
                     vm.bump_global_epoch();
@@ -4982,6 +5005,9 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 }
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
+                if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
+                    vm.on_proto_mutated(th);
+                }
             }
             _ => {}
         }
@@ -5156,7 +5182,7 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
         },
         HeapKind::Proxy => {
             let key_owned = key;
-            let key_val = vm.heap.alloc_string(key_owned)?;
+            let key_val = vm.heap.alloc_string_from_key(&key_owned)?;
             let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
             !desc.is_undefined()
         }

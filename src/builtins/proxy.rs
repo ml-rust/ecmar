@@ -1485,223 +1485,16 @@ fn find_ordinary_property(
     name: &str,
     shape_key: Option<PropertyKey>,
 ) -> PropLookup {
-    let mut cur = Some(start);
-    let mut depth = 0usize;
-    while let Some(h) = cur {
-        if depth > MAX_PROTO_DEPTH {
-            break;
-        }
-        depth += 1;
-        match vm.heap.cell(h) {
-            Some(CellRef::Proxy(_)) => return PropLookup::Proxy(h),
-            Some(CellRef::Object(o)) => {
-                if let Some(dict) = o.dict() {
-                    if let Some((val, desc_opt)) = shape_key.and_then(|k| dict.get(k)) {
-                        if let Some(desc) = desc_opt
-                            && let PropertyKind::Accessor { getter, setter } = desc.kind
-                        {
-                            return PropLookup::Accessor { getter, setter };
-                        }
-                        let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                        return PropLookup::Data {
-                            value: val,
-                            writable,
-                        };
-                    }
-                } else if let Some(slot) =
-                    shape_key.and_then(|k| vm.shapes.lookup_key(o.shape(), k))
-                {
-                    let attrs = vm.shapes.slot_attrs(o.shape(), slot);
-                    if attrs.is_accessor() {
-                        let pair = o.accessor(slot).unwrap_or_default();
-                        return PropLookup::Accessor {
-                            getter: pair.getter,
-                            setter: pair.setter,
-                        };
-                    }
-                    let val = vm
-                        .heap
-                        .get_object_slot(h, slot)
-                        .unwrap_or_else(JsValue::undefined);
-                    return PropLookup::Data {
-                        value: val,
-                        writable: attrs.writable(),
-                    };
-                }
-                cur = o.proto();
-            }
-            Some(CellRef::TypedArray(ta)) => {
-                if vm.typed_array_numeric_index(h, name).is_some() {
-                    return PropLookup::NotFound;
-                }
-                if vm.array_props_len > 0
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-                    && let Some((val, desc_opt)) =
-                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
-                {
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
-                    }
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                    return PropLookup::Data {
-                        value: val,
-                        writable,
-                    };
-                }
-                let ta_proto = vm
-                    .typed_array_protos
-                    .get(ta.kind as usize)
-                    .copied()
-                    .flatten()
-                    .or(vm.typed_array_proto);
-                cur = vm.effective_builtin_proto(h, ta_proto);
-            }
-            Some(CellRef::RegExp(_)) => {
-                if vm.array_props_len > 0
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-                    && let Some((val, desc_opt)) =
-                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
-                {
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
-                    }
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                    return PropLookup::Data {
-                        value: val,
-                        writable,
-                    };
-                }
-                cur = vm.effective_builtin_proto(h, vm.regexp_proto);
-            }
-            Some(CellRef::Array(_)) => {
-                if let Some((val, desc_opt)) =
-                    target_own_descriptor(vm, JsValue::from_handle(h), name)
-                {
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
-                    }
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                    return PropLookup::Data {
-                        value: val,
-                        writable,
-                    };
-                }
-                cur = vm.effective_builtin_proto(h, vm.array_proto);
-            }
-            Some(CellRef::Function(f)) => {
-                let props = f.props();
-                let proto_id = f.proto_id();
-                let f_proto = f.proto();
-                let is_async = f.is_async();
-                let is_generator = f.is_generator();
-                if let Some(props) = props
-                    && let Some((val, desc_opt)) =
-                        target_own_descriptor(vm, JsValue::from_handle(props), name)
-                {
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
-                    }
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                    return PropLookup::Data {
-                        value: val,
-                        writable,
-                    };
-                }
-                if name == "length"
-                    && !props.is_some_and(|p| {
-                        vm.heap
-                            .get_own_property(p, "__ecmar_del_length", &vm.shapes)
-                            .is_some()
-                    })
-                {
-                    let arity = vm
-                        .protos
-                        .get(proto_id as usize)
-                        .map_or(0, |p| p.param_count);
-                    return PropLookup::Data {
-                        value: JsValue::from_int(i32::from(arity)),
-                        writable: false,
-                    };
-                }
-                let default = f_proto
-                    .or(if is_async && is_generator {
-                        vm.async_generator_fn_proto
-                    } else if is_generator {
-                        vm.generator_fn_proto
-                    } else if is_async {
-                        vm.async_fn_proto
-                    } else {
-                        None
-                    })
-                    .or(vm.function_proto)
-                    .or(vm.object_proto);
-                cur = vm.effective_builtin_proto(h, default);
-            }
-            Some(CellRef::NativeFn(id)) => {
-                let nid = id.0;
-                if let Some(bag) = vm.native_props.get(&nid).copied()
-                    && let Some((val, desc_opt)) =
-                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
-                {
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
-                    }
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                    return PropLookup::Data {
-                        value: val,
-                        writable,
-                    };
-                }
-                cur = if vm.native_null_protos.contains(&nid) {
-                    None
-                } else {
-                    vm.native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(vm.function_proto)
-                        .or(vm.object_proto)
-                };
-            }
-            Some(CellRef::Promise(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.promise_proto);
-            }
-            Some(CellRef::Map(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.map_proto);
-            }
-            Some(CellRef::Set(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.set_proto);
-            }
-            Some(CellRef::ArrayBuffer(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.array_buffer_proto);
-            }
-            Some(CellRef::SharedArrayBuffer(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.shared_array_buffer_proto);
-            }
-            Some(CellRef::DataView(_)) => {
-                cur = vm.effective_builtin_proto(h, vm.data_view_proto);
-            }
-            _ => break,
-        }
+    match vm.find_proto_chain_property(start, name, shape_key, MAX_PROTO_DEPTH) {
+        (1, value, writable, _, _, _) => PropLookup::Data { value, writable },
+        (2, _, _, getter, setter, _) => PropLookup::Accessor { getter, setter },
+        (3, _, _, _, _, Some(ph)) => PropLookup::Proxy(ph),
+        _ => PropLookup::NotFound,
     }
-    PropLookup::NotFound
 }
 
 fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
-    let mut cur = match vm.heap.cell(start) {
-        Some(CellRef::Object(o)) => o.proto(),
-        Some(CellRef::Array(_)) => vm.effective_builtin_proto(start, vm.array_proto),
-        _ => return false,
-    };
+    let mut cur = vm.direct_proto_of_handle(start);
     let mut depth = 0usize;
     while let Some(h) = cur {
         if depth > MAX_PROTO_DEPTH {
@@ -1711,11 +1504,7 @@ fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
         if h == target {
             return true;
         }
-        cur = match vm.heap.cell(h) {
-            Some(CellRef::Object(o)) => o.proto(),
-            Some(CellRef::Array(_)) => vm.effective_builtin_proto(h, vm.array_proto),
-            _ => return false,
-        };
+        cur = vm.direct_proto_of_handle(h);
     }
     false
 }
@@ -1837,8 +1626,18 @@ fn set_data_on_receiver(
 fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "get")?;
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let key = to_proxy_key(vm, raw_key)?;
     let receiver = args.get(2).copied().unwrap_or(target);
+    reflect_get_value(vm, target, raw_key, receiver)
+}
+
+pub(crate) fn reflect_get_value(
+    vm: &mut Vm,
+    target: JsValue,
+    raw_key: JsValue,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    let target = require_object_arg(&[target], "get")?;
+    let key = to_proxy_key(vm, raw_key)?;
     if let Some(h) = target.as_handle() {
         if h.kind() == HeapKind::Proxy {
             return proxy_get(vm, h, key, receiver);
@@ -1861,9 +1660,20 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "set")?;
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let key = to_proxy_key(vm, raw_key)?;
     let value = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     let receiver = args.get(3).copied().unwrap_or(target);
+    reflect_set_value(vm, target, raw_key, value, receiver)
+}
+
+pub(crate) fn reflect_set_value(
+    vm: &mut Vm,
+    target: JsValue,
+    raw_key: JsValue,
+    value: JsValue,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    let target = require_object_arg(&[target], "set")?;
+    let key = to_proxy_key(vm, raw_key)?;
     if let Some(h) = target.as_handle() {
         if h.kind() == HeapKind::Proxy {
             let ok = proxy_set(vm, h, key, value, receiver)?;
@@ -2017,30 +1827,20 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let key = to_proxy_key(vm, raw_key)?;
     if let Some(h) = target.as_handle() {
-        if h.kind() == HeapKind::Proxy {
-            let ok = proxy_has(vm, h, key)?;
-            return Ok(JsValue::from_bool(ok));
-        }
-        let proxy_h = {
+        let (name_str, shape_key) = {
             let name = key_buf(vm, key);
-            if h.kind() == HeapKind::Object && vm.global_this.as_handle() != Some(h) {
-                // One hash of the key covers the whole prototype chain.
-                let shape_key = vm.shapes.atoms.lookup_key(name.as_str());
-                match find_ordinary_property(vm, h, name.as_str(), shape_key) {
-                    PropLookup::Data { .. } | PropLookup::Accessor { .. } => {
-                        return Ok(JsValue::from_bool(true));
-                    }
-                    PropLookup::Proxy(proxy_h) => Some(proxy_h),
-                    PropLookup::NotFound => None,
-                }
-            } else {
-                vm.find_proto_proxy_for_has(h, name.as_str())
+            let s = name.as_str();
+            let shape_key = vm.shapes.atoms.lookup_key(s);
+            (s.to_owned(), shape_key)
+        };
+        let res = vm.reflect_has_walk(h, &name_str, shape_key, MAX_PROTO_DEPTH)?;
+        return match res {
+            Ok(found) => Ok(JsValue::from_bool(found)),
+            Err(proxy_h) => {
+                let ok = proxy_has(vm, proxy_h, key)?;
+                Ok(JsValue::from_bool(ok))
             }
         };
-        if let Some(proxy_h) = proxy_h {
-            let ok = proxy_has(vm, proxy_h, key)?;
-            return Ok(JsValue::from_bool(ok));
-        }
     }
     Ok(JsValue::from_bool(vm.has_property(target, key)))
 }

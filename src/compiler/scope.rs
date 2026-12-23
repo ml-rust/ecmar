@@ -363,7 +363,11 @@ impl FuncState {
     }
 
     pub(super) fn add_string_const(&mut self, s: &str) -> EcmaResult<u16> {
-        self.add_const(Constant::String(std::sync::Arc::from(s)))
+        if let Some(units) = crate::heap::decode_utf16_key(s) {
+            self.add_const(Constant::Utf16String(units.into_boxed_slice()))
+        } else {
+            self.add_const(Constant::String(std::sync::Arc::from(s)))
+        }
     }
 
     pub(super) fn add_ic(&mut self) -> EcmaResult<u16> {
@@ -1089,6 +1093,7 @@ impl Compiler {
             return Ok(());
         }
         let super_ctx = state.super_ctx.clone();
+        let eval_allow_super_call = state.eval_allow_super_call;
         let mut private_names: Vec<EvalPrivateName> = Vec::new();
         let mut seen = HashSet::new();
         for scope in self.private_scopes.iter().rev() {
@@ -1124,10 +1129,35 @@ impl Compiler {
                 });
             }
         }
+        let derived_this_slots = if eval_allow_super_call {
+            self.funcs
+                .iter()
+                .rposition(|f| f.uses_derived_this_box && !f.is_arrow)
+                .and_then(|ctor_idx| {
+                    let (init_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_super_init")?;
+                    let (this_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_derived_this")?;
+                    let init_ctx = self.funcs[ctor_idx]
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|l| l.reg == init_reg)
+                        .and_then(|l| l.ctx_slot);
+                    let this_ctx = self.funcs[ctor_idx]
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|l| l.reg == this_reg)
+                        .and_then(|l| l.ctx_slot);
+                    Some((init_reg, init_ctx, this_reg, this_ctx))
+                })
+        } else {
+            None
+        };
         self.cur_mut()?.eval_class_env = Some(std::sync::Arc::new(EvalClassEnv {
             super_ctx,
             private_names,
             captures,
+            derived_this_slots,
         }));
         Ok(())
     }

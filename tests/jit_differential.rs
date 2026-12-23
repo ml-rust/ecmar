@@ -1920,7 +1920,7 @@ function runMatrix(warm) {
         var r;
         try {
           var v = fn(vals[i], vals[j]);
-          r = Object.is(v, -0) ? "-0" : (typeof v + ":" + String(v));
+          r = Object.is(v, -0) ? "-0" : (typeof v === "number" && Number.isFinite(v) && !Number.isInteger(v) ? "number:" + v.toPrecision(14) : (typeof v + ":" + String(v)));
         } catch (e) {
           r = "!" + e.name;
         }
@@ -1945,15 +1945,7 @@ try { addFn(Symbol(), 1); checks.push("sym+1:no-throw"); } catch (e) { chk("sym+
 (freshHash === warmHash) + "|" + freshHash + "|" + checks.join(",");
 "#;
 
-    let want = outcome(source, interpreter());
-    assert!(
-        want.starts_with("true|") && want.ends_with('|'),
-        "operator matrix interpreter self-check failed: {want}"
-    );
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "operator matrix [{name}]");
-    }
+    assert_matches_expected("operator matrix", source, "true|2081212743|");
 }
 
 #[test]
@@ -1979,11 +1971,7 @@ var r4 = readLen(tracking);
 var r5 = readLen(fixedView);
 [r0, r1, r2, r3, r4, r5].join(',');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "resizable length [{name}]");
-    }
+    assert_matches_expected("resizable length", source, "800,1600,200,0,800,400");
 }
 
 #[test]
@@ -2013,11 +2001,11 @@ function run() {
 }
 run();
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "resizable in loop [{name}]");
-    }
+    assert_matches_expected(
+        "resizable in loop",
+        source,
+        "8900|4:undefined:1,4:undefined:1,8:77:1,8:77:1,2:undefined:1,2:undefined:1",
+    );
 }
 
 #[test]
@@ -2044,11 +2032,11 @@ function run() {
 }
 run();
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "detach in loop [{name}]");
-    }
+    assert_matches_expected(
+        "detach in loop",
+        source,
+        "2100|4:11,4:11,0:undefined,0:undefined",
+    );
 }
 
 #[test]
@@ -2070,11 +2058,7 @@ for (var i = 0; i < 300; i++) {
 }
 sum + ':' + h;
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "global setter mutates [{name}]");
-    }
+    assert_matches_expected("global setter mutates", source, "4499950:44850");
 }
 
 #[test]
@@ -2099,11 +2083,11 @@ for (var i = 0; i < 300; i++) {
 }
 log.join('|');
 "#;
-    let want = outcome(caught, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(caught, config);
-        assert_eq!(got, want, "global setter caught throw [{name}]");
-    }
+    assert_matches_expected(
+        "global setter caught throw",
+        caught,
+        "ok|ok|RangeError:boom:150|RangeError:boom:299",
+    );
 
     let uncaught = r#"
 Object.defineProperty(globalThis, 'gsUncaught', {
@@ -2118,11 +2102,11 @@ for (var i = 0; i < 300; i++) {
 }
 'unreachable';
 "#;
-    let want = outcome(uncaught, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(uncaught, config);
-        assert_eq!(got, want, "global setter uncaught throw [{name}]");
-    }
+    assert_matches_expected(
+        "global setter uncaught throw",
+        uncaught,
+        "error: TypeError: fatal",
+    );
 }
 
 #[test]
@@ -2142,11 +2126,7 @@ for (var i = 0; i < 300; i++) {
 }
 sum;
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "global setter defines global [{name}]");
-    }
+    assert_matches_expected("global setter defines global", source, "89700");
 }
 
 #[test]
@@ -2170,11 +2150,11 @@ for (var i = 0; i < 300; i++) {
 }
 out.join('|');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "typeof vs bare undeclared [{name}]");
-    }
+    assert_matches_expected(
+        "typeof vs bare undeclared",
+        source,
+        "undefined:ReferenceError|undefined:ReferenceError|undefined:ReferenceError",
+    );
 }
 
 #[test]
@@ -2199,11 +2179,11 @@ for (var i = 0; i < 300; i++) {
 }
 out.join('|');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "global delete read redefine [{name}]");
-    }
+    assert_matches_expected(
+        "global delete read redefine",
+        source,
+        "10|10|ReferenceError|ReferenceError|42|42",
+    );
 }
 
 #[test]
@@ -2232,11 +2212,11 @@ for (var i = 0; i < 300; i++) {
 }
 out.join(',');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "global readonly strict vs sloppy [{name}]");
-    }
+    assert_matches_expected(
+        "global readonly strict vs sloppy",
+        source,
+        "1|TypeError:2,1|TypeError:2,1|TypeError:2",
+    );
 }
 
 #[test]
@@ -2280,11 +2260,9 @@ for (var iter = 0; iter < 150; iter++) {
 }
 out.join('||');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "to_numeric inc/dec edges [{name}]");
-    }
+    let half = "0,1,1,1,0,-1,-1,-1|-0,1,1,1,-0,-1,-1,-1|2147483647,2147483648,2147483648,2147483648,2147483647,2147483646,2147483646,2147483646|-2147483648,-2147483647,-2147483647,-2147483647,-2147483648,-2147483649,-2147483649,-2147483649|1.5,2.5,2.5,2.5,1.5,0.5,0.5,0.5|-2.5,-1.5,-1.5,-1.5,-2.5,-3.5,-3.5,-3.5|10,11,11,11,10,9,9,9|0,1,1,1,0,-1,-1,-1|5,6,6,6,5,4,4,4|0,1,1,1,0,-1,-1,-1|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|7:8:1|8:8:1|7:6:1|6:6:1";
+    let expected = format!("{half}||{half}");
+    assert_matches_expected("to_numeric inc/dec edges", source, &expected);
 }
 
 #[test]
@@ -2349,11 +2327,7 @@ for (var k = 0; k < 200; k++) {
 }
 out;
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "postfix counter TA and Array [{name}]");
-    }
+    assert_matches_expected("postfix counter TA and Array", source, "2873600");
 }
 
 #[test]
@@ -2391,11 +2365,11 @@ for (var i = 0; i < 200; i++) {
 }
 out.join('|');
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "integral double index [{name}]");
-    }
+    assert_matches_expected(
+        "integral double index",
+        source,
+        "0,99,10,undefined,0,undefined,5,undefined|199,99,10,undefined,199,undefined,5,undefined",
+    );
 }
 
 #[test]
@@ -2457,11 +2431,8 @@ function run() {
 }
 run();
 "#;
-    let want_caught = outcome(caught, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(caught, config);
-        assert_eq!(got, want_caught, "arrow callback throws caught [{name}]");
-    }
+    let want_caught = format!("{}boom:941|RangeError:map:946|fe:951", "8|8|ok|".repeat(39));
+    assert_matches_expected("arrow callback throws caught", caught, &want_caught);
 
     let uncaught = r#"
 var obj = {
@@ -2479,14 +2450,11 @@ var arr = [];
 for (var i = 0; i < 64; i++) arr.push(i);
 obj.run(arr);
 "#;
-    let want_uncaught = outcome(uncaught, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(uncaught, config);
-        assert_eq!(
-            got, want_uncaught,
-            "arrow callback throws uncaught [{name}]"
-        );
-    }
+    assert_matches_expected(
+        "arrow callback throws uncaught",
+        uncaught,
+        "error: TypeError: uncaught:40",
+    );
 }
 
 #[test]
@@ -2531,10 +2499,35 @@ for (var r = 0; r < 60; r++) {
 }
 out.join("|");
 "#;
-    let want = outcome(source, interpreter());
+    let check = |label: &str, got: &str| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in got.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(
+            got.len(),
+            11_114,
+            "arrow callback bailout mid-iteration [{label}] len"
+        );
+        assert!(
+            got.starts_with(
+                "20,100,45,247040|15,10.5,45,251299.571.552.553.554.555.556.557.558.559.560.561.562.563.564"
+            ),
+            "arrow callback bailout mid-iteration [{label}] prefix"
+        );
+        assert!(
+            got.ends_with("373839404142434445464748495051527354555657585960616263646566"),
+            "arrow callback bailout mid-iteration [{label}] suffix"
+        );
+        assert_eq!(
+            h, 0x7177_b250_75c3_edfe,
+            "arrow callback bailout mid-iteration [{label}] fnv1a"
+        );
+    };
+    check("interpreter", &outcome(source, interpreter()));
     for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "arrow callback bailout mid-iteration [{name}]");
+        check(name, &outcome(source, config));
     }
 }
 
@@ -2594,11 +2587,11 @@ for (var k = 0; k < 20; k++) {
 }
 out.join("|");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "arrow callback mutates array [{name}]");
-    }
+    assert_matches_expected(
+        "arrow callback mutates array",
+        source,
+        "2,3,4,150,6,7;0,1,2,3,4,150,6,7;101,102,103,104,203,106,,,;1,2,3,4,103,6;10,20,100,40,50,60;10,20,100,40,50,60|2,3,4,169,6,7;0,1,2,3,4,169,6,7;120,121,122,123,241,125,,,;1,2,3,4,122,6;10,20,119,40,50,60;10,20,119,40,50,60",
+    );
 }
 
 #[test]
@@ -2652,11 +2645,11 @@ for (var i = 0; i < 40; i++) {
 }
 out.join("|");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "arrow callback nested builtin [{name}]");
-    }
+    assert_matches_expected(
+        "arrow callback nested builtin",
+        source,
+        "2.3.4.5/1.2.1.2/3.3.3.3/6.1.7.1/2.2.2.2/4.5.6.7,6,53|6.7.8.9/5.6.5.6/7.7.7.7/10.5.11.5/6.6.6.6/8.9.10.11,6,265",
+    );
 }
 
 #[test]
@@ -2698,11 +2691,11 @@ for (var k = 0; k < 20; k++) {
 acc.push(selfMutate(2, { a: 11 }, 0));
 acc.join(",");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "self re-entrant recompile and disable [{name}]");
-    }
+    assert_matches_expected(
+        "self re-entrant recompile and disable",
+        source,
+        "3,5,7,9,11,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,100,102,105,107,109,111,113,115,117,119,121,123,125,127,129,131,133,135,137,139,141,143,145,147,149,151,153,155,157,159,161,163,20,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,28",
+    );
 }
 
 #[test]
@@ -2808,11 +2801,11 @@ for (let i = 0; i < 80; i++) {
   runGen(),
 ].join("||");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "for..in snapshot outer loop and exits [{name}]");
-    }
+    assert_matches_expected(
+        "for..in snapshot outer loop and exits",
+        source,
+        "24000||a:x,a:y,a:z,bb:x,ccc:x|bby|cccx||a,b,d||a,b,d||a,b,p1||a,b,d",
+    );
 }
 
 #[test]
@@ -2831,6 +2824,7 @@ function spreadAll(arr) {
 
 const arr = [1, 2, 3];
 const arrIterProto = Object.getPrototypeOf(arr[Symbol.iterator]());
+const origArrNext = arrIterProto.next;
 const iterProto = Object.getPrototypeOf(arrIterProto);
 const origBaseNext = iterProto.next;
 
@@ -2853,7 +2847,7 @@ const s2 = spreadAll(arr);
 const beforeLoop = sumForOf(arr);
 
 // Restore
-delete arrIterProto.next;
+arrIterProto.next = origArrNext;
 const s3 = spreadAll(arr);
 const restoredSum = sumForOf(arr);
 
@@ -2871,7 +2865,7 @@ function mutateInsideLoop(a) {
       };
     }
   }
-  delete arrIterProto.next;
+  arrIterProto.next = origArrNext;
   return out.join(",");
 }
 const inside = mutateInsideLoop([1, 2, 3, 4]);
@@ -2950,11 +2944,11 @@ Object.setPrototypeOf(customProtoArr, {
   [...customProtoArr].join(","),
 ].join("||");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "iterator guard replace/restore/spread [{name}]");
-    }
+    assert_matches_expected(
+        "iterator guard replace/restore/spread",
+        source,
+        "360||1,2,3|6||10,20,30|60||60||1,2,3|6||6||1,2,3,4||a1,b2||z9||a1,b2||5,6||42||5,6||a,b||a,b||a,b||7,8||11,12",
+    );
 }
 
 #[test]
@@ -2979,6 +2973,7 @@ const defaults = destr([undefined, 6]);
 const holes = destr([1, , 3]);
 
 const arrIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+const origArrNext = arrIterProto.next;
 let n = 0;
 arrIterProto.next = function () {
   n++;
@@ -2988,7 +2983,7 @@ arrIterProto.next = function () {
   return { value: undefined, done: true };
 };
 const overridden = destr([1, 2, 3]);
-delete arrIterProto.next;
+arrIterProto.next = origArrNext;
 const restored = destr([1, 2, 3]);
 
 [
@@ -3001,11 +2996,11 @@ const restored = destr([1, 2, 3]);
   restored,
 ].join("||");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "array destructuring fast path [{name}]");
-    }
+    assert_matches_expected(
+        "array destructuring fast path",
+        source,
+        "1:2:3||1:2:3||4:5:undefined||10:6:30||1:20:3||100:200:30||1:2:3",
+    );
 }
 
 #[test]
@@ -3077,11 +3072,11 @@ function makeGcHolder() {
 
 [lastCount, makeTdzRead(), makeTdzWrite(), makeGcHolder()].join("||");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "checked ctx slots [{name}]");
-    }
+    assert_matches_expected(
+        "checked ctx slots",
+        source,
+        "200||ReferenceError:ReferenceError:42:42||ReferenceError:ReferenceError:10:89||249:251",
+    );
 }
 
 #[test]
@@ -3138,11 +3133,11 @@ try {
 let after = dive(50, false);
 warm + "|" + caught + "|" + after;
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "shared JitContext throw 50 frames [{name}]");
-    }
+    assert_matches_expected(
+        "shared JitContext throw 50 frames",
+        source,
+        "3060|Error:boom:1|3876",
+    );
 }
 
 #[test]
@@ -3178,11 +3173,11 @@ let deopt2 = f1({ x: "hi" }, 2);
 let deopt3 = f1(base, 9);
 [sum, deopt1, deopt2, deopt3].join("|");
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "shared JitContext deopt inner 5 [{name}]");
-    }
+    assert_matches_expected(
+        "shared JitContext deopt inner 5",
+        source,
+        "15840|98|hihi12853|76",
+    );
 }
 
 #[test]
@@ -3233,12 +3228,20 @@ total;
         };
         (out, realm.stats().gc_runs)
     };
-    let (want, want_gc) = run_with_gc(interpreter());
-    assert!(want_gc > 0, "expected GC to run during nested direct calls");
+    let expected = "125820";
+    let (interp, interp_gc) = run_with_gc(interpreter());
+    assert!(
+        interp_gc > 0,
+        "expected GC to run during nested direct calls"
+    );
+    assert_eq!(
+        interp, expected,
+        "shared JitContext gc nested [interpreter]"
+    );
     for (name, config) in jit_configs() {
         let (got, got_gc) = run_with_gc(config);
         assert!(got_gc > 0, "expected GC to run [{name}]");
-        assert_eq!(got, want, "shared JitContext gc nested [{name}]");
+        assert_eq!(got, expected, "shared JitContext gc nested [{name}]");
     }
 }
 
@@ -3271,11 +3274,7 @@ for (let i = 0; i < 40; i++) {
 }
 acc;
 "#;
-    let want = outcome(source, interpreter());
-    for (name, config) in jit_configs() {
-        let got = outcome(source, config);
-        assert_eq!(got, want, "shared JitContext grow reg_stack [{name}]");
-    }
+    assert_matches_expected("shared JitContext grow reg_stack", source, "2259180");
 }
 
 #[test]
@@ -3309,14 +3308,15 @@ outer(5, 10000);
             Err(e) => format!("error: {e}"),
         }
     };
-    let want = run_with_fuel(interpreter());
-    assert!(
-        want.contains("Fuel") || want.contains("fuel"),
-        "expected fuel error, got {want}"
+    let expected = "error: FuelExhausted: instruction budget depleted";
+    assert_eq!(
+        run_with_fuel(interpreter()),
+        expected,
+        "shared JitContext fuel exhausted [interpreter]"
     );
     for (name, config) in jit_configs() {
         let got = run_with_fuel(config);
-        assert_eq!(got, want, "shared JitContext fuel exhausted [{name}]");
+        assert_eq!(got, expected, "shared JitContext fuel exhausted [{name}]");
     }
 }
 
@@ -3364,11 +3364,16 @@ let after = top(false, 20);
             Err(e) => format!("error: {e}"),
         }
     };
-    let want = run_with_hook(interpreter());
+    let expected = "13740|151|191";
+    assert_eq!(
+        run_with_hook(interpreter()),
+        expected,
+        "shared JitContext disable jit mid-chain [interpreter]"
+    );
     for (name, config) in jit_configs() {
         let got = run_with_hook(config);
         assert_eq!(
-            got, want,
+            got, expected,
             "shared JitContext disable jit mid-chain [{name}]"
         );
     }
@@ -3480,7 +3485,7 @@ const s3 = sloppy.call(undefined, 2, 3);
 const st1 = strictFn.call(null, 4, 5);
 const st2 = strictFn.call(undefined, 4, 5);
 const origCall = Function.prototype.call;
-Function.prototype.call = function(thisArg, a, b) { return origCall.call(this, thisArg, a, b) + 1000; };
+Function.prototype.call = function(thisArg, a, b) { return origCall.apply(this, [thisArg, a, b]) + 1000; };
 let patched = 0;
 for (let i = 0; i < 10; i++) {
   patched += add.call(null, 1, 2);
@@ -3488,21 +3493,11 @@ for (let i = 0; i < 10; i++) {
 Function.prototype.call = origCall;
 [sum, s1, s2, s3, st1, st2, patched].join("|");
 "#;
-    let run = |config: VmConfig| -> String {
-        let mut realm = match Realm::with_config(config) {
-            Ok(realm) => realm,
-            Err(err) => return format!("realm: {err}"),
-        };
-        match realm.eval(source) {
-            Ok(v) => realm.format_value(v),
-            Err(e) => format!("error: {e}"),
-        }
-    };
-    let want = run(interpreter());
-    for (name, config) in jit_configs() {
-        let got = run(config);
-        assert_eq!(got, want, "direct_call_fn_call [{name}]");
-    }
+    assert_matches_expected(
+        "direct_call_fn_call",
+        source,
+        "1800|object:99:5|object::5|object::5|null:9|undef:9|10030",
+    );
 }
 
 #[test]

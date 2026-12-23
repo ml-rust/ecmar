@@ -361,6 +361,8 @@ pub struct JitHelpers {
     pub set_global: extern "C" fn(*mut JitContext, u32, u64) -> i32,
     /// Reads a named property via `Vm::get_prop_ic`.
     pub get_prop: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
+    /// Reads a static-key `super.prop` via `Vm::get_super_prop_ic`.
+    pub get_super_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> u64,
     /// Writes a named property via `Vm::set_prop_ic`.
     pub set_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> i32,
     /// Defines an own writable/enumerable/configurable data property via `Vm::define_own_prop_ic`.
@@ -433,7 +435,8 @@ pub struct JitHelpers {
     /// Records an old-generation arena `cell` in `Heap::remembered_set` without allocating or throwing.
     pub barrier_cell: extern "C" fn(*mut JitContext, u32),
     /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
-    pub set_prop_transition: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32) -> u8,
+    pub set_prop_transition:
+        extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32, u32, u64) -> u8,
     /// Reads a private member (`#name`): `(obj, name_idx, ic_idx, pc)`.
     pub get_private: extern "C" fn(*mut JitContext, u64, u32, u32, u32) -> u64,
     /// Writes a private field (`#name`): `(obj, name_idx, val, ic_idx, pc)`.
@@ -479,6 +482,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     get_global: jit_get_global,
     set_global: jit_set_global,
     get_prop: jit_get_prop,
+    get_super_prop: jit_get_super_prop,
     set_prop: jit_set_prop,
     define_own_prop: jit_define_own_prop,
     get_index: jit_get_index,
@@ -601,8 +605,9 @@ pub extern "C" fn jit_alloc_ctor_instance(ctx: *mut JitContext, callee_bits: u64
     }
     // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
     let vm = unsafe { &mut *vm_ptr };
-    let (is_derived, is_non_ctor, cached_proto, props_bag) = match vm.heap.func(ch) {
+    let (proto_id, is_derived, is_non_ctor, cached_proto, props_bag) = match vm.heap.func(ch) {
         Some(f) => (
+            f.proto_id(),
             f.super_ctor().is_some(),
             f.is_async() || f.is_generator() || vm.is_non_ctor_closure(f),
             f.prototype(),
@@ -634,9 +639,17 @@ pub extern "C" fn jit_alloc_ctor_instance(ctx: *mut JitContext, callee_bits: u64
         },
     };
     if let Some(p) = proto {
-        vm.heap.mark_as_prototype(p);
+        vm.mark_proto_chain_as_prototype(p);
     }
-    let res = vm.heap.alloc_object(proto);
+    let overflow_cap = vm
+        .protos
+        .get(proto_id as usize)
+        .map_or(0, Vm::proto_ctor_overflow_cap);
+    let res = if overflow_cap > 0 {
+        vm.heap.alloc_object_with_overflow_cap(proto, overflow_cap)
+    } else {
+        vm.heap.alloc_object(proto)
+    };
     vm.restore_roots(mark);
     match res {
         Ok(inst) => JsValue::from_handle(inst).to_bits(),
@@ -689,6 +702,8 @@ pub extern "C" fn jit_set_prop_transition(
     old_shape: u32,
     new_shape: u32,
     slot: u32,
+    expected_proto_idx: u32,
+    expected_epoch: u64,
 ) -> u8 {
     if ctx.is_null() {
         return 0;
@@ -703,20 +718,31 @@ pub extern "C" fn jit_set_prop_transition(
             return 0;
         }
         let vm = &mut *vm_ptr;
-        let Some(obj_proto) = vm.object_proto else {
-            return 0;
-        };
-        if !vm.is_virtual_alloc_proto_clean() {
+        if vm.proto_epoch != expected_epoch {
             return 0;
         }
-        u8::from(vm.heap.transition_object_inline_slot(
-            handle,
-            crate::shape::ShapeId(old_shape),
-            crate::shape::ShapeId(new_shape),
-            slot,
-            JsValue::from_bits(val_bits),
-            obj_proto,
-        ))
+        let ok = if let Some(obj_proto) = vm.heap.obj(handle).and_then(|o| o.proto()) {
+            obj_proto.index() == expected_proto_idx
+                && vm.heap.transition_object_slot(
+                    handle,
+                    crate::shape::ShapeId(old_shape),
+                    crate::shape::ShapeId(new_shape),
+                    slot,
+                    JsValue::from_bits(val_bits),
+                    Some(obj_proto),
+                )
+        } else {
+            expected_proto_idx == 0
+                && vm.heap.transition_object_slot(
+                    handle,
+                    crate::shape::ShapeId(old_shape),
+                    crate::shape::ShapeId(new_shape),
+                    slot,
+                    JsValue::from_bits(val_bits),
+                    None,
+                )
+        };
+        u8::from(ok)
     }
 }
 
@@ -1325,6 +1351,35 @@ pub extern "C" fn jit_get_prop(
     )
 }
 
+/// Reads a static-key `super.prop` using the inline cache at `(proto_id, ic_idx)`.
+pub extern "C" fn jit_get_super_prop(
+    ctx: *mut JitContext,
+    home_bits: u64,
+    key_idx: u32,
+    recv_bits: u64,
+    ic_idx: u32,
+) -> u64 {
+    let home = JsValue::from_bits(home_bits);
+    let recv = JsValue::from_bits(recv_bits);
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, proto_id| {
+            vm.with_temp_roots(&[home, recv], |vm| {
+                vm.gc_safepoint()?;
+                let val =
+                    vm.get_super_prop_ic(home, key_idx as u16, recv, proto_id, ic_idx as u16)?;
+                if let Some(h) = home.as_handle()
+                    && h.kind() == HeapKind::Object
+                {
+                    vm.heap.refresh_fast_meta_if_slow(h);
+                }
+                Ok(val.to_bits())
+            })
+        },
+    )
+}
+
 /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
 pub extern "C" fn jit_set_prop(
     ctx: *mut JitContext,
@@ -1828,6 +1883,8 @@ fn call_compiled(
         closure.proto_id,
         call_args,
         closure.this_val,
+        JsValue::undefined(),
+        false,
         closure.context,
     );
     if res.is_none() {
@@ -2487,8 +2544,13 @@ pub extern "C" fn jit_str_eq(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> 
     let vm = unsafe { &*vm_ptr };
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
-    match (vm.heap.as_str(va), vm.heap.as_str(vb)) {
-        (Some(sa), Some(sb)) => i32::from(sa == sb),
+    match (va.as_handle(), vb.as_handle()) {
+        (Some(ha), Some(hb))
+            if ha.kind() == crate::value::HeapKind::String
+                && hb.kind() == crate::value::HeapKind::String =>
+        {
+            i32::from(vm.heap.string_eq(ha, hb))
+        }
         _ => 0,
     }
 }
@@ -2825,25 +2887,13 @@ pub extern "C" fn jit_string_char_code_at(
     let Some(idx) = JsValue::from_bits(idx_bits).as_int() else {
         return fallback;
     };
-    let Some((s, is_ascii)) = vm.heap.flatten_string_info(h) else {
-        return fallback;
-    };
     if idx < 0 {
         return JsValue::from_f64(f64::NAN).to_bits();
     }
-    if is_ascii {
-        if (idx as usize) >= s.len() {
-            return JsValue::from_f64(f64::NAN).to_bits();
-        }
-        return JsValue::from_int(i32::from(s.as_bytes()[idx as usize])).to_bits();
+    match vm.heap.string_code_unit_at(h, idx as usize) {
+        Some(cu) => JsValue::from_int(i32::from(cu)).to_bits(),
+        None => JsValue::from_f64(f64::NAN).to_bits(),
     }
-    s.encode_utf16()
-        .nth(idx as usize)
-        .map_or_else(
-            || JsValue::from_f64(f64::NAN),
-            |cu| JsValue::from_int(i32::from(cu)),
-        )
-        .to_bits()
 }
 
 /// Fast path for `String.prototype.slice(start, end)` on an ASCII string.
@@ -3486,15 +3536,21 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         }
         vm.fuel = saved_fuel;
         let exec_res = vm.exec_one(frame_idx, proto_id, op);
-        let updated_ctx_bits = vm
-            .frames
-            .get(frame_idx)
-            .and_then(|f| f.context())
-            .map_or(0, |h| JsValue::from_handle(h).to_bits());
-        // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel and context back.
+        let (updated_ctx_bits, updated_this_bits) = vm.frames.get(frame_idx).map_or_else(
+            // SAFETY: `ctx` remains valid after `exec_one` returns.
+            || (0, unsafe { (*ctx).this_bits }),
+            |f| {
+                (
+                    f.context().map_or(0, |h| JsValue::from_handle(h).to_bits()),
+                    f.this_val.to_bits(),
+                )
+            },
+        );
+        // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel, context, and `this` back.
         unsafe {
             (*ctx).fuel = vm.fuel;
             (*ctx).context_bits = updated_ctx_bits;
+            (*ctx).this_bits = updated_this_bits;
         }
         match exec_res {
             Ok(None) => {

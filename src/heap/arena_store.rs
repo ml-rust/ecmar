@@ -86,6 +86,7 @@ pub(super) fn string_side_cost(s: &JsString) -> usize {
         JsString::Inline(_) | JsString::Sliced { .. } | JsString::Cons { .. } => 0,
         JsString::Flat { text, .. } => text.len(),
         JsString::Shared { text, .. } => text.len(),
+        JsString::Utf16 { units } => units.len().saturating_mul(2),
     }
 }
 
@@ -377,6 +378,8 @@ pub struct SideTables {
     pub free_array_vecs: Vec<Vec<JsValue>>,
     /// Sparse captured `with` stacks of closures (keyed by cell offset).
     pub with_stacks: FxHashMap<u32, WithStack>,
+    /// Sparse captured active constructor handle for arrow functions inside derived constructors.
+    pub active_fns: FxHashMap<u32, Handle>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -711,6 +714,9 @@ impl SideTables {
             && let Some(stack) = self.with_stacks.remove(&cell_offset)
         {
             self.freed_side_bytes = self.freed_side_bytes.saturating_add(stack.charged);
+        }
+        if !self.active_fns.is_empty() {
+            self.active_fns.remove(&cell_offset);
         }
     }
 

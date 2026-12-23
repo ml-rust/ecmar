@@ -122,22 +122,29 @@ pub(crate) fn is_intrinsic_ctor(vm: &Vm, ctor: JsValue) -> bool {
     vm.regexp_fast.ctor == Some(ctor)
 }
 
-/// Borrowed subject of a flat heap string.
-fn text(vm: &Vm, s_val: JsValue) -> EcmaResult<&str> {
+/// Subject of a heap string (borrowed for flat UTF-8, lossy owned for [`JsString::Utf16`]).
+fn text(vm: &Vm, s_val: JsValue) -> EcmaResult<std::borrow::Cow<'_, str>> {
     s_val
         .as_handle()
-        .and_then(|h| vm.heap.js_string(h))
-        .and_then(|s| s.as_flat_str())
+        .and_then(|h| vm.heap.get_string_lossy(h))
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
 }
 
-/// Borrowed subject and cached O(1) ASCII flag of a flat heap string.
-fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(&str, bool)> {
-    s_val
+/// Subject and cached O(1) ASCII flag of a heap string.
+fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(std::borrow::Cow<'_, str>, bool)> {
+    let h = s_val
         .as_handle()
-        .and_then(|h| vm.heap.js_string(h))
-        .and_then(|s| Some((s.as_flat_str()?, s.is_ascii())))
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let ascii = vm
+        .heap
+        .js_string(h)
+        .is_some_and(crate::heap::JsString::is_ascii);
+    let s = vm
+        .heap
+        .get_string_lossy(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    Ok((s, ascii))
 }
 
 /// Searches `input` from byte offset `start` and appends one span per capture group,
@@ -315,9 +322,9 @@ pub(crate) fn builtin_exec(
     } else if ascii {
         last_index
     } else if pat.unicode {
-        utf16_offset_to_byte_floor(s, last_index)
+        utf16_offset_to_byte_floor(&s, last_index)
     } else {
-        utf16_offset_to_byte_ceil(s, last_index)
+        utf16_offset_to_byte_ceil(&s, last_index)
     };
     let cached = if stateful {
         None
@@ -332,7 +339,7 @@ pub(crate) fn builtin_exec(
             let found = match_into(
                 &pat.regex,
                 anchored.as_deref(),
-                s,
+                &s,
                 start,
                 pat.sticky,
                 captures,
@@ -357,7 +364,7 @@ pub(crate) fn builtin_exec(
     };
     if stateful {
         let next = match spans.first() {
-            Some(&Some((_, end))) if matched => byte_to_utf16_offset(text(vm, s_val)?, ascii, end),
+            Some(&Some((_, end))) if matched => byte_to_utf16_offset(&text(vm, s_val)?, ascii, end),
             _ => 0,
         };
         set_regexp_last_index_strict(vm, rx, next)?;
@@ -390,11 +397,11 @@ fn collect(
     let mut pos = 0;
     let mut in_range = true;
     if pat.sticky && !pat.global {
-        in_range = pat.last_index <= byte_to_utf16_offset(s, ascii, len);
+        in_range = pat.last_index <= byte_to_utf16_offset(&s, ascii, len);
         pos = if ascii {
             pat.last_index.min(len)
         } else {
-            utf16_offset_to_byte_ceil(s, pat.last_index)
+            utf16_offset_to_byte_ceil(&s, pat.last_index)
         };
     }
     let mut stride = 0;
@@ -423,7 +430,7 @@ fn collect(
         if !match_into(
             &pat.regex,
             anchored.as_deref(),
-            s,
+            &s,
             pos,
             pat.sticky,
             true,
@@ -447,7 +454,7 @@ fn collect(
         } else if end >= len {
             break;
         } else {
-            ceil_char_boundary(text(vm, s_val)?, end + 1)
+            ceil_char_boundary(&text(vm, s_val)?, end + 1)
         };
     }
     if cached.is_none() && !pat.global && !pat.sticky {
@@ -463,7 +470,7 @@ fn collect(
         let next = if pat.global || spans.is_empty() {
             0
         } else {
-            byte_to_utf16_offset(text(vm, s_val)?, ascii, last_end)
+            byte_to_utf16_offset(&text(vm, s_val)?, ascii, last_end)
         };
         set_regexp_last_index(vm, rx, next);
     }
@@ -639,8 +646,8 @@ pub(crate) fn replace(
                 push(&mut out, &s[copied..start], max_len)?;
                 expand_replacement(
                     &mut out,
-                    template,
-                    s,
+                    &template,
+                    &s,
                     caps,
                     pat.info.groups.as_ref(),
                     max_len,
@@ -736,9 +743,9 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
     let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
     spans.clear();
     let (s, ascii) = text_and_ascii(vm, s_val)?;
-    let index = if match_into(&pat.regex, None, s, 0, pat.sticky, true, &mut spans)? {
+    let index = if match_into(&pat.regex, None, &s, 0, pat.sticky, true, &mut spans)? {
         let at = spans.first().copied().flatten().map_or(0, |m| m.0);
-        byte_to_utf16_offset(s, ascii, at) as f64
+        byte_to_utf16_offset(&s, ascii, at) as f64
     } else {
         -1.0
     };
@@ -770,7 +777,7 @@ pub(crate) fn split(
         vm.check_watchdog()?;
         spans.clear();
         let s = text(vm, s_val)?;
-        if !match_into(&regex, None, s, q, false, true, &mut spans)? {
+        if !match_into(&regex, None, &s, q, false, true, &mut spans)? {
             break;
         }
         let Some(&Some((start, end))) = spans.first() else {
@@ -779,7 +786,7 @@ pub(crate) fn split(
         if start >= size {
             break;
         }
-        let next = ceil_char_boundary(s, start + 1);
+        let next = ceil_char_boundary(&s, start + 1);
         record_statics(vm, s_val, &spans);
         if end == p {
             q = next;
@@ -795,7 +802,7 @@ pub(crate) fn split(
     }
     let empty_subject_matches = size == 0 && {
         spans.clear();
-        let matched = match_into(&regex, None, text(vm, s_val)?, 0, false, true, &mut spans)?;
+        let matched = match_into(&regex, None, &text(vm, s_val)?, 0, false, true, &mut spans)?;
         record_statics(vm, s_val, &spans);
         matched
     };

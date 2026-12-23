@@ -93,7 +93,7 @@ impl Vm {
             RuntimeOp::ArraySlice => return self.op_array_slice(a, imm as usize),
             RuntimeOp::ToString => return self.op_to_string(a),
             RuntimeOp::DeleteProp => return self.op_delete_prop(proto_id, a, b),
-            RuntimeOp::In => return self.op_in(a, b),
+            RuntimeOp::In => return self.op_in_unified(a, b),
             RuntimeOp::Pow => return self.op_pow(a, b),
             RuntimeOp::Throw => return Err(self.op_throw(a)),
             RuntimeOp::ThrowTypeError => {
@@ -173,11 +173,11 @@ impl Vm {
     /// Appends the elements produced by spreading `s` to array `a`.
     pub(super) fn op_array_spread(&mut self, a: JsValue, s: JsValue) -> EcmaResult<()> {
         self.ensure_iteration_guard();
-        let array_default_iter = s
+        let array_fast = s
             .as_handle()
             .filter(|sh| sh.kind() == HeapKind::Array)
-            .is_some_and(|sh| self.array_has_default_iterator(sh));
-        if array_default_iter && let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle()) {
+            .is_some_and(|sh| self.can_fast_iterate_array(sh));
+        if array_fast && let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle()) {
             const STACK_SPREAD_CAP: usize = 16;
             let mut stack_buf = [JsValue::undefined(); STACK_SPREAD_CAP];
             let inline_len = match self.heap.array(sh) {
@@ -200,43 +200,11 @@ impl Vm {
         }
         let items = match s.as_handle() {
             Some(sh) => match sh.kind() {
-                HeapKind::Array if array_default_iter => match self.heap.array(sh) {
+                HeapKind::Array if array_fast => match self.heap.array(sh) {
                     Some(vec) if !vec.iter().any(|v| v.is_empty()) => vec.to_vec(),
                     Some(_) => crate::builtins::collect_iterable(self, s)?,
                     _ => Vec::new(),
                 },
-                HeapKind::Array => {
-                    let iter = self.iterator_for(s, false, false)?;
-                    let iter_h = if let Some(ih) =
-                        iter.as_handle().filter(|h| h.kind() == HeapKind::Iterator)
-                    {
-                        ih
-                    } else {
-                        self.heap.alloc(crate::heap::HeapObject::Iterator(
-                            crate::heap::JsIterator {
-                                source: crate::heap::IteratorSource::Wrapped(iter),
-                            },
-                        ))?
-                    };
-                    let mut out = Vec::new();
-                    let root_mark = self.save_roots();
-                    self.push_root(JsValue::from_handle(iter_h));
-                    loop {
-                        match crate::builtins::next_iterator_value(self, iter_h) {
-                            Ok(Some(v)) => {
-                                self.push_root(v);
-                                out.push(v);
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                self.restore_roots(root_mark);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    self.restore_roots(root_mark);
-                    out
-                }
                 HeapKind::TypedArray => {
                     let len = match self.heap.typed_array(sh) {
                         Some(ta) => ta.length,
@@ -394,18 +362,6 @@ impl Vm {
         Ok(JsValue::from_bool(ok))
     }
 
-    /// Executes `key in obj`.
-    pub(super) fn op_in(&mut self, key: JsValue, obj: JsValue) -> EcmaResult<JsValue> {
-        let has = if let Some(h) = obj.as_handle()
-            && h.kind() == HeapKind::Proxy
-        {
-            crate::builtins::proxy_has(self, h, key)?
-        } else {
-            self.exec_in(key, obj)?
-        };
-        Ok(JsValue::from_bool(has))
-    }
-
     /// Converts both operands to numeric primitives (`Number` or `BigInt`).
     pub(super) fn numeric_pair(
         &mut self,
@@ -483,7 +439,7 @@ impl Vm {
         };
         let mut vals = Vec::with_capacity(keys.len());
         for k in keys {
-            vals.push(self.heap.alloc_string(k)?);
+            vals.push(self.heap.alloc_string_from_key(&k)?);
         }
         Ok(JsValue::from_handle(self.heap.alloc_array(vals)?))
     }
@@ -559,9 +515,9 @@ impl Vm {
                             return true;
                         }
                     }
-                    self.has_property_str(obj, &key_str)
+                    self.has_property_str_unified(obj, &key_str)
                 }
-                _ => self.has_property_str(obj, &key_str),
+                _ => self.has_property_str_unified(obj, &key_str),
             };
         }
         let proto = if obj.is_number() {
@@ -571,7 +527,7 @@ impl Vm {
         } else {
             None
         };
-        proto.is_some_and(|p| self.has_property_str(JsValue::from_handle(p), &key_str))
+        proto.is_some_and(|p| self.has_property_str_unified(JsValue::from_handle(p), &key_str))
     }
 
     /// Allocates the `RegExp` of a literal.

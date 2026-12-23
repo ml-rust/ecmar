@@ -204,10 +204,73 @@ fn split_segments(input: &str, granularity: &str) -> Vec<SegmentEntry> {
     entries
 }
 
+fn split_segments_utf16(units: &[u16], granularity: &str) -> Vec<SegmentEntry> {
+    let mut entries = Vec::new();
+    let mut utf16_pos = 0usize;
+    let mut chunk = Vec::new();
+    let mut i = 0usize;
+    let flush = |chunk: &mut Vec<u16>,
+                 utf16_pos: &mut usize,
+                 granularity: &str,
+                 entries: &mut Vec<SegmentEntry>| {
+        if chunk.is_empty() {
+            return;
+        }
+        let s = String::from_utf16_lossy(chunk);
+        for mut e in split_segments(&s, granularity) {
+            e.index += *utf16_pos;
+            entries.push(e);
+        }
+        *utf16_pos += chunk.len();
+        chunk.clear();
+    };
+    while i < units.len() {
+        let u = units[i];
+        if crate::heap::is_high_surrogate(u) {
+            if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                chunk.push(u);
+                chunk.push(units[i + 1]);
+                i += 2;
+                continue;
+            }
+            flush(&mut chunk, &mut utf16_pos, granularity, &mut entries);
+            entries.push(SegmentEntry {
+                segment: crate::heap::encode_utf16_key(&[u]),
+                index: utf16_pos,
+                is_word_like: (granularity == "word").then_some(false),
+            });
+            utf16_pos += 1;
+            i += 1;
+        } else if crate::heap::is_low_surrogate(u) {
+            flush(&mut chunk, &mut utf16_pos, granularity, &mut entries);
+            entries.push(SegmentEntry {
+                segment: crate::heap::encode_utf16_key(&[u]),
+                index: utf16_pos,
+                is_word_like: (granularity == "word").then_some(false),
+            });
+            utf16_pos += 1;
+            i += 1;
+        } else {
+            chunk.push(u);
+            i += 1;
+        }
+    }
+    flush(&mut chunk, &mut utf16_pos, granularity, &mut entries);
+    entries
+}
+
+fn input_utf16_len(input: &str) -> usize {
+    if let Some(hex) = input.strip_prefix(crate::heap::UTF16_KEY_PREFIX) {
+        hex.len() / 4
+    } else {
+        input.encode_utf16().count()
+    }
+}
+
 fn make_segment_obj(vm: &mut Vm, input: &str, entry: &SegmentEntry) -> EcmaResult<JsValue> {
     let obj = vm.heap.alloc_object(vm.object_proto)?;
-    let seg = vm.heap.alloc_string(&entry.segment)?;
-    let inp = vm.heap.alloc_string(input)?;
+    let seg = vm.heap.alloc_string_from_key(&entry.segment)?;
+    let inp = vm.heap.alloc_string_from_key(input)?;
     let _ = vm.heap.set_property(obj, "segment", seg, &mut vm.shapes)?;
     let _ = vm.heap.set_property(
         obj,
@@ -306,13 +369,21 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         raw_input
     };
-    let input = vm.format_value(prim_input);
+    let input = if let Some(key) = vm.heap.as_str_key(prim_input) {
+        key.into_owned()
+    } else {
+        vm.format_value(prim_input)
+    };
     let Some(d) = vm.heap.host_data::<SegmenterData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.Segmenter receiver".into(),
         ));
     };
-    let entries = split_segments(&input, &d.granularity);
+    let entries = if let Some(units) = crate::heap::decode_utf16_key(&input) {
+        split_segments_utf16(&units, &d.granularity)
+    } else {
+        split_segments(&input, &d.granularity)
+    };
     let segs_obj = vm.heap.alloc_object(vm.object_proto)?;
     let containing_fn = vm.alloc_builtin(segments_containing)?;
     set_fn_meta(vm, containing_fn, "containing", 1)?;
@@ -391,12 +462,12 @@ fn segments_containing(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     };
     let found = match vm.heap.host_data::<SegmentsData>(h) {
         Some(sd) => {
-            if idx >= sd.input.encode_utf16().count() {
+            if idx >= input_utf16_len(&sd.input) {
                 None
             } else {
                 sd.entries
                     .iter()
-                    .find(|e| idx >= e.index && idx < e.index + e.segment.encode_utf16().count())
+                    .find(|e| idx >= e.index && idx < e.index + input_utf16_len(&e.segment))
                     .map(|e| (sd.input.clone(), e.clone()))
             }
         }

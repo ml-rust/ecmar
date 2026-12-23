@@ -312,6 +312,7 @@ pub struct Lexer<'a> {
     after_dot: bool,
     /// Whether the most recently parsed `\u` escape decoded to a lone surrogate.
     last_lone_surrogate: bool,
+    last_lone_surrogate_unit: Option<u16>,
     _src: &'a str,
 }
 
@@ -350,6 +351,7 @@ impl<'a> Lexer<'a> {
             is_module: false,
             after_dot: false,
             last_lone_surrogate: false,
+            last_lone_surrogate_unit: None,
             _src: src,
         }
     }
@@ -1016,10 +1018,12 @@ impl<'a> Lexer<'a> {
                 self.col = saved_col;
             }
             self.last_lone_surrogate = true;
+            self.last_lone_surrogate_unit = Some(code as u16);
             return Ok(char::REPLACEMENT_CHARACTER);
         }
         if (0xDC00..=0xDFFF).contains(&code) {
             self.last_lone_surrogate = true;
+            self.last_lone_surrogate_unit = Some(code as u16);
             return Ok(char::REPLACEMENT_CHARACTER);
         }
         char::from_u32(code)
@@ -1029,11 +1033,28 @@ impl<'a> Lexer<'a> {
     fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool, bool, bool)> {
         self.advance();
         let mut out = String::new();
+        let mut u16_buf: Option<Vec<u16>> = None;
         let mut has_escape = false;
         let mut has_legacy_octal = false;
         let mut has_lone_surrogate = false;
         while let Some(ch) = self.advance() {
             if ch == quote {
+                if let Some(units) = u16_buf {
+                    if crate::heap::has_lone_surrogate_u16(&units) {
+                        return Ok((
+                            crate::heap::encode_utf16_key(&units),
+                            has_escape,
+                            has_legacy_octal,
+                            true,
+                        ));
+                    }
+                    return Ok((
+                        String::from_utf16_lossy(&units),
+                        has_escape,
+                        has_legacy_octal,
+                        has_lone_surrogate,
+                    ));
+                }
                 return Ok((out, has_escape, has_legacy_octal, has_lone_surrogate));
             }
             if matches!(ch, '\n' | '\r') {
@@ -1051,10 +1072,25 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 self.last_lone_surrogate = false;
+                self.last_lone_surrogate_unit = None;
                 let (decoded, is_legacy) = self.read_escape()?;
                 has_legacy_octal |= is_legacy;
-                has_lone_surrogate |= self.last_lone_surrogate;
-                out.push(decoded);
+                if let Some(unit) = self.last_lone_surrogate_unit {
+                    has_lone_surrogate = true;
+                    let buf = u16_buf.get_or_insert_with(|| out.encode_utf16().collect());
+                    buf.push(unit);
+                } else {
+                    has_lone_surrogate |= self.last_lone_surrogate;
+                    if let Some(buf) = u16_buf.as_mut() {
+                        let mut tmp = [0u16; 2];
+                        buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
+                    } else {
+                        out.push(decoded);
+                    }
+                }
+            } else if let Some(buf) = u16_buf.as_mut() {
+                let mut tmp = [0u16; 2];
+                buf.extend_from_slice(ch.encode_utf16(&mut tmp));
             } else {
                 out.push(ch);
             }
@@ -1064,9 +1100,17 @@ impl<'a> Lexer<'a> {
 
     fn read_template_chunk(&mut self, is_head: bool) -> EcmaResult<TokenKind> {
         let mut cooked = String::new();
+        let mut cooked_u16: Option<Vec<u16>> = None;
         let mut raw = String::new();
         while let Some(ch) = self.advance() {
             if ch == '`' {
+                if let Some(units) = cooked_u16 {
+                    cooked = if crate::heap::has_lone_surrogate_u16(&units) {
+                        crate::heap::encode_utf16_key(&units)
+                    } else {
+                        String::from_utf16_lossy(&units)
+                    };
+                }
                 if !is_head {
                     self.template_braces.pop();
                     return Ok(TokenKind::TemplateTail { cooked, raw });
@@ -1075,6 +1119,13 @@ impl<'a> Lexer<'a> {
             }
             if ch == '$' && self.peek() == Some('{') {
                 self.advance();
+                if let Some(units) = cooked_u16 {
+                    cooked = if crate::heap::has_lone_surrogate_u16(&units) {
+                        crate::heap::encode_utf16_key(&units)
+                    } else {
+                        String::from_utf16_lossy(&units)
+                    };
+                }
                 if is_head {
                     self.template_braces.push(0);
                     return Ok(TokenKind::TemplateHead { cooked, raw });
@@ -1106,8 +1157,18 @@ impl<'a> Lexer<'a> {
                 }
                 raw.push('\\');
                 let esc_start = self.pos;
+                self.last_lone_surrogate = false;
+                self.last_lone_surrogate_unit = None;
                 let (decoded, _) = self.read_escape()?;
-                cooked.push(decoded);
+                if let Some(unit) = self.last_lone_surrogate_unit {
+                    let buf = cooked_u16.get_or_insert_with(|| cooked.encode_utf16().collect());
+                    buf.push(unit);
+                } else if let Some(buf) = cooked_u16.as_mut() {
+                    let mut tmp = [0u16; 2];
+                    buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
+                } else {
+                    cooked.push(decoded);
+                }
                 let mut i = esc_start;
                 while i < self.pos {
                     let rc = self.chars[i];
@@ -1125,10 +1186,19 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('\n') {
                     self.advance();
                 }
-                cooked.push('\n');
+                if let Some(buf) = cooked_u16.as_mut() {
+                    buf.push(b'\n' as u16);
+                } else {
+                    cooked.push('\n');
+                }
                 raw.push('\n');
             } else {
-                cooked.push(ch);
+                if let Some(buf) = cooked_u16.as_mut() {
+                    let mut tmp = [0u16; 2];
+                    buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+                } else {
+                    cooked.push(ch);
+                }
                 raw.push(ch);
             }
         }

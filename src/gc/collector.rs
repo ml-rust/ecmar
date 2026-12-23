@@ -173,6 +173,39 @@ impl Gc {
         self.live_bytes
     }
 
+    /// Returns the number of usable arena blocks currently backing cells.
+    #[inline]
+    pub fn arena_used_blocks(&self) -> u32 {
+        self.space
+            .usable_end
+            .saturating_sub(1)
+            .saturating_sub(self.space.empty_count)
+    }
+
+    /// Returns the total number of blocks in the backing arena.
+    #[inline]
+    pub fn arena_total_blocks(&self) -> u32 {
+        self.space.total_blocks
+    }
+
+    /// Returns the virtual capacity of the word arena in bytes.
+    #[inline]
+    pub fn arena_capacity_bytes(&self) -> u64 {
+        self.arena.len_words() * 8
+    }
+
+    /// Returns the bytes covered by currently active arena blocks.
+    #[inline]
+    pub fn arena_used_bytes(&self) -> u64 {
+        u64::from(self.arena_used_blocks()) * super::block::BLOCK_BYTES
+    }
+
+    /// Returns the capacity of the block metadata table in bytes.
+    #[inline]
+    pub fn arena_meta_bytes(&self) -> u64 {
+        (self.space.metas.capacity() * std::mem::size_of::<BlockMeta>()) as u64
+    }
+
     /// Returns bytes handed out since the last collection.
     #[inline]
     pub fn allocated_since_gc(&self) -> u64 {

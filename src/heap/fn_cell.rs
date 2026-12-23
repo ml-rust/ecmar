@@ -58,6 +58,8 @@ pub(super) const HAS_BOUND_THIS: u32 = 1 << 3;
 pub(super) const HAS_BOUND_NEW_TARGET: u32 = 1 << 4;
 /// State bit set while a `with` stack is stored.
 pub(super) const HAS_WITH_STACK: u32 = 1 << 5;
+/// State bit set while a captured active constructor handle is stored.
+pub(super) const HAS_ACTIVE_FN: u32 = 1 << 6;
 
 /// Captured `with` scope objects of one closure.
 #[derive(Debug)]
@@ -171,6 +173,27 @@ pub(super) fn set_with_stack(
     sync_direct_flag(gc, cell);
 }
 
+/// Installs or clears the captured active constructor handle of an arrow function.
+pub(super) fn set_active_fn(
+    gc: &mut Gc,
+    tables: &mut SideTables,
+    cell: u32,
+    active_fn: Option<Handle>,
+) {
+    let present = active_fn.is_some();
+    match active_fn {
+        Some(h) => {
+            set_cell_flag(gc, cell, CellFlags::HAS_SPARSE_DATA, true);
+            gc.barrier(cell);
+            tables.active_fns.insert(cell, h);
+        }
+        None => {
+            tables.active_fns.remove(&cell);
+        }
+    }
+    set_state_bit(gc, cell, HAS_ACTIVE_FN, present);
+}
+
 /// Writes every closure field into the freshly allocated `cell`.
 ///
 /// The cell header already holds `proto_id` and the `[[Prototype]]` handle.
@@ -231,6 +254,11 @@ pub(super) fn trace(arena: &Arena, tables: &SideTables, cell: u32, tracer: &mut 
         for &v in &stack.values {
             tracer.value(v.to_bits());
         }
+    }
+    if (super_and_bits >> 32) as u32 & HAS_ACTIVE_FN != 0
+        && let Some(&h) = tables.active_fns.get(&cell)
+    {
+        tracer.edge(h.index());
     }
 }
 

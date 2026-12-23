@@ -22,6 +22,81 @@ pub const PROTO_SHIFT: u32 = 0;
 /// Bit offset of the out-of-line storage handle in header word 1.
 pub const STORAGE_SHIFT: u32 = 32;
 
+impl crate::value::HeapKind {
+    /// Returns `true` when returning a handle of this kind from a constructor overrides `this`.
+    #[inline]
+    pub const fn is_ctor_object_override(self) -> bool {
+        use crate::value::HeapKind;
+        match self {
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt | HeapKind::Context => false,
+            HeapKind::Object
+            | HeapKind::Array
+            | HeapKind::Function
+            | HeapKind::NativeFn
+            | HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::ArrayBuffer
+            | HeapKind::TypedArray
+            | HeapKind::RegExp
+            | HeapKind::Generator
+            | HeapKind::Proxy
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::DataView
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::Iterator => true,
+        }
+    }
+}
+
+/// All [`crate::value::HeapKind`] variants, kept in sync with `is_ctor_object_override`.
+const ALL_HEAP_KINDS: [crate::value::HeapKind; 23] = {
+    use crate::value::HeapKind;
+    [
+        HeapKind::String,
+        HeapKind::Object,
+        HeapKind::Array,
+        HeapKind::Function,
+        HeapKind::NativeFn,
+        HeapKind::Promise,
+        HeapKind::Map,
+        HeapKind::Set,
+        HeapKind::Symbol,
+        HeapKind::ArrayBuffer,
+        HeapKind::TypedArray,
+        HeapKind::RegExp,
+        HeapKind::Generator,
+        HeapKind::Proxy,
+        HeapKind::WeakMap,
+        HeapKind::WeakSet,
+        HeapKind::WeakRef,
+        HeapKind::FinalizationRegistry,
+        HeapKind::BigInt,
+        HeapKind::DataView,
+        HeapKind::SharedArrayBuffer,
+        HeapKind::Iterator,
+        HeapKind::Context,
+    ]
+};
+
+/// Bitmask of [`crate::value::HeapKind`] discriminants whose return value overrides `this`.
+pub const CTOR_OBJECT_OVERRIDE_KIND_MASK: u64 = {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < ALL_HEAP_KINDS.len() {
+        let kind = ALL_HEAP_KINDS[i];
+        assert!((kind as u8) < 64);
+        if kind.is_ctor_object_override() {
+            mask |= 1u64 << (kind as u8);
+        }
+        i += 1;
+    }
+    mask
+};
+
 /// Byte offset of the state byte inside header word 0 (little-endian).
 ///
 /// JIT code loads this byte for the write barrier test.

@@ -205,7 +205,11 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     let Some(first) = args.first().copied() else {
         return Ok(JsValue::undefined());
     };
-    let Some(source) = vm.heap.as_str(first).map(std::borrow::Cow::into_owned) else {
+    let Some(source) = vm
+        .heap
+        .as_str_lossy(first)
+        .map(std::borrow::Cow::into_owned)
+    else {
         return Ok(first);
     };
     let Some((frame, proto)) = vm
@@ -220,13 +224,16 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     let ctx = DirectEvalCtx {
         strict: proto.is_strict,
         allow_super_property: proto.eval_allow_super_property,
+        allow_super_call: proto.eval_allow_super_call,
         allow_new_target: proto.eval_allow_new_target,
         in_class_field_init: proto.eval_in_class_field_init,
         param_names: proto.eval_param_names.clone(),
         class_env,
         this_val: frame.this_val,
         new_target: vm.frames.new_target(vm.frames.len() - 1),
-        callee: frame.callee,
+        callee: vm
+            .active_function_of_frame(vm.frames.len() - 1)
+            .map_or(frame.callee, JsValue::from_handle),
     };
     vm.eval_source_with_strict(&source, Some(ctx))
 }

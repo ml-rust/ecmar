@@ -284,6 +284,12 @@ impl Realm {
         self.vm.heap.live_bytes()
     }
 
+    /// Returns a read-only snapshot of internal VM and GC memory usage.
+    #[inline]
+    pub fn memory_breakdown(&self) -> crate::vm::MemoryBreakdown {
+        self.vm.memory_breakdown()
+    }
+
     /// Returns the tracked heap limit including the cost of built-in objects.
     /// This limit covers only part of the memory used by the host process.
     #[inline]

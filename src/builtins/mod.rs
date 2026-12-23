@@ -45,7 +45,7 @@ pub(crate) use install::string_symbol_iterator;
 pub(crate) use iterator::{
     array_iter_proto, async_from_sync_parts, builtin_iter_step, builtin_next_override,
     collect_iterable, is_builtin_source_iterator, iter_next_method, iterator_instance_proto,
-    make_builtin_iterator, map_iter_proto, next_iterator_value, set_iter_proto, string_iter_proto,
+    make_builtin_iterator, map_iter_proto, set_iter_proto, string_iter_proto,
 };
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};
@@ -55,9 +55,9 @@ pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_prototype_of,
     proxy_get_with_handle, proxy_has, proxy_is_extensible, proxy_own_keys,
-    proxy_prevent_extensions, proxy_set, proxy_set_with_handle,
+    proxy_prevent_extensions, proxy_set, proxy_set_with_handle, reflect_get_value,
+    reflect_set_value,
 };
-pub(crate) use string::non_ascii_char_at_utf16;
 #[cfg(feature = "jit")]
 pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 pub(crate) use typed_array::{

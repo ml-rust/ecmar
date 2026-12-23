@@ -140,6 +140,65 @@ impl Arena {
         let w0 = self.read(cell, 0);
         self.write(cell, 0, word0_with_state(w0, state));
     }
+
+    /// Advises the OS that the backing pages of `count_blocks` empty blocks
+    /// starting at `start_block` are no longer needed and may be discarded.
+    ///
+    /// Rounds the start address up and the end address down to the OS page size
+    /// so no byte outside the released blocks is ever touched.
+    #[cfg(all(unix, feature = "jit"))]
+    pub(super) fn release_blocks_to_os(&mut self, start_block: u32, count_blocks: u32) {
+        if count_blocks == 0 {
+            return;
+        }
+        let start_word = u64::from(start_block) * u64::from(BLOCK_WORDS);
+        let end_word = start_word.saturating_add(u64::from(count_blocks) * u64::from(BLOCK_WORDS));
+        if end_word > self.len_words() {
+            return;
+        }
+        let page_size = os_page_size();
+        let base = self.words.as_mut_ptr() as usize;
+        let byte_start = base.saturating_add((start_word * 8) as usize);
+        let byte_end = base.saturating_add((end_word * 8) as usize);
+        let aligned_start = byte_start.saturating_add(page_size - 1) & !(page_size - 1);
+        let aligned_end = byte_end & !(page_size - 1);
+        if aligned_end <= aligned_start {
+            return;
+        }
+        // SAFETY: `[aligned_start, aligned_end)` lies strictly within the
+        // heap-allocated `self.words` buffer, is OS page-aligned on both ends,
+        // and covers only blocks that the collector has fully released to Empty.
+        // `MADV_DONTNEED` resets anonymous pages to zero on next access without
+        // unmapping or invalidating `self.words`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_end - aligned_start,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+
+    /// No-op on non-Unix targets or builds without `libc` (`jit` feature).
+    #[cfg(not(all(unix, feature = "jit")))]
+    #[inline]
+    pub(super) fn release_blocks_to_os(&mut self, _start_block: u32, _count_blocks: u32) {}
+}
+
+#[cfg(all(unix, feature = "jit"))]
+fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is async-signal-safe and has no preconditions.
+        #[allow(unsafe_code)]
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 && (ps as usize).is_power_of_two() {
+            ps as usize
+        } else {
+            4096
+        }
+    });
+    *PAGE_SIZE
 }
 
 #[cfg(test)]

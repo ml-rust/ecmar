@@ -2910,77 +2910,65 @@ impl Compiler {
                 None
             };
         type HomeBinding = Option<(String, Option<u16>)>;
-        let (inst_home_binding, static_home_binding): (HomeBinding, HomeBinding) =
-            if class.super_class.is_none() {
-                let needs_inst_home = class
-                    .methods
-                    .iter()
-                    .any(|m| !m.is_static && func_has_super(&m.func))
-                    || class
-                        .fields
-                        .iter()
-                        .any(|f| !f.is_static && f.init.as_ref().is_some_and(expr_has_super));
-                let needs_static_home = class
-                    .methods
-                    .iter()
-                    .any(|m| m.is_static && func_has_super(&m.func))
-                    || class
-                        .fields
-                        .iter()
-                        .any(|f| f.is_static && f.init.as_ref().is_some_and(expr_has_super))
-                    || class
-                        .static_blocks
-                        .iter()
-                        .any(|b| b.iter().any(stmt_has_super));
-
-                let inst_b = if needs_inst_home {
-                    let name = next_home_name();
-                    if self.cur()?.is_script {
-                        Some((name, None))
-                    } else {
-                        if !pushed_super_scope {
-                            self.push_scope()?;
-                            pushed_super_scope = true;
-                        }
-                        let hreg = self.declare_local(&name, true)?;
-                        Some((name, Some(hreg)))
-                    }
-                } else {
-                    None
-                };
-                let static_b = if needs_static_home {
-                    let name = next_home_name();
-                    if self.cur()?.is_script {
-                        Some((name, None))
-                    } else {
-                        if !pushed_super_scope {
-                            self.push_scope()?;
-                            pushed_super_scope = true;
-                        }
-                        let hreg = self.declare_local(&name, true)?;
-                        Some((name, Some(hreg)))
-                    }
-                } else {
-                    None
-                };
-                (inst_b, static_b)
+        let has_super_class = class.super_class.is_some();
+        let needs_inst_home = has_super_class
+            || class
+                .methods
+                .iter()
+                .any(|m| !m.is_static && func_has_super(&m.func))
+            || class
+                .fields
+                .iter()
+                .any(|f| !f.is_static && f.init.as_ref().is_some_and(expr_has_super));
+        let needs_static_home = has_super_class
+            || class
+                .methods
+                .iter()
+                .any(|m| m.is_static && func_has_super(&m.func))
+            || class
+                .fields
+                .iter()
+                .any(|f| f.is_static && f.init.as_ref().is_some_and(expr_has_super))
+            || class
+                .static_blocks
+                .iter()
+                .any(|b| b.iter().any(stmt_has_super));
+        let inst_home_binding: HomeBinding = if needs_inst_home {
+            let name = next_home_name();
+            if self.cur()?.is_script {
+                Some((name, None))
             } else {
-                (None, None)
-            };
-        let inst_super_ctx = if let Some((name, _)) = &super_binding {
-            Some((name.clone(), false))
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                let hreg = self.declare_local(&name, true)?;
+                Some((name, Some(hreg)))
+            }
         } else {
-            inst_home_binding
-                .as_ref()
-                .map(|(name, _)| (name.clone(), true))
+            None
         };
-        let static_super_ctx = if let Some((name, _)) = &super_binding {
-            Some((name.clone(), true))
+        let static_home_binding: HomeBinding = if needs_static_home {
+            let name = next_home_name();
+            if self.cur()?.is_script {
+                Some((name, None))
+            } else {
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                let hreg = self.declare_local(&name, true)?;
+                Some((name, Some(hreg)))
+            }
         } else {
-            static_home_binding
-                .as_ref()
-                .map(|(name, _)| (name.clone(), true))
+            None
         };
+        let inst_super_ctx = inst_home_binding
+            .as_ref()
+            .map(|(name, _)| (name.clone(), !has_super_class));
+        let static_super_ctx = static_home_binding
+            .as_ref()
+            .map(|(name, _)| (name.clone(), true));
 
         let mut ctor_decl = class
             .methods

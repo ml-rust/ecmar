@@ -77,6 +77,7 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::Neg { dst, src }
         | OpCode::Typeof { dst, src }
         | OpCode::GetPropIc { dst, obj: src, .. }
+        | OpCode::GetSuperBase { dst, home: src }
         | OpCode::SetPropIc {
             obj: dst, val: src, ..
         }
@@ -109,6 +110,19 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
             val: b,
         } => has(dst) || has(a) || has(b),
         OpCode::PrepareIndexKey { obj: a, key: b } => has(a) || has(b),
+        OpCode::GetSuperProp {
+            dst,
+            base,
+            key,
+            receiver,
+        } => has(dst) || has(base) || has(key) || has(receiver),
+        OpCode::SetSuperProp {
+            dst,
+            base,
+            key,
+            val,
+            receiver,
+        } => has(dst) || has(base) || has(key) || has(val) || has(receiver),
         OpCode::Call {
             dst,
             callee,
@@ -2852,7 +2866,9 @@ mod x86_64_impl {
                     Some(Constant::Number(n)) => {
                         e.emit_load_bits(dst, JsValue::from_f64(*n).to_bits());
                     }
-                    Some(Constant::String(_)) => e.emit_load_const_str(pc, dst, idx),
+                    Some(Constant::String(_) | Constant::Utf16String(_)) => {
+                        e.emit_load_const_str(pc, dst, idx)
+                    }
                     _ => {
                         slow_ops += 1;
                         e.emit_single_op(pc);

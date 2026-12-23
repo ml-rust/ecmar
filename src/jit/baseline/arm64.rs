@@ -2291,7 +2291,9 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 Some(Constant::Number(n)) => {
                     e.emit_load_bits(dst, JsValue::from_f64(*n).to_bits());
                 }
-                Some(Constant::String(_)) => e.emit_load_const_str(pc, dst, idx),
+                Some(Constant::String(_) | Constant::Utf16String(_)) => {
+                    e.emit_load_const_str(pc, dst, idx)
+                }
                 _ => e.emit_single_op(pc),
             },
             OpCode::LoadThis { dst } => {

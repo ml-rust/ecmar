@@ -22,6 +22,8 @@ pub enum Constant {
     BigInt(crate::bigint::JsBigInt),
     /// String literal or property/identifier name.
     String(Arc<str>),
+    /// String literal containing at least one lone UTF-16 surrogate.
+    Utf16String(Box<[u16]>),
 }
 
 /// Cached tagged template site descriptor stored on [`FunctionProto`].
@@ -787,6 +789,50 @@ pub enum OpCode {
         /// Array register holding call arguments.
         args_arr: u16,
     },
+    /// Loads `[[GetPrototypeOf]](home)` for `super` property access without reading globals.
+    GetSuperBase {
+        /// Destination register receiving the prototype object (or `null`).
+        dst: u16,
+        /// Register holding the home object.
+        home: u16,
+    },
+    /// Reads `base[key]` with explicit `receiver` (`Reflect.get(base, key, receiver)` semantics).
+    GetSuperProp {
+        /// Destination register receiving the property value.
+        dst: u16,
+        /// Register holding the prototype base object.
+        base: u16,
+        /// Register holding the property key.
+        key: u16,
+        /// Register holding the `this` receiver.
+        receiver: u16,
+    },
+    /// Reads static-key `super.prop` via prototype-chain IC guarded by `home` shape and `proto_epoch`.
+    GetSuperPropIc {
+        /// Destination register receiving the property value.
+        dst: u16,
+        /// Register holding the home object.
+        home: u16,
+        /// Constant-pool index of the static property name string.
+        key_idx: u16,
+        /// Register holding the `this` receiver.
+        receiver: u16,
+        /// Inline cache slot index in `FunctionProto::ics` / `live_proto_ics`.
+        ic_idx: u16,
+    },
+    /// Writes `base[key] = val` with explicit `receiver` (`Reflect.set(base, key, val, receiver)` semantics).
+    SetSuperProp {
+        /// Destination register receiving the boolean success flag.
+        dst: u16,
+        /// Register holding the prototype base object.
+        base: u16,
+        /// Register holding the property key.
+        key: u16,
+        /// Register holding the value to write.
+        val: u16,
+        /// Register holding the `this` receiver.
+        receiver: u16,
+    },
     /// Constructs a new instance with `new callee(args...)`.
     New {
         /// Destination register receiving the constructed instance.
@@ -1049,6 +1095,9 @@ pub struct EvalClassEnv {
     /// Internal bindings used by the fields above, relative to the function's closure context.
     /// Bindings missing here are script globals.
     pub captures: Vec<LazyCapture>,
+    /// `(init_reg, init_ctx_slot, this_reg, this_ctx_slot)` for the enclosing derived constructor
+    /// frame so direct `eval("super(...)")` updates its derived `this` box.
+    pub derived_this_slots: Option<(u16, Option<u16>, u16, Option<u16>)>,
 }
 
 /// Compiled bytecode prototype for a script or function.

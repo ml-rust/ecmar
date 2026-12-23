@@ -477,6 +477,10 @@ impl GcHost for HeapGcHost<'_> {
                 if let Some(it) = self.tables.iterators.get(payload_idx) {
                     match &it.source {
                         IteratorSource::Wrapped(v) => Self::trace_js_value(tracer, *v),
+                        IteratorSource::Record { iter, next } => {
+                            Self::trace_js_value(tracer, *iter);
+                            Self::trace_js_value(tracer, *next);
+                        }
                         IteratorSource::Array { array, .. }
                         | IteratorSource::TypedArray { array, .. } => {
                             Self::trace_handle(tracer, *array);

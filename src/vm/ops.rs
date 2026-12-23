@@ -15,6 +15,28 @@ const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
 /// or `arr.length = n`; larger lengths/indices spill into `array_props`.
 const MAX_DENSE_ARRAY_LEN: usize = 65_536;
 
+/// Result of querying a single own property on any `HeapKind` without walking
+/// its prototype chain.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OwnPropLookup {
+    /// Own data property with its value and writability.
+    Data { value: JsValue, writable: bool },
+    /// Own accessor property with optional getter and setter.
+    Accessor {
+        getter: Option<JsValue>,
+        setter: Option<JsValue>,
+    },
+    /// The handle itself is a `Proxy`; callers must dispatch proxy traps.
+    Proxy(Handle),
+    /// Virtual `name` property on a `Function` or `NativeFn` (materialized lazily).
+    VirtualName,
+    /// A `TypedArray` rejected a canonical numeric index (out of bounds, detached, or `-0`).
+    /// Per ES2024 §10.4.5.1, lookup must stop without walking the prototype chain.
+    StopAbsent,
+    /// Property is not an own property on this handle.
+    Absent,
+}
+
 /// Formats a `usize` into a stack buffer without heap allocation.
 fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
     let mut i = buf.len();
@@ -266,199 +288,74 @@ impl Vm {
     /// - `None` if no `TypedArray` intercepts (proceed with ordinary set on receiver).
     fn check_proto_typed_array_numeric_set(&self, start: Handle, name: &str) -> Option<bool> {
         let n = canonical_numeric_index_string(name)?;
-        let mut cur = match self.heap.cell(start) {
-            Some(CellRef::Object(o)) => {
-                if self
-                    .heap
-                    .get_own_property(start, name, &self.shapes)
-                    .is_some()
-                {
-                    return None;
-                }
-                o.proto()
-            }
-            Some(CellRef::Array(a)) => {
-                if let Some(i) = parse_array_index(name)
-                    && let Some(slot) = a.get(i as usize)
-                    && !slot.is_empty()
-                {
-                    return None;
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
-                    && self
-                        .heap
-                        .get_own_property(bag, name, &self.shapes)
-                        .is_some()
-                {
-                    return None;
-                }
-                self.effective_builtin_proto(start, self.array_proto)
-            }
-            _ => return None,
-        };
+        let key = self.shapes.atoms.lookup_key(name);
+        if !matches!(
+            self.own_property_of_handle(start, name, key),
+            OwnPropLookup::Absent
+        ) {
+            return None;
+        }
+        let mut cur = self.direct_proto_of_handle(start);
         let mut guard = 0usize;
         while let Some(h) = cur {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.heap.cell(h) {
-                Some(CellRef::TypedArray(_)) => {
-                    if typed_array_is_immutable(&self.heap, h) {
-                        return Some(false);
-                    }
-                    if typed_array_valid_index(&self.heap, h, n).is_none() {
-                        return Some(true);
-                    }
-                    return None;
+            if h.kind() == HeapKind::TypedArray {
+                if typed_array_is_immutable(&self.heap, h) {
+                    return Some(false);
                 }
-                Some(CellRef::Object(o)) => {
-                    if self.heap.get_own_property(h, name, &self.shapes).is_some() {
-                        return None;
-                    }
-                    cur = o.proto();
+                if typed_array_valid_index(&self.heap, h, n).is_none() {
+                    return Some(true);
                 }
-                Some(CellRef::Array(a)) => {
-                    if let Some(i) = parse_array_index(name)
-                        && let Some(slot) = a.get(i as usize)
-                        && !slot.is_empty()
-                    {
-                        return None;
-                    }
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && self
-                            .heap
-                            .get_own_property(bag, name, &self.shapes)
-                            .is_some()
-                    {
-                        return None;
-                    }
-                    cur = self.effective_builtin_proto(h, self.array_proto);
-                }
-                _ => return None,
+                return None;
             }
+            if !matches!(
+                self.own_property_of_handle(h, name, key),
+                OwnPropLookup::Absent
+            ) {
+                return None;
+            }
+            cur = self.direct_proto_of_handle(h);
         }
         None
     }
 
     /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `name`.
     fn find_proto_proxy_for_set(&self, start: Handle, name: &str) -> Option<Handle> {
-        let mut cur = match self.heap.cell(start) {
-            Some(CellRef::Object(o)) => {
-                if self
-                    .heap
-                    .get_own_property(start, name, &self.shapes)
-                    .is_some()
-                {
-                    return None;
-                }
-                o.proto()
-            }
-            Some(CellRef::Array(a)) => {
-                if name == "length" {
-                    return None;
-                }
-                if let Some(i) = parse_array_index(name)
-                    && let Some(slot) = a.get(i as usize)
-                    && !slot.is_empty()
-                {
-                    return None;
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
-                    && self
-                        .heap
-                        .get_own_property(bag, name, &self.shapes)
-                        .is_some()
-                {
-                    return None;
-                }
-                self.effective_builtin_proto(start, self.array_proto)
-            }
-            Some(CellRef::TypedArray(ta)) => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&start)
-                    && self
-                        .heap
-                        .get_own_property(bag, name, &self.shapes)
-                        .is_some()
-                {
-                    return None;
-                }
-                let ta_proto = self
-                    .typed_array_protos
-                    .get(ta.kind as usize)
-                    .copied()
-                    .flatten()
-                    .or(self.typed_array_proto);
-                self.effective_builtin_proto(start, ta_proto)
-            }
-            _ => return None,
-        };
+        let key = self.shapes.atoms.lookup_key(name);
+        if !matches!(
+            self.own_property_of_handle(start, name, key),
+            OwnPropLookup::Absent
+        ) {
+            return None;
+        }
+        let mut cur = self.direct_proto_of_handle(start);
         let mut guard = 0usize;
         while let Some(h) = cur {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.heap.cell(h) {
-                Some(CellRef::Proxy(_)) => return Some(h),
-                Some(CellRef::Object(o)) => {
-                    if self.heap.get_own_property(h, name, &self.shapes).is_some() {
-                        return None;
-                    }
-                    cur = o.proto();
-                }
-                Some(CellRef::Array(a)) => {
-                    if name == "length" {
-                        return None;
-                    }
-                    if let Some(i) = parse_array_index(name)
-                        && let Some(slot) = a.get(i as usize)
-                        && !slot.is_empty()
-                    {
-                        return None;
-                    }
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && self
-                            .heap
-                            .get_own_property(bag, name, &self.shapes)
-                            .is_some()
-                    {
-                        return None;
-                    }
-                    cur = self.effective_builtin_proto(h, self.array_proto);
-                }
-                Some(CellRef::TypedArray(ta)) => {
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && self
-                            .heap
-                            .get_own_property(bag, name, &self.shapes)
-                            .is_some()
-                    {
-                        return None;
-                    }
-                    let ta_proto = self
-                        .typed_array_protos
-                        .get(ta.kind as usize)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto);
-                    cur = self.effective_builtin_proto(h, ta_proto);
-                }
-                _ => return None,
+            match self.own_property_of_handle(h, name, key) {
+                OwnPropLookup::Proxy(ph) => return Some(ph),
+                OwnPropLookup::Absent => cur = self.direct_proto_of_handle(h),
+                OwnPropLookup::Data { .. }
+                | OwnPropLookup::Accessor { .. }
+                | OwnPropLookup::VirtualName
+                | OwnPropLookup::StopAbsent => return None,
             }
         }
         None
     }
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
     pub(crate) fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
-        if let (Some(sa), Some(sb)) = (self.heap.as_str(a), self.heap.as_str(b)) {
-            sa == sb
+        if let (Some(ha), Some(hb)) = (a.as_handle(), b.as_handle())
+            && ha.kind() == HeapKind::String
+            && hb.kind() == HeapKind::String
+        {
+            self.heap.string_eq(ha, hb)
         } else if let (Some(ba), Some(bb)) = (self.heap.as_js_bigint(a), self.heap.as_js_bigint(b))
         {
             ba == bb
@@ -494,8 +391,11 @@ impl Vm {
         if a.is_number() && b.is_number() {
             return a.strict_eq_non_string(b);
         }
-        if let (Some(sa), Some(sb)) = (self.heap.as_str(a), self.heap.as_str(b)) {
-            return sa == sb;
+        if let (Some(ha), Some(hb)) = (a.as_handle(), b.as_handle())
+            && ha.kind() == HeapKind::String
+            && hb.kind() == HeapKind::String
+        {
+            return self.heap.string_eq(ha, hb);
         }
         if let (Some(ba), Some(bb)) = (self.heap.as_js_bigint(a), self.heap.as_js_bigint(b)) {
             return ba == bb;
@@ -704,6 +604,12 @@ impl Vm {
         name: &str,
         key: Option<PropertyKey>,
     ) -> Option<(Handle, u32, Option<JsValue>)> {
+        if matches!(
+            name,
+            "name" | "length" | "prototype" | "caller" | "arguments"
+        ) {
+            return None;
+        }
         let key = key.or_else(|| self.shapes.atoms.lookup_key(name))?;
         let mut guard = 0usize;
         while let Some(h) = proto {
@@ -727,6 +633,42 @@ impl Vm {
                         return Some((h, slot, None));
                     }
                     proto = o.proto();
+                }
+                Some(CellRef::Function(f)) => {
+                    if let Some(bag) = f.props() {
+                        let o = self.heap.obj(bag)?;
+                        if o.is_dict() {
+                            return None;
+                        }
+                        if let Some(slot) = self.shapes.lookup_key(o.shape(), key) {
+                            if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                                return o
+                                    .accessor(slot)
+                                    .and_then(|p| p.getter)
+                                    .map(|g| (bag, slot, Some(g)));
+                            }
+                            return Some((bag, slot, None));
+                        }
+                    }
+                    proto = self.direct_proto_of_handle(h);
+                }
+                Some(CellRef::NativeFn(id)) => {
+                    if let Some(bag) = self.native_props.get(&id.0).copied() {
+                        let o = self.heap.obj(bag)?;
+                        if o.is_dict() {
+                            return None;
+                        }
+                        if let Some(slot) = self.shapes.lookup_key(o.shape(), key) {
+                            if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                                return o
+                                    .accessor(slot)
+                                    .and_then(|p| p.getter)
+                                    .map(|g| (bag, slot, Some(g)));
+                            }
+                            return Some((bag, slot, None));
+                        }
+                    }
+                    proto = self.direct_proto_of_handle(h);
                 }
                 _ => return None,
             }
@@ -1089,12 +1031,13 @@ impl Vm {
         if handle.kind() != HeapKind::Object {
             return false;
         }
-        let (shape, is_prototype) = match self.heap.obj(handle) {
+        let (shape, obj_proto, is_prototype) = match self.heap.obj(handle) {
             Some(o) if !o.is_dict() && o.shape().is_plain() && !o.frozen() => {
-                (o.shape(), o.is_prototype())
+                (o.shape(), o.proto(), o.is_prototype())
             }
             _ => return false,
         };
+        let proto_epoch = self.proto_epoch;
         let (slot_opt, tr_opt) = match self
             .protos
             .get_mut(proto_id as usize)
@@ -1103,7 +1046,7 @@ impl Vm {
             Some(ic) => {
                 let s = ic.lookup(shape);
                 let tr = if s.is_none() {
-                    ic.transition_entry().filter(|e| e.old_shape == shape)
+                    ic.lookup_transition(shape, obj_proto, proto_epoch)
                 } else {
                     None
                 };
@@ -1123,9 +1066,7 @@ impl Vm {
         }
         if !is_prototype
             && let Some(tr) = tr_opt
-            && let Some(obj_proto) = self.object_proto
-            && self.is_virtual_alloc_proto_clean()
-            && self.heap.transition_object_inline_slot(
+            && self.heap.transition_object_slot(
                 handle,
                 tr.old_shape,
                 tr.new_shape,
@@ -1324,15 +1265,16 @@ impl Vm {
                 }
                 if let Some(idx) = parse_array_index(name) {
                     let idx = idx as usize;
-                    let ch = match self.heap.flatten_string_info(handle) {
-                        Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
-                        Some((s, false)) => crate::builtins::non_ascii_char_at_utf16(s, idx)
-                            .map(|c| Err(c.to_string())),
-                        None => None,
-                    };
-                    match ch {
-                        Some(Ok(byte)) => return self.get_or_alloc_ascii_char(byte),
-                        Some(Err(out)) => return self.heap.alloc_string(out),
+                    match self.heap.string_code_unit_at(handle, idx) {
+                        Some(unit) if unit < 128 => {
+                            return self.get_or_alloc_ascii_char(unit as u8);
+                        }
+                        Some(unit) => {
+                            return self
+                                .heap
+                                .alloc_utf16_string(&[unit])
+                                .map(JsValue::from_handle);
+                        }
                         None => {}
                     }
                 }
@@ -1877,6 +1819,24 @@ impl Vm {
                 {
                     return Ok(val);
                 }
+                if (name == "return" || name == "throw")
+                    && let Some(inner) = self.heap.iterator(handle).and_then(|it| match it.source {
+                        crate::heap::IteratorSource::Record { iter, .. } => Some(iter),
+                        _ => None,
+                    })
+                {
+                    let method = self.get_prop_ic(inner, name, u32::MAX, 0)?;
+                    if method.is_nullish() || !Self::is_callable_value(method) {
+                        return Ok(method);
+                    }
+                    let id = self.alloc_native(crate::vm::NativeCallable::Bound {
+                        target: method,
+                        this_arg: inner,
+                        bound_args: Vec::new(),
+                    })?;
+                    let h = self.heap.alloc(crate::HeapObject::NativeFn(id))?;
+                    return Ok(JsValue::from_handle(h));
+                }
                 let proto = crate::builtins::iterator_instance_proto(self, handle);
                 self.get_proto_property(proto, obj, name)
             }
@@ -2243,8 +2203,286 @@ impl Vm {
         }
     }
 
-    /// Walks a prototype chain that may contain ordinary objects, JS functions,
-    /// and native functions (supporting class static method inheritance).
+    /// Looks up an own property on an ordinary `Object` cell without walking its prototype.
+    #[inline]
+    fn lookup_object_own_prop(&self, h: Handle, key: Option<PropertyKey>) -> OwnPropLookup {
+        let Some(o) = self.heap.obj(h) else {
+            return OwnPropLookup::Absent;
+        };
+        let Some(k) = key else {
+            return OwnPropLookup::Absent;
+        };
+        if let Some(dict) = o.dict() {
+            if let Some((val, desc_opt)) = dict.get(k) {
+                if let Some(desc) = desc_opt
+                    && let PropertyKind::Accessor { getter, setter } = desc.kind
+                {
+                    return OwnPropLookup::Accessor { getter, setter };
+                }
+                let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                return OwnPropLookup::Data {
+                    value: val,
+                    writable,
+                };
+            }
+        } else if let Some(slot) = self.shapes.lookup_key(o.shape(), k) {
+            let attrs = self.shapes.slot_attrs(o.shape(), slot);
+            if attrs.is_accessor() {
+                let pair = o.accessor(slot).unwrap_or_default();
+                return OwnPropLookup::Accessor {
+                    getter: pair.getter,
+                    setter: pair.setter,
+                };
+            }
+            let val = self
+                .heap
+                .get_object_slot(h, slot)
+                .unwrap_or_else(JsValue::undefined);
+            return OwnPropLookup::Data {
+                value: val,
+                writable: attrs.writable(),
+            };
+        }
+        OwnPropLookup::Absent
+    }
+
+    /// Looks up an own property stored in the side-table property bag of a built-in handle.
+    #[inline]
+    fn lookup_builtin_bag_own_prop(&self, h: Handle, key: Option<PropertyKey>) -> OwnPropLookup {
+        if self.array_props_len == 0 {
+            return OwnPropLookup::Absent;
+        }
+        match self.array_props.get(&h).copied() {
+            Some(ArrayPropBag::Obj(bag)) => self.lookup_object_own_prop(bag, key),
+            None => OwnPropLookup::Absent,
+        }
+    }
+
+    /// Non-effectful `[[Prototype]]` lookup for any non-`Proxy` heap handle.
+    /// Returns `None` for `Proxy`; callers that need proxy traps must use
+    /// [`Self::prototype_of_handle`].
+    #[inline]
+    pub(crate) fn direct_proto_of_handle(&self, h: Handle) -> Option<Handle> {
+        if h.kind() == HeapKind::Proxy {
+            return None;
+        }
+        crate::builtins::get_proto_handle(self, h)
+    }
+
+    /// Returns `[[GetPrototypeOf]]()` for any heap handle, dispatching the
+    /// `getPrototypeOf` trap for `Proxy`.
+    pub(crate) fn prototype_of_handle(&mut self, h: Handle) -> EcmaResult<Option<Handle>> {
+        if h.kind() == HeapKind::Proxy {
+            let proto = crate::builtins::proxy_get_prototype_of(self, h)?;
+            return Ok(proto.as_handle());
+        }
+        Ok(self.direct_proto_of_handle(h))
+    }
+
+    /// Looks up a single own property on ANY `HeapKind` without walking its prototype chain.
+    pub(crate) fn own_property_of_handle(
+        &self,
+        h: Handle,
+        name: &str,
+        key: Option<PropertyKey>,
+    ) -> OwnPropLookup {
+        match h.kind() {
+            HeapKind::Object => self.lookup_object_own_prop(h, key),
+            HeapKind::Array => {
+                if name == "length" {
+                    let bag_res = self.lookup_builtin_bag_own_prop(h, key);
+                    if !matches!(bag_res, OwnPropLookup::Absent) {
+                        return bag_res;
+                    }
+                    let len = self.array_logical_len(h);
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(len as f64),
+                        writable: true,
+                    };
+                }
+                if let Some(m) = self.get_regexp_match(h)
+                    && let Some(val) = ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                {
+                    let bag_res = self.lookup_builtin_bag_own_prop(h, key);
+                    if !matches!(bag_res, OwnPropLookup::Absent) {
+                        return bag_res;
+                    }
+                    return OwnPropLookup::Data {
+                        value: val,
+                        writable: true,
+                    };
+                }
+                let bag_res = self.lookup_builtin_bag_own_prop(h, key);
+                if !matches!(bag_res, OwnPropLookup::Absent) {
+                    return bag_res;
+                }
+                if let Some(idx) = parse_array_index(name)
+                    && let Some(a) = self.heap.array(h)
+                    && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                {
+                    return OwnPropLookup::Data {
+                        value: v,
+                        writable: true,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::TypedArray => {
+                if let Some(n) = canonical_numeric_index_string(name) {
+                    if let Some(idx) = typed_array_valid_index(&self.heap, h, n) {
+                        let val = crate::builtins::typed_array_get(&self.heap, h, idx)
+                            .unwrap_or_else(JsValue::undefined);
+                        return OwnPropLookup::Data {
+                            value: val,
+                            writable: !typed_array_is_immutable(&self.heap, h),
+                        };
+                    }
+                    return OwnPropLookup::StopAbsent;
+                }
+                self.lookup_builtin_bag_own_prop(h, key)
+            }
+            HeapKind::Function => {
+                let Some(f) = self.heap.func(h) else {
+                    return OwnPropLookup::Absent;
+                };
+                if let Some(props) = f.props() {
+                    let res = self.lookup_object_own_prop(props, key);
+                    if !matches!(res, OwnPropLookup::Absent) {
+                        return res;
+                    }
+                }
+                if name == "name" {
+                    let deleted = f.props().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        return OwnPropLookup::VirtualName;
+                    }
+                }
+                if name == "length" {
+                    let deleted = f.props().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        let param_count = self
+                            .protos
+                            .get(f.proto_id() as usize)
+                            .map_or(0, |p| p.param_count as i32);
+                        return OwnPropLookup::Data {
+                            value: JsValue::from_int(param_count),
+                            writable: false,
+                        };
+                    }
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::NativeFn => {
+                let Some(id) = self.heap.native_fn(h) else {
+                    return OwnPropLookup::Absent;
+                };
+                let nid = id.0;
+                if let Some(bag) = self.native_props.get(&nid).copied() {
+                    let res = self.lookup_object_own_prop(bag, key);
+                    if !matches!(res, OwnPropLookup::Absent) {
+                        return res;
+                    }
+                }
+                if name == "name" {
+                    let deleted = self.native_props.get(&nid).copied().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted
+                        && matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
+                            )
+                        )
+                    {
+                        return OwnPropLookup::VirtualName;
+                    }
+                }
+                if name == "length" {
+                    let deleted = self.native_props.get(&nid).copied().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        let len = if matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
+                            )
+                        ) {
+                            1
+                        } else {
+                            0
+                        };
+                        return OwnPropLookup::Data {
+                            value: JsValue::from_int(len),
+                            writable: false,
+                        };
+                    }
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::RegExp => {
+                let bag_res = self.lookup_builtin_bag_own_prop(h, key);
+                if !matches!(bag_res, OwnPropLookup::Absent) {
+                    return bag_res;
+                }
+                if name == "lastIndex"
+                    && let Some(re) = self.heap.regexp(h)
+                {
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(re.last_index as f64),
+                        writable: true,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::String => {
+                if name == "length" {
+                    let len = self.heap.str_utf16_len(h).unwrap_or(0);
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(len as f64),
+                        writable: false,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Iterator => self.lookup_builtin_bag_own_prop(h, key),
+            HeapKind::Proxy => OwnPropLookup::Proxy(h),
+            HeapKind::Symbol | HeapKind::BigInt | HeapKind::Context => OwnPropLookup::Absent,
+        }
+    }
+
+    /// Walks a prototype chain covering every `HeapKind` (including built-ins,
+    /// functions, arrays, typed arrays, and proxies).
     fn get_function_proto_property_keyed(
         &mut self,
         mut proto: Option<Handle>,
@@ -2259,158 +2497,39 @@ impl Vm {
                 break;
             }
             guard += 1;
-            match self.heap.cell(h) {
-                Some(CellRef::Object(o)) => {
-                    let slot = key.and_then(|k| match o.dict() {
-                        Some(dict) => dict.get_index(k).map(|i| i as u32),
-                        None => self.shapes.lookup_key(o.shape(), k),
-                    });
-                    if let Some(slot) = slot {
-                        return self.read_object_slot(h, slot, receiver);
-                    }
-                    proto = o.proto();
-                }
-                Some(CellRef::Function(f)) => {
-                    let (props, fn_proto, proto_id, is_async, is_generator) = (
-                        f.props(),
-                        f.proto(),
-                        f.proto_id(),
-                        f.is_async(),
-                        f.is_generator(),
-                    );
-                    if let Some(props) = props
-                        && let Some(val) =
-                            self.read_bag_property_keyed(props, name, key, receiver)?
-                    {
-                        return Ok(val);
-                    }
-                    if name == "name" {
-                        let fn_name = self
-                            .protos
-                            .get(proto_id as usize)
-                            .and_then(|p| p.name.clone())
-                            .unwrap_or_default();
-                        return self.heap.alloc_string(fn_name);
-                    }
-                    if name == "length" {
-                        let param_count = self
-                            .protos
-                            .get(proto_id as usize)
-                            .map_or(0, |p| p.param_count as i32);
-                        return Ok(JsValue::from_int(param_count));
-                    }
-                    proto = fn_proto
-                        .or_else(|| self.fn_default_proto(is_async, is_generator))
-                        .or(self.object_proto);
-                }
-                Some(CellRef::NativeFn(id)) => {
-                    let nid = id.0;
-                    if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
-                    {
-                        return Ok(val);
-                    }
-                    if name == "name"
-                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
-                            self.heap
-                                .get_own_property(p, "__ecmar_del_name", &self.shapes)
-                                .is_some()
-                        })
-                        && matches!(
-                            self.natives.get(nid as usize),
-                            Some(
-                                NativeCallable::PromiseResolve { .. }
-                                    | NativeCallable::PromiseReject { .. }
-                                    | NativeCallable::PromiseAllFulfill { .. }
-                                    | NativeCallable::PromiseAllReject { .. }
-                            )
-                        )
-                    {
-                        return self.heap.alloc_string("");
-                    }
-                    if name == "length"
-                        && !self.native_props.get(&nid).copied().is_some_and(|p| {
-                            self.heap
-                                .get_own_property(p, "__ecmar_del_length", &self.shapes)
-                                .is_some()
-                        })
-                    {
-                        let len = if matches!(
-                            self.natives.get(nid as usize),
-                            Some(
-                                NativeCallable::PromiseResolve { .. }
-                                    | NativeCallable::PromiseReject { .. }
-                                    | NativeCallable::PromiseAllFulfill { .. }
-                                    | NativeCallable::PromiseAllReject { .. }
-                            )
-                        ) {
-                            1
-                        } else {
-                            0
-                        };
-                        return Ok(JsValue::from_int(len));
-                    }
-                    proto = self
-                        .native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto);
-                }
-                Some(CellRef::Array(_)) => {
-                    if name == "length" {
-                        let len = self.array_logical_len(h);
-                        return Ok(Self::number_to_value(len as f64));
-                    }
-                    let entry = if self.array_props_len > 0 {
-                        self.array_props.get(&h).copied()
-                    } else {
-                        None
-                    };
-                    if let Some(m) = self.get_regexp_match(h)
-                        && let Some(val) =
-                            ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
-                    {
-                        return Ok(val);
-                    }
-                    if let Some(ArrayPropBag::Obj(bag)) = entry
-                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
-                    {
-                        return Ok(val);
-                    }
-                    if let Some(idx) = parse_array_index(name)
-                        && let Some(a) = self.heap.array(h)
-                        && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
-                    {
-                        return Ok(v);
-                    }
-                    proto = self.array_proto;
-                }
-                Some(CellRef::TypedArray(ta)) => {
-                    let kind_idx = ta.kind as usize;
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
-                    {
-                        return Ok(val);
-                    }
-                    let default_p = self
-                        .typed_array_protos
-                        .get(kind_idx)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto);
-                    proto = self.effective_builtin_proto(h, default_p);
-                }
-                Some(CellRef::Proxy(_)) => {
-                    let key = self.heap.alloc_string(name)?;
-                    return if let Some(kh) = key.as_handle() {
-                        crate::builtins::proxy_get_with_handle(self, h, kh, receiver)
-                    } else {
-                        crate::builtins::proxy_get(self, h, key, receiver)
+            match self.own_property_of_handle(h, name, key) {
+                OwnPropLookup::Data { value, .. } => return Ok(value),
+                OwnPropLookup::Accessor {
+                    getter: Some(g), ..
+                } => return self.call_value(g, receiver, &[]),
+                OwnPropLookup::Accessor { getter: None, .. } => return Ok(JsValue::undefined()),
+                OwnPropLookup::VirtualName => {
+                    return match h.kind() {
+                        HeapKind::Function => {
+                            let fn_name = self
+                                .heap
+                                .func(h)
+                                .and_then(|f| self.protos.get(f.proto_id() as usize))
+                                .and_then(|p| p.name.clone())
+                                .unwrap_or_default();
+                            self.heap.alloc_string(fn_name)
+                        }
+                        HeapKind::NativeFn => self.heap.alloc_string(""),
+                        _ => Ok(JsValue::undefined()),
                     };
                 }
-                _ => break,
+                OwnPropLookup::Proxy(ph) => {
+                    let key_val = self.heap.alloc_string(name)?;
+                    return if let Some(kh) = key_val.as_handle() {
+                        crate::builtins::proxy_get_with_handle(self, ph, kh, receiver)
+                    } else {
+                        crate::builtins::proxy_get(self, ph, key_val, receiver)
+                    };
+                }
+                OwnPropLookup::StopAbsent => return Ok(JsValue::undefined()),
+                OwnPropLookup::Absent => {
+                    proto = self.prototype_of_handle(h)?;
+                }
             }
         }
         Ok(JsValue::undefined())
@@ -2470,81 +2589,22 @@ impl Vm {
         mut handle: Option<Handle>,
         name: &str,
     ) -> Option<Option<JsValue>> {
+        let key = self.shapes.atoms.lookup_key(name);
         let mut guard = 0usize;
         while let Some(h) = handle {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.heap.cell(h) {
-                Some(CellRef::Object(o)) => {
-                    if let Some(found) = self.find_own_accessor_setter(h, name) {
-                        return found;
-                    }
-                    handle = o.proto();
+            match self.own_property_of_handle(h, name, key) {
+                OwnPropLookup::Accessor { setter, .. } => return Some(setter),
+                OwnPropLookup::Data { .. }
+                | OwnPropLookup::VirtualName
+                | OwnPropLookup::StopAbsent
+                | OwnPropLookup::Proxy(_) => return None,
+                OwnPropLookup::Absent => {
+                    handle = self.direct_proto_of_handle(h);
                 }
-                Some(CellRef::Function(f)) => {
-                    if let Some(props) = f.props()
-                        && let Some(found) = self.find_own_accessor_setter(props, name)
-                    {
-                        return found;
-                    }
-                    handle = f
-                        .proto()
-                        .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator()))
-                        .or(self.object_proto);
-                }
-                Some(CellRef::Array(_)) => {
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && let Some(found) = self.find_own_accessor_setter(bag, name)
-                    {
-                        return found;
-                    }
-                    handle = self.effective_builtin_proto(h, self.array_proto);
-                }
-                Some(CellRef::RegExp(_)) => {
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && let Some(found) = self.find_own_accessor_setter(bag, name)
-                    {
-                        return found;
-                    }
-                    handle = self.effective_builtin_proto(h, self.regexp_proto);
-                }
-                Some(CellRef::TypedArray(ta)) => {
-                    if canonical_numeric_index_string(name).is_some() {
-                        return None;
-                    }
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && let Some(found) = self.find_own_accessor_setter(bag, name)
-                    {
-                        return found;
-                    }
-                    let ta_proto = self
-                        .typed_array_protos
-                        .get(ta.kind as usize)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto);
-                    handle = self.effective_builtin_proto(h, ta_proto);
-                }
-                Some(CellRef::NativeFn(id)) => {
-                    let nid = id.0;
-                    if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(found) = self.find_own_accessor_setter(bag, name)
-                    {
-                        return found;
-                    }
-                    handle = self
-                        .native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto);
-                }
-                _ => return None,
             }
         }
         None
@@ -2594,32 +2654,23 @@ impl Vm {
         {
             return true;
         }
-        if let Some((_, desc)) = self
-            .heap
-            .get_property_descriptor(handle, name, &self.shapes)
-        {
-            return matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable;
-        }
-        let mut cur = match self.heap.obj(handle) {
-            Some(o) => o.proto(),
-            _ => None,
-        };
+        let key = self.shapes.atoms.lookup_key(name);
+        let mut cur = Some(handle);
         let mut guard = 0usize;
         while let Some(h) = cur {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.heap.obj(h) {
-                Some(o) => {
-                    if let Some((_, desc)) =
-                        self.heap.get_property_descriptor(h, name, &self.shapes)
-                    {
-                        return matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable;
-                    }
-                    cur = o.proto();
+            match self.own_property_of_handle(h, name, key) {
+                OwnPropLookup::Data { writable, .. } => return !writable,
+                OwnPropLookup::Accessor { .. }
+                | OwnPropLookup::StopAbsent
+                | OwnPropLookup::Proxy(_) => return false,
+                OwnPropLookup::VirtualName => return false,
+                OwnPropLookup::Absent => {
+                    cur = self.direct_proto_of_handle(h);
                 }
-                _ => break,
             }
         }
         false
@@ -2645,27 +2696,34 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
-                let (is_dict, shape, has_descriptors, frozen, is_prototype, pre_transition) =
-                    match self.heap.obj(handle) {
-                        Some(o) => {
-                            let pre = (!o.is_dict()
-                                && o.shape().is_plain()
-                                && o.extensible()
-                                && !o.frozen()
-                                && !o.is_prototype()
-                                && o.proto() == self.object_proto)
-                                .then_some((o.shape(), o.slot_len()));
-                            (
-                                o.is_dict(),
-                                o.shape(),
-                                !o.shape().is_plain(),
-                                o.frozen(),
-                                o.is_prototype(),
-                                pre,
-                            )
-                        }
-                        _ => return Ok(()),
-                    };
+                let (
+                    is_dict,
+                    shape,
+                    obj_proto,
+                    has_descriptors,
+                    frozen,
+                    is_prototype,
+                    pre_transition,
+                ) = match self.heap.obj(handle) {
+                    Some(o) => {
+                        let pre = (!o.is_dict()
+                            && o.shape().is_plain()
+                            && o.extensible()
+                            && !o.frozen()
+                            && !o.is_prototype())
+                        .then_some((o.shape(), o.slot_len()));
+                        (
+                            o.is_dict(),
+                            o.shape(),
+                            o.proto(),
+                            !o.shape().is_plain(),
+                            o.frozen(),
+                            o.is_prototype(),
+                            pre,
+                        )
+                    }
+                    _ => return Ok(()),
+                };
                 if !is_dict
                     && !has_descriptors
                     && !frozen
@@ -2689,10 +2747,8 @@ impl Vm {
                         .protos
                         .get(proto_id as usize)
                         .and_then(|p| p.ics.get(ic_idx as usize))
-                        .and_then(|ic| ic.transition_entry())
-                    && tr.old_shape == shape
-                    && let Some(obj_proto) = self.object_proto
-                    && self.heap.transition_object_inline_slot(
+                        .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
+                    && self.heap.transition_object_slot(
                         handle,
                         tr.old_shape,
                         tr.new_shape,
@@ -2724,8 +2780,7 @@ impl Vm {
                                 && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
-                                && !o.is_prototype()
-                                && o.proto() == self.object_proto;
+                                && !o.is_prototype();
                             (
                                 o.shape(),
                                 o.slot_len(),
@@ -2739,6 +2794,7 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
+                let proto_epoch = self.proto_epoch;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -2750,12 +2806,13 @@ impl Vm {
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                        && (old_slot_len as usize) < crate::heap::INLINE_PROP_SLOTS
                     {
                         changed |= ic.record_transition(crate::ic::TransitionIcEntry {
                             old_shape,
                             new_shape,
                             slot: old_slot_len,
+                            proto: obj_proto,
+                            proto_epoch,
                         });
                     }
                     if changed {
@@ -2772,6 +2829,9 @@ impl Vm {
                 let _ = self
                     .heap
                     .define_property(bag, name, val, desc, &mut self.shapes)?;
+                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                    self.on_proto_mutated(handle);
+                }
                 Ok(())
             }
         }
@@ -2823,9 +2883,8 @@ impl Vm {
                             && o.shape().is_plain()
                             && o.extensible()
                             && !o.frozen()
-                            && !o.is_prototype()
-                            && o.proto() == self.object_proto)
-                            .then_some((o.shape(), o.slot_len()));
+                            && !o.is_prototype())
+                        .then_some((o.shape(), o.slot_len()));
                         (
                             o.is_dict(),
                             o.shape(),
@@ -2872,11 +2931,8 @@ impl Vm {
                         .protos
                         .get(proto_id as usize)
                         .and_then(|p| p.ics.get(ic_idx as usize))
-                        .and_then(|ic| ic.transition_entry())
-                    && tr.old_shape == shape
-                    && let Some(obj_proto) = self.object_proto
-                    && self.is_virtual_alloc_proto_clean()
-                    && self.heap.transition_object_inline_slot(
+                        .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
+                    && self.heap.transition_object_slot(
                         handle,
                         tr.old_shape,
                         tr.new_shape,
@@ -2959,8 +3015,7 @@ impl Vm {
                                 && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
-                                && !o.is_prototype()
-                                && o.proto() == self.object_proto;
+                                && !o.is_prototype();
                             (
                                 o.shape(),
                                 o.slot_len(),
@@ -2974,6 +3029,7 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
+                let proto_epoch = self.proto_epoch;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -2985,12 +3041,13 @@ impl Vm {
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                        && (old_slot_len as usize) < crate::heap::INLINE_PROP_SLOTS
                     {
                         changed |= ic.record_transition(crate::ic::TransitionIcEntry {
                             old_shape,
                             new_shape,
                             slot: old_slot_len,
+                            proto: obj_proto,
+                            proto_epoch,
                         });
                     }
                     if changed {
@@ -3023,6 +3080,9 @@ impl Vm {
                 }
                 let bag = self.resolve_prop_target(handle)?;
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                    self.on_proto_mutated(handle);
+                }
                 Ok(())
             }
             HeapKind::Proxy => {
@@ -3199,7 +3259,7 @@ impl Vm {
                             None
                         };
                         self.heap.write_barrier(handle.index() as usize);
-                        self.heap.mark_as_prototype(ph);
+                        self.mark_proto_chain_as_prototype(ph);
                         if let Some(bag) = props
                             && self
                                 .heap
@@ -3289,12 +3349,19 @@ impl Vm {
                         if let Some(mut f) = self.heap.func_mut(handle) {
                             f.set_props(Some(p));
                         }
+                        if self.heap.is_prototype_cell(handle) {
+                            self.heap.mark_as_prototype(p);
+                        }
                         p
                     }
                 };
                 let _ = self
                     .heap
                     .set_property(props_handle, name, val, &mut self.shapes)?;
+                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(props_handle)
+                {
+                    self.on_proto_mutated(handle);
+                }
                 Ok(())
             }
             HeapKind::NativeFn => {
@@ -3329,7 +3396,7 @@ impl Vm {
                             ) = self.natives.get_mut(nid as usize)
                         {
                             *prototype = ph;
-                            self.heap.mark_as_prototype(ph);
+                            self.mark_proto_chain_as_prototype(ph);
                             return Ok(());
                         }
                     }
@@ -3384,11 +3451,17 @@ impl Vm {
                         None => {
                             let h = self.heap.alloc_object(self.object_proto)?;
                             self.native_props.insert(nid, h);
+                            if self.heap.is_prototype_cell(handle) {
+                                self.heap.mark_as_prototype(h);
+                            }
                             self.bump_proto_epoch();
                             h
                         }
                     };
                     let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                    if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                        self.on_proto_mutated(handle);
+                    }
                 }
                 Ok(())
             }
@@ -3573,15 +3646,16 @@ impl Vm {
                     && num <= usize::MAX as f64
                 {
                     let idx = num as usize;
-                    let ch = match self.heap.flatten_string_info(handle) {
-                        Some((s, true)) => s.as_bytes().get(idx).copied().map(Ok),
-                        Some((s, false)) => crate::builtins::non_ascii_char_at_utf16(s, idx)
-                            .map(|c| Err(c.to_string())),
-                        None => None,
-                    };
-                    match ch {
-                        Some(Ok(byte)) => return self.get_or_alloc_ascii_char(byte),
-                        Some(Err(out)) => return self.heap.alloc_string(out),
+                    match self.heap.string_code_unit_at(handle, idx) {
+                        Some(unit) if unit < 128 => {
+                            return self.get_or_alloc_ascii_char(unit as u8);
+                        }
+                        Some(unit) => {
+                            return self
+                                .heap
+                                .alloc_utf16_string(&[unit])
+                                .map(JsValue::from_handle);
+                        }
                         None => {}
                     }
                 }
@@ -4729,7 +4803,7 @@ impl Vm {
                             self.heap.alloc_string(k.clone())?
                         }
                     } else {
-                        self.heap.alloc_string(k.clone())?
+                        self.heap.alloc_string_from_key(&k)?
                     };
                     let desc = crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
                     if !desc.is_undefined() {
@@ -4839,42 +4913,9 @@ impl Vm {
     }
 
     /// Returns the immediate prototype handle of a non-proxy object handle for `for..in`.
+    #[inline]
     fn direct_proto_handle(&self, handle: Handle) -> Option<Handle> {
-        match self.heap.cell(handle) {
-            Some(CellRef::Object(o)) => o.proto(),
-            Some(CellRef::Array(_)) => self.effective_builtin_proto(handle, self.array_proto),
-            Some(CellRef::Function(f)) => f
-                .proto()
-                .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator())),
-            Some(CellRef::NativeFn(id)) => self
-                .native_protos
-                .get(&id.0)
-                .copied()
-                .or(self.function_proto),
-            Some(CellRef::TypedArray(ta)) => self.effective_builtin_proto(
-                handle,
-                self.typed_array_protos
-                    .get(ta.kind as usize)
-                    .copied()
-                    .flatten()
-                    .or(self.typed_array_proto),
-            ),
-            Some(CellRef::Promise(_)) => self.effective_builtin_proto(handle, self.promise_proto),
-            Some(CellRef::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
-            Some(CellRef::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
-            Some(CellRef::RegExp(_)) => self.effective_builtin_proto(handle, self.regexp_proto),
-            Some(CellRef::ArrayBuffer(_)) => {
-                self.effective_builtin_proto(handle, self.array_buffer_proto.or(self.object_proto))
-            }
-            Some(CellRef::SharedArrayBuffer(_)) => self.effective_builtin_proto(
-                handle,
-                self.shared_array_buffer_proto.or(self.object_proto),
-            ),
-            Some(CellRef::DataView(_)) => {
-                self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
-            }
-            _ => crate::builtins::get_proto_handle(self, handle),
-        }
+        self.direct_proto_of_handle(handle)
     }
 
     /// Resolves `[[GetPrototypeOf]]` for a `Proxy` handle during `for..in` enumeration.
@@ -4985,7 +5026,7 @@ impl Vm {
                     if Self::is_symbol_key(&key) || visited.contains(&key) {
                         continue;
                     }
-                    let key_val = self.heap.alloc_string(key.clone())?;
+                    let key_val = self.heap.alloc_string_from_key(&key)?;
                     let desc = crate::builtins::proxy_get_own_descriptor(self, h, key_val)?;
                     if !desc.is_undefined() {
                         let enumerable = self.get_property(desc, "enumerable")?;
@@ -5091,7 +5132,32 @@ impl Vm {
                         }
                     }
                 }
-                Some(CellRef::Promise(_)) => {
+                Some(CellRef::RegExp(_)) => {
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                    {
+                        for (k, is_enum) in self.collect_object_own_keys_with_enum(bag) {
+                            if visited.insert(k.clone()) && is_enum {
+                                out.push(k);
+                            }
+                        }
+                    }
+                    visited.insert("lastIndex".to_string());
+                }
+                Some(
+                    CellRef::Promise(_)
+                    | CellRef::Map(_)
+                    | CellRef::Set(_)
+                    | CellRef::ArrayBuffer(_)
+                    | CellRef::SharedArrayBuffer(_)
+                    | CellRef::DataView(_)
+                    | CellRef::WeakMap(_)
+                    | CellRef::WeakSet(_)
+                    | CellRef::WeakRef(_)
+                    | CellRef::FinalizationRegistry(_)
+                    | CellRef::Generator(_)
+                    | CellRef::Iterator(_),
+                ) => {
                     if self.array_props_len > 0
                         && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
                     {
@@ -5109,255 +5175,233 @@ impl Vm {
         Ok(out)
     }
 
-    /// Checks whether `key` exists on `obj` or its prototype chain (`in` operator).
-    pub(crate) fn has_property(&self, obj: JsValue, key: JsValue) -> bool {
-        let key_str = self.to_property_key(key);
+    /// Unified non-effectful `[[HasProperty]]` walk over every `HeapKind`.
+    pub(crate) fn has_property_str_unified(&self, obj: JsValue, key_str: &str) -> bool {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
-        // Own properties of built-in instances live in a side bag.
-        if self.array_props_len > 0
-            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-            && self
-                .heap
-                .get_own_property(bag, &key_str, &self.shapes)
-                .is_some()
-        {
-            return true;
-        }
-        if handle.kind() == HeapKind::Object {
-            if self
-                .heap
-                .get_own_property(handle, &key_str, &self.shapes)
-                .is_some()
-            {
-                return true;
-            }
-            if Some(handle) == self.global_this.as_handle()
-                && self.globals.contains_key(key_str.as_ref())
-            {
-                return true;
-            }
-        }
-        let mut cur = match self.heap.cell(handle) {
-            Some(CellRef::Object(o)) => o.proto(),
-            Some(CellRef::Array(a)) => {
-                if key_str == "length" {
-                    return true;
-                }
-                if self.get_regexp_match(handle).is_some()
-                    && matches!(key_str.as_ref(), "index" | "input" | "groups")
-                {
-                    return true;
-                }
-                if let Some(i) = parse_array_index(&key_str)
-                    && let Some(slot) = a.get(i as usize)
-                    && !slot.is_empty()
-                {
-                    return true;
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && self
-                        .heap
-                        .get_own_property(bag, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                self.effective_builtin_proto(handle, self.array_proto)
-            }
-            Some(CellRef::Promise(_)) => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && self
-                        .heap
-                        .get_own_property(bag, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                self.effective_builtin_proto(handle, self.promise_proto)
-            }
-            Some(CellRef::ArrayBuffer(_)) => {
-                self.effective_builtin_proto(handle, self.array_buffer_proto.or(self.object_proto))
-            }
-            Some(CellRef::SharedArrayBuffer(_)) => self.effective_builtin_proto(
-                handle,
-                self.shared_array_buffer_proto.or(self.object_proto),
-            ),
-            Some(CellRef::DataView(_)) => {
-                self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
-            }
-            Some(CellRef::String(_)) => {
-                if key_str == "length" {
-                    return true;
-                }
-                if let Some(i) = parse_array_index(&key_str)
-                    && (i as usize) < self.heap.str_utf16_len(handle).unwrap_or(0)
-                {
-                    return true;
-                }
-                self.string_proto
-            }
-            Some(CellRef::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
-            Some(CellRef::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
-            Some(CellRef::RegExp(_)) => {
-                if key_str == "lastIndex" {
-                    return true;
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && self
-                        .heap
-                        .get_own_property(bag, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                self.effective_builtin_proto(handle, self.regexp_proto)
-            }
-            Some(CellRef::TypedArray(ta)) => {
-                if let Some(n) = canonical_numeric_index_string(&key_str) {
-                    return typed_array_valid_index(&self.heap, handle, n).is_some();
-                }
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && self
-                        .heap
-                        .get_own_property(bag, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                self.effective_builtin_proto(
-                    handle,
-                    self.typed_array_protos
-                        .get(ta.kind as usize)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto),
-                )
-            }
-            Some(CellRef::Function(f)) => {
-                if (key_str == "prototype" && (f.prototype().is_some() || f.has_lazy_proto()))
-                    || key_str == "name"
-                    || key_str == "length"
-                {
-                    return true;
-                }
-                if let Some(props) = f.props()
-                    && self
-                        .heap
-                        .get_own_property(props, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                f.proto()
-                    .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator()))
-                    .or(self.object_proto)
-            }
-            Some(CellRef::NativeFn(id)) => {
-                let nid = id.0;
-                if let Some(bag) = self.native_props.get(&nid).copied()
-                    && self
-                        .heap
-                        .get_own_property(bag, &key_str, &self.shapes)
-                        .is_some()
-                {
-                    return true;
-                }
-                self.native_protos
-                    .get(&nid)
-                    .copied()
-                    .or(self.function_proto)
-                    .or(self.object_proto)
-            }
-            _ => crate::builtins::get_proto_handle(self, handle),
-        };
+        let key = self.shapes.atoms.lookup_key(key_str);
+        let mut cur = Some(handle);
         let mut guard = 0usize;
         while let Some(h) = cur {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.heap.cell(h) {
-                Some(CellRef::Object(o)) => {
-                    if self
-                        .heap
-                        .get_own_property(h, &key_str, &self.shapes)
-                        .is_some()
-                    {
-                        return true;
+            if h.kind() == HeapKind::Object
+                && Some(h) == self.global_this.as_handle()
+                && self.globals.contains_key(key_str)
+            {
+                return true;
+            }
+            if h.kind() == HeapKind::Function
+                && key_str == "prototype"
+                && self
+                    .heap
+                    .func(h)
+                    .is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto())
+            {
+                return true;
+            }
+            if h.kind() == HeapKind::String
+                && let Some(i) = parse_array_index(key_str)
+                && (i as usize) < self.heap.str_utf16_len(h).unwrap_or(0)
+            {
+                return true;
+            }
+            match self.own_property_of_handle(h, key_str, key) {
+                OwnPropLookup::Data { .. }
+                | OwnPropLookup::Accessor { .. }
+                | OwnPropLookup::VirtualName => return true,
+                OwnPropLookup::StopAbsent => return false,
+                OwnPropLookup::Proxy(ph) => match self.heap.proxy(ph) {
+                    Some(px) if !px.revoked => {
+                        cur = px.target.as_handle();
                     }
-                    cur = o.proto();
+                    _ => return false,
+                },
+                OwnPropLookup::Absent => {
+                    cur = self.direct_proto_of_handle(h);
                 }
-                Some(CellRef::Function(f)) => {
-                    if (key_str == "prototype" && (f.prototype().is_some() || f.has_lazy_proto()))
-                        || key_str == "name"
-                        || key_str == "length"
-                    {
-                        return true;
-                    }
-                    if let Some(props) = f.props()
-                        && self
-                            .heap
-                            .get_own_property(props, &key_str, &self.shapes)
-                            .is_some()
-                    {
-                        return true;
-                    }
-                    cur = f
-                        .proto()
-                        .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator()))
-                        .or(self.object_proto);
-                }
-                Some(CellRef::Proxy(px)) if !px.revoked => {
-                    cur = px.target.as_handle();
-                }
-                Some(CellRef::Array(a)) => {
-                    if key_str == "length" {
-                        return true;
-                    }
-                    if let Some(i) = parse_array_index(&key_str)
-                        && let Some(slot) = a.get(i as usize)
-                        && !slot.is_empty()
-                    {
-                        return true;
-                    }
-                    if self.array_props_len > 0
-                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && self
-                            .heap
-                            .get_own_property(bag, &key_str, &self.shapes)
-                            .is_some()
-                    {
-                        return true;
-                    }
-                    cur = self.array_proto;
-                }
-                Some(CellRef::NativeFn(id)) => {
-                    let nid = id.0;
-                    if let Some(bag) = self.native_props.get(&nid).copied()
-                        && self
-                            .heap
-                            .get_own_property(bag, &key_str, &self.shapes)
-                            .is_some()
-                    {
-                        return true;
-                    }
-                    cur = self
-                        .native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto);
-                }
-                _ => break,
             }
         }
         false
+    }
+
+    /// Executes `OpCode::In` using the unified own-property and prototype walk,
+    /// dispatching `Proxy` `has` traps when a proxy is encountered on the chain.
+    pub(crate) fn op_in_unified(&mut self, raw_key: JsValue, obj: JsValue) -> EcmaResult<JsValue> {
+        let Some(handle) = obj.as_handle() else {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot use 'in' operator to search for property in primitive{}",
+                self.format_stack_suffix()
+            )));
+        };
+        if matches!(
+            handle.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        ) {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot use 'in' operator to search for property in primitive{}",
+                self.format_stack_suffix()
+            )));
+        }
+        let raw_key = if let Some(kh) = raw_key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj], |vm| vm.to_primitive_hint(raw_key, "string"))?
+        } else {
+            raw_key
+        };
+        let key_str = self.to_property_key(raw_key).into_owned();
+        let key = self.shapes.atoms.lookup_key(&key_str);
+        let mut cur = Some(handle);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            if h.kind() == HeapKind::Object
+                && Some(h) == self.global_this.as_handle()
+                && self.globals.contains_key(key_str.as_str())
+            {
+                return Ok(JsValue::from_bool(true));
+            }
+            if h.kind() == HeapKind::Function
+                && key_str == "prototype"
+                && self
+                    .heap
+                    .func(h)
+                    .is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto())
+            {
+                return Ok(JsValue::from_bool(true));
+            }
+            match self.own_property_of_handle(h, &key_str, key) {
+                OwnPropLookup::Data { .. }
+                | OwnPropLookup::Accessor { .. }
+                | OwnPropLookup::VirtualName => return Ok(JsValue::from_bool(true)),
+                OwnPropLookup::StopAbsent => return Ok(JsValue::from_bool(false)),
+                OwnPropLookup::Proxy(ph) => {
+                    let key_val = if raw_key
+                        .as_handle()
+                        .is_some_and(|kh| matches!(kh.kind(), HeapKind::String | HeapKind::Symbol))
+                    {
+                        raw_key
+                    } else {
+                        self.heap.alloc_string_from_key(&key_str)?
+                    };
+                    let has = crate::builtins::proxy_has(self, ph, key_val)?;
+                    return Ok(JsValue::from_bool(has));
+                }
+                OwnPropLookup::Absent => {
+                    cur = self.prototype_of_handle(h)?;
+                }
+            }
+        }
+        Ok(JsValue::from_bool(false))
+    }
+
+    /// Checks whether `key` exists on `obj` or its prototype chain (`in` operator).
+    pub(crate) fn has_property(&self, obj: JsValue, key: JsValue) -> bool {
+        let key_str = self.to_property_key(key);
+        self.has_property_str_unified(obj, &key_str)
+    }
+
+    /// Walks the prototype chain of `start` using [`Self::own_property_of_handle`] and
+    /// [`Self::direct_proto_of_handle`].
+    ///
+    /// Tag values: `0` = absent/stop/virtual-name, `1` = data `(value, writable)`,
+    /// `2` = accessor `(getter, setter)`, `3` = proxy `(handle)`.
+    pub(crate) fn find_proto_chain_property(
+        &self,
+        start: Handle,
+        name: &str,
+        shape_key: Option<PropertyKey>,
+        max_depth: usize,
+    ) -> (
+        u8,
+        JsValue,
+        bool,
+        Option<JsValue>,
+        Option<JsValue>,
+        Option<Handle>,
+    ) {
+        let mut cur = Some(start);
+        let mut depth = 0usize;
+        while let Some(h) = cur {
+            if depth > max_depth {
+                break;
+            }
+            depth += 1;
+            match self.own_property_of_handle(h, name, shape_key) {
+                OwnPropLookup::Proxy(ph) => {
+                    return (3, JsValue::undefined(), false, None, None, Some(ph));
+                }
+                OwnPropLookup::Data { value, writable } => {
+                    return (1, value, writable, None, None, None);
+                }
+                OwnPropLookup::Accessor { getter, setter } => {
+                    return (2, JsValue::undefined(), false, getter, setter, None);
+                }
+                OwnPropLookup::StopAbsent | OwnPropLookup::VirtualName => {
+                    return (0, JsValue::undefined(), false, None, None, None);
+                }
+                OwnPropLookup::Absent => {
+                    cur = self.direct_proto_of_handle(h);
+                }
+            }
+        }
+        (0, JsValue::undefined(), false, None, None, None)
+    }
+
+    /// Walks the prototype chain for `Reflect.has` using [`Self::own_property_of_handle`]
+    /// and [`Self::prototype_of_handle`].
+    ///
+    /// Returns `Ok(Ok(found))` when resolved, or `Ok(Err(proxy_h))` if a `Proxy` is reached.
+    pub(crate) fn reflect_has_walk(
+        &mut self,
+        start: Handle,
+        name: &str,
+        shape_key: Option<PropertyKey>,
+        max_depth: usize,
+    ) -> EcmaResult<Result<bool, Handle>> {
+        let mut cur = Some(start);
+        let mut depth = 0usize;
+        while let Some(ch) = cur {
+            if depth > max_depth {
+                break;
+            }
+            depth += 1;
+            if ch.kind() == HeapKind::Object
+                && Some(ch) == self.global_this.as_handle()
+                && self.globals.contains_key(name)
+            {
+                return Ok(Ok(true));
+            }
+            if ch.kind() == HeapKind::Function
+                && name == "prototype"
+                && self
+                    .heap
+                    .func(ch)
+                    .is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto())
+            {
+                return Ok(Ok(true));
+            }
+            match self.own_property_of_handle(ch, name, shape_key) {
+                OwnPropLookup::Data { .. }
+                | OwnPropLookup::Accessor { .. }
+                | OwnPropLookup::VirtualName => return Ok(Ok(true)),
+                OwnPropLookup::StopAbsent => return Ok(Ok(false)),
+                OwnPropLookup::Proxy(proxy_h) => return Ok(Err(proxy_h)),
+                OwnPropLookup::Absent => {
+                    cur = self.prototype_of_handle(ch)?;
+                }
+            }
+        }
+        Ok(Ok(false))
     }
 
     /// Deletes own property `key` from `obj`, dispatching `Proxy` `deleteProperty` trap if applicable.
@@ -5520,8 +5564,10 @@ impl Vm {
                         )?;
                         return Ok(true);
                     }
-                    if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
-                        self.bump_proto_epoch();
+                    if deleted
+                        && (self.heap.is_prototype_cell(h) || self.heap.is_prototype_cell(bag))
+                    {
+                        self.on_proto_mutated(h);
                     }
                     return Ok(deleted);
                 }
@@ -5529,6 +5575,9 @@ impl Vm {
                     let bag = self.heap.alloc_object(self.object_proto)?;
                     if let Some(mut f) = self.heap.func_mut(h) {
                         f.set_props(Some(bag));
+                    }
+                    if self.heap.is_prototype_cell(h) {
+                        self.heap.mark_as_prototype(bag);
                     }
                     let _ = self.heap.set_property(
                         bag,
@@ -5567,8 +5616,10 @@ impl Vm {
                         )?;
                         return Ok(true);
                     }
-                    if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
-                        self.bump_proto_epoch();
+                    if deleted
+                        && (self.heap.is_prototype_cell(h) || self.heap.is_prototype_cell(bag))
+                    {
+                        self.on_proto_mutated(h);
                     }
                     return Ok(deleted);
                 }

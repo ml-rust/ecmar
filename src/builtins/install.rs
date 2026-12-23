@@ -281,7 +281,16 @@ pub(crate) fn string_symbol_iterator(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let str_val = string::require_string_this(vm, this)?;
-    let h = iterator::make_iterator_handle(vm, str_val)?;
+    let text = vm
+        .heap
+        .as_str_key(str_val)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default();
+    let h = vm
+        .heap
+        .alloc(crate::HeapObject::Iterator(crate::heap::JsIterator {
+            source: crate::heap::IteratorSource::String { text, index: 0 },
+        }))?;
     Ok(JsValue::from_handle(h))
 }
 

@@ -1116,27 +1116,10 @@ fn emit_iterator_next(
     builder.append_block_param(unboxed_block, types::I8);
     let object_block = builder.create_block();
 
-    // Inline fast path: single bit test on `Vm::iteration_intact` + direct-mapped
-    // `FastArrayIter` cursor + dense `FAST_META_ARRAY` load.
-    let intact_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, iteration_intact_ptr) as i32,
-    );
-    let intact = builder
-        .ins()
-        .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
-    let intact_bit = builder
-        .ins()
-        .band_imm_s(intact, i64::from(Vm::ITER_INTACT_ARRAY));
-    let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, intact_bit, 0);
-    let check_slot_block = builder.create_block();
-    builder
-        .ins()
-        .brif(arr_intact, check_slot_block, &[], slow_block, &[]);
-
-    builder.switch_to_block(check_slot_block);
+    // Inline fast path: `GetIterator` already decided fast vs generic once at loop entry.
+    // Use the direct-mapped `FastArrayIter` cursor + dense `FAST_META_ARRAY` load;
+    // holes (`TAG_EMPTY`) and arrays that gain a property bag (`FAST_META_SLOW`)
+    // fall back to `jit_iterator_next` for `Get(array, index)`.
     let table_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),

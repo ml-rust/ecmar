@@ -207,6 +207,69 @@ mod inline_str {
 
 pub use inline_str::InlineStr;
 
+/// Reserved prefix for property keys / lexer tokens encoding UTF-16 strings with lone surrogates.
+pub(crate) const UTF16_KEY_PREFIX: &str = "\u{0001}__u16_";
+
+/// Returns `true` if `u` is a UTF-16 high (leading) surrogate (`0xD800..=0xDBFF`).
+#[inline]
+pub const fn is_high_surrogate(u: u16) -> bool {
+    u >= 0xD800 && u <= 0xDBFF
+}
+
+/// Returns `true` if `u` is a UTF-16 low (trailing) surrogate (`0xDC00..=0xDFFF`).
+#[inline]
+pub const fn is_low_surrogate(u: u16) -> bool {
+    u >= 0xDC00 && u <= 0xDFFF
+}
+
+/// Returns `true` if `units` contains at least one unpaired (lone) UTF-16 surrogate.
+#[inline]
+pub fn has_lone_surrogate_u16(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if is_high_surrogate(u) {
+            if i + 1 < units.len() && is_low_surrogate(units[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if is_low_surrogate(u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Encodes a slice of UTF-16 code units into a reserved ASCII-hex string for the atom table.
+pub fn encode_utf16_key(units: &[u16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(UTF16_KEY_PREFIX.len() + units.len() * 4);
+    out.push_str(UTF16_KEY_PREFIX);
+    for &u in units {
+        let _ = write!(out, "{u:04x}");
+    }
+    out
+}
+
+/// Decodes a string produced by [`encode_utf16_key`], or returns `None` if not encoded.
+pub fn decode_utf16_key(s: &str) -> Option<Vec<u16>> {
+    let hex = s.strip_prefix(UTF16_KEY_PREFIX)?;
+    if hex.len() % 4 != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let chunk_str = std::str::from_utf8(chunk).ok()?;
+        let u = u16::from_str_radix(chunk_str, 16).ok()?;
+        out.push(u);
+    }
+    Some(out)
+}
+
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
 pub enum JsString {
@@ -256,6 +319,14 @@ pub enum JsString {
         /// `true` when both operands are ASCII (< 0x80).
         is_ascii: bool,
     },
+    /// UTF-16 code units containing at least one lone surrogate.
+    ///
+    /// Invariant: a string uses this variant if and only if it contains at least one
+    /// unpaired high (`0xD800..=0xDBFF`) or low (`0xDC00..=0xDFFF`) surrogate.
+    Utf16 {
+        /// Raw UTF-16 code units.
+        units: Box<[u16]>,
+    },
 }
 
 impl JsString {
@@ -298,7 +369,48 @@ impl JsString {
         }
     }
 
-    /// Returns the UTF-8 byte length of this string.
+    /// Constructs a `JsString` from UTF-16 code units, enforcing the lone-surrogate invariant:
+    /// returns UTF-8 (`Inline`/`Flat`) when all surrogates are validly paired, or [`JsString::Utf16`]
+    /// if and only if at least one lone surrogate is present.
+    #[inline]
+    pub fn from_utf16(units: &[u16]) -> Self {
+        if has_lone_surrogate_u16(units) {
+            Self::Utf16 {
+                units: units.into(),
+            }
+        } else {
+            Self::from_flat(String::from_utf16_lossy(units))
+        }
+    }
+
+    /// Owned variant of [`Self::from_utf16`], avoiding a copy when storing [`JsString::Utf16`].
+    #[inline]
+    pub fn from_utf16_vec(units: Vec<u16>) -> Self {
+        if has_lone_surrogate_u16(&units) {
+            Self::Utf16 {
+                units: units.into_boxed_slice(),
+            }
+        } else {
+            Self::from_flat(String::from_utf16_lossy(&units))
+        }
+    }
+
+    /// Returns the raw UTF-16 code units if this is a [`JsString::Utf16`] string.
+    #[inline]
+    pub fn as_utf16_slice(&self) -> Option<&[u16]> {
+        match self {
+            Self::Utf16 { units } => Some(units),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this string is stored in the [`JsString::Utf16`] variant.
+    #[inline]
+    pub const fn is_utf16(&self) -> bool {
+        matches!(self, Self::Utf16 { .. })
+    }
+
+    /// Returns the byte length of this string (`units.len() * 2` for [`JsString::Utf16`]).
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
@@ -306,6 +418,7 @@ impl JsString {
             Self::Flat { text, .. } => text.len(),
             Self::Shared { text, .. } => text.len(),
             Self::Sliced { byte_len, .. } | Self::Cons { byte_len, .. } => *byte_len as usize,
+            Self::Utf16 { units } => units.len().saturating_mul(2),
         }
     }
 
@@ -318,6 +431,7 @@ impl JsString {
             | Self::Shared { utf16_len, .. }
             | Self::Sliced { utf16_len, .. }
             | Self::Cons { utf16_len, .. } => *utf16_len as usize,
+            Self::Utf16 { units } => units.len(),
         }
     }
 
@@ -330,10 +444,11 @@ impl JsString {
             | Self::Shared { is_ascii, .. }
             | Self::Sliced { is_ascii, .. }
             | Self::Cons { is_ascii, .. } => *is_ascii,
+            Self::Utf16 { .. } => false,
         }
     }
 
-    /// Returns the UTF-8 bytes of a flat string without UTF-8 validation, or `None` for a rope.
+    /// Returns the UTF-8 bytes of a flat string without UTF-8 validation, or `None` for a rope or [`JsString::Utf16`].
     #[inline]
     pub fn as_flat_bytes(&self) -> Option<&[u8]> {
         match self {
@@ -349,11 +464,12 @@ impl JsString {
                 let start = *byte_start as usize;
                 parent.as_bytes().get(start..start + *byte_len as usize)
             }
-            Self::Cons { .. } => None,
+            Self::Cons { .. } | Self::Utf16 { .. } => None,
         }
     }
 
-    /// Returns a borrowed `&str` if this string is already inline, flat, shared, or sliced, or `None` for a rope.
+    /// Returns a borrowed `&str` if this string is already inline, flat, shared, or sliced,
+    /// or `None` for a rope or [`JsString::Utf16`].
     #[inline]
     pub fn as_flat_str(&self) -> Option<&str> {
         match self {
@@ -370,7 +486,7 @@ impl JsString {
                 let end = start + *byte_len as usize;
                 parent.get(start..end)
             }
-            Self::Cons { .. } => None,
+            Self::Cons { .. } | Self::Utf16 { .. } => None,
         }
     }
 }
@@ -937,7 +1053,7 @@ impl<'a> CollectionKeyRef<'a> {
     pub(crate) fn from_value(heap: &'a Heap, val: JsValue) -> Self {
         if let Some(n) = val.as_number() {
             Self::Number(mix_number_bits(canonical_number_bits(n)))
-        } else if let Some(s) = heap.as_str(val) {
+        } else if let Some(s) = heap.as_str_key(val) {
             Self::String(s)
         } else if let Some(b) = heap.as_js_bigint(val) {
             Self::BigInt(b)
@@ -1497,6 +1613,13 @@ pub enum ArrayIterKind {
 pub enum IteratorSource {
     /// Delegates to a JS object with a `.next()` method or a generator handle.
     Wrapped(JsValue),
+    /// Generic iterator record with `next` read once at `GetIterator` time.
+    Record {
+        /// Underlying iterator object (`[[Iterator]]`).
+        iter: JsValue,
+        /// Cached `next` method (`[[NextMethod]]`).
+        next: JsValue,
+    },
     /// Iterates elements of an `Array`.
     Array {
         /// Backing array handle.
@@ -1911,7 +2034,8 @@ impl Default for Heap {
 impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
-        let arena_bytes = (max_heap_bytes.saturating_mul(2) as u64).min(512 * 1024 * 1024);
+        let arena_bytes =
+            (max_heap_bytes.saturating_add(max_heap_bytes / 2) as u64).min(512 * 1024 * 1024);
         #[allow(clippy::unreachable)]
         let gc = Gc::new(GcConfig::new(arena_bytes)).unwrap_or_else(|_| {
             Gc::new(GcConfig::new(DEFAULT_MAX_HEAP_BYTES as u64)).unwrap_or_else(|_| unreachable!())
@@ -1970,6 +2094,57 @@ impl Heap {
         let words = self.arena_words();
         let slots = self.tables.embedder_slots_mut(words);
         (slots.as_mut_ptr(), slots.len())
+    }
+
+    /// Returns the number of usable arena blocks currently backing cells.
+    #[inline]
+    pub fn arena_blocks_count(&self) -> u32 {
+        self.gc.arena_used_blocks()
+    }
+
+    /// Returns the total number of block metadata slots in the arena.
+    #[inline]
+    pub fn arena_total_blocks(&self) -> u32 {
+        self.gc.arena_total_blocks()
+    }
+
+    /// Returns the virtual capacity of the word arena in bytes.
+    #[inline]
+    pub fn arena_capacity_bytes(&self) -> u64 {
+        self.gc.arena_capacity_bytes()
+    }
+
+    /// Returns the bytes covered by currently active arena blocks.
+    #[inline]
+    pub fn arena_committed_bytes(&self) -> u64 {
+        self.gc.arena_used_bytes()
+    }
+
+    /// Returns the capacity of the GC block metadata table in bytes.
+    #[inline]
+    pub fn arena_meta_bytes(&self) -> u64 {
+        self.gc.arena_meta_bytes()
+    }
+
+    /// Returns exact bytes held by allocated cells inside the arena.
+    #[inline]
+    pub fn arena_live_bytes(&self) -> u64 {
+        self.gc.live_bytes()
+    }
+
+    /// Returns non-arena side-table bytes currently accounted by the heap.
+    #[inline]
+    pub fn side_tables_bytes(&self) -> usize {
+        self.side_bytes
+    }
+
+    /// Returns the allocated capacity of the embedder slot array in bytes (`0` if unallocated).
+    #[inline]
+    pub fn embedder_slots_cap_bytes(&self) -> usize {
+        self.tables
+            .embedder_slots
+            .as_ref()
+            .map_or(0, |slots| slots.len() * std::mem::size_of::<u64>())
     }
 
     /// Sets the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`.
@@ -2825,8 +3000,36 @@ impl Heap {
         Ok(JsValue::from_handle(handle))
     }
 
+    /// Allocates a string from UTF-16 code units, preserving lone surrogates.
+    #[inline]
+    pub fn alloc_utf16_string(&mut self, units: &[u16]) -> EcmaResult<Handle> {
+        self.alloc_js_string(JsString::from_utf16(units))
+    }
+
+    /// Allocates a string from an owned `Vec<u16>`, preserving lone surrogates.
+    #[inline]
+    pub fn alloc_utf16_string_vec(&mut self, units: Vec<u16>) -> EcmaResult<Handle> {
+        self.alloc_js_string(JsString::from_utf16_vec(units))
+    }
+
+    /// Allocates a string from an atom-table property key, decoding [`UTF16_KEY_PREFIX`] if present.
+    #[inline]
+    pub fn alloc_str_from_key(&mut self, key: &str) -> EcmaResult<Handle> {
+        if let Some(units) = decode_utf16_key(key) {
+            self.alloc_utf16_string_vec(units)
+        } else {
+            self.alloc_str(key)
+        }
+    }
+
+    /// Allocates a string `JsValue` from an atom-table property key, decoding [`UTF16_KEY_PREFIX`] if present.
+    #[inline]
+    pub fn alloc_string_from_key(&mut self, key: &str) -> EcmaResult<JsValue> {
+        Ok(JsValue::from_handle(self.alloc_str_from_key(key)?))
+    }
+
     /// Concatenates two heap string handles, allocating a lazy [`JsString::Cons`] node when
-    /// the combined byte length meets [`CONS_MIN_BYTES`].
+    /// the combined byte length meets [`CONS_MIN_BYTES`] and no surrogate pair forms at the join.
     pub fn alloc_cons_string(&mut self, left: Handle, right: Handle) -> EcmaResult<Handle> {
         let (l_bytes, l_u16, l_ascii) = match self.js_string(left) {
             Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
@@ -2842,16 +3045,36 @@ impl Heap {
         if r_bytes == 0 {
             return Ok(left);
         }
+        let l_lone = !l_ascii && self.string_has_lone_surrogate(left);
+        let r_lone = !r_ascii && self.string_has_lone_surrogate(right);
+        let forms_surrogate_pair = l_lone
+            && r_lone
+            && self.last_code_unit(left).is_some_and(is_high_surrogate)
+            && self.first_code_unit(right).is_some_and(is_low_surrogate);
+        if forms_surrogate_pair {
+            let mut units = Vec::with_capacity(l_u16.saturating_add(r_u16));
+            self.append_utf16_to(left, &mut units);
+            self.append_utf16_to(right, &mut units);
+            return self.alloc_utf16_string_vec(units);
+        }
         let total_bytes = l_bytes.saturating_add(r_bytes);
         let total_u16 = l_u16.saturating_add(r_u16);
         let (Ok(byte_len), Ok(utf16_len)) = (u32::try_from(total_bytes), u32::try_from(total_u16))
         else {
+            if l_lone || r_lone {
+                let mut units = Vec::with_capacity(total_u16);
+                self.append_utf16_to(left, &mut units);
+                self.append_utf16_to(right, &mut units);
+                return self.alloc_utf16_string_vec(units);
+            }
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
             self.append_string_to(right, &mut buf);
             return self.alloc_js_string(JsString::from_flat(buf));
         };
-        if total_bytes <= INLINE_STR_MAX_BYTES
+        if !l_lone
+            && !r_lone
+            && total_bytes <= INLINE_STR_MAX_BYTES
             && let (Some(ls), Some(rs)) = (self.js_string(left), self.js_string(right))
             && let (Some(l_str), Some(r_str)) = (ls.as_flat_str(), rs.as_flat_str())
             && let Some(inline) =
@@ -2860,6 +3083,12 @@ impl Heap {
             return self.alloc_js_string(JsString::Inline(inline));
         }
         if total_bytes < CONS_MIN_BYTES {
+            if l_lone || r_lone {
+                let mut units = Vec::with_capacity(total_u16);
+                self.append_utf16_to(left, &mut units);
+                self.append_utf16_to(right, &mut units);
+                return self.alloc_utf16_string_vec(units);
+            }
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
             self.append_string_to(right, &mut buf);
@@ -2980,7 +3209,7 @@ impl Heap {
                 }
                 (Arc::clone(parent), abs_start, *is_ascii)
             }
-            JsString::Cons { .. } => {
+            JsString::Cons { .. } | JsString::Utf16 { .. } => {
                 return Err(EcmaError::TypeError("Expected string receiver".into()));
             }
         };
@@ -3009,6 +3238,155 @@ impl Heap {
         }))
     }
 
+    /// Returns `true` if `handle` is a string containing at least one lone surrogate.
+    pub fn string_has_lone_surrogate(&self, handle: Handle) -> bool {
+        let Some(s) = self.js_string(handle) else {
+            return false;
+        };
+        if s.is_ascii() {
+            return false;
+        }
+        if s.is_utf16() {
+            return true;
+        }
+        let JsString::Cons { left, right, .. } = s else {
+            return false;
+        };
+        let mut stack = vec![*right, *left];
+        while let Some(cur) = stack.pop() {
+            match self.js_string(cur) {
+                Some(JsString::Utf16 { .. }) => return true,
+                Some(JsString::Cons {
+                    left,
+                    right,
+                    is_ascii: false,
+                    ..
+                }) => {
+                    stack.push(*right);
+                    stack.push(*left);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns the first UTF-16 code unit of a string handle, or `None` if empty or not a string.
+    pub fn first_code_unit(&self, mut handle: Handle) -> Option<u16> {
+        loop {
+            match self.js_string(handle)? {
+                JsString::Cons { left, right, .. } => {
+                    if self.str_utf16_len(*left).unwrap_or(0) > 0 {
+                        handle = *left;
+                    } else {
+                        handle = *right;
+                    }
+                }
+                JsString::Utf16 { units } => return units.first().copied(),
+                s => return s.as_flat_str()?.encode_utf16().next(),
+            }
+        }
+    }
+
+    /// Returns the last UTF-16 code unit of a string handle, or `None` if empty or not a string.
+    pub fn last_code_unit(&self, mut handle: Handle) -> Option<u16> {
+        loop {
+            match self.js_string(handle)? {
+                JsString::Cons { left, right, .. } => {
+                    if self.str_utf16_len(*right).unwrap_or(0) > 0 {
+                        handle = *right;
+                    } else {
+                        handle = *left;
+                    }
+                }
+                JsString::Utf16 { units } => return units.last().copied(),
+                s => {
+                    return s.as_flat_str()?.chars().next_back().map(|ch| {
+                        let mut buf = [0u16; 2];
+                        let enc = ch.encode_utf16(&mut buf);
+                        enc[enc.len() - 1]
+                    });
+                }
+            }
+        }
+    }
+
+    /// Appends the UTF-16 code units of `handle` (walking any rope) to `out`.
+    pub fn append_utf16_to(&self, handle: Handle, out: &mut Vec<u16>) {
+        let mut stack = vec![handle];
+        while let Some(cur) = stack.pop() {
+            match self.js_string(cur) {
+                Some(JsString::Cons { left, right, .. }) => {
+                    stack.push(*right);
+                    stack.push(*left);
+                }
+                Some(JsString::Utf16 { units }) => {
+                    out.extend_from_slice(units);
+                }
+                Some(s) => {
+                    if let Some(flat) = s.as_flat_str() {
+                        out.extend(flat.encode_utf16());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Collects the UTF-16 code units of a string handle (walking any rope).
+    pub fn collect_utf16_units(&self, handle: Handle) -> Vec<u16> {
+        let cap = match self.js_string(handle) {
+            Some(s) => s.utf16_len(),
+            None => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(cap);
+        self.append_utf16_to(handle, &mut out);
+        out
+    }
+
+    /// Returns the UTF-16 code unit at `index` in a string handle, or `None` if out of bounds.
+    pub fn string_code_unit_at(&self, mut handle: Handle, mut index: usize) -> Option<u16> {
+        loop {
+            match self.js_string(handle)? {
+                JsString::Cons {
+                    left,
+                    right,
+                    utf16_len,
+                    ..
+                } => {
+                    if index >= *utf16_len as usize {
+                        return None;
+                    }
+                    let l_len = self.str_utf16_len(*left).unwrap_or(0);
+                    if index < l_len {
+                        handle = *left;
+                    } else {
+                        index -= l_len;
+                        handle = *right;
+                    }
+                }
+                JsString::Utf16 { units } => return units.get(index).copied(),
+                s => {
+                    let flat = s.as_flat_str()?;
+                    if s.is_ascii() {
+                        return flat.as_bytes().get(index).copied().map(u16::from);
+                    }
+                    return flat.encode_utf16().nth(index);
+                }
+            }
+        }
+    }
+
+    /// Returns the UTF-16 code units of a string `JsValue`, or `None` if not a string.
+    #[inline]
+    pub fn string_to_utf16_units(&self, value: JsValue) -> Option<Vec<u16>> {
+        let handle = value.as_handle()?;
+        if handle.kind() != HeapKind::String {
+            return None;
+        }
+        Some(self.collect_utf16_units(handle))
+    }
+
     fn append_string_to(&self, handle: Handle, out: &mut String) {
         let mut stack = vec![handle];
         while let Some(cur) = stack.pop() {
@@ -3016,6 +3394,9 @@ impl Heap {
                 Some(JsString::Cons { left, right, .. }) => {
                     stack.push(*right);
                     stack.push(*left);
+                }
+                Some(JsString::Utf16 { units }) => {
+                    out.push_str(&String::from_utf16_lossy(units));
                 }
                 Some(s) => {
                     if let Some(flat) = s.as_flat_str() {
@@ -3028,6 +3409,7 @@ impl Heap {
     }
 
     /// Iteratively materializes a [`JsString::Cons`] rope (or flat/sliced string) without recursion.
+    /// Lone surrogates are replaced with U+FFFD (lossy).
     pub fn collect_cons_string(&self, handle: Handle) -> String {
         let cap = match self.js_string(handle) {
             Some(s) => s.byte_len(),
@@ -3044,21 +3426,36 @@ impl Heap {
         self.js_string(handle).map(JsString::utf16_len)
     }
 
-    /// Flattens a [`JsString::Cons`] rope in place and returns its contiguous `&str`.
+    /// Flattens a [`JsString::Cons`] rope in place and returns its contiguous `&str`,
+    /// or `None` if the string contains a lone surrogate ([`JsString::Utf16`]).
     pub fn flatten_string(&mut self, handle: Handle) -> Option<&str> {
         self.flatten_string_info(handle).map(|(s, _)| s)
     }
 
     /// Flattens a [`JsString::Cons`] rope in place if needed and returns `(text, is_ascii)`.
+    /// Returns `None` if the string contains a lone surrogate ([`JsString::Utf16`]).
     pub fn flatten_string_info(&mut self, handle: Handle) -> Option<(&str, bool)> {
         if handle.kind() != HeapKind::String {
             return None;
         }
         let is_cons = matches!(self.js_string(handle)?, JsString::Cons { .. });
         if is_cons {
+            if self.string_has_lone_surrogate(handle) {
+                let units = self.collect_utf16_units(handle);
+                let js_str = JsString::from_utf16_vec(units);
+                let added_bytes = arena_store::string_side_cost(&js_str);
+                self.side_bytes = self.side_bytes.saturating_add(added_bytes);
+                if let Some(s) = self.js_string_mut(handle) {
+                    *s = js_str;
+                }
+                arena_store::sync_string_cell(&mut self.gc, &self.tables, handle.index());
+                return self
+                    .js_string(handle)
+                    .and_then(|s| Some((s.as_flat_str()?, s.is_ascii())));
+            }
             let flat = self.collect_cons_string(handle);
-            let added_bytes = flat.len();
             let js_str = JsString::from_flat(flat);
+            let added_bytes = arena_store::string_side_cost(&js_str);
             self.side_bytes = self.side_bytes.saturating_add(added_bytes);
             if let Some(s) = self.js_string_mut(handle) {
                 *s = js_str;
@@ -3092,6 +3489,23 @@ impl Heap {
             .with_proto(proto.map_or(0, Handle::index));
         let cell = self.alloc_arena_cell(arena_store::OBJ_CELL_WORDS, init)?;
         Ok(Handle::new(HeapKind::Object, cell))
+    }
+
+    /// Allocates an empty ordinary object with root shape and pre-sized overflow
+    /// slot storage when `overflow_cap > 0`.
+    pub(crate) fn alloc_object_with_overflow_cap(
+        &mut self,
+        proto: Option<Handle>,
+        overflow_cap: u32,
+    ) -> EcmaResult<Handle> {
+        let handle = self.alloc_object(proto)?;
+        if overflow_cap > 0
+            && let Ok(storage) =
+                arena_store::alloc_slots_cell(&mut self.gc, &mut self.tables, overflow_cap, &[])
+        {
+            self.gc.set_storage(handle.index(), storage);
+        }
+        Ok(handle)
     }
 
     /// Allocates an ordinary object with `shape` and up to `INLINE_PROP_SLOTS` initialized inline slots.
@@ -3152,13 +3566,20 @@ impl Heap {
         Ok(handle)
     }
 
-    /// Marks an ordinary object as having been installed as a prototype.
+    /// Marks any allocated cell as having been installed on a prototype chain.
     #[inline]
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
         let cell = handle.index();
-        if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8 {
+        if self.gc.is_allocated(cell) {
             arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::IS_PROTOTYPE, true);
         }
+    }
+
+    /// Returns `true` when `handle` is marked as being on a prototype chain.
+    #[inline]
+    pub(crate) fn is_prototype_cell(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE)
     }
 
     /// Marks a prototype object as watched by the VM's iteration-intact guard.
@@ -3204,9 +3625,43 @@ impl Heap {
         })))
     }
 
-    /// Returns the string contents if `handle` references a string object.
+    /// Returns the UTF-8 string contents if `handle` references a well-formed string object,
+    /// or `None` if it is not a string or contains a lone surrogate ([`JsString::Utf16`]).
     #[inline]
     pub fn get_string(&self, handle: Handle) -> Option<Cow<'_, str>> {
+        let s = self.js_string(handle)?;
+        match s.as_flat_str() {
+            Some(flat) => Some(Cow::Borrowed(flat)),
+            None => {
+                if self.string_has_lone_surrogate(handle) {
+                    return None;
+                }
+                Some(Cow::Owned(self.collect_cons_string(handle)))
+            }
+        }
+    }
+
+    /// Returns `(text, is_ascii)` if `handle` references a well-formed string object,
+    /// or `None` if it is not a string or contains a lone surrogate ([`JsString::Utf16`]).
+    #[inline]
+    pub fn get_string_info(&self, handle: Handle) -> Option<(Cow<'_, str>, bool)> {
+        let s = self.js_string(handle)?;
+        let is_ascii = s.is_ascii();
+        match s.as_flat_str() {
+            Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
+            None => {
+                if self.string_has_lone_surrogate(handle) {
+                    return None;
+                }
+                Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii))
+            }
+        }
+    }
+
+    /// Returns the string contents of `handle`, replacing any lone surrogates with U+FFFD.
+    /// Use only for output leaving the engine or number parsing.
+    #[inline]
+    pub fn get_string_lossy(&self, handle: Handle) -> Option<Cow<'_, str>> {
         let s = self.js_string(handle)?;
         match s.as_flat_str() {
             Some(flat) => Some(Cow::Borrowed(flat)),
@@ -3214,27 +3669,95 @@ impl Heap {
         }
     }
 
-    /// Returns `(text, is_ascii)` if `handle` references a string object.
+    /// Returns the property-key encoding of `handle`: normal UTF-8 for well-formed strings,
+    /// or [`UTF16_KEY_PREFIX`] + hex UTF-16 units for strings containing lone surrogates.
     #[inline]
-    pub fn get_string_info(&self, handle: Handle) -> Option<(Cow<'_, str>, bool)> {
+    pub fn get_string_key(&self, handle: Handle) -> Option<Cow<'_, str>> {
         let s = self.js_string(handle)?;
-        let is_ascii = s.is_ascii();
         match s.as_flat_str() {
-            Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
-            None => Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii)),
+            Some(flat) => Some(Cow::Borrowed(flat)),
+            None => {
+                if self.string_has_lone_surrogate(handle) {
+                    let units = self.collect_utf16_units(handle);
+                    Some(Cow::Owned(encode_utf16_key(&units)))
+                } else {
+                    Some(Cow::Owned(self.collect_cons_string(handle)))
+                }
+            }
         }
     }
 
-    /// Returns the string contents if `value` is a string handle.
+    /// Returns the UTF-8 string contents if `value` is a well-formed string handle,
+    /// or `None` if it is not a string or contains a lone surrogate.
     #[inline]
     pub fn as_str(&self, value: JsValue) -> Option<Cow<'_, str>> {
         self.get_string(value.as_handle()?)
     }
 
-    /// Returns `(text, is_ascii)` if `value` is a string handle.
+    /// Returns `(text, is_ascii)` if `value` is a well-formed string handle,
+    /// or `None` if it is not a string or contains a lone surrogate.
     #[inline]
     pub fn as_str_info(&self, value: JsValue) -> Option<(Cow<'_, str>, bool)> {
         self.get_string_info(value.as_handle()?)
+    }
+
+    /// Returns the string contents of `value`, replacing any lone surrogates with U+FFFD.
+    /// Use only for output leaving the engine or number parsing.
+    #[inline]
+    pub fn as_str_lossy(&self, value: JsValue) -> Option<Cow<'_, str>> {
+        self.get_string_lossy(value.as_handle()?)
+    }
+
+    /// Returns the property-key encoding of `value`.
+    #[inline]
+    pub fn as_str_key(&self, value: JsValue) -> Option<Cow<'_, str>> {
+        self.get_string_key(value.as_handle()?)
+    }
+
+    /// Exact ECMAScript equality for two string handles, handling [`JsString::Utf16`].
+    pub fn string_eq(&self, a: Handle, b: Handle) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(sa), Some(sb)) = (self.js_string(a), self.js_string(b)) else {
+            return false;
+        };
+        if sa.utf16_len() != sb.utf16_len() {
+            return false;
+        }
+        if let (Some(fa), Some(fb)) = (sa.as_flat_str(), sb.as_flat_str()) {
+            return fa == fb;
+        }
+        let a_lone = !sa.is_ascii() && self.string_has_lone_surrogate(a);
+        let b_lone = !sb.is_ascii() && self.string_has_lone_surrogate(b);
+        if a_lone != b_lone {
+            return false;
+        }
+        if !a_lone {
+            return self.collect_cons_string(a) == self.collect_cons_string(b);
+        }
+        self.collect_utf16_units(a) == self.collect_utf16_units(b)
+    }
+
+    /// Exact ECMAScript lexicographical comparison by UTF-16 code units.
+    pub fn string_cmp(&self, a: Handle, b: Handle) -> std::cmp::Ordering {
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
+        let (Some(sa), Some(sb)) = (self.js_string(a), self.js_string(b)) else {
+            return std::cmp::Ordering::Equal;
+        };
+        if sa.is_ascii() && sb.is_ascii() {
+            return match (sa.as_flat_str(), sb.as_flat_str()) {
+                (Some(fa), Some(fb)) => fa.cmp(fb),
+                _ => self
+                    .collect_cons_string(a)
+                    .cmp(&self.collect_cons_string(b)),
+            };
+        }
+        let ua = self.collect_utf16_units(a);
+        let ub = self.collect_utf16_units(b);
+        ua.cmp(&ub)
     }
 
     /// Charges delta bytes when a mutable container grows (arrays, maps, sets, object slots).
@@ -3681,7 +4204,7 @@ impl Heap {
         new_shape: ShapeId,
         slot: u32,
         val: JsValue,
-        expected_proto: Handle,
+        expected_proto: Option<Handle>,
     ) -> bool {
         if (slot as usize) >= INLINE_PROP_SLOTS {
             return false;
@@ -3692,6 +4215,7 @@ impl Heap {
         }
         let flags = self.gc.flags(cell);
         let slot_len = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+        let expected_proto_idx = expected_proto.map_or(0, |h| h.index());
         if ShapeId(self.gc.shape(cell)) != old_shape
             || slot_len != slot
             || !flags.contains(CellFlags::EXTENSIBLE)
@@ -3700,7 +4224,7 @@ impl Heap {
             || flags.contains(CellFlags::DICT_MODE)
             || !old_shape.is_plain()
             || !new_shape.is_plain()
-            || self.gc.proto(cell) != expected_proto.index()
+            || self.gc.proto(cell) != expected_proto_idx
         {
             return false;
         }
@@ -3709,6 +4233,54 @@ impl Heap {
             .write_value(cell, arena_store::OBJ_INLINE_OFFSET + slot, val.to_bits());
         self.gc
             .write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, (slot + 1) as u64);
+        true
+    }
+
+    /// Transitions a plain ordinary object from `old_shape` to `new_shape` by writing
+    /// `val` into inline or overflow slot `slot` with no name lookup.
+    #[inline]
+    pub(crate) fn transition_object_slot(
+        &mut self,
+        handle: Handle,
+        old_shape: ShapeId,
+        new_shape: ShapeId,
+        slot: u32,
+        val: JsValue,
+        expected_proto: Option<Handle>,
+    ) -> bool {
+        if (slot as usize) < INLINE_PROP_SLOTS {
+            return self.transition_object_inline_slot(
+                handle,
+                old_shape,
+                new_shape,
+                slot,
+                val,
+                expected_proto,
+            );
+        }
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return false;
+        }
+        let flags = self.gc.flags(cell);
+        let slot_len = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+        let expected_proto_idx = expected_proto.map_or(0, |h| h.index());
+        if ShapeId(self.gc.shape(cell)) != old_shape
+            || slot_len != slot
+            || !flags.contains(CellFlags::EXTENSIBLE)
+            || flags.contains(CellFlags::FROZEN)
+            || flags.contains(CellFlags::IS_PROTOTYPE)
+            || flags.contains(CellFlags::DICT_MODE)
+            || !old_shape.is_plain()
+            || !new_shape.is_plain()
+            || self.gc.proto(cell) != expected_proto_idx
+        {
+            return false;
+        }
+        if arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, val).is_err() {
+            return false;
+        }
+        self.gc.set_shape(cell, new_shape.0);
         true
     }
 

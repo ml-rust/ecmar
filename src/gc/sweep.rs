@@ -75,6 +75,9 @@ impl Gc {
         }
         if free == cells {
             self.space.release_run(b, 1);
+            if mode == SweepState::PendingFull {
+                self.arena.release_blocks_to_os(b, 1);
+            }
         } else if let Some(meta) = self.space.meta_mut(b) {
             meta.sweep = SweepState::Swept;
             meta.free_cells = free as u16;
@@ -134,6 +137,9 @@ impl Gc {
             if dead {
                 release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
                 self.space.release_run(b, blocks);
+                if collection == Collection::Full {
+                    self.arena.release_blocks_to_os(b, blocks);
+                }
                 self.space.large.swap_remove(i);
             } else {
                 i += 1;

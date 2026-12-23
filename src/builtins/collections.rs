@@ -176,7 +176,7 @@ fn get_promise_resolve(vm: &mut Vm, ctor: JsValue) -> EcmaResult<JsValue> {
 fn iterator_close_silent(vm: &mut Vm, iter_h: Handle) {
     let raw_iter = match vm.heap.iterator(iter_h) {
         Some(it) => match it.source {
-            IteratorSource::Wrapped(val) => Some(val),
+            IteratorSource::Wrapped(val) | IteratorSource::Record { iter: val, .. } => Some(val),
             _ => None,
         },
         _ => None,

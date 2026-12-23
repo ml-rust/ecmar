@@ -6,12 +6,15 @@ use super::state::{
     OsrCacheEntry,
 };
 use crate::atom::PropertyKey;
+use crate::bytecode::OpCode;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
     AsyncGenJob, CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry,
     PromiseReaction, PromiseState,
 };
 use crate::value::{Handle, HeapKind, JsValue};
+#[cfg(feature = "jit")]
+use crate::vm::state::FRAME_DERIVED_CTOR;
 use crate::vm::state::{
     AsyncContinuation, FRAME_ASYNC, FRAME_GENERATOR, Frame, FrameExit, Microtask, NativeCallable,
     TryHandler, Vm,
@@ -68,30 +71,8 @@ pub(crate) struct YieldStarSite {
 /// Returns `true` if a constructor return value should override the newly allocated instance.
 #[inline]
 fn is_constructor_object_override(val: JsValue) -> bool {
-    val.as_handle().is_some_and(|rh| {
-        matches!(
-            rh.kind(),
-            HeapKind::Object
-                | HeapKind::Array
-                | HeapKind::Function
-                | HeapKind::NativeFn
-                | HeapKind::Map
-                | HeapKind::Set
-                | HeapKind::RegExp
-                | HeapKind::Promise
-                | HeapKind::TypedArray
-                | HeapKind::ArrayBuffer
-                | HeapKind::SharedArrayBuffer
-                | HeapKind::DataView
-                | HeapKind::Generator
-                | HeapKind::Proxy
-                | HeapKind::WeakMap
-                | HeapKind::WeakSet
-                | HeapKind::WeakRef
-                | HeapKind::FinalizationRegistry
-                | HeapKind::Iterator
-        )
-    })
+    val.as_handle()
+        .is_some_and(|rh| rh.kind().is_ctor_object_override())
 }
 
 /// Maximum prototype-chain hops before breaking to prevent cycles.
@@ -868,38 +849,6 @@ impl Vm {
         }
         self.write_reg(frame_idx, dst, JsValue::from_bool(false));
         Ok(())
-    }
-
-    /// Executes `OpCode::In`, walking the prototype chain with a cycle guard
-    /// and invoking `Proxy` `has` traps on prototype objects.
-    pub(super) fn exec_in(&mut self, raw_key: JsValue, obj: JsValue) -> EcmaResult<bool> {
-        let Some(handle) = obj.as_handle().filter(|_| Self::is_js_object(obj)) else {
-            return Err(EcmaError::TypeError(
-                "Cannot use 'in' operator to search for a property in a non-object".into(),
-            ));
-        };
-        let raw_key = if let Some(kh) = raw_key.as_handle()
-            && !matches!(
-                kh.kind(),
-                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-            ) {
-            self.with_temp_roots(&[obj], |vm| vm.to_primitive_hint(raw_key, "string"))?
-        } else {
-            raw_key
-        };
-        let key_str = self.to_property_key(raw_key).into_owned();
-        if let Some(proxy_h) = self.find_proto_proxy_for_has(handle, &key_str) {
-            let key_val = if raw_key
-                .as_handle()
-                .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::Symbol))
-            {
-                raw_key
-            } else {
-                self.heap.alloc_string(&key_str)?
-            };
-            return crate::builtins::proxy_has(self, proxy_h, key_val);
-        }
-        Ok(self.has_property_str(obj, &key_str))
     }
 
     /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `key`.
@@ -1703,6 +1652,12 @@ impl Vm {
             .extras(frame_idx)
             .filter(|f| !f.with_stack.is_empty())
             .map(|f| Box::new(f.with_stack.clone()));
+        let active_fn = if binds_lexical {
+            self.active_function_of_frame(frame_idx)
+                .filter(|&h| self.heap.func(h).is_some_and(|f| f.super_ctor().is_some()))
+        } else {
+            None
+        };
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             context,
@@ -1717,7 +1672,38 @@ impl Vm {
             bound_new_target,
             captured_with_stack,
         }))?;
+        if let Some(af) = active_fn
+            && let Some(mut f) = self.heap.func_mut(handle)
+        {
+            f.set_active_fn(Some(af));
+        }
         Ok(JsValue::from_handle(handle))
+    }
+
+    /// Returns the active constructor/function handle for `frame_idx`.
+    /// For arrow functions inside derived constructors, returns the captured
+    /// enclosing derived constructor handle.
+    pub(crate) fn active_function_of_frame(&self, frame_idx: usize) -> Option<Handle> {
+        let callee_h = self.frames.get(frame_idx)?.callee.as_handle()?;
+        if let Some(func) = self.heap.func(callee_h)
+            && let Some(active) = func.active_fn()
+        {
+            return Some(active);
+        }
+        Some(callee_h)
+    }
+
+    /// Resolves the `super()` target constructor as `ActiveFunction.[[GetPrototypeOf]]()`.
+    pub(super) fn resolve_super_ctor(&mut self, frame_idx: usize) -> EcmaResult<JsValue> {
+        let Some(active_fn) = self.active_function_of_frame(frame_idx) else {
+            return Err(EcmaError::TypeError(
+                "Super constructor is not callable".into(),
+            ));
+        };
+        match self.prototype_of_handle(active_fn)? {
+            Some(proto_h) => Ok(JsValue::from_handle(proto_h)),
+            None => Ok(JsValue::null()),
+        }
     }
 
     /// Executes `OpCode::New`.
@@ -1799,7 +1785,7 @@ impl Vm {
             } else {
                 proto
             };
-            self.heap.mark_as_prototype(final_proto);
+            self.mark_proto_chain_as_prototype(final_proto);
             let instance = self.heap.alloc_object(Some(final_proto))?;
             let inst_val = JsValue::from_handle(instance);
             let root_mark = self.save_roots();
@@ -1826,7 +1812,7 @@ impl Vm {
                         )
                     })
                     .unwrap_or(proto);
-                self.heap.mark_as_prototype(final_proto);
+                self.mark_proto_chain_as_prototype(final_proto);
             }
             if is_constructor_object_override(result) {
                 if final_proto != proto
@@ -1908,10 +1894,19 @@ impl Vm {
             ctor_proto.or(self.object_proto)
         };
         if let Some(p) = proto {
-            self.heap.mark_as_prototype(p);
+            self.mark_proto_chain_as_prototype(p);
         }
         let nt = new_target.unwrap_or(ctor);
-        let instance = self.heap.alloc_object(proto)?;
+        let overflow_cap = self
+            .protos
+            .get(proto_id as usize)
+            .map_or(0, Self::proto_ctor_overflow_cap);
+        let instance = if overflow_cap > 0 {
+            self.heap
+                .alloc_object_with_overflow_cap(proto, overflow_cap)?
+        } else {
+            self.heap.alloc_object(proto)?
+        };
         let inst_val = JsValue::from_handle(instance);
         let root_mark = self.save_roots();
         self.push_root(inst_val);
@@ -2784,13 +2779,32 @@ impl Vm {
         let Some(h) = sync.as_handle().filter(|_| Self::is_js_object(sync)) else {
             return Err(EcmaError::TypeError("Iterator is not an object".into()));
         };
+        // Unwrap `IteratorSource::Record` so `AsyncFromSync` holds the real sync iterator
+        // (for `.return`/`.throw` lookup with the right `this`) and its already-fetched `next`.
+        let (sync, precached_next) = if h.kind() == HeapKind::Iterator
+            && let Some((iter, next)) = self.heap.iterator(h).and_then(|it| match it.source {
+                crate::heap::IteratorSource::Record { iter, next } => Some((iter, next)),
+                _ => None,
+            }) {
+            (iter, Some(next))
+        } else {
+            (sync, None)
+        };
+        let Some(h) = sync.as_handle().filter(|_| Self::is_js_object(sync)) else {
+            return Err(EcmaError::TypeError("Iterator is not an object".into()));
+        };
         let root_mark = self.save_roots();
         self.push_root(sync);
+        if let Some(n) = precached_next {
+            self.push_root(n);
+        }
         let engine_stepped = (h.kind() == HeapKind::Iterator
             && crate::builtins::is_builtin_source_iterator(self, h)
             && !self.array_props.contains_key(&h))
             || (h.kind() == HeapKind::Generator && self.is_sync_generator_intrinsic_next(h));
-        let next = if engine_stepped {
+        let next = if let Some(n) = precached_next {
+            Ok(n)
+        } else if engine_stepped {
             Ok(JsValue::undefined())
         } else {
             match self.own_data_fast(h, self.wk.next) {
@@ -3019,7 +3033,26 @@ impl Vm {
             return self.make_async_from_sync(sync);
         }
         match h.kind() {
-            HeapKind::Generator | HeapKind::Iterator => Ok(val),
+            HeapKind::Generator => Ok(val),
+            HeapKind::Iterator => {
+                if matches!(
+                    self.heap.iterator(h),
+                    Some(it) if matches!(it.source, crate::heap::IteratorSource::Record { .. })
+                ) {
+                    return Ok(val);
+                }
+                if crate::builtins::is_builtin_source_iterator(self, h) {
+                    if let Some(next_fn) = crate::builtins::builtin_next_override(self, h)? {
+                        return self.wrap_iterator_record_with_next(val, next_fn);
+                    }
+                    return Ok(val);
+                }
+                if is_ys {
+                    self.wrap_yield_star_iter(val)
+                } else {
+                    self.wrap_iterator_record(val)
+                }
+            }
             HeapKind::Map | HeapKind::Set if crate::builtins::has_default_iteration(self, h) => {
                 let source = if h.kind() == HeapKind::Map {
                     crate::heap::IteratorSource::Map { map: h, index: 0 }
@@ -3036,7 +3069,7 @@ impl Vm {
                     let iter = if is_ys {
                         self.wrap_yield_star_iter(iter)?
                     } else {
-                        iter
+                        self.wrap_iterator_record(iter)?
                     };
                     return Ok(iter);
                 }
@@ -3049,51 +3082,41 @@ impl Vm {
                     let iter = if is_ys {
                         self.wrap_yield_star_iter(val)?
                     } else {
-                        val
+                        self.wrap_iterator_record(val)?
                     };
                     return Ok(iter);
                 }
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
-            HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
-                let default_array_iter =
-                    h.kind() == HeapKind::Array && self.array_has_default_iterator(h);
-                if h.kind() == HeapKind::Array
-                    && !default_array_iter
-                    && let Some(key) = self.symbol_iterator_name()
-                {
-                    let method = if self.array_props_len > 0 && self.array_props.contains_key(&h) {
-                        self.get_prop_ic(val, &key, u32::MAX, 0)?
-                    } else {
-                        self.get_proto_property(self.array_proto, val, &key)?
-                    };
-                    if method.is_nullish() {
-                        return Err(EcmaError::TypeError("Object is not iterable".into()));
-                    }
-                    let is_default = self
-                        .array_values_method()
-                        .is_some_and(|v| v.to_bits() == method.to_bits());
-                    if !is_default {
-                        if !Self::is_callable_value(method) {
-                            return Err(EcmaError::TypeError(
-                                "Symbol.iterator is not a function".into(),
-                            ));
-                        }
-                        let iter = self.call_value(method, val, &[])?;
-                        let iter = if is_ys {
-                            self.wrap_yield_star_iter(iter)?
-                        } else {
-                            iter
-                        };
-                        return Ok(iter);
-                    }
-                }
-                // Default iteration: an internal iterator, never visible to user code
-                // except through `ArrayIteratorPrototype` method lookups.
-                let iter = crate::builtins::make_builtin_iterator(self, h)?;
-                if default_array_iter {
+            HeapKind::Array => {
+                if self.can_fast_iterate_array(h) {
+                    // Fast path chosen ONCE at loop entry.
+                    let iter = crate::builtins::make_builtin_iterator(self, h)?;
                     self.record_fast_array_iter(iter, h);
+                    return Ok(JsValue::from_handle(iter));
                 }
+                let Some(key) = self.symbol_iterator_name() else {
+                    return Err(EcmaError::TypeError("Object is not iterable".into()));
+                };
+                // Walk the array's REAL prototype chain (never hardcoded `self.array_proto`).
+                let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
+                if method.is_nullish() {
+                    return Err(EcmaError::TypeError("Object is not iterable".into()));
+                }
+                if !Self::is_callable_value(method) {
+                    return Err(EcmaError::TypeError(
+                        "Symbol.iterator is not a function".into(),
+                    ));
+                }
+                let iter = self.call_value(method, val, &[])?;
+                if is_ys {
+                    self.wrap_yield_star_iter(iter)
+                } else {
+                    self.wrap_iterator_record(iter)
+                }
+            }
+            HeapKind::String | HeapKind::TypedArray => {
+                let iter = crate::builtins::make_builtin_iterator(self, h)?;
                 Ok(JsValue::from_handle(iter))
             }
             _ => {
@@ -3101,7 +3124,7 @@ impl Vm {
                     let iter = if is_ys {
                         self.wrap_yield_star_iter(iter)?
                     } else {
-                        iter
+                        self.wrap_iterator_record(iter)?
                     };
                     return Ok(iter);
                 }
@@ -3110,26 +3133,71 @@ impl Vm {
         }
     }
 
-    /// Returns `%Array.prototype.values%` as currently stored on `Array.prototype`.
-    fn array_values_method(&self) -> Option<JsValue> {
-        let ap = self.array_proto?;
-        self.heap
-            .get_own_property_key(ap, self.wk.values, &self.shapes)
-            .filter(|v| {
-                v.as_handle()
-                    .is_some_and(|h| h.kind() == HeapKind::NativeFn)
-            })
+    /// Reads `iter.next` once at `GetIterator` time and wraps `(iter, next)` in an
+    /// `IteratorSource::Record` so later mutations to `iter.next` do not affect this loop.
+    fn wrap_iterator_record(&mut self, iter: JsValue) -> EcmaResult<JsValue> {
+        if let Some(ih) = iter.as_handle().filter(|h| h.kind() == HeapKind::Iterator) {
+            if matches!(
+                self.heap.iterator(ih),
+                Some(it) if matches!(it.source, crate::heap::IteratorSource::Record { .. })
+            ) {
+                return Ok(iter);
+            }
+            if crate::builtins::is_builtin_source_iterator(self, ih) {
+                if let Some(next_fn) = crate::builtins::builtin_next_override(self, ih)? {
+                    return self.wrap_iterator_record_with_next(iter, next_fn);
+                }
+                return Ok(iter);
+            }
+        }
+        if let Some(gh) = iter.as_handle().filter(|h| h.kind() == HeapKind::Generator)
+            && self.is_sync_generator_intrinsic_next(gh)
+        {
+            return Ok(iter);
+        }
+        if !Self::is_js_object(iter) {
+            return Err(EcmaError::TypeError("Iterator is not an object".into()));
+        }
+        let root_mark = self.save_roots();
+        self.push_root(iter);
+        let next_res = self.get_prop_ic(iter, "next", u32::MAX, 0);
+        self.restore_roots(root_mark);
+        let next_fn = next_res?;
+        self.wrap_iterator_record_with_next(iter, next_fn)
     }
 
-    /// Returns `true` when `arr` resolves `[Symbol.iterator]` to the unmodified
-    /// `Array.prototype.values` and `%ArrayIteratorPrototype%.next` is unmodified.
+    fn wrap_iterator_record_with_next(
+        &mut self,
+        iter: JsValue,
+        next: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let root_mark = self.save_roots();
+        self.push_root(iter);
+        self.push_root(next);
+        let rec = self
+            .heap
+            .alloc(HeapObject::Iterator(crate::heap::JsIterator {
+                source: crate::heap::IteratorSource::Record { iter, next },
+            }));
+        self.restore_roots(root_mark);
+        Ok(JsValue::from_handle(rec?))
+    }
+
+    /// Single `GetIterator` fast-path predicate for arrays.
+    ///
+    /// Returns `true` iff:
+    /// 1. `ITER_INTACT_ARRAY` is set,
+    /// 2. the array's real prototype is `self.array_proto`, and
+    /// 3. the array has no own property bag (no own `Symbol.iterator` or accessors).
     #[inline]
-    pub(crate) fn array_has_default_iterator(&self, arr: Handle) -> bool {
+    pub(crate) fn can_fast_iterate_array(&self, arr: Handle) -> bool {
         if (self.iteration_intact & Self::ITER_INTACT_ARRAY) == 0 {
             return false;
         }
-        !((self.array_props_len > 0 && self.array_props.contains_key(&arr))
-            || self.instance_protos.contains_key(&arr))
+        if self.array_props_len > 0 && self.array_props.contains_key(&arr) {
+            return false;
+        }
+        self.effective_builtin_proto(arr, self.array_proto) == self.array_proto
     }
 
     /// Returns the `for-of` head that starts at `ls` with `IteratorNext`.
@@ -3281,13 +3349,32 @@ impl Vm {
         }
         if ih.kind() == HeapKind::Iterator {
             self.sync_fast_array_iter(ih);
+            if let Some((iter, next_fn)) = self.heap.iterator(ih).and_then(|it| match it.source {
+                crate::heap::IteratorSource::Record { iter, next } => Some((iter, next)),
+                _ => None,
+            }) {
+                if !Self::is_callable_value(next_fn) {
+                    return Err(EcmaError::TypeError(
+                        "Iterator next is not a function".into(),
+                    ));
+                }
+                return self
+                    .call_value(next_fn, iter, &[input])
+                    .map(IterStep::Object);
+            }
             if let Some((sync, next)) = crate::builtins::async_from_sync_parts(self, ih) {
                 return self
                     .async_from_sync_next_opt(sync, next, (!input.is_undefined()).then_some(input))
                     .map(IterStep::Object);
             }
             if crate::builtins::is_builtin_source_iterator(self, ih) {
-                if let Some(next_fn) = crate::builtins::builtin_next_override(self, ih)? {
+                let is_array_iter = matches!(
+                    self.heap.iterator(ih),
+                    Some(it) if matches!(it.source, crate::heap::IteratorSource::Array { .. })
+                );
+                if !is_array_iter
+                    && let Some(next_fn) = crate::builtins::builtin_next_override(self, ih)?
+                {
                     return self
                         .call_value(next_fn, iter_v, &[input])
                         .map(IterStep::Object);
@@ -3298,7 +3385,8 @@ impl Vm {
                 }
                 return crate::builtins::make_iter_result(self, value, done).map(IterStep::Object);
             }
-            let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
+            let proto = crate::builtins::iterator_instance_proto(self, ih);
+            let next_fn = self.get_proto_property(proto, iter_v, "next")?;
             return self
                 .call_value(next_fn, iter_v, &[input])
                 .map(IterStep::Object);
@@ -3409,7 +3497,7 @@ impl Vm {
             return;
         };
         if let Some(p) = target {
-            self.heap.mark_as_prototype(p);
+            self.mark_proto_chain_as_prototype(p);
         }
         if let Some(mut o) = self.heap.obj_mut(oh) {
             o.set_proto(target);
@@ -5370,13 +5458,63 @@ impl Vm {
         )
     }
 
+    /// Returns `true` when `proto_id` may read `new.target` directly, via `super()`,
+    /// via direct `eval`, or through a nested closure (such as an arrow function).
     #[cfg(feature = "jit")]
+    fn proto_needs_new_target(&self, proto_id: u32) -> bool {
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return false;
+        };
+        if proto.eval_allow_new_target || proto.eval_allow_super_call {
+            return true;
+        }
+        proto.code.iter().any(|op| {
+            matches!(
+                op,
+                OpCode::LoadNewTarget { .. }
+                    | OpCode::SuperCall { .. }
+                    | OpCode::SuperCallSpread { .. }
+                    | OpCode::MakeClosure { .. }
+            )
+        })
+    }
+
+    /// Counts distinct `this.<prop> =` / `DefineOwnPropIc` writes in `proto` and
+    /// returns the overflow slot count to pre-reserve beyond `INLINE_PROP_SLOTS`.
+    pub(crate) fn proto_ctor_overflow_cap(proto: &crate::bytecode::FunctionProto) -> u32 {
+        let mut this_reg: Option<u16> = None;
+        let mut names: [u16; 32] = [0; 32];
+        let mut count: usize = 0;
+        for &op in proto.code.iter() {
+            match op {
+                OpCode::LoadThis { dst } => {
+                    this_reg = Some(dst);
+                }
+                OpCode::SetPropIc { obj, name_idx, .. }
+                | OpCode::DefineOwnPropIc { obj, name_idx, .. }
+                    if this_reg == Some(obj)
+                        && count < names.len()
+                        && !names[..count].contains(&name_idx) =>
+                {
+                    names[count] = name_idx;
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        count.saturating_sub(crate::heap::INLINE_PROP_SLOTS).min(32) as u32
+    }
+
+    #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_exec_native_jit(
         &mut self,
         callee: JsValue,
         proto_id: u32,
         args: &[JsValue],
         this_val: JsValue,
+        new_target: JsValue,
+        is_derived_ctor: bool,
         context: Option<Handle>,
     ) -> Option<EcmaResult<JsValue>> {
         if !self.sync_jit {
@@ -5445,6 +5583,9 @@ impl Vm {
             None
         };
         let mut frame = Frame::new(proto_id, 0, reg_count as usize, this_val);
+        if is_derived_ctor {
+            frame.flags |= FRAME_DERIVED_CTOR;
+        }
         frame.callee = callee;
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
@@ -5454,6 +5595,12 @@ impl Vm {
             Ok(idx) => idx,
             Err(err) => return Some(Err(err)),
         };
+        if !new_target.is_undefined()
+            && (is_derived_ctor || self.proto_needs_new_target(proto_id))
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
+        {
+            e.new_target = new_target;
+        }
         {
             let regs = self.frame_regs_mut(frame_idx);
             for i in 0..param_count {

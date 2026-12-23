@@ -135,15 +135,19 @@ impl LiveProtoIc {
     }
 }
 
-/// Cached shape-transition entry for adding a new inline own property to an ordinary object.
+/// Cached shape-transition entry for adding a new own property (inline or overflow) to an ordinary object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransitionIcEntry {
     /// Receiver shape before adding the property.
     pub old_shape: ShapeId,
     /// Receiver shape after adding the property.
     pub new_shape: ShapeId,
-    /// Inline slot index written (`< INLINE_PROP_SLOTS`).
+    /// Slot index written (may be `>= INLINE_PROP_SLOTS` for overflow storage).
     pub slot: u32,
+    /// Receiver's immediate `[[Prototype]]` handle (`None` for `null` prototype).
+    pub proto: Option<Handle>,
+    /// `Vm::proto_epoch` when this transition was proved safe.
+    pub proto_epoch: u64,
 }
 
 /// Hit/miss counters for an inline cache site or aggregated across a VM.
@@ -166,7 +170,8 @@ pub struct PropertyIc {
     proto_count: u8,
     setter_entries: [Option<ProtoSetterIcEntry>; MAX_POLY_ENTRIES],
     setter_count: u8,
-    transition: Option<TransitionIcEntry>,
+    transitions: [Option<TransitionIcEntry>; MAX_POLY_ENTRIES],
+    transition_count: u8,
 }
 
 impl Default for PropertyIc {
@@ -191,26 +196,93 @@ impl PropertyIc {
             proto_count: 0,
             setter_entries: [None; MAX_POLY_ENTRIES],
             setter_count: 0,
-            transition: None,
+            transitions: [None; MAX_POLY_ENTRIES],
+            transition_count: 0,
         }
     }
 
-    /// Returns the cached shape-transition entry, if any.
+    /// Returns the first cached shape-transition entry, if any.
     #[inline]
     pub const fn transition_entry(&self) -> Option<TransitionIcEntry> {
-        self.transition
+        self.transitions[0]
     }
 
-    /// Records a shape-transition entry for this site.
+    /// Returns all polymorphic shape-transition cache slots.
+    #[inline]
+    pub const fn transition_entries(&self) -> &[Option<TransitionIcEntry>; MAX_POLY_ENTRIES] {
+        &self.transitions
+    }
+
+    /// Returns the number of populated shape-transition cache entries.
+    #[inline]
+    pub const fn transition_count(&self) -> usize {
+        self.transition_count as usize
+    }
+
+    /// Looks up a cached shape-transition entry matching shape, prototype, and epoch.
+    #[inline]
+    pub fn lookup_transition(
+        &self,
+        old_shape: ShapeId,
+        proto: Option<Handle>,
+        proto_epoch: u64,
+    ) -> Option<TransitionIcEntry> {
+        let count = self.transition_count as usize;
+        for slot in &self.transitions[..count] {
+            if let Some(entry) = *slot
+                && entry.proto_epoch == proto_epoch
+                && entry.old_shape == old_shape
+                && entry.proto == proto
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Records a shape-transition entry for this site (up to [`MAX_POLY_ENTRIES`]).
     ///
-    /// Returns `true` when the cached entry was newly populated or updated.
+    /// Returns `true` when the cached entries were newly populated or updated.
     #[inline]
     pub fn record_transition(&mut self, entry: TransitionIcEntry) -> bool {
-        if self.transition == Some(entry) {
-            return false;
+        let count = self.transition_count as usize;
+        if count > 0
+            && self.transitions[..count]
+                .iter()
+                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
+        {
+            self.transitions = [None; MAX_POLY_ENTRIES];
+            self.transitions[0] = Some(entry);
+            self.transition_count = 1;
+            return true;
         }
-        self.transition = Some(entry);
-        true
+        for slot in &mut self.transitions[..count] {
+            if let Some(existing) = slot
+                && existing.old_shape == entry.old_shape
+                && existing.proto == entry.proto
+            {
+                if *existing == entry {
+                    return false;
+                }
+                *existing = entry;
+                return true;
+            }
+        }
+        if count < MAX_POLY_ENTRIES {
+            self.transitions[count] = Some(entry);
+            self.transition_count = (count + 1) as u8;
+            true
+        } else {
+            self.transitions[MAX_POLY_ENTRIES - 1] = Some(entry);
+            true
+        }
+    }
+
+    /// Clears all cached shape-transition entries for this site.
+    #[inline]
+    pub fn clear_transitions(&mut self) {
+        self.transitions = [None; MAX_POLY_ENTRIES];
+        self.transition_count = 0;
     }
 
     /// Returns the first cached prototype-chain entry, if any.

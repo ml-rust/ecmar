@@ -331,15 +331,104 @@ fn arg_to_string(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
     to_string_coerc(vm, val)
 }
 
+fn check_no_lone_surrogate(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let prim = vm.to_primitive_hint(val, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    if let Some(h) = prim
+        .as_handle()
+        .filter(|h| h.kind() == crate::value::HeapKind::String)
+        && vm.heap.string_has_lone_surrogate(h)
+    {
+        return Err(uri_error(vm, "URI malformed"));
+    }
+    Ok(vm.format_value(prim))
+}
+
 fn global_encode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
+    let input = check_no_lone_surrogate(vm, args)?;
     vm.heap.alloc_string(encode_uri_impl(&input, true))
 }
 
-fn global_decode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
-    let decoded = decode_uri_impl(vm, &input, true)?;
+fn decode_uri_preserving_surrogates(
+    vm: &mut Vm,
+    args: &[JsValue],
+    preserve_reserved: bool,
+) -> EcmaResult<JsValue> {
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let prim = vm.to_primitive_hint(val, "string")?;
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    if let Some(h) = prim
+        .as_handle()
+        .filter(|h| h.kind() == crate::value::HeapKind::String)
+        && vm.heap.string_has_lone_surrogate(h)
+    {
+        let units = vm.heap.collect_utf16_units(h);
+        let mut out = Vec::with_capacity(units.len());
+        let mut chunk = Vec::new();
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if crate::heap::is_high_surrogate(u) {
+                if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                    chunk.push(u);
+                    chunk.push(units[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if !chunk.is_empty() {
+                    let s = String::from_utf16_lossy(&chunk);
+                    let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
+                    out.extend(dec.encode_utf16());
+                    chunk.clear();
+                }
+                out.push(u);
+                i += 1;
+            } else if crate::heap::is_low_surrogate(u) {
+                if !chunk.is_empty() {
+                    let s = String::from_utf16_lossy(&chunk);
+                    let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
+                    out.extend(dec.encode_utf16());
+                    chunk.clear();
+                }
+                out.push(u);
+                i += 1;
+            } else {
+                chunk.push(u);
+                i += 1;
+            }
+        }
+        if !chunk.is_empty() {
+            let s = String::from_utf16_lossy(&chunk);
+            let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
+            out.extend(dec.encode_utf16());
+        }
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
+    let input = vm.format_value(prim);
+    let decoded = decode_uri_impl(vm, &input, preserve_reserved)?;
     vm.heap.alloc_string(decoded)
+}
+
+fn global_decode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    decode_uri_preserving_surrogates(vm, args, true)
 }
 
 fn global_encode_uri_component(
@@ -347,7 +436,7 @@ fn global_encode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
+    let input = check_no_lone_surrogate(vm, args)?;
     vm.heap.alloc_string(encode_uri_impl(&input, false))
 }
 
@@ -356,9 +445,7 @@ fn global_decode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
-    let decoded = decode_uri_impl(vm, &input, false)?;
-    vm.heap.alloc_string(decoded)
+    decode_uri_preserving_surrogates(vm, args, false)
 }
 
 fn global_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -94,6 +94,10 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::Yield { dst, .. }
         | OpCode::GetIterator { dst, .. }
         | OpCode::IteratorNext { dst, .. }
+        | OpCode::GetSuperBase { dst, .. }
+        | OpCode::GetSuperProp { dst, .. }
+        | OpCode::GetSuperPropIc { dst, .. }
+        | OpCode::SetSuperProp { dst, .. }
         | OpCode::ImportMeta { dst }
         | OpCode::DynamicImport { dst, .. }
         | OpCode::DeleteProp { dst, .. } => dst == reg,
@@ -782,12 +786,13 @@ impl Vm {
         #[cfg(feature = "jit")]
         if !is_async
             && !has_with
-            && effective_new_target.is_undefined()
             && let Some(res) = self.try_exec_native_jit(
                 JsValue::from_handle(handle),
                 proto_id,
                 args,
                 effective_this,
+                effective_new_target,
+                is_derived_ctor,
                 context,
             )
         {
@@ -1156,6 +1161,177 @@ impl Vm {
         self.shapes.atoms.key(name.as_deref().unwrap_or(""))
     }
 
+    /// Reads static-key `super.prop` using a prototype-chain inline cache guarded by
+    /// `home`'s shape, direct prototype, and global `proto_epoch`.
+    pub(crate) fn get_super_prop_ic(
+        &mut self,
+        home_val: JsValue,
+        key_idx: u16,
+        recv_val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<JsValue> {
+        if let Some(home_h) = home_val.as_handle()
+            && home_h.kind() == HeapKind::Object
+            && let Some((home_shape, home_proto)) = self
+                .heap
+                .obj(home_h)
+                .filter(|o| !o.is_dict())
+                .map(|o| (o.shape(), o.proto()))
+            && let Some(entry) = self
+                .protos
+                .get(proto_id as usize)
+                .and_then(|p| p.ics.get(ic_idx as usize))
+                .and_then(|ic| {
+                    let count = ic.proto_count();
+                    ic.proto_entries()[..count]
+                        .iter()
+                        .copied()
+                        .flatten()
+                        .find(|e| {
+                            e.receiver_kind == HeapKind::Object
+                                && e.proto_epoch == self.proto_epoch
+                                && e.receiver_shape == home_shape
+                                && e.expected_proto == home_proto
+                                && e.getter.is_none()
+                        })
+                })
+            && let Some(val) = self
+                .heap
+                .obj(entry.holder_handle)
+                .filter(|h| !h.is_dict())
+                .and_then(|h| {
+                    if h.shape().has_accessor()
+                        && self
+                            .shapes
+                            .slot_attrs(h.shape(), entry.holder_slot)
+                            .is_accessor()
+                    {
+                        return None;
+                    }
+                    self.heap
+                        .get_object_slot(entry.holder_handle, entry.holder_slot)
+                })
+        {
+            self.stats.ic_hits += 1;
+            return Ok(val);
+        }
+
+        let Some(home_h) = home_val.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) else {
+            return Err(EcmaError::TypeError(
+                "Cannot convert undefined or null to object".into(),
+            ));
+        };
+        let proto = self.prototype_of_handle(home_h)?;
+        let base_val = proto.map_or_else(JsValue::null, JsValue::from_handle);
+        let name_arc = self.read_const_str_arc(proto_id, key_idx);
+        let key_val = match name_arc.as_deref() {
+            Some(s) => self.heap.alloc_string(s)?,
+            None => JsValue::undefined(),
+        };
+        let out = crate::builtins::reflect_get_value(self, base_val, key_val, recv_val)?;
+
+        if home_h.kind() == HeapKind::Object
+            && let Some(proto_h) = proto
+            && let Some((home_shape, home_proto)) = self
+                .heap
+                .obj(home_h)
+                .filter(|o| !o.is_dict())
+                .map(|o| (o.shape(), o.proto()))
+            && home_proto == Some(proto_h)
+            && name_arc.is_some()
+        {
+            let key = self.const_key(proto_id, key_idx);
+            let mut cur = Some(proto_h);
+            let mut guard = 0usize;
+            let mut resolved = None;
+            while let Some(h) = cur {
+                if guard > 64 {
+                    break;
+                }
+                guard += 1;
+                match self.heap.cell(h) {
+                    Some(crate::heap::CellRef::Object(o)) if !o.is_dict() => {
+                        if let Some(slot) = self.shapes.lookup_key(o.shape(), key) {
+                            if !self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                                resolved = Some((h, slot));
+                            }
+                            break;
+                        }
+                        cur = o.proto();
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((holder_h, holder_slot)) = resolved {
+                self.heap.mark_as_prototype(home_h);
+                let mut mcur = Some(proto_h);
+                let mut mguard = 0usize;
+                while let Some(h) = mcur {
+                    if mguard > 64 {
+                        break;
+                    }
+                    mguard += 1;
+                    self.heap.mark_as_prototype(h);
+                    if h == holder_h {
+                        break;
+                    }
+                    mcur = self.heap.obj(h).and_then(|o| o.proto());
+                }
+                let entry = crate::ic::ProtoIcEntry {
+                    receiver_kind: HeapKind::Object,
+                    receiver_shape: home_shape,
+                    expected_proto: home_proto,
+                    holder_handle: holder_h,
+                    holder_slot,
+                    getter: None,
+                    getter_proto_id: None,
+                    getter_has_context: false,
+                    fast_getter_id: None,
+                    proto_epoch: self.proto_epoch,
+                };
+                if let Some(proto_meta) = self.protos.get_mut(proto_id as usize) {
+                    let prev_count = proto_meta
+                        .ics
+                        .get(ic_idx as usize)
+                        .map_or(0, |ic| ic.proto_count());
+                    let prev_live = proto_meta.live_proto_ics.get(ic_idx as usize).copied();
+                    if proto_meta
+                        .ics
+                        .get_mut(ic_idx as usize)
+                        .is_some_and(|ic| ic.record_proto(entry))
+                    {
+                        let new_count = proto_meta
+                            .ics
+                            .get(ic_idx as usize)
+                            .map_or(0, |ic| ic.proto_count());
+                        let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
+                        let in_place = prev_count == 1
+                            && new_count == 1
+                            && prev_live.is_some_and(|p| {
+                                p.proto_epoch != u64::MAX
+                                    && p.getter_proto_id == new_live.getter_proto_id
+                                    && p.fast_getter_id == new_live.fast_getter_id
+                            });
+                        if let Some(live) = proto_meta.live_proto_ics.get_mut(ic_idx as usize) {
+                            *live = new_live;
+                        }
+                        if !in_place {
+                            proto_meta.ic_epoch = proto_meta.ic_epoch.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub(crate) fn read_const_str_arc(
         &self,
         proto_id: u32,
@@ -1166,7 +1342,7 @@ impl Vm {
             .and_then(|p| p.constants.get(idx as usize))
             .and_then(|c| match c {
                 Constant::String(s) => Some(std::sync::Arc::clone(s)),
-                Constant::Number(_) | Constant::BigInt(_) => None,
+                Constant::Utf16String(_) | Constant::Number(_) | Constant::BigInt(_) => None,
             })
     }
 
@@ -1399,7 +1575,7 @@ impl Vm {
                         }
                         Ok(None)
                     }
-                    Some(Constant::String(_) | Constant::BigInt(_)) => {
+                    Some(Constant::String(_) | Constant::Utf16String(_) | Constant::BigInt(_)) => {
                         self.frames[frame_idx].ip = ip;
                         let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
                         res.map(|h| {
@@ -1438,7 +1614,9 @@ impl Vm {
                             .get(n_idx)
                             .and_then(|c| match c {
                                 Constant::String(s) => Some(s.as_ref()),
-                                Constant::Number(_) | Constant::BigInt(_) => None,
+                                Constant::Utf16String(_)
+                                | Constant::Number(_)
+                                | Constant::BigInt(_) => None,
                             })
                             .unwrap_or("")
                             .to_owned();
@@ -1496,7 +1674,9 @@ impl Vm {
                             .get(name_idx as usize)
                             .and_then(|c| match c {
                                 Constant::String(s) => Some(s.as_ref()),
-                                Constant::Number(_) | Constant::BigInt(_) => None,
+                                Constant::Utf16String(_)
+                                | Constant::Number(_)
+                                | Constant::BigInt(_) => None,
                             })
                             .unwrap_or("")
                             .to_owned();
@@ -2838,7 +3018,7 @@ impl Vm {
             OpCode::SuperCall {
                 dst,
                 this_reg: _,
-                callee,
+                callee: _,
                 base,
                 argc,
             } => {
@@ -2852,33 +3032,8 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
+                let f = self.resolve_super_ctor(frame_idx)?;
                 let nt = self.frames.new_target(frame_idx);
-                let f = nt
-                    .as_handle()
-                    .and_then(|start| {
-                        let mut cur = Some(start);
-                        let mut guard = 0usize;
-                        while let Some(h) = cur {
-                            if guard > 64 {
-                                break;
-                            }
-                            guard += 1;
-                            if let Some(func) = self.heap.func(h) {
-                                if func.proto_id() == self.frames[frame_idx].proto_id {
-                                    return Some(
-                                        func.proto()
-                                            .map(JsValue::from_handle)
-                                            .unwrap_or_else(JsValue::null),
-                                    );
-                                }
-                                cur = func.proto();
-                            } else {
-                                break;
-                            }
-                        }
-                        None
-                    })
-                    .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
                     .and_then(|h| match self.heap.native_fn(h) {
@@ -2915,7 +3070,7 @@ impl Vm {
                     && no.proto() != Some(op)
                 {
                     no.set_proto(Some(op));
-                    self.heap.mark_as_prototype(op);
+                    self.mark_proto_chain_as_prototype(op);
                 }
                 self.write_reg(frame_idx, dst, out);
             }
@@ -3023,7 +3178,7 @@ impl Vm {
             OpCode::SuperCallSpread {
                 dst,
                 this_reg: _,
-                callee,
+                callee: _,
                 args_arr,
             } => {
                 let cur_this = self
@@ -3036,33 +3191,8 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
+                let f = self.resolve_super_ctor(frame_idx)?;
                 let nt = self.frames.new_target(frame_idx);
-                let f = nt
-                    .as_handle()
-                    .and_then(|start| {
-                        let mut cur = Some(start);
-                        let mut guard = 0usize;
-                        while let Some(h) = cur {
-                            if guard > 64 {
-                                break;
-                            }
-                            guard += 1;
-                            if let Some(func) = self.heap.func(h) {
-                                if func.proto_id() == self.frames[frame_idx].proto_id {
-                                    return Some(
-                                        func.proto()
-                                            .map(JsValue::from_handle)
-                                            .unwrap_or_else(JsValue::null),
-                                    );
-                                }
-                                cur = func.proto();
-                            } else {
-                                break;
-                            }
-                        }
-                        None
-                    })
-                    .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
                     .and_then(|h| match self.heap.native_fn(h) {
@@ -3103,7 +3233,7 @@ impl Vm {
                     && no.proto() != Some(op)
                 {
                     no.set_proto(Some(op));
-                    self.heap.mark_as_prototype(op);
+                    self.mark_proto_chain_as_prototype(op);
                 }
                 self.write_reg(frame_idx, dst, out);
             }
@@ -3154,7 +3284,7 @@ impl Vm {
                     .cloned();
                 let val = match c {
                     Some(Constant::Number(n)) => JsValue::from_f64(n),
-                    Some(Constant::String(_) | Constant::BigInt(_)) => {
+                    Some(Constant::String(_) | Constant::Utf16String(_) | Constant::BigInt(_)) => {
                         let h = self.get_or_alloc_const_string(proto_id, u32::from(idx))?;
                         JsValue::from_handle(h)
                     }
@@ -3555,6 +3685,64 @@ impl Vm {
                 sub_ctor,
                 super_ctor,
             } => self.exec_inherit_class(frame_idx, sub_ctor, super_ctor)?,
+            OpCode::GetSuperBase { dst, home } => {
+                let home_val = self.read_reg(frame_idx, home);
+                let Some(home_h) = home_val.as_handle().filter(|h| {
+                    !matches!(
+                        h.kind(),
+                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                    )
+                }) else {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert undefined or null to object".into(),
+                    ));
+                };
+                let proto = self.prototype_of_handle(home_h)?;
+                self.write_reg(
+                    frame_idx,
+                    dst,
+                    proto.map_or_else(JsValue::null, JsValue::from_handle),
+                );
+            }
+            OpCode::GetSuperProp {
+                dst,
+                base,
+                key,
+                receiver,
+            } => {
+                let base_val = self.read_reg(frame_idx, base);
+                let key_val = self.read_reg(frame_idx, key);
+                let recv_val = self.read_reg(frame_idx, receiver);
+                let out = crate::builtins::reflect_get_value(self, base_val, key_val, recv_val)?;
+                self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::GetSuperPropIc {
+                dst,
+                home,
+                key_idx,
+                receiver,
+                ic_idx,
+            } => {
+                let home_val = self.read_reg(frame_idx, home);
+                let recv_val = self.read_reg(frame_idx, receiver);
+                let out = self.get_super_prop_ic(home_val, key_idx, recv_val, proto_id, ic_idx)?;
+                self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::SetSuperProp {
+                dst,
+                base,
+                key,
+                val,
+                receiver,
+            } => {
+                let base_val = self.read_reg(frame_idx, base);
+                let key_val = self.read_reg(frame_idx, key);
+                let val_val = self.read_reg(frame_idx, val);
+                let recv_val = self.read_reg(frame_idx, receiver);
+                let out =
+                    crate::builtins::reflect_set_value(self, base_val, key_val, val_val, recv_val)?;
+                self.write_reg(frame_idx, dst, out);
+            }
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                 self.exec_add_prim(frame_idx, dst, a, b)?;
             }
@@ -3822,7 +4010,7 @@ impl Vm {
             OpCode::In { dst, a, b } => {
                 let key = self.read_reg(frame_idx, a);
                 let obj = self.read_reg(frame_idx, b);
-                let has = self.op_in(key, obj)?;
+                let has = self.op_in_unified(key, obj)?;
                 self.write_reg(frame_idx, dst, has);
             }
             OpCode::Instanceof { dst, a, b } => {
@@ -4424,8 +4612,11 @@ impl Vm {
         if let (Some(ia), Some(ib)) = (lprim.as_int(), rprim.as_int()) {
             return Ok(Some(ia.cmp(&ib)));
         }
-        if let (Some(sa), Some(sb)) = (self.heap.as_str(lprim), self.heap.as_str(rprim)) {
-            return Ok(Some(sa.encode_utf16().cmp(sb.encode_utf16())));
+        if let (Some(ha), Some(hb)) = (lprim.as_handle(), rprim.as_handle())
+            && ha.kind() == HeapKind::String
+            && hb.kind() == HeapKind::String
+        {
+            return Ok(Some(self.heap.string_cmp(ha, hb)));
         }
         if let (Some(ba), Some(sb)) = (self.heap.as_js_bigint(lprim), self.heap.as_str(rprim)) {
             return Ok(crate::bigint::JsBigInt::parse_js_str(&sb).map(|bb| ba.cmp(&bb)));

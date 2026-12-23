@@ -32,14 +32,17 @@ pub(super) struct CellInfo {
 /// Block metadata and block-level allocation.
 #[derive(Debug)]
 pub(super) struct Space {
-    /// Metadata indexed by `offset >> 11`, one entry per arena block.
+    /// Metadata indexed by `offset >> 11`, grown lazily as blocks are claimed.
+    /// Blocks at index `>= metas.len()` within `1..usable_end` are implicitly `Empty`.
     pub(super) metas: Vec<BlockMeta>,
+    /// Total number of blocks in the backing arena.
+    pub(super) total_blocks: u32,
     /// One past the last block the heap limit allows.
     pub(super) usable_end: u32,
     /// Blocks currently in the empty pool.
     pub(super) empty_count: u32,
-    /// Next-fit start position for single-block requests.
-    rover: u32,
+    /// Lower-bound hint for first-fit single-block allocation.
+    first_empty_hint: u32,
     /// Per-class block lists.
     pub(super) classes: [ClassBlocks; NUM_SIZE_CLASSES],
     /// Head blocks of large cells.
@@ -49,25 +52,19 @@ pub(super) struct Space {
 impl Space {
     /// Creates the block table for `arena` with at most `max_heap_bytes` of usable blocks.
     ///
-    /// Block 0 holds the null cell and is never allocated.
+    /// Block 0 holds the null cell and is never allocated. Metadata for blocks
+    /// `1..usable_end` is allocated lazily on first claim.
     pub(super) fn new(arena: &Arena, max_heap_bytes: u64) -> Self {
-        let total = (arena.len_words() >> BLOCK_SHIFT) as u32;
+        let total_blocks = (arena.len_words() >> BLOCK_SHIFT) as u32;
         let limit = max_heap_bytes.div_ceil(BLOCK_BYTES).max(1);
-        let usable_end = u64::from(total).min(limit.saturating_add(1)) as u32;
-        let mut metas = Vec::with_capacity(total as usize);
-        for b in 0..total {
-            let usage = if b == 0 || b >= usable_end {
-                BlockUse::Reserved
-            } else {
-                BlockUse::Empty
-            };
-            metas.push(BlockMeta::new(usage));
-        }
+        let usable_end = u64::from(total_blocks).min(limit.saturating_add(1)) as u32;
+        let metas = vec![BlockMeta::new(BlockUse::Reserved)];
         Self {
             metas,
+            total_blocks,
             usable_end,
             empty_count: usable_end.saturating_sub(1),
-            rover: 1,
+            first_empty_hint: 1,
             classes: std::array::from_fn(|_| ClassBlocks::default()),
             large: Vec::new(),
         }
@@ -85,16 +82,16 @@ impl Space {
         self.metas.get_mut(b as usize)
     }
 
-    /// Takes one empty block from the pool (next fit).
+    /// Takes the lowest-index empty block from the pool (first fit), keeping
+    /// touched arena pages packed at the front of the address space.
     pub(super) fn take_block(&mut self, usage: BlockUse) -> Option<u32> {
         if self.empty_count == 0 {
             return None;
         }
-        let span = self.usable_end.saturating_sub(1);
-        for step in 0..span {
-            let b = 1 + (self.rover - 1 + step) % span;
+        let start = self.first_empty_hint.max(1);
+        for b in start..self.usable_end {
             if self.is_empty_block(b) {
-                self.rover = if b + 1 >= self.usable_end { 1 } else { b + 1 };
+                self.first_empty_hint = b.saturating_add(1);
                 self.claim(b, usage);
                 return Some(b);
             }
@@ -127,22 +124,38 @@ impl Space {
 
     /// Returns `count` blocks starting at `start` to the empty pool.
     pub(super) fn release_run(&mut self, start: u32, count: u32) {
+        let mut released_any = false;
         for b in start..start.saturating_add(count) {
             if let Some(meta) = self.meta_mut(b)
                 && !matches!(meta.usage, BlockUse::Empty | BlockUse::Reserved)
             {
                 *meta = BlockMeta::new(BlockUse::Empty);
                 self.empty_count += 1;
+                released_any = true;
             }
+        }
+        if released_any && start >= 1 {
+            self.first_empty_hint = self.first_empty_hint.min(start);
         }
     }
 
     fn is_empty_block(&self, b: u32) -> bool {
-        self.meta(b).is_some_and(|m| m.usage == BlockUse::Empty)
+        if b == 0 || b >= self.usable_end {
+            return false;
+        }
+        self.meta(b).is_none_or(|m| m.usage == BlockUse::Empty)
     }
 
     fn claim(&mut self, b: u32, usage: BlockUse) {
-        if let Some(meta) = self.meta_mut(b) {
+        if b == 0 || b >= self.usable_end {
+            return;
+        }
+        let idx = b as usize;
+        if idx >= self.metas.len() {
+            self.metas
+                .resize_with(idx + 1, || BlockMeta::new(BlockUse::Empty));
+        }
+        if let Some(meta) = self.metas.get_mut(idx) {
             *meta = BlockMeta::new(usage);
             self.empty_count -= 1;
         }
@@ -220,11 +233,12 @@ mod tests {
     fn usable_blocks_follow_limit() -> Result<(), GcError> {
         // 5 blocks of limit in an 8-block arena: block 0 reserved, 1..=5 usable.
         let (_, s) = space(5)?;
-        assert_eq!(s.metas.len(), 8);
+        assert_eq!(s.total_blocks, 8);
+        assert_eq!(s.metas.len(), 1);
         assert_eq!(s.usable_end, 6);
         assert_eq!(s.empty_count, 5);
         assert_eq!(s.metas[0].usage, BlockUse::Reserved);
-        assert_eq!(s.metas[6].usage, BlockUse::Reserved);
+        assert!(!s.is_empty_block(6));
         // A power-of-two limit loses one block to the null cell.
         let (_, s) = space(8)?;
         assert_eq!(s.usable_end, 8);

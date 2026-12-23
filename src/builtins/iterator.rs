@@ -50,6 +50,7 @@ const ARRAY_ITER_PROTO_KEY: &str = "\0[[ArrayIteratorPrototype]]";
 const STRING_ITER_PROTO_KEY: &str = "\0[[StringIteratorPrototype]]";
 const MAP_ITER_PROTO_KEY: &str = "\0[[MapIteratorPrototype]]";
 const SET_ITER_PROTO_KEY: &str = "\0[[SetIteratorPrototype]]";
+const REGEXP_STRING_ITER_PROTO_KEY: &str = "\0[[RegExpStringIteratorPrototype]]";
 const ITER_HELPER_PROTO_KEY: &str = "\0[[IteratorHelperPrototype]]";
 const WRAP_FOR_VALID_ITER_PROTO_KEY: &str = "\0[[WrapForValidIteratorPrototype]]";
 const ASYNC_FROM_SYNC_PROTO_KEY: &str = "\0[[AsyncFromSyncIteratorPrototype]]";
@@ -225,7 +226,8 @@ pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
             | IteratorSource::TakeOp { .. }
             | IteratorSource::DropOp { .. }
             | IteratorSource::FlatMapOp { .. }
-            | IteratorSource::Wrapped(_) => ITER_HELPER_PROTO_KEY,
+            | IteratorSource::Wrapped(_)
+            | IteratorSource::Record { .. } => ITER_HELPER_PROTO_KEY,
         },
         _ => return Some(iter_proto),
     };
@@ -267,10 +269,17 @@ pub(crate) fn set_iter_proto(vm: &Vm) -> Option<Handle> {
         .and_then(|v| v.as_handle())
 }
 
+/// Returns `%RegExpStringIteratorPrototype%` when installed.
+pub(super) fn regexp_string_iter_proto(vm: &Vm) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    vm.heap
+        .get_own_property(iter_proto, REGEXP_STRING_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+}
+
 /// Installs `Iterator` global, `Iterator.from`, and `Iterator.prototype` helpers.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn, i32); 16] = [
-        ("next", iter_next_method, 0),
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 15] = [
         ("map", iter_map, 1),
         ("filter", iter_filter, 1),
         ("take", iter_take, 1),
@@ -359,6 +368,13 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "Array Iterator",
         tag_key_ref,
     )?;
+    if let Some(arr_proto) = vm
+        .heap
+        .get_own_property(proto, ARRAY_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+    {
+        define_proto_method(vm, arr_proto, "next", iter_next_method, 0)?;
+    }
     alloc_iter_sub_proto(
         vm,
         proto,
@@ -366,8 +382,35 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "String Iterator",
         tag_key_ref,
     )?;
+    if let Some(str_proto) = vm
+        .heap
+        .get_own_property(proto, STRING_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+    {
+        define_proto_method(vm, str_proto, "next", iter_next_method, 0)?;
+    }
     alloc_iter_sub_proto(vm, proto, MAP_ITER_PROTO_KEY, "Map Iterator", tag_key_ref)?;
     alloc_iter_sub_proto(vm, proto, SET_ITER_PROTO_KEY, "Set Iterator", tag_key_ref)?;
+    alloc_iter_sub_proto(
+        vm,
+        proto,
+        REGEXP_STRING_ITER_PROTO_KEY,
+        "RegExp String Iterator",
+        tag_key_ref,
+    )?;
+    if let Some(re_proto) = vm
+        .heap
+        .get_own_property(proto, REGEXP_STRING_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+    {
+        define_proto_method(
+            vm,
+            re_proto,
+            "next",
+            super::date_symbol_regex::regexp_string_iterator_next,
+            0,
+        )?;
+    }
     alloc_iter_sub_proto(
         vm,
         proto,
@@ -380,6 +423,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .get_own_property(proto, ITER_HELPER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
     {
+        define_proto_method(vm, helper_proto, "next", iter_next_method, 0)?;
         define_proto_method(vm, helper_proto, "return", iter_return_method, 0)?;
     }
     alloc_iter_sub_proto(
@@ -580,7 +624,7 @@ pub(crate) fn make_builtin_iterator(vm: &mut Vm, h: Handle) -> EcmaResult<Handle
         HeapKind::String => IteratorSource::String {
             text: vm
                 .heap
-                .get_string(h)
+                .get_string_key(h)
                 .map(std::borrow::Cow::into_owned)
                 .unwrap_or_default(),
             index: 0,
@@ -591,38 +635,101 @@ pub(crate) fn make_builtin_iterator(vm: &mut Vm, h: Handle) -> EcmaResult<Handle
 }
 
 /// Wraps any iterable or iterator into a `HeapObject::Iterator` handle.
+fn wrap_record_handle(vm: &mut Vm, iter: JsValue) -> EcmaResult<Handle> {
+    if let Some(ih) = iter.as_handle().filter(|h| h.kind() == HeapKind::Iterator) {
+        if matches!(
+            vm.heap.iterator(ih),
+            Some(it) if matches!(it.source, IteratorSource::Record { .. })
+        ) {
+            return Ok(ih);
+        }
+        if is_builtin_source_iterator(vm, ih) {
+            if let Some(next_fn) = builtin_next_override(vm, ih)? {
+                let root_mark = vm.save_roots();
+                vm.push_root(iter);
+                vm.push_root(next_fn);
+                let rec = vm.heap.alloc(HeapObject::Iterator(JsIterator {
+                    source: IteratorSource::Record {
+                        iter,
+                        next: next_fn,
+                    },
+                }));
+                vm.restore_roots(root_mark);
+                return rec;
+            }
+            return Ok(ih);
+        }
+    }
+    if let Some(gh) = iter.as_handle().filter(|h| h.kind() == HeapKind::Generator)
+        && vm.is_sync_generator_intrinsic_next(gh)
+    {
+        return vm.heap.alloc(HeapObject::Iterator(JsIterator {
+            source: IteratorSource::Wrapped(iter),
+        }));
+    }
+    if !is_js_object(iter) {
+        return Err(EcmaError::TypeError(
+            "Iterator result is not an object".into(),
+        ));
+    }
+    let root_mark = vm.save_roots();
+    vm.push_root(iter);
+    let next_res = vm.get_prop_ic(iter, "next", u32::MAX, 0);
+    vm.restore_roots(root_mark);
+    let next_fn = next_res?;
+    let root_mark = vm.save_roots();
+    vm.push_root(iter);
+    vm.push_root(next_fn);
+    let rec = vm.heap.alloc(HeapObject::Iterator(JsIterator {
+        source: IteratorSource::Record {
+            iter,
+            next: next_fn,
+        },
+    }));
+    vm.restore_roots(root_mark);
+    rec
+}
+
 pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Handle> {
     vm.ensure_iteration_guard();
     let Some(h) = val.as_handle() else {
         return Err(EcmaError::TypeError("Value is not iterable".into()));
     };
     if h.kind() == HeapKind::Iterator {
-        return Ok(h);
+        return wrap_record_handle(vm, val);
     }
     let source = match h.kind() {
         HeapKind::Array => {
-            if vm.array_props.contains_key(&h)
-                && let Some(iter) = vm.lookup_symbol_iterator(val, false)?
-            {
-                let Some(ih) = iter.as_handle() else {
-                    return Err(EcmaError::TypeError(
-                        "Iterator result is not an object".into(),
-                    ));
+            if vm.can_fast_iterate_array(h) {
+                IteratorSource::Array { array: h, index: 0 }
+            } else {
+                let Some(key) = vm.symbol_iterator_name() else {
+                    return Err(EcmaError::TypeError("Object is not iterable".into()));
                 };
-                if ih.kind() == HeapKind::Iterator {
-                    return Ok(ih);
+                // Walk the array's REAL prototype chain (never hardcoded `array_proto`).
+                let method = vm.get_prop_ic(val, &key, u32::MAX, 0)?;
+                if method.is_nullish() {
+                    return Err(EcmaError::TypeError("Object is not iterable".into()));
                 }
-                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
-                    source: IteratorSource::Wrapped(iter),
-                }));
+                if !Vm::is_callable_value(method) {
+                    return Err(EcmaError::TypeError(
+                        "Symbol.iterator is not a function".into(),
+                    ));
+                }
+                let iter = vm.call_value(method, val, &[])?;
+                return wrap_record_handle(vm, iter);
             }
-            IteratorSource::Array { array: h, index: 0 }
         }
         HeapKind::TypedArray => IteratorSource::TypedArray { array: h, index: 0 },
         HeapKind::String => {
+            if vm.iteration_intact & Vm::ITER_INTACT_STRING == 0
+                && let Some(iter) = vm.lookup_symbol_iterator(val, false)?
+            {
+                return wrap_record_handle(vm, iter);
+            }
             let text = vm
                 .heap
-                .get_string(h)
+                .get_string_key(h)
                 .map(std::borrow::Cow::into_owned)
                 .unwrap_or_default();
             IteratorSource::String { text, index: 0 }
@@ -636,46 +743,24 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         HeapKind::Generator => IteratorSource::Wrapped(val),
         HeapKind::Object | HeapKind::Proxy => {
             if ACTIVE_MAKE_ITER.with(|s| s.borrow().contains(&h)) {
-                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
-                    source: IteratorSource::Wrapped(val),
-                }));
+                return wrap_record_handle(vm, val);
             }
             ACTIVE_MAKE_ITER.with(|s| s.borrow_mut().push(h));
             let _guard = ActiveMakeIterGuard;
             if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
-                let Some(ih) = iter.as_handle() else {
-                    return Err(EcmaError::TypeError(
-                        "Iterator result is not an object".into(),
-                    ));
-                };
-                if ih.kind() == HeapKind::Iterator {
-                    return Ok(ih);
-                }
-                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
-                    source: IteratorSource::Wrapped(iter),
-                }));
+                return wrap_record_handle(vm, iter);
             }
             if h.kind() == HeapKind::Object
                 && vm.heap.get_own_property(h, "next", &vm.shapes).is_some()
             {
-                IteratorSource::Wrapped(val)
+                return wrap_record_handle(vm, val);
             } else {
                 return Err(EcmaError::TypeError("Object is not iterable".into()));
             }
         }
         _ => {
             if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
-                let Some(ih) = iter.as_handle() else {
-                    return Err(EcmaError::TypeError(
-                        "Iterator result is not an object".into(),
-                    ));
-                };
-                if ih.kind() == HeapKind::Iterator {
-                    return Ok(ih);
-                }
-                return vm.heap.alloc(HeapObject::Iterator(JsIterator {
-                    source: IteratorSource::Wrapped(iter),
-                }));
+                return wrap_record_handle(vm, iter);
             }
             return Err(EcmaError::TypeError("Value is not iterable".into()));
         }
@@ -718,18 +803,6 @@ fn is_intrinsic_iter_next(vm: &Vm, val: JsValue) -> bool {
         Some(crate::vm::NativeCallable::Builtin(f, _))
             if std::ptr::fn_addr_eq(*f, iter_next_method as crate::vm::BuiltinFn)
     )
-}
-
-fn array_iter_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
-    vm.ensure_iteration_guard();
-    if vm.iteration_intact & Vm::ITER_INTACT_ARRAY != 0 {
-        return Ok(None);
-    }
-    let next_fn = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
-    if is_intrinsic_iter_next(vm, next_fn) {
-        return Ok(None);
-    }
-    Ok(Some(next_fn))
 }
 
 /// Returns `true` when `iter_h` iterates a built-in collection directly.
@@ -840,16 +913,20 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
 
 /// Advances a `HeapObject::Iterator` handle by one step, returning `Ok(Some(val))` or `Ok(None)`.
 ///
-/// For `IteratorSource::Array`, respects overrides of `ArrayIteratorPrototype.next`
-/// (or `Iterator.prototype.next`).
+/// `GetIterator` decides fast vs generic once at loop entry; fast `IteratorSource::Array`
+/// loops do not re-test `ITER_INTACT_ARRAY` per step.
 pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
     vm.sync_fast_array_iter(iter_h);
-    let is_array = matches!(
-        vm.heap.iterator(iter_h),
-        Some(it) if matches!(it.source, IteratorSource::Array { .. })
-    );
-    if is_array && let Some(next_fn) = array_iter_next_override(vm, iter_h)? {
-        let res = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[])?;
+    if let Some((iter, next_fn)) = vm.heap.iterator(iter_h).and_then(|it| match it.source {
+        IteratorSource::Record { iter, next } => Some((iter, next)),
+        _ => None,
+    }) {
+        if !Vm::is_callable_value(next_fn) {
+            return Err(EcmaError::TypeError(
+                "Iterator next is not a function".into(),
+            ));
+        }
+        let res = vm.call_value(next_fn, iter, &[])?;
         return read_iter_result_value(vm, res);
     }
     next_iterator_value_intrinsic(vm, iter_h)
@@ -860,6 +937,35 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
     if let Some(it) = vm.heap.iterator_mut(iter_h)
         && let IteratorSource::String { text, index } = &mut it.source
     {
+        if let Some(hex) = text.strip_prefix(crate::heap::UTF16_KEY_PREFIX) {
+            let byte_off = (*index).saturating_mul(4);
+            let Some(hi_str) = hex.get(byte_off..byte_off + 4) else {
+                return Ok(None);
+            };
+            let Ok(hi) = u16::from_str_radix(hi_str, 16) else {
+                return Ok(None);
+            };
+            if crate::heap::is_high_surrogate(hi)
+                && let Some(lo_str) = hex.get(byte_off + 4..byte_off + 8)
+                && let Ok(lo) = u16::from_str_radix(lo_str, 16)
+                && crate::heap::is_low_surrogate(lo)
+            {
+                *index += 2;
+                let cp = 0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut utf8 = [0u8; 4];
+                    return Ok(Some(vm.heap.alloc_string(&*ch.encode_utf8(&mut utf8))?));
+                }
+            }
+            *index += 1;
+            return if hi < 128 {
+                Ok(Some(vm.get_or_alloc_ascii_char(hi as u8)?))
+            } else {
+                Ok(Some(JsValue::from_handle(
+                    vm.heap.alloc_utf16_string(&[hi])?,
+                )))
+            };
+        }
         let Some(ch) = text.get(*index..).and_then(|rest| rest.chars().next()) else {
             return Ok(None);
         };
@@ -873,21 +979,47 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
     };
     match src {
         IteratorSource::Array { array, index } => {
-            let elem = match vm.heap.array(array) {
-                Some(a) => a.get(index).copied(),
-                _ => None,
-            };
-            if let Some(v) = elem {
-                if let Some(it) = vm.heap.iterator_mut(iter_h) {
-                    it.source = IteratorSource::Array {
-                        array,
-                        index: index + 1,
-                    };
+            let has_bag = vm.array_props_len > 0 && vm.array_props.contains_key(&array);
+            let len = if has_bag {
+                let len_val = vm.get_property(JsValue::from_handle(array), "length")?;
+                let raw = vm.to_number_checked(len_val)?;
+                if raw.is_nan() || raw <= 0.0 {
+                    0
+                } else if raw >= 4_294_967_295.0 {
+                    4_294_967_295
+                } else {
+                    raw.trunc() as usize
                 }
-                Ok(Some(v))
             } else {
-                Ok(None)
+                vm.heap.array_len(array).unwrap_or(0)
+            };
+            if index >= len {
+                return Ok(None);
             }
+            let elem = if !has_bag {
+                vm.heap.array(array).and_then(|a| a.get(index).copied())
+            } else {
+                None
+            };
+            if let Some(it) = vm.heap.iterator_mut(iter_h) {
+                it.source = IteratorSource::Array {
+                    array,
+                    index: index + 1,
+                };
+            }
+            if let Some(v) = elem
+                && !v.is_empty()
+            {
+                return Ok(Some(v));
+            }
+            // Hole or array gained own properties/accessors: perform normal `Get(array, index)`.
+            let arr_val = JsValue::from_handle(array);
+            let v = if let Ok(i) = i32::try_from(index) {
+                vm.get_index(arr_val, JsValue::from_int(i))?
+            } else {
+                vm.get_property(arr_val, &index.to_string())?
+            };
+            Ok(Some(v))
         }
         IteratorSource::TypedArray { array, index } => {
             let ta = match vm.heap.typed_array(array) {
@@ -1000,6 +1132,15 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
         IteratorSource::AsyncFromSync { .. } => Err(EcmaError::TypeError(
             "Expected a synchronous iterator".into(),
         )),
+        IteratorSource::Record { iter, next } => {
+            if !Vm::is_callable_value(next) {
+                return Err(EcmaError::TypeError(
+                    "Iterator next is not a function".into(),
+                ));
+            }
+            let step = vm.call_value(next, iter, &[])?;
+            read_iter_result_value(vm, step)
+        }
         IteratorSource::Wrapped(val) => {
             let Some(wh) = val.as_handle() else {
                 return Ok(None);
@@ -1115,6 +1256,10 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                             .as_handle()
                             .filter(|wh| wh.kind() != HeapKind::Generator)
                             .map(|_| val),
+                        IteratorSource::Record { iter, .. } => iter
+                            .as_handle()
+                            .filter(|wh| wh.kind() != HeapKind::Generator)
+                            .map(|_| iter),
                         _ => None,
                     },
                     _ => None,
@@ -1834,6 +1979,11 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
                 IteratorSource::Wrapped(val) => {
                     if !val.is_undefined() {
                         iterator_close_value(vm, val)?;
+                    }
+                }
+                IteratorSource::Record { iter, .. } => {
+                    if !iter.is_undefined() {
+                        iterator_close_value(vm, iter)?;
                     }
                 }
                 IteratorSource::AsyncFromSync { sync, .. } => {

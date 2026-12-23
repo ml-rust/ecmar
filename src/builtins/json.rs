@@ -645,6 +645,53 @@ fn may_have_to_json(vm: &Vm, h: Handle) -> bool {
     true
 }
 
+fn stringify_utf16_units(units: &[u16], out: &mut String) {
+    use std::fmt::Write;
+    out.push('"');
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if crate::heap::is_high_surrogate(u) {
+            if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                let cp = 0x10000
+                    + (((u32::from(u) - 0xD800) << 10) | (u32::from(units[i + 1]) - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                }
+                i += 2;
+                continue;
+            }
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+            continue;
+        }
+        if crate::heap::is_low_surrogate(u) {
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+            continue;
+        }
+        match u {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            c if c < 0x20 => {
+                let _ = write!(out, "\\u{c:04x}");
+            }
+            c => {
+                if let Some(ch) = char::from_u32(u32::from(c)) {
+                    out.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push('"');
+}
+
 fn stringify_string(s: &str, out: &mut String) {
     out.push('"');
     let mut done = 0;
@@ -704,6 +751,9 @@ fn stringify_value(
             HeapKind::String => {
                 if let Some(s) = vm.heap.as_str(val) {
                     stringify_string(&s, out);
+                } else {
+                    let units = vm.heap.collect_utf16_units(h);
+                    stringify_utf16_units(&units, out);
                 }
             }
             HeapKind::Symbol => {
@@ -1076,7 +1126,7 @@ impl<'a> JsonParser<'a> {
                 let s = self.parse_string()?;
                 match s.as_bytes() {
                     &[b] if b.is_ascii() => vm.get_or_alloc_ascii_char(b)?,
-                    _ => JsValue::from_handle(vm.heap.alloc_str(&s)?),
+                    _ => JsValue::from_handle(vm.heap.alloc_str_from_key(&s)?),
                 }
             }
             Some(b'[') => return self.parse_array(vm),
@@ -1123,6 +1173,7 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         let src: &'a str = self.src;
         let mut out = String::new();
+        let mut u16_buf: Option<Vec<u16>> = None;
         let mut run = self.pos;
         loop {
             let rest = src.as_bytes().get(self.pos..).unwrap_or_default();
@@ -1136,6 +1187,14 @@ impl<'a> JsonParser<'a> {
             let text = src.get(run..self.pos).unwrap_or_default();
             match self.advance() {
                 Some(b'"') => {
+                    if let Some(mut units) = u16_buf {
+                        units.extend(text.encode_utf16());
+                        return Ok(if crate::heap::has_lone_surrogate_u16(&units) {
+                            Cow::Owned(crate::heap::encode_utf16_key(&units))
+                        } else {
+                            Cow::Owned(String::from_utf16_lossy(&units))
+                        });
+                    }
                     return Ok(if out.is_empty() {
                         Cow::Borrowed(text)
                     } else {
@@ -1144,8 +1203,12 @@ impl<'a> JsonParser<'a> {
                     });
                 }
                 Some(b'\\') => {
-                    out.push_str(text);
-                    self.parse_escape(&mut out)?;
+                    if let Some(buf) = u16_buf.as_mut() {
+                        buf.extend(text.encode_utf16());
+                    } else {
+                        out.push_str(text);
+                    }
+                    self.parse_escape(&mut out, &mut u16_buf)?;
                     run = self.pos;
                 }
                 _ => {
@@ -1157,39 +1220,54 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_escape(&mut self, out: &mut String) -> EcmaResult<()> {
+    fn parse_escape(&mut self, out: &mut String, u16_buf: &mut Option<Vec<u16>>) -> EcmaResult<()> {
         let esc = self
             .advance()
             .ok_or_else(|| EcmaError::SyntaxError("Unterminated JSON escape".into()))?;
+        let push_char = |c: char, out: &mut String, u16_buf: &mut Option<Vec<u16>>| {
+            if let Some(buf) = u16_buf.as_mut() {
+                let mut tmp = [0u16; 2];
+                buf.extend_from_slice(c.encode_utf16(&mut tmp));
+            } else {
+                out.push(c);
+            }
+        };
         match esc {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'b' => out.push('\u{0008}'),
-            b'f' => out.push('\u{000c}'),
+            b'"' => push_char('"', out, u16_buf),
+            b'\\' => push_char('\\', out, u16_buf),
+            b'/' => push_char('/', out, u16_buf),
+            b'n' => push_char('\n', out, u16_buf),
+            b'r' => push_char('\r', out, u16_buf),
+            b't' => push_char('\t', out, u16_buf),
+            b'b' => push_char('\u{0008}', out, u16_buf),
+            b'f' => push_char('\u{000c}', out, u16_buf),
             b'u' => {
                 let code = self.parse_hex4()?;
-                if (0xD800..=0xDBFF).contains(&code)
-                    && self.src.as_bytes().get(self.pos..self.pos + 2) == Some(&b"\\u"[..])
-                {
-                    let saved = self.pos;
-                    self.pos += 2;
-                    let low = self.parse_hex4()?;
-                    if (0xDC00..=0xDFFF).contains(&low) {
-                        let cp = 0x10000
-                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                        if let Some(c) = char::from_u32(cp) {
-                            out.push(c);
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if self.src.as_bytes().get(self.pos..self.pos + 2) == Some(&b"\\u"[..]) {
+                        let saved = self.pos;
+                        self.pos += 2;
+                        let low = self.parse_hex4()?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            if let Some(c) = char::from_u32(cp) {
+                                push_char(c, out, u16_buf);
+                            }
+                        } else {
+                            self.pos = saved;
+                            let buf = u16_buf.get_or_insert_with(|| out.encode_utf16().collect());
+                            buf.push(code);
                         }
                     } else {
-                        self.pos = saved;
-                        out.push('\u{FFFD}');
+                        let buf = u16_buf.get_or_insert_with(|| out.encode_utf16().collect());
+                        buf.push(code);
                     }
-                } else {
-                    out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    let buf = u16_buf.get_or_insert_with(|| out.encode_utf16().collect());
+                    buf.push(code);
+                } else if let Some(c) = char::from_u32(u32::from(code)) {
+                    push_char(c, out, u16_buf);
                 }
             }
             _ => {

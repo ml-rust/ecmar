@@ -2290,7 +2290,7 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let items = if let Some(iter_items) = try_collect_iterable(vm, src)? {
         iter_items
     } else {
-        let str_units: Option<Vec<u16>> = vm.heap.as_str(src).map(|s| s.encode_utf16().collect());
+        let str_units: Option<Vec<u16>> = vm.heap.string_to_utf16_units(src);
         let len = if let Some(units) = &str_units {
             units.len()
         } else {
@@ -2309,7 +2309,9 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         vm.push_root(target);
         for i in 0..len {
             let elem = match if let Some(units) = &str_units {
-                vm.heap.alloc_string(String::from_utf16_lossy(&[units[i]]))
+                vm.heap
+                    .alloc_utf16_string(&[units[i]])
+                    .map(JsValue::from_handle)
             } else {
                 vm.get_prop_ic(src, &i.to_string(), u32::MAX, 0)
             } {

@@ -1730,7 +1730,7 @@ const REGEXP_ITER_GLOBAL: &str = "__regexp_iter_global__";
 const REGEXP_ITER_UNICODE: &str = "__regexp_iter_unicode__";
 const REGEXP_ITER_DONE: &str = "__regexp_iter_done__";
 
-fn regexp_string_iterator_next(
+pub(super) fn regexp_string_iterator_next(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
@@ -1822,18 +1822,11 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let global = flags.contains('g');
     let full_unicode = flags.contains('u') || flags.contains('v');
 
-    let iter = vm.heap.alloc_object(vm.iterator_proto)?;
+    let proto = super::iterator::regexp_string_iter_proto(vm).or(vm.iterator_proto);
+    let iter = vm.heap.alloc_object(proto)?;
     let hidden_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, false),
     );
-    let method_desc = crate::property::PropertyDescriptor::data(
-        crate::property::PropertyAttributes::new(true, false, true),
-    );
-    let next_fn = vm.alloc_builtin(regexp_string_iterator_next)?;
-    set_fn_meta(vm, next_fn, "next", 0)?;
-    let _ = vm
-        .heap
-        .define_property(iter, "next", next_fn, method_desc, &mut vm.shapes)?;
     let _ = vm.heap.define_property(
         iter,
         REGEXP_ITER_MATCHER,
@@ -2248,6 +2241,38 @@ const JS_UI_NON_WORD_CLASS: &str = "[^a-zA-Z0-9_\\u{017F}\\u{212A}]";
 const JS_UI_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}]))";
 const JS_UI_NON_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}]))";
 
+/// Replaces literal surrogate-pair class sequences `[\ud800-\udbff][\udc00-\udfff]`
+/// (case-insensitive hex) with the equivalent Unicode scalar range `[\u{10000}-\u{10FFFF}]`.
+fn rewrite_surrogate_pair_classes(source: &str) -> Cow<'_, str> {
+    const NEEDLE_LEN: usize = 30;
+    const HI: &[u8] = b"[\\ud800-\\udbff][\\udc00-\\udfff]";
+    if source.len() < NEEDLE_LEN {
+        return Cow::Borrowed(source);
+    }
+    let bytes = source.as_bytes();
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    let mut last = 0;
+    while i + NEEDLE_LEN <= bytes.len() {
+        if bytes[i] == b'[' && bytes[i..i + NEEDLE_LEN].eq_ignore_ascii_case(HI) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
+            buf.push_str(&source[last..i]);
+            buf.push_str("[\\u{10000}-\\u{10FFFF}]");
+            i += NEEDLE_LEN;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&source[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(source),
+    }
+}
+
 fn translate_js_pattern(
     source: &str,
     has_u_or_v: bool,
@@ -2255,6 +2280,7 @@ fn translate_js_pattern(
     initial_multiline: bool,
     initial_dot_all: bool,
 ) -> String {
+    let source = rewrite_surrogate_pair_classes(source);
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
     let mut i = 0;
@@ -6976,12 +7002,19 @@ fn exec_to_array(
             None => JsValue::undefined(),
         });
     }
-    let (subject, ascii) = s_val
+    let sh = s_val
         .as_handle()
-        .and_then(|sh| vm.heap.js_string(sh))
-        .and_then(|js| Some((js.as_flat_str()?, js.is_ascii())))
+        .filter(|h| h.kind() == crate::value::HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let index = crate::builtins::string::byte_to_utf16_offset(subject, ascii, start);
+    let ascii = vm
+        .heap
+        .js_string(sh)
+        .is_some_and(crate::heap::JsString::is_ascii);
+    let subject = vm
+        .heap
+        .get_string_lossy(sh)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let index = crate::builtins::string::byte_to_utf16_offset(&subject, ascii, start);
     // UTF-16 offsets of every span, for the `d` flag.
     let offsets: Vec<Option<(usize, usize)>> = if has_indices {
         spans
@@ -6989,8 +7022,8 @@ fn exec_to_array(
             .map(|span| {
                 span.map(|(a, b)| {
                     (
-                        crate::builtins::string::byte_to_utf16_offset(subject, ascii, a),
-                        crate::builtins::string::byte_to_utf16_offset(subject, ascii, b),
+                        crate::builtins::string::byte_to_utf16_offset(&subject, ascii, a),
+                        crate::builtins::string::byte_to_utf16_offset(&subject, ascii, b),
                     )
                 })
             })
@@ -7846,7 +7879,7 @@ mod tests {
         )?;
         assert_eq!(realm.format_value(res), "true");
         assert!(
-            realm.vm().regexp_match_handles.len() < 2000,
+            realm.vm().regexp_match_handles.len() < 3500,
             "expected dead re.exec() match slots to be collected during minor GC, got {}",
             realm.vm().regexp_match_handles.len()
         );

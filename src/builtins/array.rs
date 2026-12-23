@@ -369,7 +369,7 @@ fn close_raw_iterator_silent(vm: &mut Vm, iter_val: JsValue) {
     let target = match iter_val.as_handle() {
         Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.iterator(h) {
             Some(it) => match it.source {
-                IteratorSource::Wrapped(val) => val,
+                IteratorSource::Wrapped(val) | IteratorSource::Record { iter: val, .. } => val,
                 _ => return,
             },
             _ => return,
@@ -479,7 +479,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if let Some(iter) = vm.lookup_symbol_iterator(src, false)? {
         return array_from_iterable(vm, this, iter, map_fn, this_arg);
     }
-    let str_units: Option<Vec<u16>> = vm.heap.as_str(src).map(|s| s.encode_utf16().collect());
+    let str_units: Option<Vec<u16>> = vm.heap.string_to_utf16_units(src);
     let len = if let Some(units) = &str_units {
         units.len()
     } else {
@@ -505,8 +505,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                     vm.check_watchdog()?;
                 }
                 let v = if let Some(units) = &str_units {
-                    vm.heap
-                        .alloc_string(String::from_utf16_lossy(&[units[i]]))?
+                    JsValue::from_handle(vm.heap.alloc_utf16_string(&[units[i]])?)
                 } else {
                     vm.get_property(src, &i.to_string())?
                 };
@@ -543,8 +542,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 vm.check_watchdog()?;
             }
             let v = if let Some(units) = &str_units {
-                vm.heap
-                    .alloc_string(String::from_utf16_lossy(&[units[i]]))?
+                JsValue::from_handle(vm.heap.alloc_utf16_string(&[units[i]])?)
             } else {
                 vm.get_property(src, &i.to_string())?
             };
@@ -719,7 +717,7 @@ fn close_iter_and_reject(vm: &mut Vm, ctx: FromAsyncCtx, reason: JsValue) -> Ecm
     let target = match ctx.iter_val.as_handle() {
         Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.iterator(h) {
             Some(it) => match it.source {
-                IteratorSource::Wrapped(val) => val,
+                IteratorSource::Wrapped(val) | IteratorSource::Record { iter: val, .. } => val,
                 _ => {
                     vm.reject_promise(ctx.promise, reason);
                     return Ok(());
@@ -2790,13 +2788,42 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?.min(65_535);
-    let sep = match args.first().filter(|v| !v.is_undefined()) {
-        Some(v) => vm.to_js_string(*v)?,
-        None => ",".into(),
+    let (sep_str, sep_u16): (String, Option<Vec<u16>>) =
+        match args.first().filter(|v| !v.is_undefined()) {
+            Some(v) => {
+                if let Some(h) = v.as_handle().filter(|h| h.kind() == HeapKind::String)
+                    && vm.heap.string_has_lone_surrogate(h)
+                {
+                    (String::new(), Some(vm.heap.collect_utf16_units(h)))
+                } else {
+                    (vm.to_js_string(*v)?, None)
+                }
+            }
+            None => (",".into(), None),
+        };
+    let mut out_utf8 = String::new();
+    let mut out_u16: Option<Vec<u16>> = if sep_u16.is_some() {
+        Some(Vec::new())
+    } else {
+        None
     };
-    let mut parts = Vec::with_capacity(len.min(1024));
+    let sep_units_ref: Vec<u16>;
+    let sep_units = match &sep_u16 {
+        Some(u) => u.as_slice(),
+        None => {
+            sep_units_ref = sep_str.encode_utf16().collect();
+            sep_units_ref.as_slice()
+        }
+    };
     for i in 0..len {
-        let val = if let Some(h) = array_handle(vm, this) {
+        if i > 0 {
+            if let Some(buf) = out_u16.as_mut() {
+                buf.extend_from_slice(sep_units);
+            } else {
+                out_utf8.push_str(&sep_str);
+            }
+        }
+        let val = if let Some(h) = dense_array_handle(vm, this) {
             match dense_array_slot(vm, h, i) {
                 Some(v) if !v.is_empty() => v,
                 _ => read_array_hole(vm, this, i)?.unwrap_or_else(JsValue::undefined),
@@ -2806,12 +2833,33 @@ fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             vm.get_index(this, key)?
         };
         if val.is_nullish() || val.is_empty() {
-            parts.push(String::new());
+            continue;
+        }
+        if let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::String) {
+            if vm.heap.string_has_lone_surrogate(h) {
+                let buf = out_u16.get_or_insert_with(|| out_utf8.encode_utf16().collect());
+                vm.heap.append_utf16_to(h, buf);
+                continue;
+            }
+            if let Some(buf) = out_u16.as_mut() {
+                vm.heap.append_utf16_to(h, buf);
+                continue;
+            }
+        }
+        let s = vm.to_js_string(val)?;
+        if let Some(buf) = out_u16.as_mut() {
+            buf.extend(s.encode_utf16());
         } else {
-            parts.push(vm.to_js_string(val)?);
+            out_utf8.push_str(&s);
         }
     }
-    vm.heap.alloc_string(parts.join(&sep))
+    if let Some(units) = out_u16 {
+        vm.heap
+            .alloc_utf16_string_vec(units)
+            .map(JsValue::from_handle)
+    } else {
+        vm.heap.alloc_string(out_utf8)
+    }
 }
 
 fn arr_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

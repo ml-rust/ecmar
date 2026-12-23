@@ -66,5 +66,5 @@ pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};
 pub use value::{Handle, HeapKind, JsValue};
 pub use vm::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
-    FastHostSpec, HostFn, HostMethodFn, Microtask, Vm, VmConfig, VmStats,
+    FastHostSpec, HostFn, HostMethodFn, MemoryBreakdown, Microtask, Vm, VmConfig, VmStats,
 };
