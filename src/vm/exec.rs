@@ -3044,12 +3044,10 @@ impl Vm {
                                         }
                                     }
                                 }
-                                for entry in stack_entries.iter().take(count) {
-                                    if let Some((k, v)) = entry {
-                                        let _ = self
-                                            .heap
-                                            .set_property(dh, k, *v, &mut self.shapes)?;
-                                    }
+                                for (k, v) in stack_entries.iter().take(count).flatten() {
+                                    let _ = self
+                                        .heap
+                                        .set_property(dh, k, *v, &mut self.shapes)?;
                                 }
                                 copied_inline = true;
                             }
