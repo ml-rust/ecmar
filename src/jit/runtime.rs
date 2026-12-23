@@ -126,6 +126,142 @@ pub struct JitContext {
     pub baseline_osr_budget: u64,
 }
 
+/// Snapshot of per-entry dynamic `JitContext` fields saved/restored across re-entrant calls.
+///
+/// Buffer pointers (`fast_meta_ptr`, `inline_slots_ptr`, `slot_gen_ptr`, `global_ics_ptr`,
+/// `direct_targets_ptr`, `frame_stack`, `reg_stack_base_ptr`, `regs_ptr`) and `fuel` are
+/// excluded because an inner call may reallocate buffers or consume fuel; callers refresh
+/// them from the live `Vm` when restoring a nested frame.
+pub struct SavedJitEntry {
+    /// Active call-frame index inside `Vm::frames`.
+    pub frame_idx: usize,
+    /// Prototype ID of the executing bytecode function.
+    pub proto_id: u32,
+    /// Set to `1` by a trampoline when `pending_error` has been populated.
+    pub has_error: i32,
+    /// Base slot offset of this frame inside `Vm::reg_stack`.
+    pub reg_base: usize,
+    /// Number of entries in `regs_ptr`.
+    pub reg_count: usize,
+    /// Return value bit pattern written before returning `JIT_STATUS_OK_VALUE`.
+    pub out_bits: u64,
+    /// Bytecode PC at which the interpreter resumes on deopt, error, or fuel exhaustion.
+    pub resume_pc: u32,
+    /// Active call frame's `this` binding encoded as raw NaN-boxed `JsValue` bits.
+    pub this_bits: u64,
+    /// Number of native inline-cache hits accumulated during this JIT execution.
+    pub ic_hits: u64,
+    /// Active `Vm::frames.len()` at entry to this native JIT frame.
+    pub vm_frames_depth: u32,
+    /// Raw NaN-boxed bits of the closure's captured `Context` handle (`0` when none).
+    pub context_bits: u64,
+    /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
+    pub fast_status: i32,
+    /// Index into `CompiledNativeFn::deopt_sites` on inlined error/bailout (`u32::MAX` when none).
+    pub deopt_site_id: u32,
+    /// Pending ECMAScript error produced by a runtime trampoline.
+    pub pending_error: Option<EcmaError>,
+    /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
+    pub baseline_osr_budget: u64,
+}
+
+impl JitContext {
+    /// Allocates a persistent `JitContext` populated with VM-invariant fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_persistent(
+        vm: *mut Vm,
+        typeof_bits: [u64; 8],
+        builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
+        global_epoch_ptr: *const u64,
+        proto_epoch_ptr: *const u64,
+        array_props_len_ptr: *const u64,
+        reg_top_ptr: *mut usize,
+        global_this_bits: u64,
+    ) -> Self {
+        Self {
+            vm,
+            frame_idx: 0,
+            proto_id: 0,
+            has_error: 0,
+            reg_base: 0,
+            regs_ptr: std::ptr::null_mut(),
+            reg_count: 0,
+            fuel: 0,
+            out_bits: JsValue::undefined().to_bits(),
+            resume_pc: 0,
+            helpers: std::ptr::addr_of!(DEFAULT_JIT_HELPERS),
+            this_bits: JsValue::undefined().to_bits(),
+            fast_meta_ptr: std::ptr::null(),
+            fast_meta_len: 0,
+            inline_slots_ptr: std::ptr::null_mut(),
+            slot_gen_ptr: std::ptr::null_mut(),
+            global_epoch_ptr,
+            proto_epoch_ptr,
+            array_props_len_ptr,
+            global_ics_ptr: std::ptr::null(),
+            global_ics_len: 0,
+            ic_hits: 0,
+            typeof_bits,
+            builtin_fn_bits,
+            direct_targets_ptr: std::ptr::null(),
+            direct_targets_len: 0,
+            frame_stack: std::ptr::null_mut(),
+            reg_stack_base_ptr: std::ptr::null_mut(),
+            reg_top_ptr,
+            reg_stack_cap: 0,
+            global_this_bits,
+            vm_frames_depth: 0,
+            context_bits: 0,
+            fast_status: 0,
+            deopt_site_id: u32::MAX,
+            pending_error: None,
+            baseline_osr_budget: u64::MAX,
+        }
+    }
+
+    /// Saves the dynamic per-entry fields before a nested JIT execution overwrites them.
+    #[inline]
+    pub fn save_entry(&mut self) -> SavedJitEntry {
+        SavedJitEntry {
+            frame_idx: self.frame_idx,
+            proto_id: self.proto_id,
+            has_error: self.has_error,
+            reg_base: self.reg_base,
+            reg_count: self.reg_count,
+            out_bits: self.out_bits,
+            resume_pc: self.resume_pc,
+            this_bits: self.this_bits,
+            ic_hits: self.ic_hits,
+            vm_frames_depth: self.vm_frames_depth,
+            context_bits: self.context_bits,
+            fast_status: self.fast_status,
+            deopt_site_id: self.deopt_site_id,
+            pending_error: self.pending_error.take(),
+            baseline_osr_budget: self.baseline_osr_budget,
+        }
+    }
+
+    /// Restores dynamic per-entry fields saved by [`Self::save_entry`].
+    #[inline]
+    pub fn restore_entry(&mut self, saved: SavedJitEntry) {
+        self.frame_idx = saved.frame_idx;
+        self.proto_id = saved.proto_id;
+        self.has_error = saved.has_error;
+        self.reg_base = saved.reg_base;
+        self.reg_count = saved.reg_count;
+        self.out_bits = saved.out_bits;
+        self.resume_pc = saved.resume_pc;
+        self.this_bits = saved.this_bits;
+        self.ic_hits = saved.ic_hits;
+        self.vm_frames_depth = saved.vm_frames_depth;
+        self.context_bits = saved.context_bits;
+        self.fast_status = saved.fast_status;
+        self.deopt_site_id = saved.deopt_site_id;
+        self.pending_error = saved.pending_error;
+        self.baseline_osr_budget = saved.baseline_osr_budget;
+    }
+}
+
 /// Function-pointer table of `extern "C"` helpers called from Cranelift-generated code.
 #[repr(C)]
 #[derive(Clone, Copy)]

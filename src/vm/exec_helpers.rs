@@ -4158,84 +4158,35 @@ impl Vm {
             }
             (compiled, is_unopt)
         };
-        let Some(typeof_bits) = self.ensure_typeof_bits() else {
+        if self.ensure_jit_ctx_initialized().is_none() {
             return OsrOutcome::Skip;
-        };
+        }
         let (reg_base, reg_count, this_bits) = match self.frames.get(frame_idx) {
             Some(f) => (f.reg_base, f.reg_count, f.this_val.to_bits()),
             None => return OsrOutcome::Skip,
         };
         self.heap.enable_fast_meta();
-        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
-        let inline_slots_ptr = self.heap.inline_slots_raw();
-        let slot_gen_ptr = self.heap.slot_gen_raw();
         self.ensure_jit_reg_headroom();
-        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
-        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
-        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
-        let direct_targets_len = self.jit_direct_targets.len();
-        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
-        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
-        let reg_stack_cap = self.reg_stack.len();
-        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
-        let global_this_bits = self.global_this.to_bits();
-        let vm_ptr = std::ptr::from_mut(self);
         let tier_up_capped = is_unopt_osr && !is_large_fn;
         let baseline_osr_budget = if tier_up_capped {
             BASELINE_OSR_TIER_UP_SLICE
         } else {
             u64::MAX
         };
-        let mut ctx = crate::jit::JitContext {
-            vm: vm_ptr,
+        self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
+        let (saved, ctx_ptr) = self.begin_jit_entry(
             frame_idx,
             proto_id,
-            has_error: 0,
             reg_base,
-            regs_ptr: self
-                .reg_stack
-                .as_mut_ptr()
-                .wrapping_add(reg_base)
-                .cast::<u64>(),
             reg_count,
-            fuel: self.fuel,
-            out_bits: JsValue::undefined().to_bits(),
-            resume_pc: target,
-            helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
             this_bits,
-            fast_meta_ptr,
-            fast_meta_len,
-            inline_slots_ptr,
-            slot_gen_ptr,
-            global_epoch_ptr,
-            proto_epoch_ptr,
-            array_props_len_ptr,
-            global_ics_ptr,
-            global_ics_len,
-            ic_hits: 0,
-            typeof_bits,
-            builtin_fn_bits: self.builtin_fn_bits,
-            direct_targets_ptr,
-            direct_targets_len,
-            frame_stack,
-            reg_stack_base_ptr,
-            reg_top_ptr,
-            reg_stack_cap,
-            global_this_bits,
-            vm_frames_depth: self.frames.len() as u32,
-            context_bits: 0,
-            fast_status: 0,
-            deopt_site_id: u32::MAX,
-            pending_error: None,
+            0,
+            target,
             baseline_osr_budget,
-        };
-        self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
-        let outcome = compiled.execute(&mut ctx);
-        self.fuel = ctx.fuel;
-        self.stats.ic_hits += ctx.ic_hits;
-        self.stats.native_jit_executions += 1;
+        );
+        let outcome = compiled.execute_raw(ctx_ptr);
+        let (ctx_fuel, _ctx_ic_hits, _ctx_deopt_site_id, ctx_baseline_osr_budget, mut ctx_pending_error) =
+            self.end_jit_entry(saved);
 
         let restore_frame = |vm: &mut Vm, resume_pc: u32| {
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
@@ -4288,7 +4239,7 @@ impl Vm {
             }
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
-                if tier_up_capped && ctx.baseline_osr_budget == 0 && ctx.fuel != 0 {
+                if tier_up_capped && ctx_baseline_osr_budget == 0 && ctx_fuel != 0 {
                     self.add_proto_backedge_work(proto_id, BASELINE_OSR_TIER_UP_SLICE as u32);
                     if !self.sync_jit {
                         let should_enqueue = match &boxed_key {
@@ -4337,8 +4288,7 @@ impl Vm {
             }
             crate::jit::JitOutcome::Error { resume_pc } => {
                 restore_frame(self, resume_pc);
-                let err = ctx
-                    .pending_error
+                let err = ctx_pending_error
                     .take()
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
                 OsrOutcome::Error(err)
@@ -4874,6 +4824,172 @@ impl Vm {
         res
     }
 
+    /// Lazily allocates the persistent `Box<JitContext>` owned by `Vm` and caches `typeof_bits`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn ensure_jit_ctx_initialized(&mut self) -> Option<()> {
+        if self.jit_ctx.is_some() {
+            return Some(());
+        }
+        let typeof_bits = self.ensure_typeof_bits()?;
+        let vm_ptr = std::ptr::from_mut(self);
+        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
+        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        let builtin_fn_bits = self.builtin_fn_bits;
+        let global_this_bits = self.global_this.to_bits();
+        self.jit_ctx = Some(Box::new(crate::jit::JitContext::new_persistent(
+            vm_ptr,
+            typeof_bits,
+            builtin_fn_bits,
+            global_epoch_ptr,
+            proto_epoch_ptr,
+            array_props_len_ptr,
+            reg_top_ptr,
+            global_this_bits,
+        )));
+        Some(())
+    }
+
+    /// Configures the persistent `JitContext` for a native JIT or OSR entry.
+    ///
+    /// Saves dynamic per-entry fields when nested so re-entrant calls restore the outer frame.
+    #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_arguments)]
+    fn begin_jit_entry(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        reg_base: usize,
+        reg_count: usize,
+        this_bits: u64,
+        context_bits: u64,
+        resume_pc: u32,
+        baseline_osr_budget: u64,
+    ) -> (Option<crate::jit::SavedJitEntry>, *mut crate::jit::JitContext) {
+        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let inline_slots_ptr = self.heap.inline_slots_raw();
+        let slot_gen_ptr = self.heap.slot_gen_raw();
+        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
+        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
+        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+        let reg_stack_cap = self.reg_stack.len();
+        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        let global_this_bits = self.global_this.to_bits();
+        let vm_frames_depth = self.frames.len() as u32;
+        let fuel = self.fuel;
+        let vm_ptr = std::ptr::from_mut(self);
+        let was_nested = self.jit_ctx_depth > 0;
+        self.jit_ctx_depth += 1;
+
+        let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
+        let saved = if was_nested {
+            Some(ctx.save_entry())
+        } else {
+            None
+        };
+        if ctx.vm != vm_ptr {
+            ctx.vm = vm_ptr;
+            ctx.global_epoch_ptr = global_epoch_ptr;
+            ctx.proto_epoch_ptr = proto_epoch_ptr;
+            ctx.array_props_len_ptr = array_props_len_ptr;
+            ctx.reg_top_ptr = reg_top_ptr;
+        }
+        ctx.frame_idx = frame_idx;
+        ctx.proto_id = proto_id;
+        ctx.has_error = 0;
+        ctx.reg_base = reg_base;
+        ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(reg_base);
+        ctx.reg_count = reg_count;
+        ctx.fuel = fuel;
+        ctx.out_bits = JsValue::undefined().to_bits();
+        ctx.resume_pc = resume_pc;
+        ctx.this_bits = this_bits;
+        ctx.fast_meta_ptr = fast_meta_ptr;
+        ctx.fast_meta_len = fast_meta_len;
+        ctx.inline_slots_ptr = inline_slots_ptr;
+        ctx.slot_gen_ptr = slot_gen_ptr;
+        ctx.global_ics_ptr = global_ics_ptr;
+        ctx.global_ics_len = global_ics_len;
+        ctx.ic_hits = 0;
+        ctx.direct_targets_ptr = direct_targets_ptr;
+        ctx.direct_targets_len = direct_targets_len;
+        ctx.frame_stack = frame_stack;
+        ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+        ctx.reg_stack_cap = reg_stack_cap;
+        ctx.global_this_bits = global_this_bits;
+        ctx.vm_frames_depth = vm_frames_depth;
+        ctx.context_bits = context_bits;
+        ctx.fast_status = 0;
+        ctx.deopt_site_id = u32::MAX;
+        ctx.pending_error = None;
+        ctx.baseline_osr_budget = baseline_osr_budget;
+        let ctx_ptr = std::ptr::from_mut(ctx);
+        (saved, ctx_ptr)
+    }
+
+    /// Reads exit state from the persistent `JitContext`, updates `Vm` stats/fuel,
+    /// and restores the outer frame's dynamic fields and live buffer pointers when nested.
+    #[cfg(feature = "jit")]
+    fn end_jit_entry(
+        &mut self,
+        saved: Option<crate::jit::SavedJitEntry>,
+    ) -> (u64, u64, u32, u64, Option<EcmaError>) {
+        self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
+        let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) = {
+            let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
+            (
+                ctx.fuel,
+                ctx.ic_hits,
+                ctx.deopt_site_id,
+                ctx.baseline_osr_budget,
+                ctx.pending_error.take(),
+            )
+        };
+        self.fuel = fuel;
+        self.stats.ic_hits += ic_hits;
+        self.stats.native_jit_executions += 1;
+
+        if let Some(saved) = saved {
+            let saved_proto_id = saved.proto_id;
+            let saved_reg_base = saved.reg_base;
+            let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+            let inline_slots_ptr = self.heap.inline_slots_raw();
+            let slot_gen_ptr = self.heap.slot_gen_raw();
+            let (global_ics_ptr, global_ics_len) = self.global_ic_raw(saved_proto_id);
+            let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+            let direct_targets_len = self.jit_direct_targets.len();
+            let frame_stack = self.frames.prepare_jit(self.max_call_depth);
+            let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+            let reg_stack_cap = self.reg_stack.len();
+            let global_this_bits = self.global_this.to_bits();
+            let cur_fuel = self.fuel;
+            let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
+            ctx.restore_entry(saved);
+            ctx.fuel = cur_fuel;
+            ctx.fast_meta_ptr = fast_meta_ptr;
+            ctx.fast_meta_len = fast_meta_len;
+            ctx.inline_slots_ptr = inline_slots_ptr;
+            ctx.slot_gen_ptr = slot_gen_ptr;
+            ctx.global_ics_ptr = global_ics_ptr;
+            ctx.global_ics_len = global_ics_len;
+            ctx.direct_targets_ptr = direct_targets_ptr;
+            ctx.direct_targets_len = direct_targets_len;
+            ctx.frame_stack = frame_stack;
+            ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+            ctx.reg_stack_cap = reg_stack_cap;
+            ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(saved_reg_base);
+            ctx.global_this_bits = global_this_bits;
+        }
+        (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error)
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn try_exec_native_jit(
         &mut self,
@@ -4953,7 +5069,7 @@ impl Vm {
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
 
-        let typeof_bits = self.ensure_typeof_bits()?;
+        self.ensure_jit_ctx_initialized()?;
         let frame_idx = match self.push_frame(frame) {
             Ok(idx) => idx,
             Err(err) => return Some(Err(err)),
@@ -4974,72 +5090,23 @@ impl Vm {
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
         self.ensure_jit_reg_headroom();
         self.heap.enable_fast_meta();
-        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
-        let inline_slots_ptr = self.heap.inline_slots_raw();
-        let slot_gen_ptr = self.heap.slot_gen_raw();
-        let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
-        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
-        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
-        let direct_targets_len = self.jit_direct_targets.len();
-        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
-        let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
-        let reg_stack_cap = self.reg_stack.len();
-        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
-        let global_this_bits = self.global_this.to_bits();
-        let vm_ptr = std::ptr::from_mut(self);
-        let mut ctx = crate::jit::JitContext {
-            vm: vm_ptr,
+        let (saved, ctx_ptr) = self.begin_jit_entry(
             frame_idx,
             proto_id,
-            has_error: 0,
             reg_base,
-            regs_ptr: self
-                .reg_stack
-                .as_mut_ptr()
-                .wrapping_add(reg_base)
-                .cast::<u64>(),
-            reg_count: reg_count as usize,
-            fuel: self.fuel,
-            out_bits: JsValue::undefined().to_bits(),
-            resume_pc: 0,
-            helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
-            this_bits: this_val.to_bits(),
-            fast_meta_ptr,
-            fast_meta_len,
-            inline_slots_ptr,
-            slot_gen_ptr,
-            global_epoch_ptr,
-            proto_epoch_ptr,
-            array_props_len_ptr,
-            global_ics_ptr,
-            global_ics_len,
-            ic_hits: 0,
-            typeof_bits,
-            builtin_fn_bits: self.builtin_fn_bits,
-            direct_targets_ptr,
-            direct_targets_len,
-            frame_stack,
-            reg_stack_base_ptr,
-            reg_top_ptr,
-            reg_stack_cap,
-            global_this_bits,
-            vm_frames_depth: self.frames.len() as u32,
-            context_bits: context.map_or(0, |h| JsValue::from_handle(h).to_bits()),
-            fast_status: 0,
-            deopt_site_id: u32::MAX,
-            pending_error: None,
-            baseline_osr_budget: u64::MAX,
-        };
-        let outcome = compiled.execute(&mut ctx);
-        self.fuel = ctx.fuel;
-        self.stats.ic_hits += ctx.ic_hits;
-        self.stats.native_jit_executions += 1;
+            reg_count as usize,
+            this_val.to_bits(),
+            context.map_or(0, |h| JsValue::from_handle(h).to_bits()),
+            0,
+            u64::MAX,
+        );
+        let outcome = compiled.execute_raw(ctx_ptr);
+        let (_ctx_fuel, _ctx_ic_hits, ctx_deopt_site_id, _ctx_baseline_osr_budget, mut ctx_pending_error) =
+            self.end_jit_entry(saved);
 
         let deopt_outer_pc = |fallback: u32| -> u32 {
-            if ctx.deopt_site_id != u32::MAX
-                && let Some(site) = compiled.deopt_sites().get(ctx.deopt_site_id as usize)
+            if ctx_deopt_site_id != u32::MAX
+                && let Some(site) = compiled.deopt_sites().get(ctx_deopt_site_id as usize)
                 && let Some(outer) = site.frames.first()
             {
                 return outer.resume_pc;
@@ -5051,8 +5118,7 @@ impl Vm {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
             crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
             crate::jit::JitOutcome::Error { resume_pc } => {
-                let err = ctx
-                    .pending_error
+                let err = ctx_pending_error
                     .take()
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
                 let effective_pc = deopt_outer_pc(resume_pc);
@@ -5061,8 +5127,8 @@ impl Vm {
                 }
                 // Push one record per inlined callee so the error's stack trace lists them.
                 let saved_len = self.frames.len();
-                if ctx.deopt_site_id != u32::MAX
-                    && let Some(site) = compiled.deopt_sites().get(ctx.deopt_site_id as usize)
+                if ctx_deopt_site_id != u32::MAX
+                    && let Some(site) = compiled.deopt_sites().get(ctx_deopt_site_id as usize)
                     && site.frames.len() > 1
                 {
                     for df in &site.frames[1..] {
@@ -5221,7 +5287,12 @@ impl Vm {
                 }
             })?;
         let _ = param_count;
-        let typeof_bits = self.ensure_typeof_bits()?;
+        self.ensure_jit_ctx_initialized()?;
+        let typeof_bits = self
+            .jit_ctx
+            .as_ref()
+            .expect("jit_ctx initialized")
+            .typeof_bits;
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
         if self.frames.len() >= self.max_call_depth {
