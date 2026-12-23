@@ -4056,6 +4056,17 @@ impl Heap {
                         ) => {
                             trace_buf.push(*promise);
                         }
+                        Some(crate::vm::NativeCallable::PromiseAllFulfill {
+                            cap_promise,
+                            results_arr,
+                            ..
+                        }) => {
+                            trace_buf.push(*cap_promise);
+                            trace_buf.push(*results_arr);
+                        }
+                        Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
+                            trace_buf.push(*cap_promise);
+                        }
                         _ => {}
                     }
                 }
@@ -4246,6 +4257,17 @@ impl Heap {
                                 | crate::vm::NativeCallable::PromiseReject { promise, .. },
                             ) => {
                                 worklist.push(*promise);
+                            }
+                            Some(crate::vm::NativeCallable::PromiseAllFulfill {
+                                cap_promise,
+                                results_arr,
+                                ..
+                            }) => {
+                                worklist.push(*cap_promise);
+                                worklist.push(*results_arr);
+                            }
+                            Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
+                                worklist.push(*cap_promise);
                             }
                             _ => {}
                         }

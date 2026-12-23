@@ -1037,15 +1037,14 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     };
                     // Root next_promise across lazy_reject allocation (at most once per call).
                     vm.push_root(next_promise);
-                    let f = match vm.alloc_host_method_rooted(
-                        Box::new(move |vm, _this, rargs| {
-                            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                            vm.reject_promise(p_h, reason);
-                            Ok(JsValue::undefined())
-                        }),
-                        &[cap_promise],
-                    ) {
-                        Ok(f) => f,
+                    let nid = match vm.alloc_native(crate::vm::NativeCallable::PromiseAllReject {
+                        cap_promise: p_h,
+                    }) {
+                        Ok(id) => id,
+                        Err(err) => break Some(err),
+                    };
+                    let f = match vm.heap.alloc(HeapObject::NativeFn(nid)) {
+                        Ok(h) => JsValue::from_handle(h),
                         Err(err) => break Some(err),
                     };
                     vm.push_root(f);
@@ -1093,26 +1092,46 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 vm.restore_roots(inner_rm);
                 break Some(EcmaError::TypeError("Invalid promise capability".into()));
             };
-            vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, fargs| {
-                    if already_called.replace(true) {
-                        return Ok(JsValue::undefined());
-                    }
-                    let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
-                        && let Some(slot) = elems.get_mut(idx)
-                    {
-                        *slot = val;
-                    }
-                    let left = rem_rc.get().saturating_sub(1);
-                    rem_rc.set(left);
-                    if left == 0 {
-                        vm.fulfill_promise(p_h, results_val);
-                    }
-                    Ok(JsValue::undefined())
-                }),
-                &[cap_promise, results_val],
-            )
+            if let Ok(index_u32) = u32::try_from(idx) {
+                vm.alloc_native(crate::vm::NativeCallable::PromiseAllFulfill {
+                    cap_promise: p_h,
+                    results_arr: results_h,
+                    index: index_u32,
+                    remaining: rem_rc,
+                    already_called,
+                })
+                .and_then(|nid| {
+                    vm.heap
+                        .alloc(HeapObject::NativeFn(nid))
+                        .map(JsValue::from_handle)
+                })
+            } else {
+                vm.alloc_host_method_rooted(
+                    Box::new(move |vm, _this, fargs| {
+                        if already_called.replace(true) {
+                            return Ok(JsValue::undefined());
+                        }
+                        let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                        let mut wrote = false;
+                        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                            && let Some(slot) = elems.get_mut(idx)
+                        {
+                            *slot = val;
+                            wrote = true;
+                        }
+                        if wrote && val.as_handle().is_some() {
+                            vm.heap.write_barrier(results_h.index() as usize);
+                        }
+                        let left = rem_rc.get().saturating_sub(1);
+                        rem_rc.set(left);
+                        if left == 0 {
+                            vm.fulfill_promise(p_h, results_val);
+                        }
+                        Ok(JsValue::undefined())
+                    }),
+                    &[cap_promise, results_val],
+                )
+            }
         };
         let on_fulfill = match on_fulfill {
             Ok(f) => f,

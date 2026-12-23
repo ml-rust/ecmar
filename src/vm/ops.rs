@@ -1547,6 +1547,8 @@ impl Vm {
                             Some(
                                 NativeCallable::PromiseResolve { .. }
                                     | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
                             )
                         )
                     {
@@ -1564,6 +1566,8 @@ impl Vm {
                             Some(
                                 NativeCallable::PromiseResolve { .. }
                                     | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
                             )
                         ) {
                             1
@@ -1715,6 +1719,8 @@ impl Vm {
                             Some(
                                 NativeCallable::PromiseResolve { .. }
                                     | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
                             )
                         )
                     {
@@ -1732,6 +1738,8 @@ impl Vm {
                             Some(
                                 NativeCallable::PromiseResolve { .. }
                                     | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
                             )
                         ) {
                             1

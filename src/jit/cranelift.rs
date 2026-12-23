@@ -894,6 +894,9 @@ struct HelperSigs {
     string_replace: SigRef,
     write_barrier: SigRef,
     set_prop_transition: SigRef,
+    get_private: SigRef,
+    set_private: SigRef,
+    instanceof: SigRef,
 }
 
 impl HelperSigs {
@@ -1014,6 +1017,12 @@ impl HelperSigs {
                 ],
                 types::I8,
             )),
+            get_private: builder.import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
+            set_private: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I32, types::I64],
+                types::I32,
+            )),
+            instanceof: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
         }
     }
 }
@@ -3553,8 +3562,51 @@ fn emit_op(
             builder.ins().return_(&[status]);
             Some(true)
         }
+        OpCode::Instanceof { dst, a, b } => {
+            let va = state.read_reg(builder, a, pc)?;
+            let vb = state.read_reg(builder, b, pc)?;
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, instanceof));
+            let inst = builder.ins().call_indirect(
+                state.sigs.instanceof,
+                fn_ptr,
+                &[state.ctx_ptr, va, vb],
+            );
+            let res = *builder.inst_results(inst).first()?;
+            state.check_helper_error(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            state.write_reg(builder, dst, res, pc + 1)?;
+            Some(false)
+        }
+        OpCode::GetPrivate { dst, obj, name_idx } => {
+            let obj_v = state.read_reg(builder, obj, pc)?;
+            let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_private));
+            let inst = builder.ins().call_indirect(
+                state.sigs.get_private,
+                fn_ptr,
+                &[state.ctx_ptr, obj_v, idx_v],
+            );
+            let res = *builder.inst_results(inst).first()?;
+            state.check_helper_error(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            state.write_reg(builder, dst, res, pc + 1)?;
+            Some(false)
+        }
+        OpCode::SetPrivate { obj, name_idx, val } => {
+            let obj_v = state.read_reg(builder, obj, pc)?;
+            let val_v = state.read_reg(builder, val, pc)?;
+            let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_private));
+            let _ = builder.ins().call_indirect(
+                state.sigs.set_private,
+                fn_ptr,
+                &[state.ctx_ptr, obj_v, idx_v, val_v],
+            );
+            state.check_helper_error(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            Some(false)
+        }
         OpCode::In { dst, .. }
-        | OpCode::Instanceof { dst, .. }
         | OpCode::ObjectKeys { dst, .. }
         | OpCode::MakeClosure { dst, .. }
         | OpCode::New { dst, .. }
@@ -3570,7 +3622,6 @@ fn emit_op(
         | OpCode::CallMethodSpread { dst, .. }
         | OpCode::NewSpread { dst, .. }
         | OpCode::GetTemplateObject { dst, .. }
-        | OpCode::GetPrivate { dst, .. }
         | OpCode::HasPrivate { dst, .. }
         | OpCode::GetIterator { dst, .. }
         | OpCode::IteratorNext { dst, .. } => {
@@ -3587,7 +3638,6 @@ fn emit_op(
         | OpCode::AttachAccessor { .. }
         | OpCode::AttachAccessorKey { .. }
         | OpCode::InheritClass { .. }
-        | OpCode::SetPrivate { .. }
         | OpCode::InitPrivate { .. } => emit_single_op_fallback(builder, state, pc, None),
         OpCode::PushTry { .. } | OpCode::PopTry | OpCode::EndFinally { .. } => {
             let frame_idx_v = builder.ins().load(

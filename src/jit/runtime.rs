@@ -5,7 +5,7 @@
 use std::slice;
 
 use crate::error::EcmaError;
-use crate::heap::{FastSlotMeta, HeapObject};
+use crate::heap::{FastSlotMeta, HeapObject, PrivateEntry};
 use crate::value::{HeapKind, JsValue};
 use crate::vm::{GlobalIcEntry, Vm};
 
@@ -241,6 +241,12 @@ pub struct JitHelpers {
     pub write_barrier: extern "C" fn(*mut JitContext, u32),
     /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
     pub set_prop_transition: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32) -> u8,
+    /// Reads a private member (`#name`) with zero-allocation fast path.
+    pub get_private: extern "C" fn(*mut JitContext, u64, u32) -> u64,
+    /// Writes a private field (`#name`) with zero-allocation fast path.
+    pub set_private: extern "C" fn(*mut JitContext, u64, u32, u64) -> i32,
+    /// Evaluates `lhs instanceof rhs` with zero-allocation prototype-chain walk fast path.
+    pub instanceof: extern "C" fn(*mut JitContext, u64, u64) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -290,6 +296,9 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     string_replace: jit_string_replace,
     write_barrier: jit_write_barrier,
     set_prop_transition: jit_set_prop_transition,
+    get_private: jit_get_private,
+    set_private: jit_set_private,
+    instanceof: jit_instanceof,
 };
 
 /// Records `obj_idx` in `Heap::remembered_set` when it belongs to the old generation.
@@ -349,6 +358,225 @@ pub extern "C" fn jit_set_prop_transition(
             obj_proto,
         ))
     }
+}
+
+/// Executes an opcode against temporary register slots via `Vm::exec_one`, keeping JIT registers untouched.
+#[inline]
+fn exec_temp_op<const N: usize>(
+    ctx: *mut JitContext,
+    vm: &mut Vm,
+    frame_idx: usize,
+    proto_id: u32,
+    init_regs: [JsValue; N],
+    op: crate::bytecode::OpCode,
+) -> Result<JsValue, EcmaError> {
+    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
+    let (saved_fuel, this_bits) = unsafe { ((*ctx).fuel, (*ctx).this_bits) };
+    let is_shadow = frame_idx == usize::MAX;
+    let saved_jit_frames_len = vm.jit_frames_len;
+    if is_shadow && saved_jit_frames_len > 0 {
+        vm.jit_frames_len = saved_jit_frames_len - 1;
+    }
+    let temp_base = vm.reg_stack.len();
+    vm.reg_stack.extend_from_slice(&init_regs);
+    let temp_frame = crate::vm::CallFrame::new(
+        proto_id,
+        temp_base,
+        N,
+        None,
+        JsValue::from_bits(this_bits),
+    );
+    let exec_idx = vm.frames.len();
+    vm.frames.push(temp_frame);
+    if vm.heap.should_collect() {
+        vm.collect_garbage_auto();
+    }
+    vm.fuel = saved_fuel;
+    let exec_res = vm.exec_one(exec_idx, proto_id, op);
+    let out = vm
+        .reg_stack
+        .get(temp_base)
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    vm.frames.pop();
+    vm.reg_stack.truncate(temp_base);
+    if is_shadow {
+        vm.jit_frames_len = saved_jit_frames_len;
+    }
+    // SAFETY: `ctx` remains valid after `exec_one` returns.
+    unsafe {
+        (*ctx).fuel = vm.fuel;
+    }
+    exec_res?;
+    Ok(out)
+}
+
+/// Reads a private member (`#name`) from `obj_bits` without flushing JIT registers on fast-path hit.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_get_private(ctx: *mut JitContext, obj_bits: u64, name_idx: u32) -> u64 {
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+        if !vm_ptr.is_null()
+            && let Some(h) = JsValue::from_bits(obj_bits).as_handle()
+        {
+            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+            let vm = unsafe { &*vm_ptr };
+            let bag = match h.kind() {
+                HeapKind::Object => Some(h),
+                HeapKind::Function => match vm.heap.get(h) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(bag) = bag
+                && let Some(crate::bytecode::Constant::String(name)) = vm
+                    .protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.constants.get(name_idx as usize))
+                && let Some(PrivateEntry::Field(v) | PrivateEntry::Method(v)) =
+                    vm.heap.get_private(bag, name.as_ref())
+            {
+                return v.to_bits();
+            }
+        }
+    }
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, frame_idx, proto_id| {
+            let res = exec_temp_op(
+                ctx,
+                vm,
+                frame_idx,
+                proto_id,
+                [JsValue::undefined(), JsValue::from_bits(obj_bits)],
+                crate::bytecode::OpCode::GetPrivate {
+                    dst: 0,
+                    obj: 1,
+                    name_idx: name_idx as u16,
+                },
+            )?;
+            Ok(res.to_bits())
+        },
+    )
+}
+
+/// Writes a private field (`#name`) on `obj_bits` without flushing JIT registers on fast-path hit.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_set_private(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    name_idx: u32,
+    val_bits: u64,
+) -> i32 {
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+        if !vm_ptr.is_null()
+            && let Some(h) = JsValue::from_bits(obj_bits).as_handle()
+        {
+            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+            let vm = unsafe { &mut *vm_ptr };
+            let bag = match h.kind() {
+                HeapKind::Object => Some(h),
+                HeapKind::Function => match vm.heap.get(h) {
+                    Some(HeapObject::Function(f)) => f.props,
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(bag) = bag
+                && let Some(crate::bytecode::Constant::String(name)) = vm
+                    .protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.constants.get(name_idx as usize))
+                && vm
+                    .heap
+                    .set_private(bag, name.as_ref(), JsValue::from_bits(val_bits))
+            {
+                return 0;
+            }
+        }
+    }
+    with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
+        exec_temp_op(
+            ctx,
+            vm,
+            frame_idx,
+            proto_id,
+            [JsValue::from_bits(obj_bits), JsValue::from_bits(val_bits)],
+            crate::bytecode::OpCode::SetPrivate {
+                obj: 0,
+                name_idx: name_idx as u16,
+                val: 1,
+            },
+        )?;
+        Ok(0)
+    })
+}
+
+/// Evaluates `lhs instanceof rhs` with a zero-allocation prototype-chain walk fast path.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_instanceof(ctx: *mut JitContext, lhs_bits: u64, rhs_bits: u64) -> u64 {
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null()
+            && let (Some(ih), Some(ch)) = (
+                JsValue::from_bits(lhs_bits).as_handle(),
+                JsValue::from_bits(rhs_bits).as_handle(),
+            )
+            && ih.kind() == HeapKind::Object
+            && ch.kind() == HeapKind::Function
+        {
+            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+            let vm = unsafe { &*vm_ptr };
+            if let (Some(HeapObject::Object(o)), Some(HeapObject::Function(f))) =
+                (vm.heap.get(ih), vm.heap.get(ch))
+                && f.props.is_none()
+                && let Some(target_proto) = f.prototype
+            {
+                let mut cur = o.proto;
+                for _ in 0..8 {
+                    let Some(ph) = cur else {
+                        return JsValue::from_bool(false).to_bits();
+                    };
+                    if ph == target_proto {
+                        return JsValue::from_bool(true).to_bits();
+                    }
+                    match vm.heap.get(ph) {
+                        Some(HeapObject::Object(po)) => cur = po.proto,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, frame_idx, proto_id| {
+            let res = exec_temp_op(
+                ctx,
+                vm,
+                frame_idx,
+                proto_id,
+                [
+                    JsValue::undefined(),
+                    JsValue::from_bits(lhs_bits),
+                    JsValue::from_bits(rhs_bits),
+                ],
+                crate::bytecode::OpCode::Instanceof {
+                    dst: 0,
+                    a: 1,
+                    b: 2,
+                },
+            )?;
+            Ok(res.to_bits())
+        },
+    )
 }
 
 #[inline]

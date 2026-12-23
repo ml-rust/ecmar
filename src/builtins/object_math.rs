@@ -1607,8 +1607,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         && let Some((shape, len)) = plain_object_fast_shape(vm, h)
     {
         let mut vals = vm.heap.take_reusable_array_vec(len);
-        for i in 0..len {
-            let key = &vm.shapes.keys(shape)[i];
+        for key in &vm.shapes.keys(shape)[..len] {
             vals.push(JsValue::from_handle(vm.heap.alloc_str(key)?));
         }
         let arr = vm.heap.alloc_array(vals)?;
@@ -1650,9 +1649,9 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     } else {
         vm.own_keys(target)
     };
-    let mut vals = Vec::with_capacity(keys.len());
+    let mut vals = vm.heap.take_reusable_array_vec(keys.len());
     for k in keys {
-        vals.push(vm.heap.alloc_string(k)?);
+        vals.push(JsValue::from_handle(vm.heap.alloc_str(&k)?));
     }
     let h = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(h))
@@ -1707,7 +1706,9 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             vals.reserve(chars.len());
             for ch in chars {
                 let mut buf = [0u8; 4];
-                vals.push(vm.heap.alloc_string(&*ch.encode_utf8(&mut buf))?);
+                vals.push(JsValue::from_handle(
+                    vm.heap.alloc_str(ch.encode_utf8(&mut buf))?,
+                ));
             }
         } else {
             let mut keys = vm.own_keys(target);
@@ -1744,12 +1745,11 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         && let Some((shape, len)) = plain_object_fast_shape(vm, h)
     {
         let mut pairs = vm.heap.take_reusable_array_vec(len);
-        for i in 0..len {
+        for (i, key) in vm.shapes.keys(shape)[..len].iter().enumerate() {
             let v = vm
                 .heap
                 .get_object_slot(h, i as u32)
                 .unwrap_or_else(JsValue::undefined);
-            let key = &vm.shapes.keys(shape)[i];
             let kv = JsValue::from_handle(vm.heap.alloc_str(key)?);
             let mut pair_vec = vm.heap.take_reusable_array_vec(2);
             pair_vec.push(kv);
@@ -1779,8 +1779,11 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     continue;
                 }
                 let v = vm.get_property(target, &k)?;
-                let kv = vm.heap.alloc_string(k)?;
-                let pair = vm.heap.alloc_array(vec![kv, v])?;
+                let kv = JsValue::from_handle(vm.heap.alloc_str(&k)?);
+                let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                pair_vec.push(kv);
+                pair_vec.push(v);
+                let pair = vm.heap.alloc_array(pair_vec)?;
                 pairs.push(JsValue::from_handle(pair));
             }
         } else if h.kind() == HeapKind::String {
@@ -1791,9 +1794,12 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             pairs.reserve(chars.len());
             for (i, ch) in chars.into_iter().enumerate() {
                 let mut buf = [0u8; 4];
-                let kv = vm.heap.alloc_string(i.to_string())?;
-                let v = vm.heap.alloc_string(&*ch.encode_utf8(&mut buf))?;
-                let pair = vm.heap.alloc_array(vec![kv, v])?;
+                let kv = JsValue::from_handle(vm.heap.alloc_str(&i.to_string())?);
+                let v = JsValue::from_handle(vm.heap.alloc_str(ch.encode_utf8(&mut buf))?);
+                let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                pair_vec.push(kv);
+                pair_vec.push(v);
+                let pair = vm.heap.alloc_array(pair_vec)?;
                 pairs.push(JsValue::from_handle(pair));
             }
         } else {
@@ -1813,8 +1819,11 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     continue;
                 }
                 let v = vm.get_property(target, &k)?;
-                let kv = vm.heap.alloc_string(k)?;
-                let pair = vm.heap.alloc_array(vec![kv, v])?;
+                let kv = JsValue::from_handle(vm.heap.alloc_str(&k)?);
+                let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                pair_vec.push(kv);
+                pair_vec.push(v);
+                let pair = vm.heap.alloc_array(pair_vec)?;
                 pairs.push(JsValue::from_handle(pair));
             }
         }

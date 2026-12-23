@@ -303,6 +303,18 @@ pub(crate) enum NativeCallable {
         promise: Handle,
         resolved: std::rc::Rc<std::cell::Cell<bool>>,
     },
+    /// Built-in `Promise.all` element fulfillment callback for the default builtin `Promise`.
+    PromiseAllFulfill {
+        cap_promise: Handle,
+        results_arr: Handle,
+        index: u32,
+        remaining: std::rc::Rc<std::cell::Cell<usize>>,
+        already_called: std::cell::Cell<bool>,
+    },
+    /// Built-in `Promise.all` rejection callback for the default builtin `Promise`.
+    PromiseAllReject {
+        cap_promise: Handle,
+    },
     /// Reclaimed slot whose `HeapObject::NativeFn` was swept by major GC.
     Dead,
 }

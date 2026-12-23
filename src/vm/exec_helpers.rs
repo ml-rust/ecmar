@@ -1746,11 +1746,15 @@ impl Vm {
             g.regs = regs;
             g.boxed = frame.boxed;
             g.has_boxed = frame.has_boxed;
-            g.try_stack = frame
-                .try_stack
-                .into_iter()
-                .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
-                .collect();
+            g.try_stack = if frame.try_stack.is_empty() {
+                Vec::new()
+            } else {
+                frame
+                    .try_stack
+                    .into_iter()
+                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
+                    .collect()
+            };
             g.pending_throws = frame.pending_throws;
             g.yield_dst = yield_dst;
             g.state = GeneratorState::SuspendedYield;
@@ -2109,7 +2113,20 @@ impl Vm {
             self.push_root(err_v);
         }
         let body_res = (|| -> EcmaResult<GeneratorStep> {
-            let (snapshot, was_start) = match self.heap.get_mut(gen_h) {
+            let (
+                proto_id,
+                ip,
+                mut regs_buf,
+                boxed,
+                has_boxed,
+                upvalues,
+                this_val,
+                try_stack_raw,
+                pending_throws,
+                yield_dst,
+                is_async,
+                was_start,
+            ) = match self.heap.get_mut(gen_h) {
                 Some(HeapObject::Generator(g)) => match g.state {
                     GeneratorState::Completed => {
                         let is_async = g.is_async;
@@ -2142,35 +2159,51 @@ impl Vm {
                     st => {
                         let was_start = st == GeneratorState::SuspendedStart;
                         g.state = GeneratorState::Executing;
-                        (g.clone(), was_start)
+                        (
+                            g.proto_id,
+                            g.ip,
+                            std::mem::take(&mut g.regs),
+                            std::mem::take(&mut g.boxed),
+                            g.has_boxed,
+                            g.upvalues.clone(),
+                            g.this_val,
+                            std::mem::take(&mut g.try_stack),
+                            std::mem::take(&mut g.pending_throws),
+                            g.yield_dst,
+                            g.is_async,
+                            was_start,
+                        )
                     }
                 },
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame = CallFrame::new(
-                snapshot.proto_id,
-                0,
-                snapshot.regs.len(),
-                snapshot.upvalues,
-                snapshot.this_val,
-            );
-            frame.ip = snapshot.ip;
-            frame.boxed = snapshot.boxed;
-            frame.has_boxed = snapshot.has_boxed;
-            frame.try_stack = snapshot
-                .try_stack
-                .into_iter()
-                .map(|(catch_target, catch_reg, finally_target)| TryHandler {
-                    catch_target,
-                    catch_reg,
-                    finally_target,
-                    with_depth: 0,
-                })
-                .collect();
-            frame.pending_throws = snapshot.pending_throws;
-            let async_promise = if snapshot.is_async {
-                let p = self.heap.alloc_promise()?;
+            let mut frame = CallFrame::new(proto_id, 0, regs_buf.len(), upvalues, this_val);
+            frame.ip = ip;
+            frame.boxed = boxed;
+            frame.has_boxed = has_boxed;
+            frame.try_stack = if try_stack_raw.is_empty() {
+                Vec::new()
+            } else {
+                try_stack_raw
+                    .into_iter()
+                    .map(|(catch_target, catch_reg, finally_target)| TryHandler {
+                        catch_target,
+                        catch_reg,
+                        finally_target,
+                        with_depth: 0,
+                    })
+                    .collect()
+            };
+            frame.pending_throws = pending_throws;
+            let async_promise = if is_async {
+                let p = match self.heap.alloc_promise() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.complete_generator(gen_h);
+                        return Err(e);
+                    }
+                };
                 frame.async_promise = Some(p);
                 Some(p)
             } else {
@@ -2178,7 +2211,13 @@ impl Vm {
             };
             frame.generator = Some(gen_h);
 
-            let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
+            let frame_idx = match self.push_frame_with_regs(frame, &regs_buf) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    self.complete_generator(gen_h);
+                    return Err(e);
+                }
+            };
             if let Some(err_v) = throw_val {
                 self.pending_exception = Some(err_v);
                 let err = EcmaError::Thrown(
@@ -2189,6 +2228,7 @@ impl Vm {
                     Ok(h) => h,
                     Err(e) => {
                         self.pop_frame();
+                        self.complete_generator(gen_h);
                         return Err(e);
                     }
                 };
@@ -2202,12 +2242,14 @@ impl Vm {
                     return Err(err);
                 }
             } else if !was_start {
-                self.write_reg(frame_idx, snapshot.yield_dst, input);
+                self.write_reg(frame_idx, yield_dst, input);
             }
 
             let res = self.run_frame_loop(frame_idx);
             let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
-                self.frame_regs(frame_idx).to_vec()
+                regs_buf.clear();
+                regs_buf.extend_from_slice(self.frame_regs(frame_idx));
+                regs_buf
             } else {
                 Vec::new()
             };
