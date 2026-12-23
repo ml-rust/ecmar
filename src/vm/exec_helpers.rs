@@ -3249,6 +3249,17 @@ impl Vm {
                     )
                     .map(std::sync::Arc::new)
                 });
+            if let Some(f) = &installed {
+                let is_osr = matches!(res.kind, crate::jit::bg::BgJobKind::Osr { .. });
+                let tier = match (is_osr, res.optimize) {
+                    (false, false) => "cl-fast",
+                    (false, true) => "cl-speed",
+                    (true, false) => "osr-fast",
+                    (true, true) => "osr-speed",
+                };
+                let name = self.protos.get(pid as usize).and_then(|p| p.name.as_deref());
+                f.note_perf_map(name, pid, tier);
+            }
             if installed.is_some() {
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
@@ -3469,6 +3480,9 @@ impl Vm {
                         Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new);
+                    if let Some(f) = &f {
+                        f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                    }
                     let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                     self.stats.jit_fg_compile_ns =
@@ -3505,6 +3519,9 @@ impl Vm {
                             Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new);
+                        if let Some(f) = &f {
+                            f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                        }
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
@@ -3754,6 +3771,9 @@ impl Vm {
                         Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new);
+                    if let Some(f) = &f {
+                        f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                    }
                     let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                     self.stats.jit_fg_compile_ns =
@@ -3789,6 +3809,9 @@ impl Vm {
                             Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new);
+                        if let Some(f) = &f {
+                            f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                        }
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
@@ -4400,6 +4423,7 @@ impl Vm {
             self.stats.jit_baseline_rejected += 1;
             return;
         };
+        compiled.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
         self.heap.enable_fast_meta();
         self.stats.native_jit_compilations += 1;
         self.stats.jit_baseline_compiles += 1;
