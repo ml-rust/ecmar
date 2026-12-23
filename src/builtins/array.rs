@@ -3304,7 +3304,10 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         };
         let species = array_species_create(vm, this, del_count)?;
         let items = if args.len() > 2 { &args[2..] } else { &[] };
-        if dense_array_len(vm, h) != Some(len) {
+        let range_end = len.max(len.saturating_sub(del_count).saturating_add(items.len()));
+        if dense_array_len(vm, h) != Some(len)
+            || array_proto_has_index_in_range(vm, start, range_end)
+        {
             return splice_array_in_place(vm, this, species, len, start, del_count, items);
         }
         if (del_count > 0 || !items.is_empty()) && is_array_frozen(vm, h) {
@@ -3369,7 +3372,11 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     }
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     if let Some(h) = opt_h {
-        if vm.array_props.contains_key(&h) || dense_array_len(vm, h) != Some(len) {
+        let range_end = len.max(len.saturating_sub(del_count).saturating_add(items.len()));
+        if vm.array_props.contains_key(&h)
+            || dense_array_len(vm, h) != Some(len)
+            || array_proto_has_index_in_range(vm, start, range_end)
+        {
             return splice_array_in_place(vm, this, species, len, start, del_count, items);
         }
         if (items.len() != del_count && is_array_length_non_writable(vm, h))
@@ -3717,7 +3724,9 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             vm.restore_roots(mark);
             res?;
         }
-        let write_via_ops = had_proto_hole || (cmp.is_some() && elems.iter().any(|v| v.is_empty()));
+        let has_holes = elems.iter().any(|v| v.is_empty());
+        let write_via_ops = had_proto_hole
+            || (has_holes && (cmp.is_some() || array_proto_has_index_in_range(vm, 0, elems.len())));
         (this, Some(h), elems, write_via_ops)
     } else {
         let this = to_object_value(vm, this)?;

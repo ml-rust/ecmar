@@ -2840,6 +2840,30 @@ fn key_string_to_js_value_for_zip(vm: &mut Vm, key: &str) -> EcmaResult<JsValue>
     vm.heap.alloc_string(key.to_string())
 }
 
+fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
+    let mut indices: Vec<(u32, String)> = Vec::new();
+    let mut strings: Vec<String> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
+    for k in keys {
+        if k.starts_with("\u{0001}__sym_") {
+            symbols.push(k);
+        } else if let Ok(n) = k.parse::<u32>()
+            && n < u32::MAX
+            && n.to_string() == k
+        {
+            indices.push((n, k));
+        } else {
+            strings.push(k);
+        }
+    }
+    indices.sort_by_key(|(n, _)| *n);
+    let mut out = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
+    out.extend(indices.into_iter().map(|(_, k)| k));
+    out.extend(strings);
+    out.extend(symbols);
+    out
+}
+
 fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec<String>> {
     let Some(h) = iterables.as_handle() else {
         return Ok(Vec::new());
@@ -2848,9 +2872,8 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
         return crate::builtins::proxy_own_keys(vm, h);
     }
     if let Some(HeapObject::Object(o)) = vm.heap.get(h) {
-        if let Some(dict) = o.dict.as_ref() {
-            return Ok(dict
-                .entries
+        let raw = if let Some(dict) = o.dict.as_ref() {
+            dict.entries
                 .iter()
                 .map(|(k, _, _)| k)
                 .filter(|k| {
@@ -2860,22 +2883,23 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
                                 .is_some_and(|rest| rest.parse::<u64>().is_ok()))
                 })
                 .cloned()
-                .collect());
-        }
-        return Ok(vm
-            .shapes
-            .keys(o.shape)
-            .iter()
-            .filter(|k| {
-                !k.starts_with('\0')
-                    && (!k.starts_with("\u{0001}__sym_")
-                        || k.strip_prefix("\u{0001}__sym_")
-                            .is_some_and(|rest| rest.parse::<u64>().is_ok()))
-            })
-            .map(|k| k.to_string())
-            .collect());
+                .collect()
+        } else {
+            vm.shapes
+                .keys(o.shape)
+                .iter()
+                .filter(|k| {
+                    !k.starts_with('\0')
+                        && (!k.starts_with("\u{0001}__sym_")
+                            || k.strip_prefix("\u{0001}__sym_")
+                                .is_some_and(|rest| rest.parse::<u64>().is_ok()))
+                })
+                .map(|k| k.to_string())
+                .collect()
+        };
+        return Ok(sort_own_property_keys(raw));
     }
-    Ok(vm.own_keys(iterables))
+    Ok(sort_own_property_keys(vm.own_keys(iterables)))
 }
 
 fn iterator_zip_keyed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
