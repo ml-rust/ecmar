@@ -10,6 +10,17 @@ use crate::vm::state::{
     Vm,
 };
 
+/// Hoisted per-frame dispatch state for `run_frame_loop_inner`.
+struct FrameCursor {
+    proto_id: u32,
+    code: std::sync::Arc<Vec<OpCode>>,
+    constants: std::sync::Arc<Vec<Constant>>,
+    is_strict: bool,
+    ip: usize,
+    reg_base: usize,
+    reg_end: usize,
+}
+
 fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
     match *op {
         OpCode::LoadConst { dst, .. }
@@ -1220,12 +1231,59 @@ impl Vm {
         res
     }
 
-    /// Returns `(proto_id, ip, reg_base, reg_end)` of frame `frame_idx`.
+    /// Returns cached dispatch state for frame `frame_idx`.
     #[inline]
-    fn frame_cursor(&self, frame_idx: usize) -> Option<(u32, usize, usize, usize)> {
-        self.frames
-            .get(frame_idx)
-            .map(|f| (f.proto_id, f.ip, f.reg_base, f.reg_base + f.reg_count))
+    fn frame_cursor(&self, frame_idx: usize) -> Option<FrameCursor> {
+        let f = self.frames.get(frame_idx)?;
+        let (code, constants, is_strict) = match self.protos.get(f.proto_id as usize) {
+            Some(p) => (
+                std::sync::Arc::clone(&p.code),
+                std::sync::Arc::clone(&p.constants),
+                p.is_strict,
+            ),
+            None => (
+                std::sync::Arc::clone(&crate::bytecode::EMPTY_PROTO_CODE),
+                std::sync::Arc::clone(&crate::bytecode::EMPTY_PROTO_CONSTANTS),
+                false,
+            ),
+        };
+        Some(FrameCursor {
+            proto_id: f.proto_id,
+            code,
+            constants,
+            is_strict,
+            ip: f.ip,
+            reg_base: f.reg_base,
+            reg_end: f.reg_base + f.reg_count,
+        })
+    }
+
+    /// Runs cooperative GC and watchdog checks at loop back-edges and calls.
+    #[inline]
+    fn interp_safepoint(
+        &mut self,
+        safepoint_ticks: &mut u64,
+        last_gc_tick: &mut u64,
+        gc_interval: &mut u64,
+    ) -> EcmaResult<()> {
+        let ticks = safepoint_ticks.wrapping_add(1);
+        *safepoint_ticks = ticks;
+        if (ticks & 63) == 0 {
+            let max = self.heap.max_heap_bytes();
+            if self.heap.should_collect() && ticks.saturating_sub(*last_gc_tick) >= *gc_interval {
+                let reclaimed = self.collect_garbage_auto();
+                *last_gc_tick = ticks;
+                if reclaimed < max / 16 {
+                    *gc_interval = gc_interval.saturating_mul(2).min(4_096);
+                } else {
+                    *gc_interval = 64;
+                }
+            }
+        }
+        if (ticks & 1023) == 0 {
+            self.check_watchdog()?;
+        }
+        Ok(())
     }
 
     /// Pops flat child frame `frame_idx` and writes `val` into the caller's call destination.
@@ -1251,55 +1309,47 @@ impl Vm {
     }
 
     fn run_frame_loop_inner(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
-        let mut last_gc_inst = self.stats.instructions_executed;
-        let mut gc_interval: u64 = 1024;
+        let mut safepoint_ticks: u64 = 0;
+        let mut last_gc_tick: u64 = 0;
+        let mut gc_interval: u64 = 64;
         let mut oom_retry_ip: Option<usize> = None;
         let mut frame_idx = entry_idx;
-        let Some((mut proto_id, mut ip, mut reg_base, mut reg_end)) = self.frame_cursor(frame_idx)
+        let Some(FrameCursor {
+            mut proto_id,
+            mut code,
+            mut constants,
+            mut is_strict,
+            mut ip,
+            mut reg_base,
+            mut reg_end,
+        }) = self.frame_cursor(frame_idx)
         else {
             return Ok(FrameExit::Return(JsValue::undefined()));
         };
         loop {
-            let Some(op) = self
-                .protos
-                .get(proto_id as usize)
-                .and_then(|p| p.code.get(ip))
-                .copied()
-            else {
+            let Some(op) = code.get(ip).copied() else {
                 if frame_idx == entry_idx {
                     return Ok(FrameExit::Return(JsValue::undefined()));
                 }
                 frame_idx = self.flat_return(frame_idx, JsValue::undefined());
                 match self.frame_cursor(frame_idx) {
-                    Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                    Some(c) => {
+                        FrameCursor {
+                            proto_id,
+                            code,
+                            constants,
+                            is_strict,
+                            ip,
+                            reg_base,
+                            reg_end,
+                        } = c;
+                    }
                     None => return Ok(FrameExit::Return(JsValue::undefined())),
                 }
                 continue;
             };
             let cur_ip = ip;
             ip += 1;
-            self.stats.instructions_executed += 1;
-            if (self.stats.instructions_executed & 255) == 0 {
-                let max = self.heap.max_heap_bytes();
-                if self.heap.should_collect()
-                    && self
-                        .stats
-                        .instructions_executed
-                        .saturating_sub(last_gc_inst)
-                        >= gc_interval
-                {
-                    let reclaimed = self.collect_garbage_auto();
-                    last_gc_inst = self.stats.instructions_executed;
-                    if reclaimed < max / 16 {
-                        gc_interval = gc_interval.saturating_mul(2).min(65_536);
-                    } else {
-                        gc_interval = 1024;
-                    }
-                }
-            }
-            if (self.stats.instructions_executed & 1023) == 0 {
-                self.check_watchdog()?;
-            }
 
             let step = match op {
                 OpCode::Nop => Ok(None),
@@ -1354,11 +1404,7 @@ impl Vm {
                     Ok(None)
                 }
                 OpCode::LoadConst { dst, idx } => {
-                    match self
-                        .protos
-                        .get(proto_id as usize)
-                        .and_then(|p| p.constants.get(idx as usize))
-                    {
+                    match constants.get(idx as usize) {
                         Some(Constant::Number(n)) => {
                             let val = JsValue::from_f64(*n);
                             if let Some(slot) =
@@ -1411,10 +1457,8 @@ impl Vm {
                     let res = if let Some(v) = cached {
                         Ok(v)
                     } else {
-                        let name = self
-                            .protos
-                            .get(p_idx)
-                            .and_then(|p| p.constants.get(n_idx))
+                        let name = constants
+                            .get(n_idx)
                             .and_then(|c| match c {
                                 Constant::String(s) => Some(s.as_ref()),
                                 Constant::Number(_) | Constant::BigInt(_) => None,
@@ -1433,10 +1477,7 @@ impl Vm {
                             if self.proto_global_ic.len() <= p_idx {
                                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                             }
-                            let const_len = self
-                                .protos
-                                .get(p_idx)
-                                .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                            let const_len = constants.len().max(n_idx + 1);
                             let row = &mut self.proto_global_ic[p_idx];
                             if row.len() < const_len {
                                 row.resize(
@@ -1457,7 +1498,7 @@ impl Vm {
                                 self.frames[frame_idx].ip = ip;
                                 self.get_property(self.global_this, &name_owned)
                             } else if matches!(
-                                self.protos.get(p_idx).and_then(|p| p.code.get(ip)),
+                                code.get(ip),
                                 Some(OpCode::Typeof { src, .. }) if *src == dst
                             ) {
                                 Ok(JsValue::undefined())
@@ -1491,21 +1532,13 @@ impl Vm {
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        let (name, is_strict) = self
-                            .protos
-                            .get(proto_id as usize)
-                            .map(|p| {
-                                let name = p
-                                    .constants
-                                    .get(name_idx as usize)
-                                    .and_then(|c| match c {
-                                        Constant::String(s) => Some(s.as_ref()),
-                                        Constant::Number(_) | Constant::BigInt(_) => None,
-                                    })
-                                    .unwrap_or("");
-                                (name, p.is_strict)
+                        let name = constants
+                            .get(name_idx as usize)
+                            .and_then(|c| match c {
+                                Constant::String(s) => Some(s.as_ref()),
+                                Constant::Number(_) | Constant::BigInt(_) => None,
                             })
-                            .unwrap_or(("", false));
+                            .unwrap_or("");
                         if self.global_consts.contains(name) && self.globals.contains_key(name) {
                             let msg = format!("Assignment to constant variable '{name}'");
                             return Err(EcmaError::TypeError(msg));
@@ -1726,11 +1759,7 @@ impl Vm {
                         Ok(None)
                     } else {
                         self.frames[frame_idx].ip = ip;
-                        let r = if self
-                            .protos
-                            .get(proto_id as usize)
-                            .is_some_and(|p| p.is_strict)
-                        {
+                        let r = if is_strict {
                             self.set_index_strict(o, k, v)
                         } else {
                             self.set_index(o, k, v)
@@ -1978,7 +2007,16 @@ impl Vm {
                     Ok(None)
                 }
                 OpCode::Jump { target } => {
-                    ip = target as usize;
+                    let t = target as usize;
+                    if t <= cur_ip {
+                        self.consume_fuel()?;
+                        self.interp_safepoint(
+                            &mut safepoint_ticks,
+                            &mut last_gc_tick,
+                            &mut gc_interval,
+                        )?;
+                    }
+                    ip = t;
                     Ok(None)
                 }
                 OpCode::JumpIfFalse { cond, target } => {
@@ -1987,7 +2025,16 @@ impl Vm {
                         .copied()
                         .unwrap_or_else(JsValue::undefined);
                     if !self.is_truthy(val) || self.is_html_dda_value(val) {
-                        ip = target as usize;
+                        let t = target as usize;
+                        if t <= cur_ip {
+                            self.consume_fuel()?;
+                            self.interp_safepoint(
+                                &mut safepoint_ticks,
+                                &mut last_gc_tick,
+                                &mut gc_interval,
+                            )?;
+                        }
+                        ip = t;
                     }
                     Ok(None)
                 }
@@ -1997,17 +2044,36 @@ impl Vm {
                         .copied()
                         .unwrap_or_else(JsValue::undefined);
                     if self.is_truthy(val) && !self.is_html_dda_value(val) {
-                        ip = target as usize;
+                        let t = target as usize;
+                        if t <= cur_ip {
+                            self.consume_fuel()?;
+                            self.interp_safepoint(
+                                &mut safepoint_ticks,
+                                &mut last_gc_tick,
+                                &mut gc_interval,
+                            )?;
+                        }
+                        ip = t;
                     }
                     Ok(None)
                 }
                 OpCode::LoopBack { target } => {
                     self.consume_fuel()?;
+                    self.interp_safepoint(
+                        &mut safepoint_ticks,
+                        &mut last_gc_tick,
+                        &mut gc_interval,
+                    )?;
                     #[cfg(feature = "jit")]
                     self.add_proto_backedge_work(proto_id, 1);
                     #[cfg(feature = "jit")]
                     self.poll_bg_compilations();
                     let is_hot = self.maybe_promote_tier1(proto_id);
+                    if let Some(p) = self.protos.get(proto_id as usize)
+                        && !std::sync::Arc::ptr_eq(&code, &p.code)
+                    {
+                        code = std::sync::Arc::clone(&p.code);
+                    }
                     #[cfg(feature = "jit")]
                     {
                         let osr = if is_hot {
@@ -2064,12 +2130,27 @@ impl Vm {
                 | OpCode::CallMethod { .. }
                 | OpCode::CallSpread { .. }
                 | OpCode::CallMethodSpread { .. } => {
+                    self.interp_safepoint(
+                        &mut safepoint_ticks,
+                        &mut last_gc_tick,
+                        &mut gc_interval,
+                    )?;
                     self.frames[frame_idx].ip = ip;
                     match self.try_flat_call(frame_idx, op) {
                         Ok(FlatCall::Pushed(callee_idx)) => {
                             frame_idx = callee_idx;
                             match self.frame_cursor(frame_idx) {
-                                Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                                Some(c) => {
+                                    FrameCursor {
+                                        proto_id,
+                                        code,
+                                        constants,
+                                        is_strict,
+                                        ip,
+                                        reg_base,
+                                        reg_end,
+                                    } = c;
+                                }
                                 None => return Ok(FrameExit::Return(JsValue::undefined())),
                             }
                             oom_retry_ip = None;
@@ -2093,6 +2174,11 @@ impl Vm {
                 | OpCode::DirectCallSpread { .. }
                 | OpCode::SuperCallSpread { .. }
                 | OpCode::NewSpread { .. } => {
+                    self.interp_safepoint(
+                        &mut safepoint_ticks,
+                        &mut last_gc_tick,
+                        &mut gc_interval,
+                    )?;
                     self.frames[frame_idx].ip = ip;
                     let r = self.exec_call_op(frame_idx, op).map(|()| None);
                     ip = self.frames[frame_idx].ip;
@@ -2151,7 +2237,17 @@ impl Vm {
                 Ok(Some(FrameExit::Return(val))) if frame_idx > entry_idx => {
                     frame_idx = self.flat_return(frame_idx, val);
                     match self.frame_cursor(frame_idx) {
-                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        Some(c) => {
+                            FrameCursor {
+                                proto_id,
+                                code,
+                                constants,
+                                is_strict,
+                                ip,
+                                reg_base,
+                                reg_end,
+                            } = c;
+                        }
                         None => return Ok(FrameExit::Return(val)),
                     }
                     Ok(None)
@@ -2178,7 +2274,17 @@ impl Vm {
                     frame_idx =
                         self.unwind_to_handler(entry_idx, frame_idx, &EcmaError::OutOfMemory)?;
                     match self.frame_cursor(frame_idx) {
-                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        Some(c) => {
+                            FrameCursor {
+                                proto_id,
+                                code,
+                                constants,
+                                is_strict,
+                                ip,
+                                reg_base,
+                                reg_end,
+                            } = c;
+                        }
                         None => return Err(EcmaError::OutOfMemory),
                     }
                 }
@@ -2186,7 +2292,17 @@ impl Vm {
                     self.frames[frame_idx].ip = ip;
                     frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;
                     match self.frame_cursor(frame_idx) {
-                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        Some(c) => {
+                            FrameCursor {
+                                proto_id,
+                                code,
+                                constants,
+                                is_strict,
+                                ip,
+                                reg_base,
+                                reg_end,
+                            } = c;
+                        }
                         None => return Err(err),
                     }
                 }

@@ -1049,9 +1049,9 @@ pub struct FunctionProto {
     pub eval_param_names: Vec<String>,
 }
 
-static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
+pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
-static EMPTY_PROTO_CONSTANTS: std::sync::LazyLock<std::sync::Arc<Vec<Constant>>> =
+pub(crate) static EMPTY_PROTO_CONSTANTS: std::sync::LazyLock<std::sync::Arc<Vec<Constant>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
 
 impl FunctionProto {
