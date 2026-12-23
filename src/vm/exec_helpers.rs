@@ -2808,17 +2808,32 @@ impl Vm {
         next: JsValue,
         input: JsValue,
     ) -> EcmaResult<JsValue> {
+        self.async_from_sync_next_opt(sync, next, Some(input))
+    }
+
+    fn async_from_sync_next_opt(
+        &mut self,
+        sync: JsValue,
+        next: JsValue,
+        input: Option<JsValue>,
+    ) -> EcmaResult<JsValue> {
         let root_mark = self.save_roots();
         self.push_root(sync);
         self.push_root(next);
-        self.push_root(input);
+        if let Some(v) = input {
+            self.push_root(v);
+        }
         let res = (|| -> EcmaResult<JsValue> {
             let capability = self.heap.alloc_promise()?;
             self.push_root(JsValue::from_handle(capability));
             let step = if next.is_undefined() {
-                self.iterator_step(sync, input, true)
+                self.iterator_step(sync, input.unwrap_or_else(JsValue::undefined), true)
             } else if Self::is_callable_value(next) {
-                self.call_value(next, sync, &[input]).map(IterStep::Object)
+                match input {
+                    Some(v) => self.call_value(next, sync, &[v]),
+                    None => self.call_value(next, sync, &[]),
+                }
+                .map(IterStep::Object)
             } else {
                 Err(EcmaError::TypeError(
                     "Iterator next is not a function".into(),
@@ -3265,7 +3280,7 @@ impl Vm {
         if ih.kind() == HeapKind::Iterator {
             if let Some((sync, next)) = crate::builtins::async_from_sync_parts(self, ih) {
                 return self
-                    .async_from_sync_next(sync, next, input)
+                    .async_from_sync_next_opt(sync, next, (!input.is_undefined()).then_some(input))
                     .map(IterStep::Object);
             }
             if crate::builtins::is_builtin_source_iterator(self, ih) {

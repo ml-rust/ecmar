@@ -4399,6 +4399,7 @@ impl Compiler {
         });
 
         self.push_scope()?;
+        self.predeclare_bindings(&try_stmt.block)?;
         for s in &try_stmt.block {
             if let Some(r) = result_reg {
                 self.compile_script_stmt(s, r)?;
@@ -4430,6 +4431,7 @@ impl Compiler {
                 });
                 self.emit_sync_local(local_reg)?;
             }
+            self.predeclare_bindings(catch_body)?;
             for s in catch_body {
                 if let Some(r) = result_reg {
                     self.compile_script_stmt(s, r)?;
@@ -4454,8 +4456,24 @@ impl Compiler {
         if let Some(finally_body) = &try_stmt.finally_body {
             finally_target = self.cur()?.code.len() as u32;
             self.push_scope()?;
+            self.predeclare_bindings(finally_body)?;
+            let saved_res = if let Some(r) = result_reg {
+                let saved = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::Move { dst: saved, src: r });
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+                Some((r, saved))
+            } else {
+                None
+            };
             for s in finally_body {
-                self.compile_stmt(s)?;
+                if let Some((r, _)) = saved_res {
+                    self.compile_script_stmt(s, r)?;
+                } else {
+                    self.compile_stmt(s)?;
+                }
+            }
+            if let Some((r, saved)) = saved_res {
+                self.cur_mut()?.emit(OpCode::Move { dst: r, src: saved });
             }
             self.pop_scope()?;
             self.cur_mut()?.emit(OpCode::EndFinally { finally_target });

@@ -5087,9 +5087,9 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                 )
         }
         HeapKind::Function => {
-            let props = match vm.heap.func(h) {
-                Some(f) => f.props(),
-                _ => None,
+            let (props, has_proto) = match vm.heap.func(h) {
+                Some(f) => (f.props(), f.prototype().is_some() || f.has_lazy_proto()),
+                _ => (None, false),
             };
             let in_bag =
                 props.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
@@ -5105,7 +5105,7 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                             .get_own_property(p, "__ecmar_del_length", &vm.shapes)
                             .is_some()
                     }),
-                    "prototype" => true,
+                    "prototype" => has_proto,
                     _ => false,
                 }
         }

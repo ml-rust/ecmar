@@ -3059,6 +3059,32 @@ impl Vm {
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
                 Ok(())
             }
+            HeapKind::Symbol | HeapKind::String | HeapKind::BigInt => {
+                let proto = match handle.kind() {
+                    HeapKind::Symbol => self.symbol_proto,
+                    HeapKind::String => self.string_proto,
+                    HeapKind::BigInt => self.bigint_proto,
+                    _ => None,
+                };
+                if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                if self.is_current_frame_strict() {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot create property '{name}' on primitive{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -3541,7 +3567,11 @@ impl Vm {
                     }
                     return self.set_array_index(handle, idx as usize, val);
                 }
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                let is_regexp_match_own = self.get_regexp_match(handle).is_some()
+                    && matches!(name.as_ref(), "index" | "input" | "groups");
+                if !is_regexp_match_own
+                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name)
+                {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
@@ -3737,7 +3767,10 @@ impl Vm {
             | HeapKind::WeakRef
             | HeapKind::FinalizationRegistry
             | HeapKind::Generator
-            | HeapKind::Iterator => {
+            | HeapKind::Iterator
+            | HeapKind::Symbol
+            | HeapKind::String
+            | HeapKind::BigInt => {
                 let name = self.to_property_key(key).into_owned();
                 self.set_prop_ic(obj, &name, val, u32::MAX, 0)
             }
@@ -3789,14 +3822,25 @@ impl Vm {
         Ok(())
     }
 
-    fn prune_array_sparse_indices(&mut self, bag: Handle, new_len: usize) -> EcmaResult<()> {
-        let to_remove: Vec<String> = match self.heap.obj(bag) {
+    /// Deletes array-index entries in `bag` with index `>= new_len` in descending order.
+    ///
+    /// Stops at the highest non-configurable index and returns `Some(idx + 1)` so the
+    /// caller preserves all lower indices and clamps `length` to that boundary.
+    fn prune_array_sparse_indices(
+        &mut self,
+        bag: Handle,
+        new_len: usize,
+    ) -> EcmaResult<Option<usize>> {
+        let mut indices: Vec<(usize, bool)> = match self.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
                     dict.entries
                         .iter()
-                        .filter_map(|(k, _, _)| match *k {
-                            PropertyKey::Index(i) if i as usize >= new_len => Some(i.to_string()),
+                        .filter_map(|(k, _, desc_opt)| match *k {
+                            PropertyKey::Index(i) if (i as usize) >= new_len && i < u32::MAX => {
+                                let configurable = desc_opt.is_none_or(|d| d.attrs.configurable);
+                                Some((i as usize, configurable))
+                            }
                             _ => None,
                         })
                         .collect()
@@ -3804,8 +3848,15 @@ impl Vm {
                     self.shapes
                         .keys(o.shape())
                         .iter()
-                        .filter_map(|k| match *k {
-                            PropertyKey::Index(i) if i as usize >= new_len => Some(i.to_string()),
+                        .enumerate()
+                        .filter_map(|(slot, k)| match *k {
+                            PropertyKey::Index(i) if (i as usize) >= new_len && i < u32::MAX => {
+                                let configurable = self
+                                    .shapes
+                                    .slot_attrs(o.shape(), slot as u32)
+                                    .configurable();
+                                Some((i as usize, configurable))
+                            }
                             _ => None,
                         })
                         .collect()
@@ -3813,10 +3864,15 @@ impl Vm {
             }
             _ => Vec::new(),
         };
-        for k in to_remove {
+        indices.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (idx, configurable) in indices {
+            if !configurable {
+                return Ok(Some(idx + 1));
+            }
+            let k = idx.to_string();
             let _ = self.heap.remove_property(bag, &k, &mut self.shapes)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn set_array_length(&mut self, handle: Handle, val: JsValue) -> EcmaResult<()> {
@@ -3865,12 +3921,20 @@ impl Vm {
             }
         }
         let new_len = num as usize;
-        if new_len <= MAX_DENSE_ARRAY_LEN {
+        let blocked_len = if self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+        {
+            self.prune_array_sparse_indices(bag, new_len)?
+        } else {
+            None
+        };
+        let effective_len = blocked_len.unwrap_or(new_len);
+        if effective_len <= MAX_DENSE_ARRAY_LEN {
             if let Some(mut a) = self.heap.array_mut(handle) {
-                if new_len < a.len() {
-                    a.truncate(new_len);
-                } else if new_len > a.len() {
-                    a.resize(new_len, JsValue::empty());
+                if effective_len < a.len() {
+                    a.truncate(effective_len);
+                } else if effective_len > a.len() {
+                    a.resize(effective_len, JsValue::empty());
                 }
             }
             if self.array_props_len > 0
@@ -3879,22 +3943,22 @@ impl Vm {
                 let _ = self
                     .heap
                     .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
-                self.prune_array_sparse_indices(bag, new_len)?;
             }
         } else {
             if let Some(mut a) = self.heap.array_mut(handle)
-                && new_len < a.len()
+                && effective_len < a.len()
             {
-                a.truncate(new_len);
+                a.truncate(effective_len);
             }
-            if self.array_props_len > 0
-                && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-            {
-                self.prune_array_sparse_indices(bag, new_len)?;
-            }
-            self.set_array_sparse_length(handle, new_len)?;
+            self.set_array_sparse_length(handle, effective_len)?;
         }
         self.heap.refresh_fast_meta(handle);
+        if blocked_len.is_some() && self.is_current_frame_strict() {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot assign to read only property 'length' of object{}",
+                self.format_stack_suffix()
+            )));
+        }
         Ok(())
     }
 
@@ -4575,6 +4639,13 @@ impl Vm {
                             out.push(k);
                         }
                     }
+                    if self.get_regexp_match(h).is_some() {
+                        for k in ["index", "input", "groups"] {
+                            if visited.insert(k.to_string()) {
+                                out.push(k.to_string());
+                            }
+                        }
+                    }
                     if let Some(b) = bag {
                         for (k, is_enum) in self.collect_object_own_keys_with_enum(b) {
                             if visited.insert(k.clone()) && is_enum {
@@ -4676,6 +4747,11 @@ impl Vm {
             Some(CellRef::Object(o)) => o.proto(),
             Some(CellRef::Array(a)) => {
                 if key_str == "length" {
+                    return true;
+                }
+                if self.get_regexp_match(handle).is_some()
+                    && matches!(key_str.as_ref(), "index" | "input" | "groups")
+                {
                     return true;
                 }
                 if let Some(i) = parse_array_index(&key_str)

@@ -197,6 +197,65 @@ fn read_own_prop_with_getter(
     Ok(Some(val.unwrap_or_else(JsValue::undefined)))
 }
 
+/// Returns `true` if `obj` has an own `"constructor"` property (without invoking getters).
+fn has_own_constructor(vm: &Vm, obj: Handle) -> bool {
+    let Some(o) = vm.heap.obj(obj) else {
+        return false;
+    };
+    if let Some(dict) = o.dict() {
+        return dict
+            .get_index_str(&vm.shapes.atoms, "constructor")
+            .is_some();
+    }
+    vm.shapes.lookup(o.shape(), "constructor").is_some()
+}
+
+/// Resolves the `[[HomeObject]]` for direct `eval` inside a method or class field initializer.
+///
+/// `emit_super_base` applies `Object.getPrototypeOf(home)` to obtain the `super` lookup base.
+fn resolve_eval_home_object(vm: &Vm, this_val: JsValue) -> Option<JsValue> {
+    let h = this_val.as_handle()?;
+    match h.kind() {
+        HeapKind::Function | HeapKind::NativeFn => Some(this_val),
+        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt => None,
+        _ => {
+            if has_own_constructor(vm, h) {
+                Some(this_val)
+            } else if let Some(proto) = crate::builtins::get_proto_handle(vm, h) {
+                Some(JsValue::from_handle(proto))
+            } else {
+                Some(this_val)
+            }
+        }
+    }
+}
+
+/// Prepends `let __ecmar_home_eval = __ecmar_eval_home_tmp;` inside the eval's lexical block
+/// so `super` property accesses (and arrow functions closing over them) capture the caller's
+/// `[[HomeObject]]` without polluting the global object or altering the completion value.
+fn inject_eval_home_binding(program: &mut crate::ast::Program) {
+    use crate::ast::{Expr, Pattern, Stmt, VarKind};
+    let decl = Stmt::VarDecl {
+        kind: VarKind::Let,
+        pattern: Pattern::Ident("__ecmar_home_eval".into()),
+        init: Some(Expr::Ident("__ecmar_eval_home_tmp".into())),
+    };
+    let mut split = 0usize;
+    while split < program.body.len() && matches!(&program.body[split], Stmt::Expr(Expr::String(_)))
+    {
+        split += 1;
+    }
+    if program.body.len() == split + 1
+        && let Some(Stmt::Block(body)) = program.body.get_mut(split)
+    {
+        body.insert(0, decl);
+        return;
+    }
+    let mut block_body = program.body.split_off(split);
+    block_body.insert(0, decl);
+    program.body.push(Stmt::Block(block_body));
+}
+
 /// Implements global `eval(source)`.
 ///
 /// Non-string arguments are returned unchanged per ECMAScript spec.
@@ -280,13 +339,31 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         if strict || body_has_use_strict(&eval_src) {
             Vm::isolate_strict_eval_vars(&mut program);
         }
+        let eval_home = if allow_super_property && source.contains("super") {
+            caller.and_then(|(this_val, _)| resolve_eval_home_object(vm, this_val))
+        } else {
+            None
+        };
+        if eval_home.is_some() {
+            inject_eval_home_binding(&mut program);
+        }
         let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;
         let base_id = vm.rebase_and_load_protos(&mut new_protos);
-        return if let Some((this_val, new_target)) = caller {
+        let prev_home =
+            eval_home.map(|home| vm.globals.insert("__ecmar_eval_home_tmp".into(), home));
+        let res = if let Some((this_val, new_target)) = caller {
             vm.run_script_with_this(base_id + entry_id, this_val, new_target)
         } else {
             vm.run_script(base_id + entry_id)
         };
+        if let Some(prev) = prev_home {
+            if let Some(v) = prev {
+                vm.globals.insert("__ecmar_eval_home_tmp".into(), v);
+            } else {
+                vm.globals.remove("__ecmar_eval_home_tmp");
+            }
+        }
+        return res;
     }
     vm.eval_source_with_strict(&source, caller_strict, caller, caller_allows_new_target)
 }

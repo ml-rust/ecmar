@@ -295,6 +295,12 @@ impl Vm {
         MODULE_EXPORT_META.with(|map| {
             map.borrow_mut().retain(|(id, _), _| *id != vm_id);
         });
+        MODULE_EVALUATING.with(|set| {
+            set.borrow_mut().retain(|(id, _)| *id != vm_id);
+        });
+        MODULE_EVAL_ERRORS.with(|map| {
+            map.borrow_mut().retain(|(id, _), _| *id != vm_id);
+        });
         let count = self
             .modules
             .keys()
@@ -302,6 +308,34 @@ impl Vm {
             .count();
         self.modules.clear();
         count
+    }
+
+    /// Purges thread-local module metadata left over when a previous `Vm` at the same
+    /// address was dropped without clearing `self.modules`.
+    fn purge_stale_module_tls(&self) {
+        if self.modules.is_empty() {
+            let vm_id = std::ptr::from_ref(self) as usize;
+            MODULE_EXPORT_META.with(|map| {
+                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
+            });
+            MODULE_EVALUATING.with(|set| {
+                set.borrow_mut().retain(|(id, _)| *id != vm_id);
+            });
+            MODULE_EVAL_ERRORS.with(|map| {
+                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
+            });
+        }
+    }
+
+    /// Returns the cached runtime evaluation error for `resolved` only if this VM
+    /// actually holds an entry for `resolved`, preventing cross-VM address-reuse collisions.
+    fn get_module_eval_error(&mut self, resolved: &str) -> Option<(EcmaError, Option<JsValue>)> {
+        self.purge_stale_module_tls();
+        if !self.modules.contains_key(resolved) {
+            return None;
+        }
+        let vm_id = std::ptr::from_ref(self) as usize;
+        MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
     }
 
     /// Parses, links, and evaluates an ES module source string at `url`.
@@ -692,21 +726,20 @@ impl Vm {
         referrer: &str,
         import_type: Option<&str>,
     ) -> Result<(String, Handle), (EvalPhase, EcmaError)> {
-        let Some(loader) = self.module_loader.as_ref() else {
-            return Err((
-                EvalPhase::Resolution,
-                EcmaError::TypeError(format!(
-                    "No ModuleLoader registered to resolve '{specifier}'"
-                )),
-            ));
+        let resolved = {
+            let Some(loader) = self.module_loader.as_ref() else {
+                return Err((
+                    EvalPhase::Resolution,
+                    EcmaError::TypeError(format!(
+                        "No ModuleLoader registered to resolve '{specifier}'"
+                    )),
+                ));
+            };
+            loader
+                .resolve(specifier, referrer)
+                .map_err(|e| (EvalPhase::Resolution, e))?
         };
-        let resolved = loader
-            .resolve(specifier, referrer)
-            .map_err(|e| (EvalPhase::Resolution, e))?;
-        let vm_id = std::ptr::from_ref(self) as usize;
-        if let Some((err, exc_val)) =
-            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.clone())).cloned())
-        {
+        if let Some((err, exc_val)) = self.get_module_eval_error(&resolved) {
             if let Some(v) = exc_val {
                 self.pending_exception = Some(v);
             }
@@ -715,9 +748,19 @@ impl Vm {
         if let Some(existing) = self.modules.get(&resolved).copied() {
             return Ok((resolved, existing));
         }
-        let source = loader
-            .load(&resolved, import_type)
-            .map_err(|e| (EvalPhase::Resolution, e))?;
+        let source = {
+            let Some(loader) = self.module_loader.as_ref() else {
+                return Err((
+                    EvalPhase::Resolution,
+                    EcmaError::TypeError(format!(
+                        "No ModuleLoader registered to resolve '{specifier}'"
+                    )),
+                ));
+            };
+            loader
+                .load(&resolved, import_type)
+                .map_err(|e| (EvalPhase::Resolution, e))?
+        };
         let handle = self
             .load_and_eval_module(&resolved, &source, import_type)
             .map_err(|(phase, e)| {
@@ -748,6 +791,7 @@ impl Vm {
         let resolved = loader
             .resolve(specifier, referrer)
             .map_err(|e| (EvalPhase::Resolution, e))?;
+        self.purge_stale_module_tls();
         let defer_key = format!("{resolved}\0defer");
         if let Some(existing) = self.modules.get(&defer_key).copied() {
             return Ok((resolved, existing));
@@ -784,24 +828,81 @@ impl Vm {
         Ok((resolved, proxy_h))
     }
 
+    /// ECMA-262 `ReadyForSyncExecution(module, seen)` for deferred module namespaces.
+    fn ready_for_sync_execution(
+        &self,
+        resolved: &str,
+        import_type: Option<&str>,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        if !seen.insert(resolved.to_owned()) {
+            return true;
+        }
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned()))) {
+            return false;
+        }
+        if self.modules.contains_key(resolved) {
+            return true;
+        }
+        if import_type.is_some() {
+            return true;
+        }
+        let Some(loader) = self.module_loader.as_ref() else {
+            return true;
+        };
+        let Ok(source) = loader.load(resolved, None) else {
+            return true;
+        };
+        let Ok(program) = Parser::parse_module_source(&source) else {
+            return true;
+        };
+        if has_top_level_await(&program.body) {
+            return false;
+        }
+        for stmt in &program.body {
+            match stmt {
+                Stmt::Import(imp) if !imp.deferred && !imp.source_phase => {
+                    if let Ok(child_url) = loader.resolve(&imp.source, resolved)
+                        && !self.ready_for_sync_execution(
+                            &child_url,
+                            imp.import_type.as_deref(),
+                            seen,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Export(ExportDecl::Named {
+                    source: Some(src), ..
+                })
+                | Stmt::Export(ExportDecl::All { source: src, .. }) => {
+                    if let Ok(child_url) = loader.resolve(src, resolved)
+                        && !self.ready_for_sync_execution(&child_url, None, seen)
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn ensure_deferred_module_evaluated(
         &mut self,
         resolved: &str,
         source: &str,
         import_type: Option<&str>,
     ) -> EcmaResult<Handle> {
-        let vm_id = std::ptr::from_ref(self) as usize;
-        if let Some((err, exc_val)) =
-            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
-        {
+        if let Some((err, exc_val)) = self.get_module_eval_error(resolved) {
             if let Some(v) = exc_val {
                 self.pending_exception = Some(v);
             }
             return Err(err);
         }
-        let is_evaluating =
-            MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned())));
-        if is_evaluating {
+        let mut seen = HashSet::new();
+        if !self.ready_for_sync_execution(resolved, import_type, &mut seen) {
             return Err(EcmaError::TypeError(format!(
                 "Cannot access deferred module '{resolved}' while it is evaluating"
             )));
@@ -829,7 +930,10 @@ impl Vm {
         export_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 
         for key in &export_keys {
-            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, false));
+            // `"then"` is symbol-like on deferred namespaces, so its `getOwnPropertyDescriptor`
+            // trap returns `undefined`; keep it configurable on the proxy target to preserve
+            // the non-configurable property invariant.
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, key == "then"));
             let _ = self.heap.define_property(
                 target_h,
                 key,
@@ -1071,16 +1175,7 @@ impl Vm {
         import_type: Option<&str>,
     ) -> Result<Handle, (EvalPhase, EcmaError)> {
         let vm_id = std::ptr::from_ref(self) as usize;
-        if self.modules.is_empty() {
-            MODULE_EVAL_ERRORS.with(|map| {
-                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
-            });
-            MODULE_EVALUATING.with(|set| {
-                set.borrow_mut().retain(|(id, _)| *id != vm_id);
-            });
-        } else if let Some((err, exc_val)) =
-            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
-        {
+        if let Some((err, exc_val)) = self.get_module_eval_error(resolved) {
             if let Some(v) = exc_val {
                 self.pending_exception = Some(v);
             }
@@ -1089,6 +1184,9 @@ impl Vm {
         if let Some(existing) = self.modules.get(resolved).copied() {
             return Ok(existing);
         }
+        MODULE_EVAL_ERRORS.with(|map| {
+            map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
+        });
 
         // Pre-allocate and register the namespace object before evaluating body
         // so cyclic imports share the exact same live namespace object.
@@ -1359,11 +1457,24 @@ impl Vm {
                         ));
                     }
                     if imp.deferred {
-                        let (_, dep_ns) = self.resolve_and_defer_module(
+                        let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
                             &imp.source,
                             referrer,
                             imp.import_type.as_deref(),
                         )?;
+                        if imp.import_type.is_none() {
+                            let mut seen = HashSet::new();
+                            let mut async_deps = Vec::new();
+                            self.gather_async_transitive_deps(
+                                &dep_resolved,
+                                &mut seen,
+                                &mut async_deps,
+                            )
+                            .map_err(|e| (EvalPhase::Resolution, e))?;
+                            for (dep_url, dep_src) in async_deps {
+                                self.load_and_eval_module(&dep_url, &dep_src, None)?;
+                            }
+                        }
                         if let Some(ns_name) = &imp.namespace_binding {
                             self.globals
                                 .insert(ns_name.clone(), JsValue::from_handle(dep_ns));

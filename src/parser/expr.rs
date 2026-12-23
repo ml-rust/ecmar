@@ -143,8 +143,79 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
         }
         TokenKind::LParen => {
             *i += 1;
-            scan_pattern_tokens(tokens, i)?;
-            skip_expr_until(tokens, i, false, &TokenKind::RParen);
+            if let Some(first) = tokens.get(*i) {
+                let is_pattern_open = matches!(first.kind, TokenKind::LBrace | TokenKind::LBracket);
+                let mut j = *i;
+                let mut depth_paren = 0usize;
+                let mut depth_brack = 0usize;
+                let mut depth_brace = 0usize;
+                while j < tokens.len() {
+                    let kind = &tokens[j].kind;
+                    if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 {
+                        if matches!(kind, TokenKind::RParen) {
+                            break;
+                        }
+                        if matches!(kind, TokenKind::Eq) {
+                            return Err(EcmaError::SyntaxError(
+                                "Invalid left-hand side in assignment".into(),
+                            ));
+                        }
+                    }
+                    match kind {
+                        TokenKind::LParen => depth_paren += 1,
+                        TokenKind::RParen => depth_paren = depth_paren.saturating_sub(1),
+                        TokenKind::LBracket => depth_brack += 1,
+                        TokenKind::RBracket => depth_brack = depth_brack.saturating_sub(1),
+                        TokenKind::LBrace => depth_brace += 1,
+                        TokenKind::RBrace => depth_brace = depth_brace.saturating_sub(1),
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if is_pattern_open {
+                    let open_tok = &first.kind;
+                    let mut k = *i + 1;
+                    let mut dp = 0usize;
+                    let mut db = 0usize;
+                    let mut dc = 0usize;
+                    while k < j {
+                        match &tokens[k].kind {
+                            TokenKind::LParen => dp += 1,
+                            TokenKind::RParen => dp = dp.saturating_sub(1),
+                            TokenKind::LBracket => db += 1,
+                            TokenKind::RBracket => {
+                                if matches!(open_tok, TokenKind::LBracket)
+                                    && dp == 0
+                                    && db == 0
+                                    && dc == 0
+                                {
+                                    break;
+                                }
+                                db = db.saturating_sub(1);
+                            }
+                            TokenKind::LBrace => dc += 1,
+                            TokenKind::RBrace => {
+                                if matches!(open_tok, TokenKind::LBrace)
+                                    && dp == 0
+                                    && db == 0
+                                    && dc == 0
+                                {
+                                    break;
+                                }
+                                dc = dc.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if k + 1 == j {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid destructuring assignment target".into(),
+                        ));
+                    }
+                }
+                *i = j;
+            }
             if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RParen) {
                 *i += 1;
             }
@@ -261,6 +332,10 @@ impl Parser {
     }
 
     pub(super) fn validate_assign_target(&self, expr: &Expr) -> EcmaResult<()> {
+        self.validate_assign_target_inner(expr, false)
+    }
+
+    fn validate_assign_target_inner(&self, expr: &Expr, in_pattern: bool) -> EcmaResult<()> {
         match expr {
             _ if Self::is_optional_chain(expr) => {
                 return Err(EcmaError::SyntaxError(
@@ -278,7 +353,7 @@ impl Parser {
                         ));
                     }
                     if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
-                        self.validate_assign_target(e)?;
+                        self.validate_assign_target_inner(e, true)?;
                     }
                 }
                 return Ok(());
@@ -294,12 +369,19 @@ impl Parser {
                         ));
                     }
                     if let ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) = prop {
-                        self.validate_assign_target(value)?;
+                        self.validate_assign_target_inner(value, true)?;
                     }
                 }
                 return Ok(());
             }
-            Expr::Assign { target, .. } => return self.validate_assign_target(target),
+            Expr::Assign { target, .. } => {
+                return self.validate_assign_target_inner(target, in_pattern);
+            }
+            Expr::Call { .. } | Expr::New { .. } if in_pattern => {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
             Expr::Conditional { .. } | Expr::Yield { .. } => {
                 return Err(EcmaError::SyntaxError(
                     "Invalid left-hand side in assignment".into(),
@@ -1411,6 +1493,11 @@ impl Parser {
                 if !is_setter && !params.is_empty() {
                     return Err(EcmaError::SyntaxError(
                         "Getter must not have any formal parameters".into(),
+                    ));
+                }
+                if is_setter && (params.len() != 1 || params.first().is_some_and(|p| p.is_rest)) {
+                    return Err(EcmaError::SyntaxError(
+                        "Setter must have exactly one formal parameter".into(),
                     ));
                 }
                 let body = self.parse_function_body()?;

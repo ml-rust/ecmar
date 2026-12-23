@@ -1840,12 +1840,12 @@ impl Parser {
             } else {
                 None
             };
-            let mut body = self.parse_block()?;
-            let param = match param_pat {
+            let body = self.parse_block()?;
+            let (param, body) = match param_pat {
                 Some(Pattern::Ident(name)) => {
                     validate_catch_param_redeclarations(std::slice::from_ref(&name), &body)?;
                     validate_block_redeclarations(&body, self.is_strict)?;
-                    Some(name)
+                    (Some(name), body)
                 }
                 Some(pat) => {
                     static NEXT_CATCH_ID: std::sync::atomic::AtomicUsize =
@@ -1861,22 +1861,22 @@ impl Parser {
                         }
                     }
                     validate_catch_param_redeclarations(&pat_names, &body)?;
+                    validate_block_redeclarations(&body, self.is_strict)?;
                     let id = NEXT_CATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let temp_name = format!("__ecmar_catch_{id}");
-                    body.insert(
-                        0,
+                    let wrapped = vec![
                         Stmt::VarDecl {
                             kind: VarKind::Let,
                             pattern: pat,
                             init: Some(Expr::Ident(temp_name.clone())),
                         },
-                    );
-                    validate_block_redeclarations(&body, self.is_strict)?;
-                    Some(temp_name)
+                        Stmt::Block(body),
+                    ];
+                    (Some(temp_name), wrapped)
                 }
                 None => {
                     validate_block_redeclarations(&body, self.is_strict)?;
-                    None
+                    (None, body)
                 }
             };
             (param, Some(body))

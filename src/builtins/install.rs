@@ -304,7 +304,6 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
         (vm.set_proto, Some("values")),
         (vm.string_proto, None),
         (vm.typed_array_proto, Some("values")),
-        (vm.iterator_proto, None),
     ] {
         let Some(p) = proto else {
             continue;

@@ -1582,10 +1582,8 @@ fn find_ordinary_property(
                 cur = vm.effective_builtin_proto(h, vm.regexp_proto);
             }
             Some(CellRef::Array(_)) => {
-                if vm.array_props_len > 0
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-                    && let Some((val, desc_opt)) =
-                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
+                if let Some((val, desc_opt)) =
+                    target_own_descriptor(vm, JsValue::from_handle(h), name)
                 {
                     if let Some(desc) = desc_opt
                         && let PropertyKind::Accessor { getter, setter } = desc.kind
@@ -1602,6 +1600,7 @@ fn find_ordinary_property(
             }
             Some(CellRef::Function(f)) => {
                 let props = f.props();
+                let proto_id = f.proto_id();
                 let f_proto = f.proto();
                 let is_async = f.is_async();
                 let is_generator = f.is_generator();
@@ -1618,6 +1617,22 @@ fn find_ordinary_property(
                     return PropLookup::Data {
                         value: val,
                         writable,
+                    };
+                }
+                if name == "length"
+                    && !props.is_some_and(|p| {
+                        vm.heap
+                            .get_own_property(p, "__ecmar_del_length", &vm.shapes)
+                            .is_some()
+                    })
+                {
+                    let arity = vm
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.param_count);
+                    return PropLookup::Data {
+                        value: JsValue::from_int(i32::from(arity)),
+                        writable: false,
                     };
                 }
                 let default = f_proto
@@ -1788,6 +1803,36 @@ fn set_data_on_receiver(
         }
         let ok = vm.typed_array_element_set(recv_h, n, value)?;
         return Ok(JsValue::from_bool(ok));
+    }
+    if recv_h.kind() == HeapKind::Array {
+        if name == "length" {
+            let ok = vm.set_index(receiver, key, value).is_ok();
+            if !ok {
+                return Ok(JsValue::from_bool(false));
+            }
+            let non_writable = vm.array_props_len > 0
+                && matches!(
+                    vm.array_props.get(&recv_h),
+                    Some(&crate::vm::ArrayPropBag::Obj(bag))
+                        if vm.heap.obj(bag).is_some_and(|o| o.frozen())
+                            || vm
+                                .heap
+                                .get_property_descriptor(bag, "length", &vm.shapes)
+                                .is_some_and(|(_, desc)| {
+                                    matches!(desc.kind, PropertyKind::Data) && !desc.attrs.writable
+                                })
+                );
+            return Ok(JsValue::from_bool(!non_writable));
+        }
+        if let Some(existing) = target_own_descriptor(vm, receiver, name) {
+            if let Some(desc) = existing.1
+                && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
+            {
+                return Ok(JsValue::from_bool(false));
+            }
+        } else if !crate::builtins::is_extensible_value(vm, receiver)? {
+            return Ok(JsValue::from_bool(false));
+        }
     }
     let ok = vm.set_index(receiver, key, value).is_ok();
     Ok(JsValue::from_bool(ok))

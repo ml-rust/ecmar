@@ -3697,7 +3697,7 @@ fn format_iso_duration_with_options(
     let y = d.years.abs() as u128;
     let mo = d.months.abs() as u128;
     let w = d.weeks.abs() as u128;
-    let dy = d.days.abs() as u128;
+    let mut dy = d.days.abs() as u128;
     let raw_sub_min_ns = (d.seconds.abs() as i128) * NS_PER_SEC
         + (d.milliseconds.abs() as i128) * NS_PER_MS
         + (d.microseconds.abs() as i128) * NS_PER_US
@@ -3712,15 +3712,33 @@ fn format_iso_duration_with_options(
         } else {
             raw_sub_min_ns
         };
-        let rounded_sub =
+        let mut rounded_sub =
             round_i128_mode(signed_sub, opts.rounding_increment_ns, opts.rounding_mode)
                 .unsigned_abs();
-        let h_u = d.hours.abs() as u128;
-        let mi_u = d.minutes.abs() as u128;
+        let mut h_u = d.hours.abs() as u128;
+        let mut mi_u = d.minutes.abs() as u128;
         let total = h_u
             .saturating_mul(NS_PER_HOUR as u128)
             .saturating_add(mi_u.saturating_mul(NS_PER_MIN as u128))
             .saturating_add(rounded_sub);
+        let has_days_or_larger = y != 0 || mo != 0 || w != 0 || dy != 0;
+        let has_hours = h_u != 0 || has_days_or_larger;
+        let has_minutes = mi_u != 0 || has_hours;
+        if has_minutes {
+            let carry_m = rounded_sub / (NS_PER_MIN as u128);
+            rounded_sub %= NS_PER_MIN as u128;
+            mi_u = mi_u.saturating_add(carry_m);
+        }
+        if has_hours {
+            let carry_h = mi_u / 60;
+            mi_u %= 60;
+            h_u = h_u.saturating_add(carry_h);
+        }
+        if has_days_or_larger {
+            let carry_d = h_u / 24;
+            h_u %= 24;
+            dy = dy.saturating_add(carry_d);
+        }
         (h_u, mi_u, rounded_sub, total)
     } else {
         let rounded_ns = round_i128_mode(signed_ns, opts.rounding_increment_ns, opts.rounding_mode)
@@ -4662,6 +4680,244 @@ fn difference_date_time_rounded(
 
 fn neg_val(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { -v }
+}
+
+/// Computes a DST-aware difference between two `ZonedDateTime` values in the same time zone
+/// and calendar for `largest_unit` in `"year" | "month" | "week" | "day"`.
+fn difference_zdt_with_tz(
+    az: &TemporalZonedDateTimeData,
+    bz: &TemporalZonedDateTimeData,
+    opts: &DiffOptions,
+    is_since: bool,
+) -> EcmaResult<TemporalDurationData> {
+    let epoch_diff = bz.epoch_ns - az.epoch_ns;
+    if epoch_diff == 0 {
+        return Ok(TemporalDurationData::default());
+    }
+    let sign: i128 = if epoch_diff > 0 { 1 } else { -1 };
+    let sign_f = sign as f64;
+    let result_neg = if is_since {
+        epoch_diff > 0
+    } else {
+        epoch_diff < 0
+    };
+    let (ad, at, tz_off) = zdt_parts(az)?;
+    let (bd, _, _) = zdt_parts(bz)?;
+    let add_date_ns = |dur: &TemporalDurationData| -> EcmaResult<i128> {
+        let target = add_date_duration(&ad, dur, "constrain")?;
+        zdt_local_to_epoch_ns(&az.time_zone, tz_off, &target, &at, "compatible")
+    };
+    let sub_day_smallest = matches!(
+        opts.smallest_unit,
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond"
+    );
+    let round_rem_ns = |rem_ns: i128| -> EcmaResult<i128> {
+        if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit)
+            && sub_day_smallest
+        {
+            let inc = smallest_ns
+                .checked_mul(opts.rounding_increment)
+                .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
+            let signed = if is_since { -rem_ns } else { rem_ns };
+            let r = round_i128_mode(signed, inc, opts.rounding_mode);
+            Ok(if is_since { -r } else { r })
+        } else {
+            Ok(rem_ns)
+        }
+    };
+    let apply_since = |mut d: TemporalDurationData| -> TemporalDurationData {
+        if is_since {
+            d.years = neg_val(d.years);
+            d.months = neg_val(d.months);
+            d.weeks = neg_val(d.weeks);
+            d.days = neg_val(d.days);
+            d.hours = neg_val(d.hours);
+            d.minutes = neg_val(d.minutes);
+            d.seconds = neg_val(d.seconds);
+            d.milliseconds = neg_val(d.milliseconds);
+            d.microseconds = neg_val(d.microseconds);
+            d.nanoseconds = neg_val(d.nanoseconds);
+        }
+        d
+    };
+    let same_date = ad.year == bd.year && ad.month == bd.month && ad.day == bd.day;
+    if same_date
+        && opts.smallest_unit != "day"
+        && !matches!(opts.smallest_unit, "year" | "month" | "week")
+    {
+        let rounded = round_rem_ns(epoch_diff)?;
+        let mut out = balance_duration_from_ns(rounded, NS_PER_HOUR);
+        if rounded != 0 && (rounded.unsigned_abs() >= NS_PER_DAY as u128) {
+            let next_ns = add_date_ns(&TemporalDurationData {
+                days: sign_f,
+                ..Default::default()
+            })?;
+            if (az.epoch_ns + rounded - next_ns) * sign >= 0 {
+                out = balance_duration_from_ns(az.epoch_ns + rounded - next_ns, NS_PER_HOUR);
+                out.days = sign_f;
+            }
+        }
+        return Ok(apply_since(out));
+    }
+    if opts.largest_unit == "day" {
+        let mut days = (epoch_days_from_ymd(bd.year, bd.month, bd.day)
+            - epoch_days_from_ymd(ad.year, ad.month, ad.day)) as i128;
+        let mut probe_ns = add_date_ns(&TemporalDurationData {
+            days: days as f64,
+            ..Default::default()
+        })?;
+        while days != 0 && (bz.epoch_ns - probe_ns) * sign < 0 {
+            days -= sign;
+            probe_ns = add_date_ns(&TemporalDurationData {
+                days: days as f64,
+                ..Default::default()
+            })?;
+        }
+        loop {
+            let next_ns = add_date_ns(&TemporalDurationData {
+                days: (days + sign) as f64,
+                ..Default::default()
+            })?;
+            if (bz.epoch_ns - next_ns) * sign >= 0 && next_ns != probe_ns {
+                days += sign;
+                probe_ns = next_ns;
+            } else {
+                break;
+            }
+        }
+        if opts.smallest_unit == "day" {
+            let inc = opts.rounding_increment;
+            let r1 = (days / inc) * inc;
+            let r2 = r1 + sign * inc;
+            let ns1 = add_date_ns(&TemporalDurationData {
+                days: r1 as f64,
+                ..Default::default()
+            })?;
+            let ns2 = add_date_ns(&TemporalDurationData {
+                days: r2 as f64,
+                ..Default::default()
+            })?;
+            let den = (ns2 - ns1).unsigned_abs();
+            let rem = (bz.epoch_ns - ns1).unsigned_abs();
+            let quot = (r1.unsigned_abs() / inc.unsigned_abs()) as u128;
+            let rounded_days = if rem > 0
+                && den > 0
+                && round_progress_up(
+                    result_neg,
+                    rem.min(den),
+                    den,
+                    quot.is_multiple_of(2),
+                    opts.rounding_mode,
+                ) {
+                r2
+            } else {
+                r1
+            };
+            return Ok(apply_since(TemporalDurationData {
+                days: if rounded_days == 0 {
+                    0.0
+                } else {
+                    rounded_days as f64
+                },
+                ..Default::default()
+            }));
+        }
+        let mut rem_ns = round_rem_ns(bz.epoch_ns - probe_ns)?;
+        let next_ns = add_date_ns(&TemporalDurationData {
+            days: (days + sign) as f64,
+            ..Default::default()
+        })?;
+        if next_ns != probe_ns && (probe_ns + rem_ns - next_ns) * sign >= 0 {
+            days += sign;
+            rem_ns = (probe_ns + rem_ns) - next_ns;
+        }
+        let mut out = balance_duration_from_ns(rem_ns, NS_PER_HOUR);
+        out.days = if days == 0 { 0.0 } else { days as f64 };
+        return Ok(apply_since(out));
+    }
+    // largest_unit in "year" | "month" | "week"
+    if matches!(opts.smallest_unit, "year" | "month" | "week") {
+        let (_, bt, _) = zdt_parts(bz)?;
+        return difference_date_time_rounded(&ad, &at, &bd, &bt, opts, is_since);
+    }
+    let mut cal_dur = difference_calendar_date(&ad, &bd, opts.largest_unit)?;
+    let mut probe_ns = add_date_ns(&cal_dur)?;
+    while (bz.epoch_ns - probe_ns) * sign < 0 {
+        if cal_dur.days != 0.0 {
+            cal_dur.days -= sign_f;
+        } else if cal_dur.weeks != 0.0 {
+            cal_dur.weeks -= sign_f;
+        } else if cal_dur.months != 0.0 {
+            cal_dur.months -= sign_f;
+        } else if cal_dur.years != 0.0 {
+            cal_dur.years -= sign_f;
+        } else {
+            break;
+        }
+        probe_ns = add_date_ns(&cal_dur)?;
+    }
+    // Advance days while doing so does not overshoot bz.epoch_ns (DST-aware balancing).
+    loop {
+        let mut next_dur = cal_dur;
+        next_dur.days += sign_f;
+        let next_ns = add_date_ns(&next_dur)?;
+        if (bz.epoch_ns - next_ns) * sign >= 0 && next_ns != probe_ns {
+            cal_dur = next_dur;
+            probe_ns = next_ns;
+        } else {
+            break;
+        }
+    }
+    let mut rem_ns = round_rem_ns(bz.epoch_ns - probe_ns)?;
+    let mut next_dur = cal_dur;
+    next_dur.days += sign_f;
+    let next_ns = add_date_ns(&next_dur)?;
+    if next_ns != probe_ns && (probe_ns + rem_ns - next_ns) * sign >= 0 {
+        cal_dur = next_dur;
+        rem_ns = (probe_ns + rem_ns) - next_ns;
+    }
+    if opts.smallest_unit == "day" {
+        let inc = opts.rounding_increment;
+        let cur_days = cal_dur.days as i128;
+        let r1 = (cur_days / inc) * inc;
+        let r2 = r1 + sign * inc;
+        let mut d1 = cal_dur;
+        d1.days = r1 as f64;
+        let mut d2 = cal_dur;
+        d2.days = r2 as f64;
+        let ns1 = add_date_ns(&d1)?;
+        let ns2 = add_date_ns(&d2)?;
+        let den = (ns2 - ns1).unsigned_abs();
+        let rem = (bz.epoch_ns - ns1).unsigned_abs();
+        let quot = (r1.unsigned_abs() / inc.unsigned_abs()) as u128;
+        let rounded_days = if rem > 0
+            && den > 0
+            && round_progress_up(
+                result_neg,
+                rem.min(den),
+                den,
+                quot.is_multiple_of(2),
+                opts.rounding_mode,
+            ) {
+            r2
+        } else {
+            r1
+        };
+        cal_dur.days = if rounded_days == 0 {
+            0.0
+        } else {
+            rounded_days as f64
+        };
+        return Ok(apply_since(cal_dur));
+    }
+    let tb = balance_duration_from_ns(rem_ns, NS_PER_HOUR);
+    cal_dur.hours = tb.hours;
+    cal_dur.minutes = tb.minutes;
+    cal_dur.seconds = tb.seconds;
+    cal_dur.milliseconds = tb.milliseconds;
+    cal_dur.microseconds = tb.microseconds;
+    cal_dur.nanoseconds = tb.nanoseconds;
+    Ok(apply_since(cal_dur))
 }
 
 /// Rounds `ns` to the nearest multiple of `increment` using the given TC39 rounding mode.
@@ -7124,17 +7380,21 @@ fn to_plain_month_day_data_with_overflow(
             || (core.starts_with(['+', '-']) && !core.starts_with("--"));
         let trimmed = core.strip_prefix("--").unwrap_or(core);
         let parts: Vec<&str> = trimmed.split('-').collect();
-        let (month, day) = if is_extended_or_dt || parts.len() >= 3 {
+        let (month, day, parsed_year) = if is_extended_or_dt || parts.len() >= 3 {
             let check_bounds = calendar != ISO_CALENDAR;
             let (date, _, _, _) = parse_iso_datetime_full_inner(raw, check_bounds)?;
-            (date.month, date.day)
+            (date.month, date.day, Some(date.year))
         } else if parts.len() == 2 {
             if calendar != ISO_CALENDAR {
                 return Err(EcmaError::RangeError(format!(
                     "Non-ISO calendar requires a year component in PlainMonthDay string: {s}"
                 )));
             }
-            (parse_digits(parts[0])? as u8, parse_digits(parts[1])? as u8)
+            (
+                parse_digits(parts[0])? as u8,
+                parse_digits(parts[1])? as u8,
+                None,
+            )
         } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             if calendar != ISO_CALENDAR {
                 return Err(EcmaError::RangeError(format!(
@@ -7144,17 +7404,23 @@ fn to_plain_month_day_data_with_overflow(
             (
                 parse_digits(&trimmed[..2])? as u8,
                 parse_digits(&trimmed[2..4])? as u8,
+                None,
             )
         } else {
             return Err(EcmaError::RangeError(format!(
                 "Invalid PlainMonthDay string: {s}"
             )));
         };
-        validate_iso_date(1972, month, day)?;
+        let ref_year = if calendar != ISO_CALENDAR {
+            parsed_year.unwrap_or(1972)
+        } else {
+            1972
+        };
+        validate_iso_date(ref_year, month, day)?;
         return Ok(TemporalPlainMonthDayData {
             month,
             day,
-            ref_year: 1972,
+            ref_year,
             calendar,
         });
     }
@@ -7167,18 +7433,21 @@ fn to_plain_month_day_data_with_overflow(
     let cal_year = if calendar != ISO_CALENDAR && mv_present {
         Some(resolve_year_from_bag(vm, val, &calendar)?)
     } else if calendar != ISO_CALENDAR {
-        // Reject out-of-range year/eraYear even when monthCode is provided instead of month.
-        if let Some(y) = opt_prop_f64(vm, val, "year")?
-            && !(-271821.0..=275760.0).contains(&y)
-        {
-            return Err(EcmaError::RangeError("ISO date out of range".into()));
+        match resolve_year_from_bag(vm, val, &calendar) {
+            Ok(y) => {
+                if !(-271821..=275760).contains(&y) && !is_arithmetic_calendar(&calendar) {
+                    return Err(EcmaError::RangeError("ISO date out of range".into()));
+                }
+                Some(y)
+            }
+            Err(EcmaError::TypeError(msg))
+                if msg == "Missing year or era/eraYear property"
+                    || msg == "Missing year property" =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
         }
-        if let Some(ey) = opt_prop_f64(vm, val, "eraYear")?
-            && !(-271821.0..=275760.0).contains(&ey)
-        {
-            return Err(EcmaError::RangeError("ISO date out of range".into()));
-        }
-        None
     } else {
         None
     };
@@ -7315,9 +7584,25 @@ fn to_plain_month_day_data_with_overflow(
         if raw_day < 1 {
             return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
         }
-        let max_d = match target_mc.as_str() {
-            "M01" | "M02" | "M03" | "M05" | "M05L" | "M07" | "M09" | "M11" => 30u8,
-            _ => 29u8,
+        let max_d = if let Some(cy) = cal_year {
+            let n_months = hebrew_months_in_year(cy);
+            let mut found = None;
+            for hm in 1..=n_months {
+                if cal_month_code("hebrew", cy, hm) == target_mc {
+                    found = Some(hebrew_month_len(cy, hm));
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                EcmaError::RangeError(format!(
+                    "Invalid monthCode {target_mc} for hebrew year {cy}"
+                ))
+            })?
+        } else {
+            match target_mc.as_str() {
+                "M01" | "M02" | "M03" | "M05" | "M05L" | "M07" | "M09" | "M11" => 30u8,
+                _ => 29u8,
+            }
         };
         let day = if raw_day > i32::from(max_d) {
             if overflow == "reject" {
@@ -7375,6 +7660,8 @@ fn to_plain_month_day_data_with_overflow(
     }
     let max_d = if eth_epoch_day(&calendar).is_some() {
         if month == 13 { 6 } else { 30 }
+    } else if calendar == "islamic-umalqura" {
+        30
     } else if isl_epoch_day(&calendar).is_some() {
         if month == 12 || month % 2 == 1 {
             30
@@ -7384,7 +7671,7 @@ fn to_plain_month_day_data_with_overflow(
     } else if calendar == "persian" || calendar == "indian" {
         if month <= 6 { 31 } else { 30 }
     } else if is_arithmetic_calendar(&calendar) {
-        cal_days_in_month(&calendar, 1972, month)
+        cal_days_in_month(&calendar, cal_year.unwrap_or(1972), month)
     } else {
         days_in_month(iso_year.unwrap_or(1972), month)
     };
@@ -7402,6 +7689,19 @@ fn to_plain_month_day_data_with_overflow(
             && day == 30)
     {
         1971
+    } else if calendar == "islamic-umalqura" && day == 30 {
+        let mut found = 1972;
+        for iy in (1380..=1400).rev() {
+            if isl_umalqura_month_len(iy, month) >= 30 {
+                let ep = isl_umalqura_to_epoch_days(iy, month, day);
+                let (iso_y, _, _) = ymd_from_epoch_days(ep);
+                if iso_y <= 1972 {
+                    found = iso_y;
+                    break;
+                }
+            }
+        }
+        found
     } else {
         1972
     };
@@ -8347,6 +8647,20 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             ));
         }
         if is_blank {
+            if let Some(z_ns) = rel_zdt_ns
+                && (largest_rank >= 6 || smallest_rank >= 6)
+            {
+                let next_day_ns = z_ns.checked_add(NS_PER_DAY).ok_or_else(|| {
+                    EcmaError::RangeError(
+                        "Next day boundary is outside the representable range".into(),
+                    )
+                })?;
+                if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_day_ns) {
+                    return Err(EcmaError::RangeError(
+                        "Next day boundary is outside the representable range".into(),
+                    ));
+                }
+            }
             return alloc_with_data(vm, "Duration", TemporalDurationData::default());
         }
         if let Some(rel) = &rel_date
@@ -8421,9 +8735,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     "week" => base.weeks as i128,
                     _ => 0,
                 };
-                let quot = cur / r_inc;
-                let r1 = quot * r_inc;
-                let r2 = r1 + r_inc * sign;
+                let mut quot = cur / r_inc;
                 let set_field = |dur: &mut TemporalDurationData, v: i128| {
                     let f = if v == 0 { 0.0 } else { v as f64 };
                     match smallest_unit {
@@ -8433,15 +8745,29 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                         _ => {}
                     }
                 };
+                let mut r1 = quot * r_inc;
+                let mut r2 = r1 + r_inc * sign;
                 set_field(&mut base, r1);
-                let d1 = add_date_duration(rel, &base, "constrain")?;
-                let ns1 = i128::from(epoch_days_from_ymd(d1.year, d1.month, d1.day) - rel_days)
+                let mut d1 = add_date_duration(rel, &base, "constrain")?;
+                let mut ns1 = i128::from(epoch_days_from_ymd(d1.year, d1.month, d1.day) - rel_days)
                     * NS_PER_DAY;
                 let mut next = base;
                 set_field(&mut next, r2);
-                let d2 = add_date_duration(rel, &next, "constrain")?;
-                let ns2 = i128::from(epoch_days_from_ymd(d2.year, d2.month, d2.day) - rel_days)
+                let mut d2 = add_date_duration(rel, &next, "constrain")?;
+                let mut ns2 = i128::from(epoch_days_from_ymd(d2.year, d2.month, d2.day) - rel_days)
                     * NS_PER_DAY;
+                while (actual_ns - ns2) * sign >= 0 && ns2 != ns1 {
+                    quot += sign;
+                    r1 = r2;
+                    r2 = r1 + r_inc * sign;
+                    base = next;
+                    d1 = d2;
+                    ns1 = ns2;
+                    set_field(&mut next, r2);
+                    d2 = add_date_duration(rel, &next, "constrain")?;
+                    ns2 = i128::from(epoch_days_from_ymd(d2.year, d2.month, d2.day) - rel_days)
+                        * NS_PER_DAY;
+                }
                 let rem = (actual_ns - ns1).unsigned_abs();
                 let den = (ns2 - ns1).unsigned_abs();
                 let round_up =
@@ -8757,12 +9083,14 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     let cur_ns = ymd_time_to_epoch_ns(&cur_date, &zero_time, 0)?;
                     let denom = next_ns - cur_ns;
                     let rem = end_ns - cur_ns;
-                    let frac = if denom != 0 {
-                        (rem as f64) / (denom as f64)
+                    let val = if denom != 0 {
+                        let d_abs = denom.unsigned_abs() as i128;
+                        let total_num = count.abs() * d_abs + rem.abs();
+                        div_i128_exact(total_num * dir, d_abs)
                     } else {
-                        0.0
+                        count as f64
                     };
-                    return Ok(Vm::number_to_value(count as f64 + frac * (dir as f64)));
+                    return Ok(Vm::number_to_value(val));
                 }
                 count += dir;
                 if next_ns == end_ns {
@@ -8783,6 +9111,13 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                     "Resulting instant is outside the representable range".into(),
                 ));
             }
+        } else if total != 0
+            && let Some(rd) = &rel_date
+        {
+            validate_iso_datetime_ns(ymd_time_to_ns_unchecked(
+                rd,
+                &TemporalPlainTimeData::default(),
+            )?)?;
         }
         Ok(Vm::number_to_value(div_i128_exact(total, div)))
     })?;
@@ -10183,8 +10518,21 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             diff = round_i128_mode(diff, inc, opts.rounding_mode);
         }
         if matches!(opts.largest_unit, "year" | "month" | "week") {
-            let out =
-                difference_date_time_rounded(&a.date, &a.time, &b.date, &b.time, &opts, false)?;
+            let (eff_b_date, eff_b_time) = if unit_to_ns(opts.smallest_unit).is_some() {
+                let eff_ns = ymd_time_to_ns_unchecked(&a.date, &a.time)? + diff;
+                let (d, t) = epoch_ns_to_date_time(eff_ns, 0, &b.date.calendar);
+                (d, t)
+            } else {
+                (b.date, b.time)
+            };
+            let out = difference_date_time_rounded(
+                &a.date,
+                &a.time,
+                &eff_b_date,
+                &eff_b_time,
+                &opts,
+                false,
+            )?;
             return alloc_with_data(vm, "Duration", out);
         }
         let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
@@ -10209,8 +10557,21 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             diff = round_i128_mode(diff, inc, opts.rounding_mode);
         }
         if matches!(opts.largest_unit, "year" | "month" | "week") {
-            let out =
-                difference_date_time_rounded(&a.date, &a.time, &b.date, &b.time, &opts, true)?;
+            let (eff_b_date, eff_b_time) = if unit_to_ns(opts.smallest_unit).is_some() {
+                let eff_ns = ymd_time_to_ns_unchecked(&a.date, &a.time)? - diff;
+                let (d, t) = epoch_ns_to_date_time(eff_ns, 0, &b.date.calendar);
+                (d, t)
+            } else {
+                (b.date, b.time)
+            };
+            let out = difference_date_time_rounded(
+                &a.date,
+                &a.time,
+                &eff_b_date,
+                &eff_b_time,
+                &opts,
+                true,
+            )?;
             return alloc_with_data(vm, "Duration", out);
         }
         let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
@@ -10314,6 +10675,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             calendar: dt.date.calendar,
         };
         let rtime = ns_to_time(time_ns);
+        validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&rdate, &rtime)?)?;
         let base = format!(
             "{}T{}",
             format_iso_date(&rdate),
@@ -11181,6 +11543,78 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         if month_opt.is_some() || mc_opt.is_some() {
             any_defined = true;
         }
+        if md.calendar != ISO_CALENDAR && month_opt.is_some() && year_opt.is_none() {
+            return Err(EcmaError::TypeError(
+                "month requires year or era/eraYear for non-ISO calendar".into(),
+            ));
+        }
+        if md.calendar == "hebrew" && (mc_opt.is_some() || month_opt.is_none()) {
+            let (cur_hy, cur_hm, cur_hd) = iso_to_cal_ymd("hebrew", md.ref_year, md.month, md.day);
+            let target_mc = if let Some(mc) = mc_opt {
+                mc
+            } else {
+                cal_month_code("hebrew", cur_hy, cur_hm)
+            };
+            let day_opt = opt_prop_f64(vm, like, "day")?;
+            if day_opt.is_some() {
+                any_defined = true;
+            }
+            if !any_defined {
+                return Err(EcmaError::TypeError(
+                    "PlainMonthDay.prototype.with requires at least one recognized field".into(),
+                ));
+            }
+            let raw_day = if let Some(d) = day_opt {
+                let di = d.trunc() as i32;
+                if di < 1 {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {di}")));
+                }
+                di
+            } else {
+                i32::from(cur_hd)
+            };
+            let max_d = match target_mc.as_str() {
+                "M01" | "M02" | "M03" | "M05" | "M05L" | "M07" | "M09" | "M11" => 30u8,
+                _ => 29u8,
+            };
+            let day = if raw_day > i32::from(max_d) {
+                if overflow == "reject" {
+                    return Err(EcmaError::RangeError(format!("Invalid day: {raw_day}")));
+                }
+                max_d
+            } else {
+                raw_day as u8
+            };
+            for hy in (5720..=5735).rev() {
+                let n_months = hebrew_months_in_year(hy);
+                for hm in 1..=n_months {
+                    if cal_month_code("hebrew", hy, hm) == target_mc
+                        && day <= hebrew_month_len(hy, hm)
+                    {
+                        let ep = hebrew_to_epoch_days(hy, hm, day);
+                        let (iso_y, iso_m, iso_d) = ymd_from_epoch_days(ep);
+                        if iso_y <= 1972 {
+                            if bad_opts {
+                                ensure_options_object(opts)?;
+                            }
+                            return alloc_with_data(
+                                vm,
+                                "PlainMonthDay",
+                                TemporalPlainMonthDayData {
+                                    month: iso_m,
+                                    day: iso_d,
+                                    ref_year: iso_y,
+                                    calendar: md.calendar,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(EcmaError::RangeError(format!(
+                "Invalid monthCode/day for hebrew: {target_mc}-{day:02}"
+            )));
+        }
         let overflow_year = year_opt.map(|v| v.trunc() as i32).unwrap_or(md.ref_year);
         let max_m = 12i32;
         match (month_opt, mc_opt) {
@@ -11266,8 +11700,7 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 "toPlainDate argument must be an object".into(),
             ));
         }
-        let yv = vm.get_property(item, "year")?;
-        let year = req_i32(vm, yv)?;
+        let year = resolve_year_from_bag(vm, item, &md.calendar)?;
         validate_iso_date(year, md.month, md.day)?;
         alloc_with_data(
             vm,
@@ -12090,18 +12523,16 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
             }
         }
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day") {
+            let out = difference_zdt_with_tz(&az, &bz, &opts, false)?;
+            return alloc_with_data(vm, "Duration", out);
+        }
         let mut diff = bz.epoch_ns - az.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
                 .checked_mul(opts.rounding_increment)
                 .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
             diff = round_i128_mode(diff, inc, opts.rounding_mode);
-        }
-        if matches!(opts.largest_unit, "year" | "month" | "week") {
-            let (ad, at, _) = zdt_parts(&az)?;
-            let (bd, bt, _) = zdt_parts(&bz)?;
-            let out = difference_date_time_rounded(&ad, &at, &bd, &bt, &opts, false)?;
-            return alloc_with_data(vm, "Duration", out);
         }
         let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
         alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))
@@ -12175,18 +12606,16 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
             }
         }
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day") {
+            let out = difference_zdt_with_tz(&az, &bz, &opts, true)?;
+            return alloc_with_data(vm, "Duration", out);
+        }
         let mut diff = az.epoch_ns - bz.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
                 .checked_mul(opts.rounding_increment)
                 .ok_or_else(|| EcmaError::RangeError("roundingIncrement overflow".into()))?;
             diff = round_i128_mode(diff, inc, opts.rounding_mode);
-        }
-        if matches!(opts.largest_unit, "year" | "month" | "week") {
-            let (ad, at, _) = zdt_parts(&az)?;
-            let (bd, bt, _) = zdt_parts(&bz)?;
-            let out = difference_date_time_rounded(&ad, &at, &bd, &bt, &opts, true)?;
-            return alloc_with_data(vm, "Duration", out);
         }
         let largest_ns = unit_to_ns(opts.largest_unit).unwrap_or(NS_PER_DAY);
         alloc_with_data(vm, "Duration", balance_duration_from_ns(diff, largest_ns))

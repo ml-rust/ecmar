@@ -225,6 +225,7 @@ impl Vm {
                     self.error_to_js_value(&err)?
                 };
                 self.reject_promise(p, reason);
+                self.pending_exception = Some(reason);
                 Err(err)
             }
             (Err(err), None) => Err(err),

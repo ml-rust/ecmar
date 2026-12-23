@@ -118,7 +118,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::Super => {
-                if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
+                if let Some(super_ctx) = self.effective_super_ctx() {
                     return self.emit_read_ident(&super_ctx.0, dst);
                 }
                 let idx = self.cur_mut()?.add_string_const("super")?;
@@ -418,6 +418,21 @@ impl Compiler {
         let name_idx = self.cur_mut()?.add_string_const(name)?;
         self.cur_mut()?.emit(OpCode::GetGlobal { dst, name_idx });
         Ok(())
+    }
+
+    /// Returns the active `super` context, falling back to direct `eval`'s
+    /// lexical `__ecmar_home_eval` binding when `super` is referenced inside
+    /// a direct `eval` (or an arrow function created by one).
+    fn effective_super_ctx(&self) -> Option<(String, bool)> {
+        if let Some(super_ctx) = self.cur().ok().and_then(|f| f.super_ctx.clone()) {
+            return Some(super_ctx);
+        }
+        for j in (0..self.funcs.len()).rev() {
+            if self.resolve_local_at(j, "__ecmar_home_eval").is_some() {
+                return Some(("__ecmar_home_eval".into(), false));
+            }
+        }
+        None
     }
 
     fn emit_super_base(&mut self, super_ctx: &(String, bool), dst: u16) -> EcmaResult<()> {
@@ -1491,7 +1506,7 @@ impl Compiler {
             } => {
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
-                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    && let Some(super_ctx) = self.effective_super_ctx()
                 {
                     let this_reg = self.alloc_temp()?;
                     self.emit_load_this(this_reg)?;
@@ -1529,7 +1544,7 @@ impl Compiler {
             Expr::Index { object, index, .. } => {
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
-                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    && let Some(super_ctx) = self.effective_super_ctx()
                 {
                     let this_reg = self.alloc_temp()?;
                     self.emit_load_this(this_reg)?;
@@ -2358,7 +2373,7 @@ impl Compiler {
             } => {
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
-                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    && let Some(super_ctx) = self.effective_super_ctx()
                 {
                     let this_reg = self.alloc_temp()?;
                     self.emit_load_this(this_reg)?;
@@ -2460,7 +2475,7 @@ impl Compiler {
             Expr::Index { object, index, .. } => {
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
-                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    && let Some(super_ctx) = self.effective_super_ctx()
                 {
                     let this_reg = self.alloc_temp()?;
                     self.emit_load_this(this_reg)?;
@@ -2693,7 +2708,7 @@ impl Compiler {
         let saved_regs = self.cur()?.next_reg;
         if matches!(object, Expr::Super)
             && !property.starts_with('#')
-            && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+            && let Some(super_ctx) = self.effective_super_ctx()
         {
             let this_reg = self.alloc_temp()?;
             self.emit_load_this(this_reg)?;
@@ -2752,7 +2767,7 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         if matches!(object, Expr::Super)
-            && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+            && let Some(super_ctx) = self.effective_super_ctx()
         {
             let this_reg = self.alloc_temp()?;
             self.emit_load_this(this_reg)?;
@@ -3065,7 +3080,7 @@ impl Compiler {
                 index,
                 optional: idx_opt,
             } if matches!(object.as_ref(), Expr::Super) => {
-                let Some(super_ctx) = self.cur()?.super_ctx.clone() else {
+                let Some(super_ctx) = self.effective_super_ctx() else {
                     let fn_reg = self.alloc_temp()?;
                     self.compile_expr(callee, fn_reg)?;
                     let j_null = if optional {
@@ -3251,7 +3266,7 @@ impl Compiler {
             } => {
                 let this_reg = self.alloc_temp()?;
                 let lookup_reg = if matches!(object.as_ref(), Expr::Super)
-                    && let Some(super_ctx) = self.cur()?.super_ctx.clone()
+                    && let Some(super_ctx) = self.effective_super_ctx()
                 {
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
