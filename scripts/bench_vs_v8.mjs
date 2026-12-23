@@ -810,6 +810,363 @@ function run() {
 run();
 `,
   },
+  {
+    id: "B26",
+    name: "map_set_ops",
+    source: `
+function run() {
+  var m = new Map();
+  var s = new Set();
+  var sum = 0;
+  for (var i = 0; i < 1000; i++) {
+    m.set(i, i * 3 + 1);
+    m.set("k" + (i & 127), i);
+    if (m.has(i)) sum = (sum + m.get(i)) | 0;
+    if (m.has("k" + (i & 127))) sum = (sum + m.get("k" + (i & 127))) | 0;
+    if ((i & 3) === 0) m.delete(i - 1);
+  }
+  m.forEach(function(v) {
+    sum = (sum + (v | 0)) | 0;
+  });
+  for (var j = 0; j < 1500; j++) {
+    var val = j & 511;
+    s.add(val);
+    if (s.has(val)) sum = (sum + 1) | 0;
+    if ((j & 3) === 0) s.delete((j - 2) & 511);
+  }
+  for (const v of s) {
+    sum = (sum + v) | 0;
+  }
+  return (sum + m.size * 7 + s.size * 13) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B27",
+    name: "json_parse_stringify",
+    source: `
+function run() {
+  var sum = 0;
+  for (var i = 0; i < 1500; i++) {
+    var payload = {
+      id: i,
+      name: "item_" + (i & 63),
+      active: (i & 1) === 0,
+      empty: null,
+      score: i * 1.25,
+      tags: ["a", "b", "c"],
+      meta: { x: i & 15, y: (i >> 2) & 31, ok: true }
+    };
+    var txt = JSON.stringify(payload);
+    var obj = JSON.parse(txt);
+    sum = (sum + txt.length + obj.id + obj.name.length + obj.tags.length + obj.meta.x + obj.meta.y + (obj.active ? 1 : 0)) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B28",
+    name: "closures_upvalues",
+    source: `
+function makeCounter(seed) {
+  let acc = seed | 0;
+  return function step(delta) {
+    let local = delta | 0;
+    function inner(m) {
+      acc = (acc + local * m) | 0;
+      return acc;
+    }
+    return inner(3);
+  };
+}
+function addWithBias(a, b) {
+  return (this.bias + a + b) | 0;
+}
+function run() {
+  var c1 = makeCounter(7);
+  var c2 = makeCounter(19);
+  var ctx = { bias: 5 };
+  var bound = addWithBias.bind(ctx, 11);
+  var args = [2, 4];
+  var sum = 0;
+  for (var i = 0; i < 4000; i++) {
+    sum = (sum + c1(i & 7)) | 0;
+    sum = (sum + c2((i + 3) & 7)) | 0;
+    sum = (sum + bound(i & 15)) | 0;
+    sum = (sum + addWithBias.call(ctx, i & 7, 3)) | 0;
+    sum = (sum + addWithBias.apply(ctx, args)) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B29",
+    name: "classes_inheritance",
+    source: `
+class Base {
+  constructor(base) {
+    this.base = base | 0;
+  }
+  compute(x) {
+    return (this.base + x * 2) | 0;
+  }
+}
+class Sub extends Base {
+  #acc;
+  constructor(base, seed) {
+    super(base);
+    this.#acc = seed | 0;
+  }
+  get total() {
+    return this.#acc;
+  }
+  set total(v) {
+    this.#acc = v | 0;
+  }
+  compute(x) {
+    var v = (super.compute(x) + this.#acc) | 0;
+    this.#acc = (this.#acc + (x & 7)) | 0;
+    return v;
+  }
+}
+function run() {
+  var sub = new Sub(3, 1);
+  var sum = 0;
+  for (var i = 0; i < 10000; i++) {
+    sum = (sum + sub.compute(i & 31)) | 0;
+    if ((i & 3) === 0) sub.total = (sub.total + 1) | 0;
+    if (sub instanceof Sub && sub instanceof Base) sum = (sum + 1) | 0;
+  }
+  return (sum + sub.total) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B30",
+    name: "destructuring_spread",
+    source: `
+function collect(first, ...rest) {
+  return (first + rest.length + rest[0]) | 0;
+}
+function run() {
+  var a = [1, 2];
+  var b = [3, 4];
+  var base = { x: 10, y: 20 };
+  var sum = 0;
+  for (var i = 0; i < 10000; i++) {
+    var merged = [...a, i & 7, ...b];
+    var [p, q, r = 9] = merged;
+    var obj = { ...base, k: i & 15 };
+    var { x, y, k, z = 5 } = obj;
+    sum = (sum + p + q + r + x + y + k + z + collect(p, q, r)) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B31",
+    name: "iterators_generators",
+    source: `
+function* genRange(n) {
+  for (var i = 0; i < n; i++) {
+    yield i + 1;
+  }
+}
+function makeIterable(n) {
+  return {
+    [Symbol.iterator]: function() {
+      var cur = 0;
+      return {
+        next: function() {
+          if (cur < n) {
+            return { value: ++cur, done: false };
+          }
+          return { value: undefined, done: true };
+        }
+      };
+    }
+  };
+}
+function run() {
+  var obj = { a: 1, b: 2, c: 3 };
+  var sum = 0;
+  for (var i = 0; i < 4000; i++) {
+    for (const v of genRange(4)) {
+      sum = (sum + v) | 0;
+    }
+    var arr = Array.from(makeIterable(3));
+    for (const v of arr) {
+      sum = (sum + v) | 0;
+    }
+    var keys = Object.keys(obj);
+    var entries = Object.entries(obj);
+    sum = (sum + keys.length + entries[0][1] + entries[2][1]) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B32",
+    name: "typed_array_dataview",
+    source: `
+function run() {
+  var buf = new ArrayBuffer(4096);
+  var u8 = new Uint8Array(buf);
+  var u32 = new Uint32Array(buf);
+  var f64 = new Float64Array(buf);
+  var dv = new DataView(buf);
+  var src = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  var sub = u8.subarray(16, 24);
+  var sum = 0;
+  for (var i = 0; i < 5000; i++) {
+    var off = (i & 31) * 16;
+    u32[off >> 2] = (i * 2654435761) >>> 0;
+    f64[(off >> 3) + 1] = i * 0.5 + 1.25;
+    dv.setFloat32(off, i + 0.5, true);
+    dv.setUint16(off + 4, i & 65535, false);
+    sub.set(src, 0);
+    sum = (sum + (dv.getFloat32(off, true) | 0) + dv.getUint16(off + 4, false) + u8[off] + sub[3] + (f64[(off >> 3) + 1] | 0)) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B33",
+    name: "string_methods_unicode",
+    source: `
+function run() {
+  var sample = "  héllo🚀world  ";
+  var sum = 0;
+  for (var i = 0; i < 5000; i++) {
+    var t = sample.trim();
+    var parts = t.split("🚀");
+    var joined = parts.join("-");
+    var low = joined.toLowerCase();
+    var up = joined.toUpperCase();
+    var pad = \`\${i}\`.padStart(6, "0");
+    if (low.includes("héllo")) sum = (sum + 1) | 0;
+    if (t.startsWith("hé")) sum = (sum + 2) | 0;
+    if (t.endsWith("ld")) sum = (sum + 3) | 0;
+    sum = (sum + low.indexOf("world") + up.length + pad.length) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B34",
+    name: "promises_microtasks",
+    source: `
+function run() {
+  var sum = 0;
+  var count = 0;
+  for (var i = 0; i < 2000; i++) {
+    var p1 = new Promise(function(res) {
+      sum = (sum + (i & 31)) | 0;
+      count++;
+      res(i);
+    });
+    var p2 = Promise.resolve(i + 1).then(function(v) {
+      return v + 2;
+    });
+    Promise.all([p1, p2]);
+  }
+  return (sum + count) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B35",
+    name: "exceptions_try_finally",
+    source: `
+function run() {
+  var sum = 0;
+  var fin = 0;
+  for (var i = 0; i < 15000; i++) {
+    try {
+      if (i % 10 === 0) {
+        throw new Error("e" + (i & 7));
+      }
+      sum = (sum + (i & 15)) | 0;
+    } catch (e) {
+      sum = (sum + e.message.length) | 0;
+    } finally {
+      fin++;
+    }
+  }
+  return (sum + fin) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B36",
+    name: "bigint_arithmetic",
+    source: `
+function run() {
+  var acc = 12345678901234567n;
+  var step = 987654321n;
+  for (var i = 0; i < 10000; i++) {
+    var bi = BigInt(i + 1);
+    var v = (acc + step * bi) - (bi << 3n);
+    v = (v / 3n) + (v % 97n);
+    v = ((v >> 1n) ^ (bi * 17n)) | (v & 0xffn);
+    if (v > acc) acc = v;
+    else acc = v + 1n;
+    acc = BigInt.asUintN(64, acc);
+  }
+  return Number(acc & 0x7fffffffn) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B37",
+    name: "proxy_reflect_symbol",
+    source: `
+function run() {
+  var sym = Symbol("k");
+  var target = { x: 1, y: 2 };
+  target[sym] = 10;
+  var wm = new WeakMap();
+  wm.set(target, 7);
+  var proxy = new Proxy(target, {
+    get: function(t, p, r) {
+      return Reflect.get(t, p, r);
+    },
+    set: function(t, p, v, r) {
+      return Reflect.set(t, p, v, r);
+    },
+    has: function(t, p) {
+      return Reflect.has(t, p);
+    }
+  });
+  var sum = 0;
+  for (var i = 0; i < 8000; i++) {
+    proxy.x = (proxy.x + (i & 7)) | 0;
+    if ("x" in proxy) sum = (sum + proxy.x) | 0;
+    if (sym in proxy) sum = (sum + proxy[sym]) | 0;
+    if (wm.has(target)) sum = (sum + wm.get(target)) | 0;
+  }
+  return sum | 0;
+}
+run();
+`,
+  },
 ];
 
 function findInPath(cmd) {
