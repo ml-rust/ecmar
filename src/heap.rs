@@ -234,6 +234,9 @@ impl JsString {
 /// Default maximum heap size (16 MiB).
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 
+/// Lower bound for the live-byte level that triggers a full GC (clamped to the heap cap).
+const MIN_FULL_GC_TRIGGER: usize = 4 * 1024 * 1024;
+
 /// Estimated base size charged per object slot entry.
 const VALUE_BYTES: usize = 8;
 
@@ -1516,6 +1519,8 @@ pub struct Heap {
     upvalue_free_list: Vec<u32>,
     live_bytes: usize,
     max_heap_bytes: usize,
+    /// Live-byte level at which the next full GC runs. Always `<= max_heap_bytes`.
+    next_full_trigger: usize,
     gc_runs: u64,
 }
 
@@ -1553,6 +1558,7 @@ impl Heap {
             upvalue_free_list: Vec::new(),
             live_bytes: 0,
             max_heap_bytes,
+            next_full_trigger: Self::trigger_after_full_gc(0, 0, 0, max_heap_bytes),
             gc_runs: 0,
         }
     }
@@ -1963,6 +1969,8 @@ impl Heap {
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
         self.minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
+        self.next_full_trigger =
+            Self::trigger_after_full_gc(self.live_bytes, 0, self.live_bytes, max_heap_bytes);
     }
 
     /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
@@ -1995,9 +2003,36 @@ impl Heap {
         Ok(h)
     }
 
+    /// Computes the next full-GC trigger from the result of a full GC.
+    ///
+    /// Growth: `live_after * 2`, floored at [`MIN_FULL_GC_TRIGGER`], capped at `max_heap_bytes`.
+    /// Thrash guard: a GC that frees under 1/16 of `live_before` defers the next full GC to the cap.
+    const fn trigger_after_full_gc(
+        live_after: usize,
+        freed: usize,
+        live_before: usize,
+        max_heap_bytes: usize,
+    ) -> usize {
+        if freed.saturating_mul(16) < live_before {
+            return max_heap_bytes;
+        }
+        let grown = live_after.saturating_mul(2);
+        let target = if grown > MIN_FULL_GC_TRIGGER {
+            grown
+        } else {
+            MIN_FULL_GC_TRIGGER
+        };
+        if target < max_heap_bytes {
+            target
+        } else {
+            max_heap_bytes
+        }
+    }
+
+    /// Returns the live-byte level at which the next full GC runs.
     #[inline]
-    const fn gc_threshold(&self) -> usize {
-        (self.max_heap_bytes / 4).saturating_mul(3)
+    pub const fn next_full_trigger(&self) -> usize {
+        self.next_full_trigger
     }
 
     /// Returns `true` when minor GC preconditions are satisfied.
@@ -2005,7 +2040,7 @@ impl Heap {
     pub(crate) fn can_minor_collect(&self) -> bool {
         !self.has_weak_or_finalizer
             && self.max_heap_bytes > 0
-            && self.live_bytes < self.gc_threshold()
+            && self.live_bytes < self.next_full_trigger
             && !self.young_slots.is_empty()
     }
 
@@ -2014,7 +2049,7 @@ impl Heap {
     pub const fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
             && ((!self.has_weak_or_finalizer && self.young_bytes >= self.minor_gc_threshold)
-                || self.live_bytes >= self.gc_threshold())
+                || self.live_bytes >= self.next_full_trigger)
     }
 
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
@@ -3922,6 +3957,12 @@ impl Heap {
         self.young_bytes = 0;
         self.remembered_set.clear();
         self.live_bytes = before.saturating_sub(reclaimed);
+        self.next_full_trigger = Self::trigger_after_full_gc(
+            self.live_bytes,
+            reclaimed,
+            before,
+            self.max_heap_bytes,
+        );
         self.gc_runs = self.gc_runs.saturating_add(1);
         (reclaimed, pending_finalizations)
     }
@@ -5036,6 +5077,60 @@ mod tests {
         Ok(())
     }
 
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn full_trigger_doubles_live_bytes() {
+        let t = Heap::trigger_after_full_gc(6 * MIB, 6 * MIB, 12 * MIB, 64 * MIB);
+        assert_eq!(t, 12 * MIB);
+    }
+
+    #[test]
+    fn full_trigger_has_four_mib_floor() {
+        let t = Heap::trigger_after_full_gc(MIB, MIB, 2 * MIB, 64 * MIB);
+        assert_eq!(t, 4 * MIB);
+    }
+
+    #[test]
+    fn full_trigger_clamps_to_cap() {
+        assert_eq!(
+            Heap::trigger_after_full_gc(40 * MIB, 40 * MIB, 80 * MIB, 64 * MIB),
+            64 * MIB
+        );
+        // Small caps clamp the floor too.
+        assert_eq!(Heap::trigger_after_full_gc(0, 0, 0, MIB), MIB);
+    }
+
+    #[test]
+    fn full_trigger_thrash_guard_defers_to_cap() {
+        // Frees 1/32 of live: below the 1/16 bar.
+        let live_before = 32 * MIB;
+        let freed = MIB;
+        let t = Heap::trigger_after_full_gc(live_before - freed, freed, live_before, 64 * MIB);
+        assert_eq!(t, 64 * MIB);
+        // Frees exactly 1/16: normal growth, capped.
+        let freed = 2 * MIB;
+        let t = Heap::trigger_after_full_gc(live_before - freed, freed, live_before, 128 * MIB);
+        assert_eq!(t, 60 * MIB);
+    }
+
+    #[test]
+    fn large_live_heap_does_not_force_full_gc_every_check() -> EcmaResult<()> {
+        let mut heap = Heap::new(64 * MIB);
+        let mut keep = Vec::new();
+        for _ in 0..8 {
+            let h = heap.alloc(HeapObject::String(JsString::from_flat("k".repeat(MIB))))?;
+            keep.push(JsValue::from_handle(h));
+        }
+        assert!(heap.should_collect());
+        heap.collect_garbage(&keep);
+        // Live data survives, so the trigger moves above it.
+        assert!(heap.live_bytes() >= 8 * MIB);
+        assert!(heap.next_full_trigger() >= heap.live_bytes().saturating_mul(2).min(64 * MIB));
+        assert!(!heap.should_collect());
+        Ok(())
+    }
+
     #[test]
     fn weak_map_does_not_trigger_major_gc_at_minor_threshold() -> EcmaResult<()> {
         let mut heap = Heap::new(16 * 1024 * 1024);
@@ -5043,7 +5138,7 @@ mod tests {
         let _wm = heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
         assert!(heap.has_weak_or_finalizer);
 
-        // Allocate ~1 MiB (and up to minor_gc_threshold) without exceeding gc_threshold.
+        // Allocate ~1 MiB (and up to minor_gc_threshold) without reaching next_full_trigger.
         let _s1 = heap.alloc(HeapObject::String(JsString::from_flat(
             "a".repeat(1024 * 1024),
         )))?;
@@ -5052,11 +5147,11 @@ mod tests {
             "b".repeat(1024 * 1024),
         )))?;
         assert!(heap.young_bytes >= heap.minor_gc_threshold);
-        assert!(heap.live_bytes < heap.gc_threshold());
+        assert!(heap.live_bytes < heap.next_full_trigger);
         assert!(!heap.should_collect());
 
-        // Exceeding gc_threshold must still trigger collection.
-        heap.live_bytes = heap.gc_threshold();
+        // Reaching next_full_trigger must still trigger collection.
+        heap.live_bytes = heap.next_full_trigger;
         assert!(heap.should_collect());
         Ok(())
     }
