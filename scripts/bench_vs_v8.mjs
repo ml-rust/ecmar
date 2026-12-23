@@ -1439,15 +1439,18 @@ function stripTrailingRun(source) {
   return source.replace(/\brun\(\)\s*;?\s*$/, "");
 }
 
+const LUMEN_NOW =
+  "(typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())";
+
 function runLumenFresh(lumenBin, source) {
   const body = stripTrailingRun(source);
   const wrappedSource = [
-    "var __t0 = performance.now();",
+    `var __t0 = ${LUMEN_NOW};`,
     "var __res = (function() {",
     body,
     "return run();",
     "})();",
-    "var __dt = performance.now() - __t0;",
+    `var __dt = ${LUMEN_NOW} - __t0;`,
     'console.log("LUMEN_FRESH " + __dt + " " + __res);',
   ].join("\n");
 
@@ -1489,12 +1492,25 @@ function runLumenFresh(lumenBin, source) {
 function runLumenWarm(lumenBin, source) {
   const warmScript = [
     source,
+    "var __hasPerf = (typeof performance !== 'undefined' && typeof performance.now === 'function');",
     "var __samples = [];",
     "var __checksum = null;",
     `for (var __i = 0; __i < ${MEASURED_RUNS}; __i++) {`,
-    "  var __t0 = performance.now();",
-    "  var __val = run();",
-    "  var __dt = performance.now() - __t0;",
+    "  var __dt, __val;",
+    "  if (__hasPerf) {",
+    "    var __t0 = performance.now();",
+    "    __val = run();",
+    "    __dt = performance.now() - __t0;",
+    "  } else {",
+    "    var __t0 = Date.now();",
+    "    var __reps = 0;",
+    "    do {",
+    "      __val = run();",
+    "      __reps++;",
+    "      __dt = Date.now() - __t0;",
+    "    } while (__dt < 20 && __reps < 200);",
+    "    __dt = __dt / __reps;",
+    "  }",
     "  var __str = String(__val);",
     "  if (__checksum === null) {",
     "    __checksum = __str;",
