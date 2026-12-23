@@ -4,7 +4,7 @@ use crate::builtins::iterator::{
     make_iterator_handle, next_iterator_value, read_iter_result_value,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{ArrayIterKind, HeapObject, IteratorSource, JsIterator, PromiseState};
+use crate::heap::{ArrayIterKind, CellRef, HeapObject, IteratorSource, JsIterator, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -98,10 +98,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_fn_meta(vm, ctor, "Array", 1)?;
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         let from_fn = vm.alloc_builtin(array_from)?;
         set_fn_meta(vm, from_fn, "from", 1)?;
         let from_async_fn = vm.alloc_builtin(array_from_async)?;
@@ -262,9 +262,9 @@ pub(crate) fn unwrap_array_handle(vm: &Vm, mut val: JsValue) -> EcmaResult<Optio
         };
         match h.kind() {
             HeapKind::Array => return Ok(Some(h)),
-            HeapKind::Proxy => match vm.heap.get(h) {
-                Some(HeapObject::Proxy(px)) if !px.revoked => val = px.target,
-                Some(HeapObject::Proxy(_)) => {
+            HeapKind::Proxy => match vm.heap.proxy(h) {
+                Some(px) if !px.revoked => val = px.target,
+                Some(_) => {
                     return Err(EcmaError::TypeError(
                         "Cannot perform 'IsArray' on a proxy that has been revoked".into(),
                     ));
@@ -287,14 +287,14 @@ fn is_constructor_value(vm: &Vm, mut val: JsValue) -> bool {
         let Some(h) = val.as_handle() else {
             return false;
         };
-        match vm.heap.get(h) {
-            Some(HeapObject::Function(f)) => {
+        match vm.heap.cell(h) {
+            Some(CellRef::Function(f)) => {
                 return vm
                     .protos
-                    .get(f.proto_id as usize)
+                    .get(f.proto_id() as usize)
                     .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
             }
-            Some(HeapObject::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
+            Some(CellRef::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
                 Some(
                     crate::vm::NativeCallable::HostCtor { .. }
                     | crate::vm::NativeCallable::BuiltinCtor { .. },
@@ -302,7 +302,7 @@ fn is_constructor_value(vm: &Vm, mut val: JsValue) -> bool {
                 Some(crate::vm::NativeCallable::Bound { target, .. }) => val = *target,
                 _ => return false,
             },
-            Some(HeapObject::Proxy(px)) if !px.revoked => val = px.target,
+            Some(CellRef::Proxy(px)) if !px.revoked => val = px.target,
             _ => return false,
         }
     }
@@ -313,7 +313,7 @@ fn is_intrinsic_array_ctor(vm: &Vm, val: JsValue) -> bool {
     let Some(h) = val.as_handle() else {
         return false;
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return false;
     };
     matches!(
@@ -361,7 +361,7 @@ fn take_error_value(vm: &mut Vm, err: &EcmaError) -> JsValue {
 
 fn push_array_value(vm: &mut Vm, arr_h: Handle, val: JsValue) -> EcmaResult<()> {
     vm.heap.grow_accounting(8)?;
-    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(arr_h) {
+    if let Some(mut elems) = vm.heap.array_mut(arr_h) {
         elems.push(val);
     }
     Ok(())
@@ -369,8 +369,8 @@ fn push_array_value(vm: &mut Vm, arr_h: Handle, val: JsValue) -> EcmaResult<()> 
 
 fn close_raw_iterator_silent(vm: &mut Vm, iter_val: JsValue) {
     let target = match iter_val.as_handle() {
-        Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.get(h) {
-            Some(HeapObject::Iterator(it)) => match it.source {
+        Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.iterator(h) {
+            Some(it) => match it.source {
                 IteratorSource::Wrapped(val) => val,
                 _ => return,
             },
@@ -745,8 +745,8 @@ fn from_async_apply_map_and_push(
             return Ok(false);
         }
     } {
-        let state = match vm.heap.get(ph) {
-            Some(HeapObject::Promise(p)) => p.state.clone(),
+        let state = match vm.heap.promise(ph) {
+            Some(p) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
         };
         match state {
@@ -822,8 +822,8 @@ fn from_async_process_value(
             return Ok(false);
         }
     } {
-        let state = match vm.heap.get(ph) {
-            Some(HeapObject::Promise(p)) => p.state.clone(),
+        let state = match vm.heap.promise(ph) {
+            Some(p) => p.state.clone(),
             _ => PromiseState::Fulfilled(JsValue::undefined()),
         };
         match state {
@@ -918,8 +918,8 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
                 if let Some(ph) = raw.as_handle()
                     && ph.kind() == HeapKind::Promise
                 {
-                    let state = match vm.heap.get(ph) {
-                        Some(HeapObject::Promise(p)) => p.state.clone(),
+                    let state = match vm.heap.promise(ph) {
+                        Some(p) => p.state.clone(),
                         _ => PromiseState::Fulfilled(JsValue::undefined()),
                     };
                     match state {
@@ -1034,8 +1034,8 @@ fn from_async_array_like_step(
                 }
             };
             let awaited = if let Some(ph) = awaited_prom {
-                let state = match vm.heap.get(ph) {
-                    Some(HeapObject::Promise(p)) => p.state.clone(),
+                let state = match vm.heap.promise(ph) {
+                    Some(p) => p.state.clone(),
                     _ => PromiseState::Fulfilled(JsValue::undefined()),
                 };
                 match state {
@@ -1127,8 +1127,8 @@ fn from_async_array_like_step(
                 }
             };
             if let Some(ph) = mapped_prom {
-                let state = match vm.heap.get(ph) {
-                    Some(HeapObject::Promise(p)) => p.state.clone(),
+                let state = match vm.heap.promise(ph) {
+                    Some(p) => p.state.clone(),
                     _ => PromiseState::Fulfilled(JsValue::undefined()),
                 };
                 match state {
@@ -1308,8 +1308,8 @@ fn array_from_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn array_handle(vm: &Vm, this: JsValue) -> Option<Handle> {
     let h = this.as_handle()?;
-    match vm.heap.get(h) {
-        Some(HeapObject::Array(_)) => Some(h),
+    match vm.heap.array(h) {
+        Some(_) => Some(h),
         _ => None,
     }
 }
@@ -1326,18 +1326,12 @@ fn dense_array_handle(vm: &Vm, this: JsValue) -> Option<Handle> {
 
 #[inline]
 fn dense_array_len(vm: &Vm, h: Handle) -> Option<usize> {
-    match vm.heap.get(h) {
-        Some(HeapObject::Array(a)) => Some(a.len()),
-        _ => None,
-    }
+    vm.heap.array_len(h)
 }
 
 #[inline]
 fn dense_array_slot(vm: &Vm, h: Handle, idx: usize) -> Option<JsValue> {
-    match vm.heap.get(h) {
-        Some(HeapObject::Array(a)) => a.get(idx).copied(),
-        _ => None,
-    }
+    vm.heap.array(h).and_then(|a| a.at(idx))
 }
 
 #[inline]
@@ -1553,12 +1547,9 @@ fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
         return idx < s.encode_utf16().count();
     }
     if let Some(h) = this.as_handle()
-        && let Some(HeapObject::TypedArray(ta)) = vm.heap.get(h)
+        && let Some(ta) = vm.heap.typed_array(h)
     {
-        let detached = matches!(
-            vm.heap.get(ta.buffer),
-            Some(HeapObject::ArrayBuffer(b)) if b.detached
-        );
+        let detached = vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
         if detached || (!ta.auto_length && idx >= ta.length) {
             return false;
         }
@@ -1698,7 +1689,7 @@ fn create_data_property_or_throw(
             vm.define_property(bag, &key, val, attrs)?;
         }
         let mut grow_len = false;
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+        if let Some(mut a) = vm.heap.array_mut(h) {
             if idx >= a.len() {
                 if idx > 1_000_000 {
                     return Err(EcmaError::RangeError("Invalid array length".into()));
@@ -1763,7 +1754,7 @@ fn is_array_frozen(vm: &Vm, h: Handle) -> bool {
     matches!(
         vm.array_props.get(&h),
         Some(&crate::vm::ArrayPropBag::Obj(bag))
-            if matches!(vm.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen)
+            if vm.heap.obj(bag).is_some_and(|o| o.frozen())
     )
 }
 
@@ -1771,7 +1762,7 @@ fn is_array_non_extensible_or_frozen(vm: &Vm, h: Handle) -> bool {
     matches!(
         vm.array_props.get(&h),
         Some(&crate::vm::ArrayPropBag::Obj(bag))
-            if matches!(vm.heap.get(bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
+            if vm.heap.obj(bag).is_some_and(|o| o.frozen() || !o.extensible())
     )
 }
 
@@ -1804,7 +1795,7 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         }
         if !vm.array_props.contains_key(&h) && !proto_has_idx {
             vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-            let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            let len = if let Some(mut elems) = vm.heap.array_mut(h) {
                 elems.extend_from_slice(args);
                 elems.len()
             } else {
@@ -1823,8 +1814,8 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         let mut handled_by_proto = false;
         if let Some(h) = array_handle(vm, this) {
             let idx_str = len.to_string();
-            let has_own = match vm.heap.get(h) {
-                Some(HeapObject::Array(a)) => a.get(len).is_some_and(|v| !v.is_empty()),
+            let has_own = match vm.heap.array(h) {
+                Some(a) => a.get(len).is_some_and(|v| !v.is_empty()),
                 _ => false,
             } || matches!(
                 vm.array_props.get(&h),
@@ -1859,8 +1850,8 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                             }
                         }
                     }
-                    cur = match vm.heap.get(proto_h) {
-                        Some(HeapObject::Object(o)) => o.proto,
+                    cur = match vm.heap.obj(proto_h) {
+                        Some(o) => o.proto(),
                         _ => None,
                     };
                 }
@@ -1885,17 +1876,17 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 
 fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
-        let last_is_hole = matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Array(elems)) if elems.last().is_some_and(|v| v.is_empty())
-        );
+        let last_is_hole = vm
+            .heap
+            .array(h)
+            .is_some_and(|elems| elems.last().is_some_and(|v| v.is_empty()));
         if !last_is_hole {
             if is_array_frozen_or_length_non_writable(vm, h) {
                 return Err(EcmaError::TypeError(
                     "Cannot modify a non-extensible or frozen array".into(),
                 ));
             }
-            let popped = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            let popped = if let Some(mut elems) = vm.heap.array_mut(h) {
                 elems.pop()
             } else {
                 None
@@ -1968,7 +1959,7 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             || !array_proto_has_index_in_range(vm, 0, cur_len.saturating_add(args.len()))
         {
             vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-            let len = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
+            let len = if let Some(mut elems) = vm.heap.array_mut(h) {
                 if !args.is_empty() {
                     elems.splice(0..0, args.iter().copied());
                 }
@@ -2022,8 +2013,8 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 
 fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
-        let needs_slow = match vm.heap.get(h) {
-            Some(HeapObject::Array(elems)) => {
+        let needs_slow = match vm.heap.array(h) {
+            Some(elems) => {
                 elems.first().is_some_and(|v| v.is_empty())
                     || (elems.iter().any(|v| v.is_empty())
                         && array_proto_has_index_in_range(vm, 0, elems.len()))
@@ -2036,12 +2027,8 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
                     "Cannot modify a non-extensible or frozen array".into(),
                 ));
             }
-            let shifted = if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(h) {
-                if elems.is_empty() {
-                    None
-                } else {
-                    Some(elems.remove(0))
-                }
+            let shifted = if let Some(mut elems) = vm.heap.array_mut(h) {
+                elems.remove(0)
             } else {
                 None
             };
@@ -2585,8 +2572,8 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let count = end.saturating_sub(start);
         let species = array_species_create(vm, this, count)?;
         let mut sliced = if start < end {
-            match vm.heap.get(h) {
-                Some(HeapObject::Array(elems)) => elems[start..end].to_vec(),
+            match vm.heap.array(h) {
+                Some(elems) => elems[start..end].to_vec(),
                 _ => Vec::new(),
             }
         } else {
@@ -3341,9 +3328,8 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        let removed: Vec<JsValue> = if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+        let removed: Vec<JsValue> = if let Some(mut a) = vm.heap.array_mut(h) {
             a.splice(start..start + del_count, items.iter().copied())
-                .collect()
         } else {
             Vec::new()
         };
@@ -3403,8 +3389,8 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        let mut elems = match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => a.clone(),
+        let mut elems = match vm.heap.array(h) {
+            Some(a) => a.to_vec(),
             _ => Vec::new(),
         };
         let clamped_len = elems.len();
@@ -3416,8 +3402,8 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 items.iter().copied(),
             )
             .collect();
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-            *a = elems;
+        if let Some(mut a) = vm.heap.array_mut(h) {
+            a.replace_all(elems);
         }
         if let Some(target) = species {
             return finish_species_array(vm, target, removed, true);
@@ -3461,7 +3447,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 
     // Fast path: dense array with no own prop overrides and no holes.
     let fast_elems = dense_array_handle(vm, this).and_then(|h| {
-        let Some(HeapObject::Array(a)) = vm.heap.get(h) else {
+        let Some(a) = vm.heap.array(h) else {
             return None;
         };
         if a.len() != len || a.iter().any(|v| v.is_empty()) {
@@ -3492,13 +3478,13 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 vm.check_watchdog()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(i as f64))?;
-            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+            if let Some(mut a) = vm.heap.array_mut(out_h) {
                 a.push(val);
             }
             i += 1;
         }
         for &e in items {
-            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+            if let Some(mut a) = vm.heap.array_mut(out_h) {
                 a.push(e);
             }
             i += 1;
@@ -3509,7 +3495,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 vm.check_watchdog()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(r as f64))?;
-            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(out_h) {
+            if let Some(mut a) = vm.heap.array_mut(out_h) {
                 a.push(val);
             }
             i += 1;
@@ -3711,8 +3697,8 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         if len <= 1 {
             return Ok(this);
         }
-        let mut elems = match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => a.clone(),
+        let mut elems = match vm.heap.array(h) {
+            Some(a) => a.to_vec(),
             _ => Vec::new(),
         };
         let mut had_proto_hole = false;
@@ -3764,8 +3750,8 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     };
     sort_elements(vm, &mut elems, cmp)?;
     if !write_via_ops && let Some(h) = opt_h {
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
-            *a = elems;
+        if let Some(mut a) = vm.heap.array_mut(h) {
+            a.replace_all(elems);
         }
     } else {
         for (i, val) in elems.iter().enumerate() {
@@ -3817,12 +3803,12 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
-        let (len, has_holes) = match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => (a.len(), a.iter().any(|v| v.is_empty())),
+        let (len, has_holes) = match vm.heap.array(h) {
+            Some(a) => (a.len(), a.iter().any(|v| v.is_empty())),
             _ => (0, false),
         };
         if !has_holes || !array_proto_has_index_in_range(vm, 0, len) {
-            if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+            if let Some(mut a) = vm.heap.array_mut(h) {
                 a.reverse();
             }
             return Ok(this);
@@ -3880,10 +3866,10 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
 
 fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this)
-        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
+        && let Some(elems) = vm.heap.array(h)
         && !elems.iter().any(|v| v.is_empty())
     {
-        let mut rev = elems.clone();
+        let mut rev = elems.to_vec();
         rev.reverse();
         let out = vm.heap.alloc_array(rev)?;
         return Ok(JsValue::from_handle(out));
@@ -4186,8 +4172,8 @@ fn arr_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
 
 fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
-        let len = match vm.heap.get(h) {
-            Some(HeapObject::Array(a)) => a.len(),
+        let len = match vm.heap.array(h) {
+            Some(a) => a.len(),
             _ => 0,
         };
         let val = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -4204,7 +4190,7 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
+        if let Some(mut a) = vm.heap.array_mut(h) {
             for slot in a.iter_mut().take(end).skip(start) {
                 *slot = val;
             }
@@ -4249,7 +4235,7 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     }
     if let Some(h) = dense_array_handle(vm, this)
         && !is_array_frozen(vm, h)
-        && let Some(HeapObject::Array(a)) = vm.heap.get_mut(h)
+        && let Some(mut a) = vm.heap.array_mut(h)
         && start + count <= a.len()
         && target + count <= a.len()
     {
