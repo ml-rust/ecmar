@@ -2601,8 +2601,10 @@ impl Heap {
     }
 
     /// Borrows a heap object by handle.
+    ///
+    /// Only heap internals use this. Other code goes through the typed views.
     #[inline]
-    pub fn get(&self, handle: Handle) -> Option<&HeapObject> {
+    pub(in crate::heap) fn get(&self, handle: Handle) -> Option<&HeapObject> {
         self.slots.get(handle.index() as usize)?.as_ref()
     }
 
@@ -2611,7 +2613,7 @@ impl Heap {
     /// Invalidates its `fast_meta` entry to [`FAST_META_SLOW`] before returning so callers
     /// cannot leave a stale `data_ptr` or `shape_or_tag` visible to native JIT code.
     #[inline]
-    pub fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
+    pub(in crate::heap) fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
         let idx = handle.index() as usize;
         self.prepare_write(idx);
         self.slots.get_mut(idx)?.as_mut()
