@@ -7,11 +7,12 @@
 use std::collections::HashSet;
 
 use crate::bytecode::{
-    Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I32, IDX_FB_TA_U8,
-    IDX_FB_TA_U32, OpCode,
+    Constant, FunctionProto, IDX_FB_TA_F32, IDX_FB_TA_F64, IDX_FB_TA_I8, IDX_FB_TA_I16,
+    IDX_FB_TA_I32, IDX_FB_TA_U8, IDX_FB_TA_U8C, IDX_FB_TA_U16, IDX_FB_TA_U32, OpCode,
 };
 use crate::heap::{
-    FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U32,
+    FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32,
+    FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
 };
 use crate::ic::{BuiltinId, CallTarget};
 
@@ -50,7 +51,7 @@ pub const MAX_HOISTED_TAS: usize = 6;
 pub struct HoistedTypedArray {
     /// Register holding the loop-invariant `TypedArray` handle.
     pub reg: u16,
-    /// Expected `FastSlotMeta::shape_or_tag` (`FAST_META_TA_F32` / `F64` / `I32` / `U8` / `U32`).
+    /// Expected `FastSlotMeta::shape_or_tag` (`FAST_META_TA_*`).
     pub ta_tag: u32,
     /// Whether the loop performs any `SetIndex` into this register (requires `proto_index != 0` dirty guard in preheader).
     pub has_store: bool,
@@ -407,6 +408,8 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::LoadThis { dst }
         | OpCode::Move { dst, .. }
         | OpCode::IncLocal { dst }
+        | OpCode::DecLocal { dst }
+        | OpCode::ToNumeric { dst, .. }
         | OpCode::Add { dst, .. }
         | OpCode::AddInt { dst, .. }
         | OpCode::Sub { dst, .. }
@@ -444,6 +447,7 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::In { dst, .. }
         | OpCode::Instanceof { dst, .. }
         | OpCode::ObjectKeys { dst, .. }
+        | OpCode::ForInHasKey { dst, .. }
         | OpCode::MakeClosure { dst, .. }
         | OpCode::New { dst, .. }
         | OpCode::NewRegExp { dst, .. }
@@ -590,6 +594,8 @@ fn classify_virtual_window_op(op: OpCode, constants: &[Constant]) -> Option<(boo
         }
         OpCode::Move { dst, src } => (false, reg_bit(src), reg_bit(dst)),
         OpCode::IncLocal { dst } => (true, reg_bit(dst), reg_bit(dst)),
+        OpCode::DecLocal { dst } => (true, reg_bit(dst), reg_bit(dst)),
+        OpCode::ToNumeric { dst, src } => (true, reg_bit(src), reg_bit(dst)),
         OpCode::Add { dst, a, b }
         | OpCode::AddInt { dst, a, b }
         | OpCode::Sub { dst, a, b }
@@ -1457,8 +1463,23 @@ pub fn analyze(
 
         let live_header = live_at.get(header).copied().unwrap_or(0);
 
+        fn fb_to_ta_tag(fb: u16) -> Option<u32> {
+            match fb {
+                IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
+                IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
+                IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
+                IDX_FB_TA_U8 => Some(FAST_META_TA_U8),
+                IDX_FB_TA_U32 => Some(FAST_META_TA_U32),
+                IDX_FB_TA_I8 => Some(FAST_META_TA_I8),
+                IDX_FB_TA_U8C => Some(FAST_META_TA_U8C),
+                IDX_FB_TA_I16 => Some(FAST_META_TA_I16),
+                IDX_FB_TA_U16 => Some(FAST_META_TA_U16),
+                _ => None,
+            }
+        }
+
         // Pass 1: collect candidate loop-invariant TypedArray registers with monomorphic
-        // IDX_FB_TA_{F32,F64,I32,U8,U32} feedback.
+        // IDX_FB_TA_* feedback.
         let mut ta_candidates: Vec<HoistedTypedArray> = Vec::new();
         let mut ta_rejected: u64 = 0;
         let mut ta_written: u64 = 0;
@@ -1471,14 +1492,7 @@ pub fn analyze(
                     ta_written |= reg_bit(dst);
                     ta_other_use |= reg_bit(dst) | reg_bit(key);
                     let fb = proto.index_feedback.get(p1).copied().unwrap_or(0);
-                    let tag = match fb {
-                        IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
-                        IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
-                        IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
-                        IDX_FB_TA_U8 => Some(FAST_META_TA_U8),
-                        IDX_FB_TA_U32 => Some(FAST_META_TA_U32),
-                        _ => None,
-                    };
+                    let tag = fb_to_ta_tag(fb);
                     if let Some(ta_tag) = tag {
                         if let Some(existing) = ta_candidates.iter_mut().find(|c| c.reg == obj) {
                             if existing.ta_tag != ta_tag {
@@ -1499,14 +1513,7 @@ pub fn analyze(
                 OpCode::SetIndex { obj, key, val } => {
                     ta_other_use |= reg_bit(key) | reg_bit(val);
                     let fb = proto.index_feedback.get(p1).copied().unwrap_or(0);
-                    let tag = match fb {
-                        IDX_FB_TA_F32 => Some(FAST_META_TA_F32),
-                        IDX_FB_TA_F64 => Some(FAST_META_TA_F64),
-                        IDX_FB_TA_I32 => Some(FAST_META_TA_I32),
-                        IDX_FB_TA_U8 => Some(FAST_META_TA_U8),
-                        IDX_FB_TA_U32 => Some(FAST_META_TA_U32),
-                        _ => None,
-                    };
+                    let tag = fb_to_ta_tag(fb);
                     if let Some(ta_tag) = tag {
                         if let Some(existing) = ta_candidates.iter_mut().find(|c| c.reg == obj) {
                             if existing.ta_tag != ta_tag {
@@ -1652,6 +1659,14 @@ pub fn analyze(
                 OpCode::IncLocal { dst } => {
                     writes_i32 |= reg_bit(dst);
                     reads_i32_ctx |= reg_bit(dst);
+                }
+                OpCode::DecLocal { dst } => {
+                    writes_i32 |= reg_bit(dst);
+                    reads_i32_ctx |= reg_bit(dst);
+                }
+                OpCode::ToNumeric { dst, src } => {
+                    writes_i32 |= reg_bit(dst);
+                    reads_i32_ctx |= reg_bit(src);
                 }
                 OpCode::LoadSmi { dst, .. } => {
                     writes_i32 |= reg_bit(dst);

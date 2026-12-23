@@ -1716,6 +1716,8 @@ pub const FAST_META_TA_U8C: u32 = u32::MAX - 9;
 pub const FAST_META_TA_I16: u32 = u32::MAX - 10;
 /// Sentinel `shape_or_tag` for a `Uint16Array` view with direct backing pointer in `data_ptr`.
 pub const FAST_META_TA_U16: u32 = u32::MAX - 11;
+/// Sentinel `shape_or_tag` for an `Int8Array` view with direct backing pointer in `data_ptr`.
+pub const FAST_META_TA_I8: u32 = u32::MAX - 12;
 
 /// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
 #[repr(C)]

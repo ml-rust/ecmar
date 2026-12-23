@@ -46,9 +46,12 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::GetPrivate { dst, .. }
         | OpCode::HasPrivate { dst, .. }
         | OpCode::ObjectKeys { dst, .. }
+        | OpCode::ForInHasKey { dst, .. }
         | OpCode::Add { dst, .. }
         | OpCode::AddInt { dst, .. }
         | OpCode::IncLocal { dst }
+        | OpCode::DecLocal { dst }
+        | OpCode::ToNumeric { dst, .. }
         | OpCode::Sub { dst, .. }
         | OpCode::Mul { dst, .. }
         | OpCode::Div { dst, .. }
@@ -1170,6 +1173,10 @@ impl Vm {
                         crate::heap::TypedArrayKind::Float64 => crate::bytecode::IDX_FB_TA_F64,
                         crate::heap::TypedArrayKind::Uint8 => crate::bytecode::IDX_FB_TA_U8,
                         crate::heap::TypedArrayKind::Uint32 => crate::bytecode::IDX_FB_TA_U32,
+                        crate::heap::TypedArrayKind::Int8 => crate::bytecode::IDX_FB_TA_I8,
+                        crate::heap::TypedArrayKind::Uint8Clamped => crate::bytecode::IDX_FB_TA_U8C,
+                        crate::heap::TypedArrayKind::Int16 => crate::bytecode::IDX_FB_TA_I16,
+                        crate::heap::TypedArrayKind::Uint16 => crate::bytecode::IDX_FB_TA_U16,
                         _ => crate::bytecode::IDX_FB_OTHER,
                     },
                     _ => crate::bytecode::IDX_FB_OTHER,
@@ -1419,23 +1426,23 @@ impl Vm {
                     let res = if let Some(v) = cached {
                         Ok(v)
                     } else {
-                        let name = constants
+                        let name_owned = constants
                             .get(n_idx)
                             .and_then(|c| match c {
                                 Constant::String(s) => Some(s.as_ref()),
                                 Constant::Number(_) | Constant::BigInt(_) => None,
                             })
-                            .unwrap_or("");
-                        if name.as_bytes().first() == Some(&b'_')
-                            && let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_")
+                            .unwrap_or("")
+                            .to_owned();
+                        let allow_missing_for_typeof = matches!(
+                            code.get(ip),
+                            Some(OpCode::Typeof { src, .. }) if *src == dst
+                        );
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.get_global_value(&name_owned, allow_missing_for_typeof);
+                        if let Ok(v) = r
+                            && self.is_cacheable_plain_global(&name_owned)
                         {
-                            Ok(self
-                                .modules
-                                .get(mod_url)
-                                .copied()
-                                .map(JsValue::from_handle)
-                                .unwrap_or_else(JsValue::undefined))
-                        } else if let Some(v) = self.globals.get(name).copied() {
                             if self.proto_global_ic.len() <= p_idx {
                                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                             }
@@ -1451,25 +1458,8 @@ impl Vm {
                                 );
                             }
                             row[n_idx] = crate::vm::GlobalIcEntry { epoch, value: v };
-                            Ok(v)
-                        } else {
-                            let name_owned = name.to_owned();
-                            if !self.global_this.is_undefined()
-                                && self.has_property_str(self.global_this, &name_owned)
-                            {
-                                self.frames[frame_idx].ip = ip;
-                                self.get_property(self.global_this, &name_owned)
-                            } else if matches!(
-                                code.get(ip),
-                                Some(OpCode::Typeof { src, .. }) if *src == dst
-                            ) {
-                                Ok(JsValue::undefined())
-                            } else {
-                                Err(EcmaError::ReferenceError(format!(
-                                    "{name_owned} is not defined"
-                                )))
-                            }
                         }
+                        r
                     };
                     match res {
                         Ok(val) => {
@@ -1494,85 +1484,17 @@ impl Vm {
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        let name = constants
+                        let name_owned = constants
                             .get(name_idx as usize)
                             .and_then(|c| match c {
                                 Constant::String(s) => Some(s.as_ref()),
                                 Constant::Number(_) | Constant::BigInt(_) => None,
                             })
-                            .unwrap_or("");
-                        if self.global_consts.contains(name) && self.globals.contains_key(name) {
-                            let msg = format!("Assignment to constant variable '{name}'");
-                            Err(EcmaError::TypeError(msg))
-                        } else {
-                            let is_readonly = self.global_this.as_handle().is_some_and(|gt| {
-                                match self.heap.get_property_descriptor(gt, name, &self.shapes) {
-                                    Some((_, desc)) => match desc.kind {
-                                        crate::property::PropertyKind::Data => !desc.attrs.writable,
-                                        crate::property::PropertyKind::Accessor {
-                                            setter, ..
-                                        } => setter.is_none(),
-                                    },
-                                    None => matches!(name, "NaN" | "Infinity" | "undefined"),
-                                }
-                            });
-                            if is_readonly {
-                                if is_strict {
-                                    Err(EcmaError::TypeError(format!(
-                                        "Cannot assign to read only property '{name}' of object"
-                                    )))
-                                } else {
-                                    Ok(None)
-                                }
-                            } else {
-                                let is_new = if let Some(slot) = self.globals.get_mut(name) {
-                                    *slot = val;
-                                    Some(false)
-                                } else if is_strict && frame_idx > 0 {
-                                    None
-                                } else {
-                                    self.globals.insert(name.to_owned(), val);
-                                    Some(true)
-                                };
-                                match is_new {
-                                    None => Err(EcmaError::ReferenceError(format!(
-                                        "{name} is not defined"
-                                    ))),
-                                    Some(is_new) => {
-                                        if let Some(gt) = self.global_this.as_handle() {
-                                            if self
-                                                .heap
-                                                .get_own_property(gt, name, &self.shapes)
-                                                .is_some()
-                                            {
-                                                let _ = self.heap.set_property(
-                                                    gt,
-                                                    name,
-                                                    val,
-                                                    &mut self.shapes,
-                                                );
-                                            } else if is_new {
-                                                let desc =
-                                                    crate::property::PropertyDescriptor::data(
-                                                        crate::property::PropertyAttributes::new(
-                                                            true, true, true,
-                                                        ),
-                                                    );
-                                                let _ = self.heap.define_property(
-                                                    gt,
-                                                    name,
-                                                    val,
-                                                    desc,
-                                                    &mut self.shapes,
-                                                );
-                                            }
-                                        }
-                                        self.bump_global_epoch();
-                                        Ok(None)
-                                    }
-                                }
-                            }
-                        }
+                            .unwrap_or("")
+                            .to_owned();
+                        self.frames[frame_idx].ip = ip;
+                        self.set_global_value(&name_owned, val, is_strict, frame_idx == 0)
+                            .map(|()| None)
                     }
                 }
                 OpCode::GetPropIc {
@@ -1793,6 +1715,46 @@ impl Vm {
                     } else {
                         self.frames[frame_idx].ip = ip;
                         let r = self.exec_inc_local(frame_idx, dst).map(|()| None);
+                        ip = self.frames[frame_idx].ip;
+                        r
+                    }
+                }
+                OpCode::DecLocal { dst } => {
+                    let v = self.reg_stack[reg_base..reg_end]
+                        .get(dst as usize)
+                        .copied()
+                        .unwrap_or_else(JsValue::undefined);
+                    if let Some(i) = v.as_int() {
+                        let res = match i.checked_sub(1) {
+                            Some(n) => JsValue::from_int(n),
+                            None => JsValue::from_f64(f64::from(i) - 1.0),
+                        };
+                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                        {
+                            *slot = res;
+                        }
+                        Ok(None)
+                    } else {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_dec_local(frame_idx, dst).map(|()| None);
+                        ip = self.frames[frame_idx].ip;
+                        r
+                    }
+                }
+                OpCode::ToNumeric { dst, src } => {
+                    let v = self.reg_stack[reg_base..reg_end]
+                        .get(src as usize)
+                        .copied()
+                        .unwrap_or_else(JsValue::undefined);
+                    if v.is_number() || is_bigint_value(v) {
+                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                        {
+                            *slot = v;
+                        }
+                        Ok(None)
+                    } else {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_to_numeric(frame_idx, dst, src).map(|()| None);
                         ip = self.frames[frame_idx].ip;
                         r
                     }
@@ -3232,35 +3194,17 @@ impl Vm {
             OpCode::GetGlobal { dst, name_idx } => {
                 let name_arc = self.read_const_str_arc(proto_id, name_idx);
                 let name = name_arc.as_deref().unwrap_or("");
-                let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
-                    self.modules
-                        .get(mod_url)
-                        .copied()
-                        .map(JsValue::from_handle)
-                        .unwrap_or_else(JsValue::undefined)
-                } else if let Some(v) = self.globals.get(name).copied() {
-                    v
-                } else if !self.global_this.is_undefined()
-                    && self.has_property_str(self.global_this, name)
-                {
-                    self.get_property(self.global_this, name)?
-                } else {
-                    let next_is_typeof = self
-                        .frames
-                        .get(frame_idx)
-                        .map(|f| f.ip)
-                        .and_then(|next_ip| {
-                            self.protos
-                                .get(proto_id as usize)
-                                .and_then(|p| p.code.get(next_ip))
-                        })
-                        .is_some_and(|op| matches!(op, OpCode::Typeof { src, .. } if *src == dst));
-                    if next_is_typeof {
-                        JsValue::undefined()
-                    } else {
-                        return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
-                    }
-                };
+                let allow_missing_for_typeof = self
+                    .frames
+                    .get(frame_idx)
+                    .map(|f| f.ip)
+                    .and_then(|next_ip| {
+                        self.protos
+                            .get(proto_id as usize)
+                            .and_then(|p| p.code.get(next_ip))
+                    })
+                    .is_some_and(|op| matches!(op, OpCode::Typeof { src, .. } if *src == dst));
+                let val = self.get_global_value(name, allow_missing_for_typeof)?;
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::SetGlobal { name_idx, src } => {
@@ -3301,64 +3245,7 @@ impl Vm {
                 if let Some(target_obj) = with_target {
                     self.set_property(target_obj, &name, val)?;
                 } else {
-                    if self.global_consts.contains(&name) && self.globals.contains_key(&name) {
-                        return Err(EcmaError::TypeError(format!(
-                            "Assignment to constant variable '{name}'"
-                        )));
-                    }
-                    let blocked_readonly = if let Some(gt) = self.global_this.as_handle() {
-                        match self.heap.get_property_descriptor(gt, &name, &self.shapes) {
-                            Some((_, desc)) => match desc.kind {
-                                crate::property::PropertyKind::Data => !desc.attrs.writable,
-                                crate::property::PropertyKind::Accessor { setter, .. } => {
-                                    setter.is_none()
-                                }
-                            },
-                            None => matches!(name.as_str(), "NaN" | "Infinity" | "undefined"),
-                        }
-                    } else {
-                        false
-                    };
-                    if blocked_readonly {
-                        if is_strict {
-                            return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}' of object"
-                            )));
-                        }
-                    } else {
-                        let is_new = if let Some(slot) = self.globals.get_mut(&name) {
-                            *slot = val;
-                            false
-                        } else if is_strict && frame_idx > 0 {
-                            return Err(EcmaError::ReferenceError(format!(
-                                "{name} is not defined"
-                            )));
-                        } else {
-                            self.globals.insert(name.clone(), val);
-                            true
-                        };
-                        if let Some(gt) = self.global_this.as_handle() {
-                            if self
-                                .heap
-                                .get_own_property(gt, &name, &self.shapes)
-                                .is_some()
-                            {
-                                let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
-                            } else if is_new {
-                                let desc = crate::property::PropertyDescriptor::data(
-                                    crate::property::PropertyAttributes::new(true, true, true),
-                                );
-                                let _ = self.heap.define_property(
-                                    gt,
-                                    &name,
-                                    val,
-                                    desc,
-                                    &mut self.shapes,
-                                );
-                            }
-                        }
-                        self.bump_global_epoch();
-                    }
+                    self.set_global_value(&name, val, is_strict, frame_idx == 0)?;
                 }
             }
             OpCode::PushContext { slots } => self.exec_push_context(frame_idx, slots)?,
@@ -3618,7 +3505,20 @@ impl Vm {
             OpCode::ObjectKeys { dst, obj } => {
                 let o = self.read_reg(frame_idx, obj);
                 let out = self.op_object_keys(o)?;
+                self.record_for_in_snapshot(frame_idx, out, o);
                 self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::ForInHasKey {
+                dst,
+                obj,
+                keys,
+                key,
+            } => {
+                let o = self.read_reg(frame_idx, obj);
+                let ks = self.read_reg(frame_idx, keys);
+                let k = self.read_reg(frame_idx, key);
+                let has = self.op_for_in_has_key_cached(frame_idx, o, ks, k);
+                self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
             OpCode::AttachMethod {
                 ctor,
@@ -3644,6 +3544,12 @@ impl Vm {
             }
             OpCode::IncLocal { dst } => {
                 self.exec_inc_local(frame_idx, dst)?;
+            }
+            OpCode::DecLocal { dst } => {
+                self.exec_dec_local(frame_idx, dst)?;
+            }
+            OpCode::ToNumeric { dst, src } => {
+                self.exec_to_numeric(frame_idx, dst, src)?;
             }
             OpCode::Sub { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
@@ -4537,6 +4443,38 @@ impl Vm {
             } else {
                 Self::number_to_value(self.to_number(num) + 1.0)
             }
+        };
+        self.write_reg(frame_idx, dst, res);
+        Ok(())
+    }
+    /// Executes `OpCode::DecLocal` with ES2024 `ToNumeric` semantics.
+    fn exec_dec_local(&mut self, frame_idx: usize, dst: u16) -> EcmaResult<()> {
+        let v = self.read_reg(frame_idx, dst);
+        let res = if let Some(i) = v.as_int() {
+            match i.checked_sub(1) {
+                Some(n) => JsValue::from_int(n),
+                None => JsValue::from_f64(f64::from(i) - 1.0),
+            }
+        } else {
+            let num = self.to_numeric_checked(v)?;
+            if let Some(bi) = self.heap.as_js_bigint(num) {
+                self.heap
+                    .alloc_js_bigint(bi.sub(&crate::bigint::JsBigInt::Small(1)))?
+            } else {
+                Self::number_to_value(self.to_number(num) - 1.0)
+            }
+        };
+        self.write_reg(frame_idx, dst, res);
+        Ok(())
+    }
+
+    /// Executes `OpCode::ToNumeric`, preserving `int`, `f64` (including `-0.0`/`NaN`), and `BigInt`.
+    fn exec_to_numeric(&mut self, frame_idx: usize, dst: u16, src: u16) -> EcmaResult<()> {
+        let v = self.read_reg(frame_idx, src);
+        let res = if v.is_number() || is_bigint_value(v) {
+            v
+        } else {
+            self.to_numeric_checked(v)?
         };
         self.write_reg(frame_idx, dst, res);
         Ok(())

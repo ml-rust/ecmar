@@ -43,6 +43,7 @@ pub use install::install_builtins;
 pub(crate) use iterator::{
     async_from_sync_parts, builtin_iter_step, builtin_next_override, collect_iterable,
     is_builtin_source_iterator, iterator_instance_proto, make_builtin_iterator,
+    next_iterator_value,
 };
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};

@@ -144,6 +144,8 @@ pub(crate) struct FrameExtras {
     pub(crate) async_promise: Option<Handle>,
     /// Owning generator of a generator or async generator frame.
     pub(crate) generator: Option<Handle>,
+    /// Active `for..in` snapshots: `(keys_arr, obj, shape, proto_epoch)`.
+    pub(crate) for_in_snaps: Vec<(Handle, Handle, crate::shape::ShapeId, u64)>,
 }
 
 impl FrameExtras {
@@ -156,6 +158,7 @@ impl FrameExtras {
         self.new_target = JsValue::undefined();
         self.async_promise = None;
         self.generator = None;
+        self.for_in_snaps.clear();
     }
 
     /// Returns true when the record holds no state.
@@ -167,6 +170,7 @@ impl FrameExtras {
             && self.new_target.is_undefined()
             && self.async_promise.is_none()
             && self.generator.is_none()
+            && self.for_in_snaps.is_empty()
     }
 
     /// Appends every GC-visible value held by this record to `roots`.

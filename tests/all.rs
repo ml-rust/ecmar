@@ -4876,3 +4876,332 @@ fn instanceof_has_instance_and_prototype_cases() -> Result<(), Box<dyn std::erro
     );
     Ok(())
 }
+
+#[test]
+fn symbol_identity_repro_cases() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function same(a, b) {
+            if (a === b) return a !== 0 || 1 / a === 1 / b;
+            return a !== a && b !== b;
+        }
+        function cmp(a, b) {
+            for (var i = 0; i < a.length; i++) if (!same(a[i], b[i])) return i;
+            return -1;
+        }
+
+        // sym.js hot loops (Float64Array Reflect.ownKeys + Object.getOwnPropertySymbols ===)
+        var s1 = Symbol("1"), s2 = Symbol("2"), bad = 0;
+        for (var k = 0; k < 3000; k++) {
+            var ta = new Float64Array([42, 42, 42]);
+            ta[s1] = 42;
+            ta[s2] = 42;
+            ta.x = 1;
+            if (cmp(Reflect.ownKeys(ta), ["0", "1", "2", "x", s1, s2]) !== -1) bad++;
+        }
+        function eq(a, b) { return a === b; }
+        var badEq = 0;
+        for (var i = 0; i < 5000; i++) {
+            var o = {};
+            o[s1] = 1;
+            var q = Object.getOwnPropertySymbols(o)[0];
+            if (!eq(q, s1)) badEq++;
+        }
+
+        // gen.mjs symbol rows: sym_eq, sym_ne, sym_looseeq, sym_switch, sym_map, sym_weak, sym_for, sym_desc
+        var y = Symbol("q");
+        var yo = { [y]: 1 };
+        var m = new Map([[y, 1]]);
+        var st = new Set([y]);
+        var wm = new WeakMap([[y, 1]]);
+        var rk = Reflect.ownKeys(yo)[0];
+        var gok = Object.getOwnPropertySymbols(yo)[0];
+        var sw;
+        switch (rk) {
+            case y: sw = "hit"; break;
+            default: sw = "miss";
+        }
+        var z = Symbol.for("z");
+        var symIter = Symbol.iterator;
+        [
+            bad,
+            badEq,
+            gok === y,
+            gok !== y,
+            gok == y,
+            sw,
+            m.get(rk),
+            st.has(rk),
+            [y].indexOf(rk),
+            [y].includes(rk),
+            Object.is(y, rk),
+            wm.get(rk),
+            Symbol.for("z") === z,
+            symIter === Symbol.iterator && symIter.description,
+        ].join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "0,0,true,false,true,hit,1,true,0,true,true,1,true,Symbol.iterator"
+    );
+    Ok(())
+}
+
+#[test]
+fn symbol_cells_gc_preserves_live_and_sweeps_dead() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.eval(
+        r#"
+        globalThis.__live1 = Symbol("live1");
+        globalThis.__live2 = Symbol("live2");
+        globalThis.__holder = { [globalThis.__live1]: 1, [globalThis.__live2]: 2 };
+        globalThis.__map = new Map([[globalThis.__live1, "a"], [globalThis.__live2, "b"]]);
+        globalThis.__set = new Set([globalThis.__live1, globalThis.__live2]);
+        globalThis.__wm = new WeakMap([[globalThis.__live1, "wa"], [globalThis.__live2, "wb"]]);
+
+        // Allocate many ephemeral symbols and garbage objects to trigger minor GC cycles.
+        for (var i = 0; i < 4000; i++) {
+            var tmp = Symbol("dead" + i);
+            var bag = { [tmp]: i };
+            if (Object.getOwnPropertySymbols(bag)[0] !== tmp) {
+                throw new Error("ephemeral mismatch at " + i);
+            }
+        }
+        "#,
+    )?;
+    // Force full GC to sweep any remaining dead symbol_cells entries.
+    let _ = realm.collect_garbage();
+    // Allocate fresh objects/symbols after GC to allow slot reuse if any stale cell survived.
+    let out = realm.eval(
+        r#"
+        for (var i = 0; i < 1000; i++) {
+            var s = Symbol("after" + i);
+            if (s === globalThis.__live1 || s === globalThis.__live2) {
+                throw new Error("stale symbol alias at " + i);
+            }
+        }
+        var syms = Object.getOwnPropertySymbols(globalThis.__holder);
+        var keys = Reflect.ownKeys(globalThis.__holder);
+        [
+            syms.length,
+            keys.length,
+            syms[0] === globalThis.__live1,
+            syms[1] === globalThis.__live2,
+            keys[0] === globalThis.__live1,
+            keys[1] === globalThis.__live2,
+            globalThis.__map.get(syms[0]),
+            globalThis.__map.get(keys[1]),
+            globalThis.__set.has(syms[0]) && globalThis.__set.has(keys[1]),
+            globalThis.__wm.get(syms[0]),
+            globalThis.__wm.get(keys[1]),
+            globalThis.__live1.description,
+            globalThis.__live2.description,
+        ].join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "2,2,true,true,true,true,a,b,true,wa,wb,live1,live2"
+    );
+    Ok(())
+}
+
+#[test]
+fn nullish_index_throws_before_to_primitive_and_optional_chain_returns_undefined()
+-> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        var side = 0;
+        var k = { toString() { side = 1; return "x"; } };
+        var r = [];
+        try { (null)[0]; r.push("no"); } catch (e) { r.push(e.name); }
+        try { (undefined)[1]; r.push("no"); } catch (e) { r.push(e.name); }
+        try { (null)[k]; r.push("no"); } catch (e) { r.push(e.name); }
+        try { (undefined)[k]; r.push("no"); } catch (e) { r.push(e.name); }
+        r.push(side);
+        var a = null, u = undefined;
+        r.push(String(a?.[0]), String(u?.[k]), side);
+        r.join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "TypeError,TypeError,TypeError,TypeError,0,undefined,undefined,0"
+    );
+    Ok(())
+}
+
+#[test]
+fn bigint_abstract_equality_strings_booleans_and_objects() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        var oStr = { valueOf() { return "10"; } };
+        var oBool = { valueOf() { return true; } };
+        [
+            10n == "10",
+            "10" == 10n,
+            10n == "  10  ",
+            0n == "",
+            0n == "   ",
+            10n == "0xa",
+            10n == "10n",
+            10n == "10.0",
+            10n == "abc",
+            1n == true,
+            true == 1n,
+            0n == false,
+            false == 0n,
+            2n == true,
+            oStr == 10n,
+            10n == oStr,
+            oBool == 1n,
+            1n == oBool,
+        ].join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true,true,true,true,true,true,false,false,false,true,true,true,true,false,true,true,true,true"
+    );
+    Ok(())
+}
+
+#[test]
+fn for_in_skips_deleted_keys() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        var q = { a: 1, b: 2, c: 3 };
+        var s = "";
+        for (var k in q) {
+            delete q.b;
+            s += k;
+        }
+        var proto = { p1: 1, p2: 2 };
+        var child = Object.create(proto);
+        child.own = 3;
+        var sp = "";
+        for (var k2 in child) {
+            delete proto.p1;
+            sp += k2;
+        }
+        s + "|" + sp;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "ac|ownp2");
+    Ok(())
+}
+
+#[test]
+fn spread_respects_custom_array_iterator() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        var orig = Array.prototype[Symbol.iterator];
+        function f(a, b) { return a + ":" + b; }
+        function C(a, b) { this.v = a + ":" + b; }
+        var o = [1, 2, 3];
+        var own = [1, 2, 3];
+        own[Symbol.iterator] = function* () { yield 7; yield 8; };
+        var r = [];
+        try {
+            Array.prototype[Symbol.iterator] = function* () { yield 9; yield 10; };
+            r.push([...o].join(","));
+            r.push(f(...o));
+            r.push(new C(...o).v);
+            r.push([...own].join(","));
+        } finally {
+            Array.prototype[Symbol.iterator] = orig;
+        }
+        r.push([...o].join(","));
+        r.join("|");
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "9,10|9:10|9:10|7,8|1,2,3");
+    Ok(())
+}
+
+#[test]
+fn typed_array_all_nine_kinds_hot_loop_semantics() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function run(Ctor) {
+            var a = new Ctor(18);
+            var vals = [
+                0, 1, -1, 127, -128, 128, 255, 256,
+                32767, -32768, 65536, 2147483648, -2147483649,
+                1.5, -1.5, NaN, Infinity, -Infinity
+            ];
+            for (var iter = 0; iter < 500; iter++) {
+                for (var i = 0; i < a.length; i++) {
+                    a[i] = vals[i];
+                }
+                // Out-of-bounds stores must be ignored.
+                a[-1] = 42;
+                a[a.length] = 42;
+                a[a.length + 10] = 42;
+            }
+            var objVal = { valueOf: function() { return 7; } };
+            for (var j = 0; j < 200; j++) {
+                a[0] = objVal;
+            }
+            var oob = [a[-1], a[a.length], a[a.length + 10]];
+            var res = [];
+            for (var k = 0; k < a.length; k++) {
+                res.push(String(a[k]));
+            }
+            return res.join(",") + "|" + oob.map(String).join(",") + "|" + a.length;
+        }
+
+        function runClampedTies() {
+            var c = new Uint8ClampedArray(10);
+            var ties = [-1, 0, 0.5, 1.5, 2.5, 3.5, 254.5, 255.5, NaN, Infinity];
+            for (var iter = 0; iter < 500; iter++) {
+                for (var i = 0; i < c.length; i++) {
+                    c[i] = ties[i];
+                }
+            }
+            var res = [];
+            for (var k = 0; k < c.length; k++) {
+                res.push(c[k]);
+            }
+            return res.join(",");
+        }
+
+        [
+            "i8:" + run(Int8Array),
+            "u8:" + run(Uint8Array),
+            "u8c:" + run(Uint8ClampedArray),
+            "i16:" + run(Int16Array),
+            "u16:" + run(Uint16Array),
+            "i32:" + run(Int32Array),
+            "u32:" + run(Uint32Array),
+            "f32:" + run(Float32Array),
+            "f64:" + run(Float64Array),
+            "ties:" + runClampedTies(),
+        ].join("\n");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        [
+            "i8:7,1,-1,127,-128,-128,-1,0,-1,0,0,0,-1,1,-1,0,0,0|undefined,undefined,undefined|18",
+            "u8:7,1,255,127,128,128,255,0,255,0,0,0,255,1,255,0,0,0|undefined,undefined,undefined|18",
+            "u8c:7,1,0,127,0,128,255,255,255,0,255,255,0,2,0,0,255,0|undefined,undefined,undefined|18",
+            "i16:7,1,-1,127,-128,128,255,256,32767,-32768,0,0,-1,1,-1,0,0,0|undefined,undefined,undefined|18",
+            "u16:7,1,65535,127,65408,128,255,256,32767,32768,0,0,65535,1,65535,0,0,0|undefined,undefined,undefined|18",
+            "i32:7,1,-1,127,-128,128,255,256,32767,-32768,65536,-2147483648,2147483647,1,-1,0,0,0|undefined,undefined,undefined|18",
+            "u32:7,1,4294967295,127,4294967168,128,255,256,32767,4294934528,65536,2147483648,2147483647,1,4294967295,0,0,0|undefined,undefined,undefined|18",
+            "f32:7,1,-1,127,-128,128,255,256,32767,-32768,65536,2147483648,-2147483648,1.5,-1.5,NaN,Infinity,-Infinity|undefined,undefined,undefined|18",
+            "f64:7,1,-1,127,-128,128,255,256,32767,-32768,65536,2147483648,-2147483649,1.5,-1.5,NaN,Infinity,-Infinity|undefined,undefined,undefined|18",
+            "ties:0,0,0,2,2,4,254,255,0,255",
+        ]
+        .join("\n")
+    );
+    Ok(())
+}

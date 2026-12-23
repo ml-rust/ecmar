@@ -40,6 +40,8 @@ pub(crate) enum RuntimeOp {
     GetIterator,
     /// Array of the enumerable keys of `a`.
     ObjectKeys,
+    /// `true` if string key `b` still exists on `a` during `for..in`.
+    ForInHasKey,
     /// New `RegExp` from constant indices `imm & 0xffff` and `imm >> 16`.
     NewRegExp,
 }
@@ -48,7 +50,7 @@ pub(crate) enum RuntimeOp {
 impl RuntimeOp {
     /// Decodes the discriminant used by JIT code.
     pub(crate) fn from_code(code: u32) -> Option<Self> {
-        const ALL: [RuntimeOp; 15] = [
+        const ALL: [RuntimeOp; 16] = [
             RuntimeOp::ArrayPush,
             RuntimeOp::ArraySpread,
             RuntimeOp::ObjectSpread,
@@ -63,6 +65,7 @@ impl RuntimeOp {
             RuntimeOp::InitPrivate,
             RuntimeOp::GetIterator,
             RuntimeOp::ObjectKeys,
+            RuntimeOp::ForInHasKey,
             RuntimeOp::NewRegExp,
         ];
         ALL.get(code as usize).copied()
@@ -102,6 +105,7 @@ impl Vm {
             }
             RuntimeOp::GetIterator => return self.iterator_for(a, imm != 0, false),
             RuntimeOp::ObjectKeys => return self.op_object_keys(a),
+            RuntimeOp::ForInHasKey => return Ok(JsValue::from_bool(self.op_for_in_has_key(a, b))),
             RuntimeOp::NewRegExp => {
                 return self.op_new_regexp(proto_id, imm as u16, (imm >> 16) as u16);
             }
@@ -170,10 +174,11 @@ impl Vm {
 
     /// Appends the elements produced by spreading `s` to array `a`.
     pub(super) fn op_array_spread(&mut self, a: JsValue, s: JsValue) -> EcmaResult<()> {
-        if let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle())
-            && sh.kind() == HeapKind::Array
-            && (self.array_props_len == 0 || !self.array_props.contains_key(&sh))
-        {
+        let array_default_iter = s
+            .as_handle()
+            .filter(|sh| sh.kind() == HeapKind::Array)
+            .is_some_and(|sh| self.array_has_default_iterator(sh));
+        if array_default_iter && let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle()) {
             const STACK_SPREAD_CAP: usize = 16;
             let mut stack_buf = [JsValue::undefined(); STACK_SPREAD_CAP];
             let inline_len = match self.heap.array(sh) {
@@ -196,14 +201,42 @@ impl Vm {
         }
         let items = match s.as_handle() {
             Some(sh) => match sh.kind() {
-                HeapKind::Array
-                    if (self.array_props_len == 0 || !self.array_props.contains_key(&sh)) =>
-                {
-                    match self.heap.array(sh) {
-                        Some(vec) if !vec.iter().any(|v| v.is_empty()) => vec.to_vec(),
-                        Some(_) => crate::builtins::collect_iterable(self, s)?,
-                        _ => Vec::new(),
+                HeapKind::Array if array_default_iter => match self.heap.array(sh) {
+                    Some(vec) if !vec.iter().any(|v| v.is_empty()) => vec.to_vec(),
+                    Some(_) => crate::builtins::collect_iterable(self, s)?,
+                    _ => Vec::new(),
+                },
+                HeapKind::Array => {
+                    let iter = self.iterator_for(s, false, false)?;
+                    let iter_h = if let Some(ih) =
+                        iter.as_handle().filter(|h| h.kind() == HeapKind::Iterator)
+                    {
+                        ih
+                    } else {
+                        self.heap.alloc(crate::heap::HeapObject::Iterator(
+                            crate::heap::JsIterator {
+                                source: crate::heap::IteratorSource::Wrapped(iter),
+                            },
+                        ))?
+                    };
+                    let mut out = Vec::new();
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(iter_h));
+                    loop {
+                        match crate::builtins::next_iterator_value(self, iter_h) {
+                            Ok(Some(v)) => {
+                                self.push_root(v);
+                                out.push(v);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                self.restore_roots(root_mark);
+                                return Err(e);
+                            }
+                        }
                     }
+                    self.restore_roots(root_mark);
+                    out
                 }
                 HeapKind::TypedArray => {
                     let len = match self.heap.typed_array(sh) {
@@ -455,6 +488,99 @@ impl Vm {
             vals.push(self.heap.alloc_string(k)?);
         }
         Ok(JsValue::from_handle(self.heap.alloc_array(vals)?))
+    }
+
+    /// Records `(keys_arr, obj, shape, proto_epoch)` for fast-path `for..in` deletion checks.
+    pub(super) fn record_for_in_snapshot(&mut self, frame_idx: usize, keys: JsValue, obj: JsValue) {
+        let (Some(keys_h), Some(obj_h)) = (keys.as_handle(), obj.as_handle()) else {
+            return;
+        };
+        if obj_h.kind() != HeapKind::Object {
+            return;
+        }
+        let Some(shape) = self
+            .heap
+            .obj(obj_h)
+            .filter(|o| !o.is_dict())
+            .map(|o| o.shape())
+        else {
+            return;
+        };
+        let proto_epoch = self.proto_epoch;
+        if let Some(extras) = self.frames.extras_or_alloc(frame_idx) {
+            if let Some(entry) = extras.for_in_snaps.iter_mut().find(|e| e.0 == keys_h) {
+                *entry = (keys_h, obj_h, shape, proto_epoch);
+            } else {
+                extras
+                    .for_in_snaps
+                    .push((keys_h, obj_h, shape, proto_epoch));
+            }
+        }
+    }
+
+    /// Fast-path `for..in` existence check using the snapshot recorded by `ObjectKeys`.
+    pub(super) fn op_for_in_has_key_cached(
+        &mut self,
+        frame_idx: usize,
+        obj: JsValue,
+        keys: JsValue,
+        key: JsValue,
+    ) -> bool {
+        if let (Some(obj_h), Some(keys_h)) = (obj.as_handle(), keys.as_handle())
+            && obj_h.kind() == HeapKind::Object
+            && let Some(extras) = self.frames.extras(frame_idx)
+            && extras.for_in_snaps.iter().any(|&(k, o, s, ep)| {
+                k == keys_h
+                    && o == obj_h
+                    && ep == self.proto_epoch
+                    && self
+                        .heap
+                        .obj(obj_h)
+                        .is_some_and(|ob| !ob.is_dict() && ob.shape() == s)
+            })
+        {
+            return true;
+        }
+        self.op_for_in_has_key(obj, key)
+    }
+
+    /// Checks whether string `key` still exists on `obj` or its prototype chain.
+    pub(super) fn op_for_in_has_key(&mut self, obj: JsValue, key: JsValue) -> bool {
+        let Some(key_str) = self.heap.as_str(key).map(|s| s.into_owned()) else {
+            return false;
+        };
+        if obj.is_nullish() {
+            return false;
+        }
+        if let Some(h) = obj.as_handle() {
+            return match h.kind() {
+                HeapKind::Proxy => true,
+                HeapKind::String => {
+                    if let Ok(idx) = key_str.parse::<usize>()
+                        && let Some((s, is_ascii)) = self.heap.flatten_string_info(h)
+                    {
+                        let len = if is_ascii {
+                            s.len()
+                        } else {
+                            s.encode_utf16().count()
+                        };
+                        if idx < len {
+                            return true;
+                        }
+                    }
+                    self.has_property_str(obj, &key_str)
+                }
+                _ => self.has_property_str(obj, &key_str),
+            };
+        }
+        let proto = if obj.is_number() {
+            self.number_proto
+        } else if obj.as_bool().is_some() {
+            self.bool_proto
+        } else {
+            None
+        };
+        proto.is_some_and(|p| self.has_property_str(JsValue::from_handle(p), &key_str))
     }
 
     /// Allocates the `RegExp` of a literal.

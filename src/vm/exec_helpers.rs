@@ -3111,7 +3111,7 @@ impl Vm {
 
     /// Returns `true` when `arr` resolves `[Symbol.iterator]` to the unmodified
     /// `Array.prototype.values` without running user code.
-    fn array_has_default_iterator(&self, arr: Handle) -> bool {
+    pub(crate) fn array_has_default_iterator(&self, arr: Handle) -> bool {
         if (self.array_props_len > 0 && self.array_props.contains_key(&arr))
             || self.instance_protos.contains_key(&arr)
         {
@@ -3720,13 +3720,15 @@ impl Vm {
                         } else {
                             JitCodeTier::CraneliftFast
                         };
+                        let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = slot.as_mut() {
                             if let Some(new_fn) = installed {
-                                if let Some(old_fn) = entry.compiled.replace(new_fn)
-                                    && self.frames.has_jit_frames()
-                                {
-                                    self.jit_retired_code.push(old_fn);
-                                }
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    Some(new_fn),
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
                                 entry.tier = new_tier;
                             }
                             if res.optimize {
@@ -3757,12 +3759,15 @@ impl Vm {
                 } => {
                     if let Some(boxed) = boxed_key {
                         let okey = (proto_id, entry_pc, boxed);
+                        let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_boxed_cache.get_mut(&okey) {
-                            if let Some(new_fn) = installed
-                                && let Some(old_fn) = entry.compiled.replace(new_fn)
-                                && self.frames.has_jit_frames()
-                            {
-                                self.jit_retired_code.push(old_fn);
+                            if let Some(new_fn) = installed {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    Some(new_fn),
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -3788,12 +3793,15 @@ impl Vm {
                         }
                     } else {
                         let okey = (proto_id, entry_pc);
+                        let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_unboxed_cache.get_mut(&okey) {
-                            if let Some(new_fn) = installed
-                                && let Some(old_fn) = entry.compiled.replace(new_fn)
-                                && self.frames.has_jit_frames()
-                            {
-                                self.jit_retired_code.push(old_fn);
+                            if let Some(new_fn) = installed {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    Some(new_fn),
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -3917,8 +3925,14 @@ impl Vm {
                     }
                     f
                 });
+                let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                 if let (Some(f), Some(entry)) = (respec, self.osr_boxed_cache.get_mut(&key)) {
-                    entry.compiled = Some(f);
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        Some(f),
+                        jit_active,
+                        &mut self.jit_retired_code,
+                    );
                     entry.compiled_ic_epoch = proto_ic_epoch;
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
@@ -4076,9 +4090,15 @@ impl Vm {
                     } else {
                         self.stats.jit_compile_failures += 1;
                     }
+                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                     if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                         if let Some(new_fn) = recompiled {
-                            entry.compiled = Some(new_fn);
+                            Self::replace_jit_compiled(
+                                &mut entry.compiled,
+                                Some(new_fn),
+                                jit_active,
+                                &mut self.jit_retired_code,
+                            );
                             entry.compiled_ic_epoch = proto_ic_epoch;
                         }
                         entry.optimized = true;
@@ -4134,9 +4154,15 @@ impl Vm {
                     } else {
                         self.stats.jit_compile_failures += 1;
                     }
+                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                     if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                         if let Some(new_fn) = recompiled {
-                            entry.compiled = Some(new_fn);
+                            Self::replace_jit_compiled(
+                                &mut entry.compiled,
+                                Some(new_fn),
+                                jit_active,
+                                &mut self.jit_retired_code,
+                            );
                         }
                         entry.compiled_ic_epoch = proto_ic_epoch;
                         entry.recompile_count = entry.recompile_count.saturating_add(1);
@@ -4208,8 +4234,14 @@ impl Vm {
                     }
                     f
                 });
+                let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                 if let (Some(f), Some(entry)) = (respec, self.osr_unboxed_cache.get_mut(&key)) {
-                    entry.compiled = Some(f);
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        Some(f),
+                        jit_active,
+                        &mut self.jit_retired_code,
+                    );
                     entry.compiled_ic_epoch = proto_ic_epoch;
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
@@ -4366,9 +4398,15 @@ impl Vm {
                     } else {
                         self.stats.jit_compile_failures += 1;
                     }
+                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                     if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                         if let Some(new_fn) = recompiled {
-                            entry.compiled = Some(new_fn);
+                            Self::replace_jit_compiled(
+                                &mut entry.compiled,
+                                Some(new_fn),
+                                jit_active,
+                                &mut self.jit_retired_code,
+                            );
                             entry.compiled_ic_epoch = proto_ic_epoch;
                         }
                         entry.optimized = true;
@@ -4426,9 +4464,15 @@ impl Vm {
                     } else {
                         self.stats.jit_compile_failures += 1;
                     }
+                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                     if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                         if let Some(new_fn) = recompiled {
-                            entry.compiled = Some(new_fn);
+                            Self::replace_jit_compiled(
+                                &mut entry.compiled,
+                                Some(new_fn),
+                                jit_active,
+                                &mut self.jit_retired_code,
+                            );
                         }
                         entry.compiled_ic_epoch = proto_ic_epoch;
                         entry.recompile_count = entry.recompile_count.saturating_add(1);
@@ -4471,7 +4515,9 @@ impl Vm {
             u64::MAX
         };
         self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
-        let (saved, ctx_ptr) = self.begin_jit_entry(
+        let mut saved = None;
+        let ctx_ptr = self.begin_jit_entry(
+            &mut saved,
             frame_idx,
             proto_id,
             reg_base,
@@ -4967,13 +5013,15 @@ impl Vm {
             } else {
                 self.stats.jit_compile_failures += 1;
             }
+            let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled {
-                    if let Some(old_fn) = entry.compiled.replace(new_fn)
-                        && self.frames.has_jit_frames()
-                    {
-                        self.jit_retired_code.push(old_fn);
-                    }
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        Some(new_fn),
+                        jit_active,
+                        &mut self.jit_retired_code,
+                    );
                     entry.tier = if optimize {
                         JitCodeTier::CraneliftSpeed
                     } else {
@@ -5163,6 +5211,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn begin_jit_entry(
         &mut self,
+        saved_out: &mut Option<crate::jit::SavedJitEntry>,
         frame_idx: usize,
         proto_id: u32,
         reg_base: usize,
@@ -5171,10 +5220,7 @@ impl Vm {
         context_bits: u64,
         resume_pc: u32,
         baseline_osr_budget: u64,
-    ) -> (
-        Option<crate::jit::SavedJitEntry>,
-        *mut crate::jit::JitContext,
-    ) {
+    ) -> *mut crate::jit::JitContext {
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -5196,9 +5242,10 @@ impl Vm {
         self.jit_ctx_depth += 1;
 
         let Some(ctx) = self.jit_ctx.as_deref_mut() else {
-            return (None, std::ptr::null_mut());
+            *saved_out = None;
+            return std::ptr::null_mut();
         };
-        let saved = if was_nested {
+        *saved_out = if was_nested {
             Some(ctx.save_entry())
         } else {
             None
@@ -5239,8 +5286,7 @@ impl Vm {
         ctx.deopt_site_id = u32::MAX;
         ctx.pending_error = None;
         ctx.baseline_osr_budget = baseline_osr_budget;
-        let ctx_ptr = std::ptr::from_mut(ctx);
-        (saved, ctx_ptr)
+        std::ptr::from_mut(ctx)
     }
 
     /// Reads exit state from the persistent `JitContext`, updates `Vm` stats/fuel,
@@ -5251,6 +5297,7 @@ impl Vm {
         saved: Option<crate::jit::SavedJitEntry>,
     ) -> (u64, u64, u32, u64, Option<EcmaError>) {
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
+        self.clear_retired_jit_if_idle();
         let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) =
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 (
@@ -5361,17 +5408,16 @@ impl Vm {
         if needs_recompile {
             self.maybe_compile_native_jit(proto_id);
         }
-        let (compiled, entry_tier) = self
+        let entry_tier = self
             .jit_table
             .get_mut(proto_id as usize)
             .and_then(Option::as_mut)
-            .filter(|entry| !entry.disabled)
-            .and_then(|entry| {
-                let f = entry.compiled.as_ref()?.clone();
+            .filter(|entry| !entry.disabled && entry.compiled.is_some())
+            .map(|entry| {
                 if !entry.optimized {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
-                Some((f, entry.tier))
+                entry.tier
             })?;
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
@@ -5407,7 +5453,9 @@ impl Vm {
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
         self.ensure_jit_reg_headroom();
         self.heap.enable_fast_meta();
-        let (saved, ctx_ptr) = self.begin_jit_entry(
+        let mut saved = None;
+        let ctx_ptr = self.begin_jit_entry(
+            &mut saved,
             frame_idx,
             proto_id,
             reg_base,
@@ -5417,11 +5465,24 @@ impl Vm {
             0,
             u64::MAX,
         );
-        let outcome = compiled.execute_raw(ctx_ptr);
+        let Some(compiled_ptr) = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .filter(|entry| !entry.disabled)
+            .and_then(|entry| entry.compiled.as_ref())
+            .map(std::sync::Arc::as_ptr)
+        else {
+            let _ = self.end_jit_entry(saved);
+            let _ = self.pop_frame();
+            return None;
+        };
+        let (outcome, effective_pc, inlined_protos) =
+            crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
         let (
             _ctx_fuel,
             _ctx_ic_hits,
-            ctx_deopt_site_id,
+            _ctx_deopt_site_id,
             ctx_baseline_osr_budget,
             mut ctx_pending_error,
         ) = self.end_jit_entry(saved);
@@ -5453,35 +5514,21 @@ impl Vm {
             }
         }
 
-        let deopt_outer_pc = |fallback: u32| -> u32 {
-            if ctx_deopt_site_id != u32::MAX
-                && let Some(site) = compiled.deopt_sites().get(ctx_deopt_site_id as usize)
-                && let Some(outer) = site.frames.first()
-            {
-                return outer.resume_pc;
-            }
-            fallback
-        };
-
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
             crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
-            crate::jit::JitOutcome::Error { resume_pc } => {
+            crate::jit::JitOutcome::Error { resume_pc: _ } => {
                 let err = ctx_pending_error
                     .take()
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
-                let effective_pc = deopt_outer_pc(resume_pc);
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = effective_pc as usize;
                 }
                 // Push one record per inlined callee so the error's stack trace lists them.
                 let saved_len = self.frames.len();
-                if ctx_deopt_site_id != u32::MAX
-                    && let Some(site) = compiled.deopt_sites().get(ctx_deopt_site_id as usize)
-                    && site.frames.len() > 1
-                {
-                    for df in &site.frames[1..] {
-                        let mut inlined = Frame::new(df.proto_id, self.reg_top, 0, this_val);
+                if let Some(protos) = inlined_protos {
+                    for inlined_proto_id in protos {
+                        let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
                         inlined.flags = crate::vm::FRAME_JIT;
                         self.frames.push(inlined);
                     }
@@ -5500,7 +5547,7 @@ impl Vm {
                     Err(handler_err) => Err(handler_err),
                 }
             }
-            crate::jit::JitOutcome::Bailout { resume_pc } => {
+            crate::jit::JitOutcome::Bailout { resume_pc: _ } => {
                 if entry_tier != JitCodeTier::Baseline {
                     let mut disable_direct = false;
                     if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
@@ -5514,7 +5561,6 @@ impl Vm {
                         self.disable_direct_call_target(proto_id);
                     }
                 }
-                let effective_pc = deopt_outer_pc(resume_pc);
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = effective_pc as usize;
                 }
@@ -5564,7 +5610,7 @@ impl Vm {
         let h = cb_fn.as_handle()?;
         let (proto_id, bound_this, fn_context) = match self.heap.cell(h)? {
             CellRef::Function(f)
-                if f.bound_new_target().is_none()
+                if f.bound_new_target().is_none_or(|v| v.is_undefined())
                     && !f.is_async()
                     && !f.is_generator()
                     && f.captured_with_stack().is_none() =>

@@ -3042,13 +3042,7 @@ fn key_string_to_js_value_for_zip(vm: &mut Vm, key: &str) -> EcmaResult<JsValue>
         && let Ok(id) = id_str.parse::<u64>()
     {
         let description = vm.symbol_description(id);
-        return vm
-            .heap
-            .alloc(HeapObject::Symbol(crate::heap::JsSymbol {
-                id,
-                description,
-            }))
-            .map(JsValue::from_handle);
+        return vm.symbol_for_id(id, description).map(JsValue::from_handle);
     }
     vm.heap.alloc_string(key.to_string())
 }

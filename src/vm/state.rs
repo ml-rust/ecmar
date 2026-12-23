@@ -583,6 +583,10 @@ pub struct Vm {
     pub(crate) global_var_decls: crate::fxhash::FxHashSet<String>,
     /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
     pub(crate) global_this: JsValue,
+    /// Global property names redefined on `globalThis` as accessors or non-writable data.
+    pub(crate) global_non_plain: crate::fxhash::FxHashSet<String>,
+    /// Set once `Object.freeze`, `Object.seal`, or `Object.preventExtensions` touches `globalThis`.
+    pub(crate) global_this_sealed: bool,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
     pub(crate) active_new_target: Option<JsValue>,
     /// Monotonic epoch incremented on every global mutation and GC run.
@@ -731,6 +735,8 @@ pub struct Vm {
     pub(crate) symbol_reverse_registry: FxHashMap<u64, String>,
     /// Recorded `Symbol` descriptions keyed by `Symbol.id`.
     pub(crate) symbol_descriptions: FxHashMap<u64, Option<String>>,
+    /// Weak map from `Symbol.id` to its single live heap cell (not rooted during GC).
+    pub(crate) symbol_cells: FxHashMap<u64, Handle>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
     pub(crate) error_protos: FxHashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
@@ -974,6 +980,8 @@ impl Vm {
             global_lex_decls: crate::fxhash::FxHashSet::default(),
             global_var_decls: crate::fxhash::FxHashSet::default(),
             global_this: JsValue::undefined(),
+            global_non_plain: crate::fxhash::FxHashSet::default(),
+            global_this_sealed: false,
             active_new_target: None,
             global_epoch: 1,
             proto_epoch: 0,
@@ -1061,6 +1069,7 @@ impl Vm {
             symbol_registry: FxHashMap::default(),
             symbol_reverse_registry: FxHashMap::default(),
             symbol_descriptions: FxHashMap::default(),
+            symbol_cells: FxHashMap::default(),
             error_protos: FxHashMap::default(),
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
@@ -1158,22 +1167,74 @@ impl Vm {
                 if let Ok(mut guard) = self.bg_completed.lock() {
                     guard.clear();
                 }
-                if self.frames.has_jit_frames() {
-                    for entry in self.jit_table.drain(..).flatten() {
-                        if let Some(compiled) = entry.compiled {
-                            self.jit_retired_code.push(compiled);
-                        }
+                let jit_active = self.jit_code_active();
+                if jit_active {
+                    for mut entry in self.jit_table.drain(..).flatten() {
+                        Self::replace_jit_compiled(
+                            &mut entry.compiled,
+                            None,
+                            true,
+                            &mut self.jit_retired_code,
+                        );
+                    }
+                    for mut entry in self.osr_unboxed_cache.drain().map(|(_, v)| v) {
+                        Self::replace_jit_compiled(
+                            &mut entry.compiled,
+                            None,
+                            true,
+                            &mut self.jit_retired_code,
+                        );
+                    }
+                    for mut entry in self.osr_boxed_cache.drain().map(|(_, v)| v) {
+                        Self::replace_jit_compiled(
+                            &mut entry.compiled,
+                            None,
+                            true,
+                            &mut self.jit_retired_code,
+                        );
                     }
                 } else {
                     self.jit_table.clear();
+                    self.osr_unboxed_cache.clear();
+                    self.osr_boxed_cache.clear();
                 }
                 self.jit_direct_targets.clear();
-                self.osr_unboxed_cache.clear();
-                self.osr_boxed_cache.clear();
             }
         }
         #[cfg(not(feature = "jit"))]
         let _ = enabled;
+    }
+
+    /// Returns whether any native JIT frame or `JitContext` entry is currently active.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_code_active(&self) -> bool {
+        self.jit_ctx_depth > 0 || self.frames.has_jit_frames()
+    }
+
+    /// Replaces a compiled JIT code slot, retiring the previous `Arc` if JIT code is active.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn replace_jit_compiled(
+        slot: &mut Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+        new_fn: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+        jit_active: bool,
+        retired: &mut Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    ) {
+        if let Some(old_fn) = std::mem::replace(slot, new_fn)
+            && jit_active
+        {
+            retired.push(old_fn);
+        }
+    }
+
+    /// Releases retired JIT code objects once no native JIT frame or entry remains active.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn clear_retired_jit_if_idle(&mut self) {
+        if !self.jit_code_active() && !self.jit_retired_code.is_empty() {
+            self.jit_retired_code.clear();
+        }
     }
 
     /// Sets the remaining cooperative fuel budget.
@@ -1185,10 +1246,35 @@ impl Vm {
         self.fuel = fuel;
         #[cfg(feature = "jit")]
         if prev == u64::MAX && fuel != u64::MAX {
-            self.osr_unboxed_cache.clear();
-            self.osr_boxed_cache.clear();
+            let jit_active = self.jit_code_active();
+            if jit_active {
+                for mut entry in self.osr_unboxed_cache.drain().map(|(_, v)| v) {
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        None,
+                        true,
+                        &mut self.jit_retired_code,
+                    );
+                }
+                for mut entry in self.osr_boxed_cache.drain().map(|(_, v)| v) {
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        None,
+                        true,
+                        &mut self.jit_retired_code,
+                    );
+                }
+            } else {
+                self.osr_unboxed_cache.clear();
+                self.osr_boxed_cache.clear();
+            }
             for entry in self.jit_table.iter_mut().flatten() {
-                entry.compiled = None;
+                Self::replace_jit_compiled(
+                    &mut entry.compiled,
+                    None,
+                    jit_active,
+                    &mut self.jit_retired_code,
+                );
             }
             for slot in &mut self.jit_direct_targets {
                 slot.fn_ptr = std::ptr::null();
@@ -2571,6 +2657,203 @@ impl Vm {
         }
     }
 
+    /// Returns `true` if `name` is a plain binding in `self.globals` not shadowed
+    /// by an accessor on `globalThis` (safe to cache in `proto_global_ic`).
+    #[inline]
+    pub(crate) fn is_cacheable_plain_global(&self, name: &str) -> bool {
+        if !self.globals.contains_key(name) {
+            return false;
+        }
+        if self.global_non_plain.is_empty() || !self.global_non_plain.contains(name) {
+            return true;
+        }
+        if let Some(gt) = self.global_this.as_handle()
+            && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
+            && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Reads a global binding by `name`.
+    ///
+    /// Resolves in order:
+    /// 1. Internal module namespace bindings (`__ecmar_mod_ns_*`).
+    /// 2. `self.globals` (unless shadowed by an own accessor on `globalThis`).
+    /// 3. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
+    /// 4. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
+    pub(crate) fn get_global_value(
+        &mut self,
+        name: &str,
+        allow_missing_for_typeof: bool,
+    ) -> EcmaResult<JsValue> {
+        if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
+            return Ok(self
+                .modules
+                .get(mod_url)
+                .copied()
+                .map(JsValue::from_handle)
+                .unwrap_or_else(JsValue::undefined));
+        }
+        if let Some(v) = self.globals.get(name).copied() {
+            if !self.global_non_plain.is_empty()
+                && self.global_non_plain.contains(name)
+                && let Some(gt) = self.global_this.as_handle()
+                && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
+                && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+            {
+                let name_owned = name.to_owned();
+                return self.get_property(self.global_this, &name_owned);
+            }
+            return Ok(v);
+        }
+        if !self.global_this.is_undefined() && self.has_property_str(self.global_this, name) {
+            let name_owned = name.to_owned();
+            return self.get_property(self.global_this, &name_owned);
+        }
+        if allow_missing_for_typeof {
+            return Ok(JsValue::undefined());
+        }
+        Err(EcmaError::ReferenceError(format!("{name} is not defined")))
+    }
+
+    /// Writes a global binding by `name`.
+    ///
+    /// Handles constant bindings, own/inherited accessors on `globalThis` (rooting
+    /// `val` across setter calls), read-only data properties, writable data
+    /// properties, and missing bindings (strict `ReferenceError` vs sloppy creation).
+    pub(crate) fn set_global_value(
+        &mut self,
+        name: &str,
+        val: JsValue,
+        strict: bool,
+        allow_missing_create: bool,
+    ) -> EcmaResult<()> {
+        if self.global_consts.contains(name) && self.globals.contains_key(name) {
+            return Err(EcmaError::TypeError(format!(
+                "Assignment to constant variable '{name}'"
+            )));
+        }
+
+        // Fast path (§3.2): plain writable global binding in `self.globals`.
+        // Skip descriptor lookup on `globalThis` when `globalThis` is not sealed
+        // and `name` has not been marked non-plain via `defineProperty`.
+        if !self.global_this_sealed
+            && !matches!(name, "NaN" | "Infinity" | "undefined")
+            && (self.global_non_plain.is_empty() || !self.global_non_plain.contains(name))
+            && let Some(slot) = self.globals.get_mut(name)
+        {
+            *slot = val;
+            if let Some(gt) = self.global_this.as_handle()
+                && self.heap.get_own_property(gt, name, &self.shapes).is_some()
+            {
+                let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
+                self.heap.refresh_fast_meta(gt);
+            }
+            self.bump_global_epoch();
+            return Ok(());
+        }
+
+        let gt_opt = self.global_this.as_handle();
+
+        if let Some(gt) = gt_opt
+            && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
+        {
+            match desc.kind {
+                crate::property::PropertyKind::Accessor { setter, .. } => {
+                    if let Some(setter) = setter {
+                        let this_val = self.global_this;
+                        self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
+                        self.bump_global_epoch();
+                        return Ok(());
+                    }
+                    if strict {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter"
+                        )));
+                    }
+                    return Ok(());
+                }
+                crate::property::PropertyKind::Data if !desc.attrs.writable => {
+                    if strict {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}' of object"
+                        )));
+                    }
+                    return Ok(());
+                }
+                crate::property::PropertyKind::Data => {
+                    if let Some(slot) = self.globals.get_mut(name) {
+                        *slot = val;
+                    }
+                    let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
+                    self.heap.refresh_fast_meta(gt);
+                    self.bump_global_epoch();
+                    return Ok(());
+                }
+            }
+        }
+
+        if matches!(name, "NaN" | "Infinity" | "undefined") {
+            if strict {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot assign to read only property '{name}' of object"
+                )));
+            }
+            return Ok(());
+        }
+
+        if let Some(gt) = gt_opt {
+            let proto = self.heap.obj(gt).and_then(|o| o.proto());
+            if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
+                if let Some(setter) = setter_opt {
+                    let this_val = self.global_this;
+                    self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
+                    self.bump_global_epoch();
+                    return Ok(());
+                }
+                if strict {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot set property '{name}' which has only a getter"
+                    )));
+                }
+                return Ok(());
+            }
+            if self.is_non_writable_for_set(gt, name) {
+                if strict {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{name}' of object"
+                    )));
+                }
+                return Ok(());
+            }
+        }
+
+        if let Some(slot) = self.globals.get_mut(name) {
+            *slot = val;
+            self.bump_global_epoch();
+            return Ok(());
+        }
+
+        if strict && !allow_missing_create {
+            return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+        }
+
+        self.globals.insert(name.to_owned(), val);
+        if let Some(gt) = gt_opt {
+            let desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(true, true, true),
+            );
+            let _ = self
+                .heap
+                .define_property(gt, name, val, desc, &mut self.shapes);
+            self.heap.refresh_fast_meta(gt);
+        }
+        self.bump_global_epoch();
+        Ok(())
+    }
+
     /// Advances `global_epoch`, skipping `0` so zeroed IC slots always miss.
     #[inline]
     pub(crate) fn bump_global_epoch(&mut self) {
@@ -3473,9 +3756,10 @@ impl Vm {
             });
         }
         self.instance_protos.retain(|h, _| self.heap.is_live(*h));
+        self.symbol_cells.retain(|_, h| self.heap.is_live(*h));
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
-        let jit_active = self.frames.has_jit_frames();
+        let jit_active = self.jit_code_active();
         for (pid, proto) in self.protos.iter_mut().enumerate() {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
@@ -3530,11 +3814,14 @@ impl Vm {
                 #[cfg(feature = "jit")]
                 {
                     if let Some(slot) = self.jit_table.get_mut(pid)
-                        && let Some(entry) = slot.take()
-                        && let Some(code) = entry.compiled
-                        && jit_active
+                        && let Some(mut entry) = slot.take()
                     {
-                        self.jit_retired_code.push(code);
+                        Self::replace_jit_compiled(
+                            &mut entry.compiled,
+                            None,
+                            jit_active,
+                            &mut self.jit_retired_code,
+                        );
                     }
                     if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                         *target = crate::jit::runtime::DirectCallTarget::default();
@@ -3582,7 +3869,7 @@ impl Vm {
     fn reclaim_dead_protos(&mut self, live_protos: &[bool]) {
         let mut reclaimed_any = false;
         #[cfg(feature = "jit")]
-        let jit_active = self.frames.has_jit_frames();
+        let jit_active = self.jit_code_active();
         for (pid, &is_live) in live_protos.iter().enumerate() {
             if is_live {
                 let mut cleared_call_ic = false;
@@ -3607,11 +3894,14 @@ impl Vm {
                 #[cfg(feature = "jit")]
                 if cleared_call_ic {
                     if let Some(slot) = self.jit_table.get_mut(pid)
-                        && let Some(entry) = slot.take()
-                        && let Some(code) = entry.compiled
-                        && jit_active
+                        && let Some(mut entry) = slot.take()
                     {
-                        self.jit_retired_code.push(code);
+                        Self::replace_jit_compiled(
+                            &mut entry.compiled,
+                            None,
+                            jit_active,
+                            &mut self.jit_retired_code,
+                        );
                     }
                     if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                         *target = crate::jit::runtime::DirectCallTarget::default();
@@ -3645,11 +3935,14 @@ impl Vm {
                     *work = 0;
                 }
                 if let Some(slot) = self.jit_table.get_mut(pid)
-                    && let Some(entry) = slot.take()
-                    && let Some(code) = entry.compiled
-                    && jit_active
+                    && let Some(mut entry) = slot.take()
                 {
-                    self.jit_retired_code.push(code);
+                    Self::replace_jit_compiled(
+                        &mut entry.compiled,
+                        None,
+                        jit_active,
+                        &mut self.jit_retired_code,
+                    );
                 }
                 if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                     *target = crate::jit::runtime::DirectCallTarget::default();
@@ -3663,21 +3956,15 @@ impl Vm {
                 let retired = &mut self.jit_retired_code;
                 self.osr_unboxed_cache.retain(|&(pid, _), entry| {
                     let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
-                    if !keep
-                        && jit_active
-                        && let Some(code) = entry.compiled.take()
-                    {
-                        retired.push(code);
+                    if !keep {
+                        Self::replace_jit_compiled(&mut entry.compiled, None, jit_active, retired);
                     }
                     keep
                 });
                 self.osr_boxed_cache.retain(|&(pid, _, _), entry| {
                     let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
-                    if !keep
-                        && jit_active
-                        && let Some(code) = entry.compiled.take()
-                    {
-                        retired.push(code);
+                    if !keep {
+                        Self::replace_jit_compiled(&mut entry.compiled, None, jit_active, retired);
                     }
                     keep
                 });
@@ -4057,6 +4344,25 @@ impl Vm {
             return desc.clone();
         }
         self.symbol_reverse_registry.get(&id).cloned()
+    }
+
+    /// Returns the live heap cell for symbol `id`, or allocates and records a new one.
+    pub(crate) fn symbol_for_id(
+        &mut self,
+        id: u64,
+        description: Option<String>,
+    ) -> EcmaResult<Handle> {
+        if let Some(&h) = self.symbol_cells.get(&id)
+            && self.heap.is_live(h)
+        {
+            return Ok(h);
+        }
+        let h = self.heap.alloc(HeapObject::Symbol(crate::heap::JsSymbol {
+            id,
+            description,
+        }))?;
+        self.symbol_cells.insert(id, h);
+        Ok(h)
     }
 
     /// Formats a [`JsValue`] into its human-readable ECMAScript string representation.

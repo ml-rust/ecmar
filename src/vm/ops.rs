@@ -2,7 +2,7 @@
 
 use crate::atom::PropertyKey;
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{CellRef, HeapObject};
+use crate::heap::CellRef;
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm};
@@ -500,15 +500,29 @@ impl Vm {
         if let (Some(ba), Some(bb)) = (self.heap.as_js_bigint(a), self.heap.as_js_bigint(b)) {
             return ba == bb;
         }
-        if let Some(ba) = self.heap.as_js_bigint(a)
-            && let Some(nb) = b.as_number()
-        {
-            return ba.cmp_f64(nb) == Some(std::cmp::Ordering::Equal);
+        if let Some(ba) = self.heap.as_js_bigint(a) {
+            if let Some(nb) = b.as_number() {
+                return ba.cmp_f64(nb) == Some(std::cmp::Ordering::Equal);
+            }
+            if let Some(sb) = self.heap.as_str(b) {
+                return crate::bigint::JsBigInt::parse_js_str(&sb).is_some_and(|bb| ba == bb);
+            }
+            if let Some(bb) = b.as_bool() {
+                return ba == crate::bigint::JsBigInt::Small(i128::from(bb));
+            }
+            return false;
         }
-        if let Some(bb) = self.heap.as_js_bigint(b)
-            && let Some(na) = a.as_number()
-        {
-            return bb.cmp_f64(na) == Some(std::cmp::Ordering::Equal);
+        if let Some(bb) = self.heap.as_js_bigint(b) {
+            if let Some(na) = a.as_number() {
+                return bb.cmp_f64(na) == Some(std::cmp::Ordering::Equal);
+            }
+            if let Some(sa) = self.heap.as_str(a) {
+                return crate::bigint::JsBigInt::parse_js_str(&sa).is_some_and(|ba| ba == bb);
+            }
+            if let Some(ba) = a.as_bool() {
+                return bb == crate::bigint::JsBigInt::Small(i128::from(ba));
+            }
+            return false;
         }
         if a.as_bool().is_some() || b.as_bool().is_some() {
             return self.to_number(a) == self.to_number(b);
@@ -803,7 +817,7 @@ impl Vm {
         {
             Some(CellRef::Function(f))
                 if f.bound_this().is_none()
-                    && f.bound_new_target().is_none()
+                    && f.bound_new_target().is_none_or(|v| v.is_undefined())
                     && !f.is_async()
                     && !f.is_generator() =>
             {
@@ -889,7 +903,7 @@ impl Vm {
         let setter_proto_id = match setter.as_handle().and_then(|h| self.heap.cell(h)) {
             Some(CellRef::Function(f))
                 if f.bound_this().is_none()
-                    && f.bound_new_target().is_none()
+                    && f.bound_new_target().is_none_or(|v| v.is_undefined())
                     && !f.is_async()
                     && !f.is_generator() =>
             {
@@ -2090,7 +2104,7 @@ impl Vm {
     ///
     /// Returns `Some(setter_opt)` if an accessor descriptor exists (where `None`
     /// means a getter-only property that ignores writes).
-    fn find_accessor_setter(
+    pub(super) fn find_accessor_setter(
         &self,
         mut handle: Option<Handle>,
         name: &str,
@@ -2209,7 +2223,7 @@ impl Vm {
 
     /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
     /// own or inherited data property (or a virtual read-only global).
-    fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
+    pub(super) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
         if Some(handle) == self.global_this.as_handle()
             && matches!(name, "NaN" | "Infinity" | "undefined")
             && self
@@ -3091,6 +3105,32 @@ impl Vm {
     }
 
     pub(crate) fn get_index(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<JsValue> {
+        if obj.is_nullish() {
+            let base = if obj.is_null() { "null" } else { "undefined" };
+            let msg = if let Some(s) = self.heap.as_str(key) {
+                format!(
+                    "Cannot read properties of {base} (reading '{s}'){}",
+                    self.format_stack_suffix()
+                )
+            } else if let Some(i) = key.as_int() {
+                format!(
+                    "Cannot read properties of {base} (reading '{i}'){}",
+                    self.format_stack_suffix()
+                )
+            } else if key.is_number() || key.as_bool().is_some() || key.is_nullish() {
+                let name = self.to_property_key(key);
+                format!(
+                    "Cannot read properties of {base} (reading '{name}'){}",
+                    self.format_stack_suffix()
+                )
+            } else {
+                format!(
+                    "Cannot read properties of {base}{}",
+                    self.format_stack_suffix()
+                )
+            };
+            return Err(EcmaError::TypeError(msg));
+        }
         let key = if let Some(kh) = key.as_handle()
             && !matches!(
                 kh.kind(),
@@ -4322,11 +4362,7 @@ impl Vm {
                     let key_val = if Self::is_symbol_key(&k) {
                         if let Ok(id) = k[SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
                             let desc = self.symbol_description(id);
-                            let sym_h =
-                                self.heap.alloc(HeapObject::Symbol(crate::heap::JsSymbol {
-                                    id,
-                                    description: desc,
-                                }))?;
+                            let sym_h = self.symbol_for_id(id, desc)?;
                             JsValue::from_handle(sym_h)
                         } else {
                             self.heap.alloc_string(k.clone())?

@@ -886,6 +886,43 @@ impl Arm64BaselineEmitter {
         let done_pos = self.a.pos();
         self.patch_b26(j_done, done_pos);
     }
+    fn emit_dec_local(&mut self, pc: u32, dst: u16) {
+        self.a.ldr_u64(Reg::X0, REGS, reg_off(dst));
+        self.a.mov_imm64(Reg::X9, TAG_MASK);
+        self.a.mov_imm64(Reg::X10, TAG_INT);
+        let s1 = self.emit_guard_smi(Reg::X0, Reg::X2, Reg::X9, Reg::X10);
+        self.a.mov_imm64(Reg::X1, 1);
+        self.a.subs_w(Reg::X0, Reg::X0, Reg::X1);
+        let ovf = self.a.b_cond_rel19(Cond::Vs);
+        self.emit_store_smi_x0(dst);
+        let j_done = self.a.b_rel26();
+
+        let slow_pos = self.a.pos();
+        self.patch_b19(s1, slow_pos);
+        self.patch_b19(ovf, slow_pos);
+        self.emit_single_op(pc);
+
+        let done_pos = self.a.pos();
+        self.patch_b26(j_done, done_pos);
+    }
+
+    fn emit_to_numeric(&mut self, pc: u32, dst: u16, src: u16) {
+        self.a.ldr_u64(Reg::X0, REGS, reg_off(src));
+        self.a.mov_imm64(Reg::X9, TAG_MASK);
+        self.a.and_rr(Reg::X2, Reg::X0, Reg::X9);
+        self.a.mov_imm64(Reg::X10, TAG_INT);
+        self.a.cmp_rr(Reg::X2, Reg::X10);
+        let slow = self.a.b_cond_rel19(Cond::Hi);
+        self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+        let j_done = self.a.b_rel26();
+
+        let slow_pos = self.a.pos();
+        self.patch_b19(slow, slow_pos);
+        self.emit_single_op(pc);
+
+        let done_pos = self.a.pos();
+        self.patch_b26(j_done, done_pos);
+    }
 
     fn emit_branch_truthy(&mut self, cond_reg: u16, target: u32, jump_if_true: bool) {
         self.a.ldr_u64(Reg::X0, REGS, reg_off(cond_reg));
@@ -1255,7 +1292,7 @@ impl Arm64BaselineEmitter {
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
     }
 
-    fn emit_get_global(&mut self, pc: u32, dst: u16, name_idx: u16) {
+    fn emit_get_global(&mut self, proto: &FunctionProto, pc: u32, dst: u16, name_idx: u16) {
         self.a.ldr_u64(Reg::X0, CTX, OFF_GLOBAL_ICS_LEN);
         self.a.mov_imm64(Reg::X1, u64::from(name_idx));
         self.a.cmp_rr(Reg::X1, Reg::X0);
@@ -1279,9 +1316,15 @@ impl Arm64BaselineEmitter {
         self.patch_b19(s1, slow_pos);
         self.patch_b19(s2, slow_pos);
         self.patch_b19(s3, slow_pos);
+        let allow_missing_for_typeof = matches!(
+            proto.code.get((pc + 1) as usize),
+            Some(OpCode::Typeof { src, .. }) if *src == dst
+        );
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.mov_rr(Reg::X0, CTX);
         self.a.mov_imm64(Reg::X1, u64::from(name_idx));
+        self.a
+            .mov_imm64(Reg::X2, u64::from(allow_missing_for_typeof));
         self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
         self.a.ldr_u64(Reg::X16, Reg::X16, OFF_GET_GLOBAL);
         self.a.blr(Reg::X16);
@@ -2241,7 +2284,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 e.a.ldr_u64(Reg::X0, REGS, reg_off(src));
                 e.a.str_u64(Reg::X0, REGS, reg_off(dst));
             }
-            OpCode::GetGlobal { dst, name_idx } => e.emit_get_global(pc, dst, name_idx),
+            OpCode::GetGlobal { dst, name_idx } => e.emit_get_global(proto, pc, dst, name_idx),
             OpCode::SetGlobal { name_idx, src } => e.emit_set_global(pc, name_idx, src),
             OpCode::GetPropIc {
                 dst,
@@ -2309,6 +2352,8 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 e.exit_ok_patches.push(j);
             }
             OpCode::IncLocal { dst } => e.emit_inc_local(pc, dst),
+            OpCode::DecLocal { dst } => e.emit_dec_local(pc, dst),
+            OpCode::ToNumeric { dst, src } => e.emit_to_numeric(pc, dst, src),
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                 e.emit_smi_binary(pc, dst, a, b, |asm| {
                     asm.adds_w(Reg::X0, Reg::X0, Reg::X1);

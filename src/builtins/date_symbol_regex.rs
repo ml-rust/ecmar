@@ -117,6 +117,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 description: Some(desc.into()),
             }))?;
             let val = JsValue::from_handle(h);
+            vm.symbol_cells.insert(id, h);
             if prop == "replace" {
                 vm.symbol_replace_key = Some(vm.to_property_key(val).into_owned());
             }
@@ -165,6 +166,7 @@ fn symbol_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         description: Some(key.clone()),
     }))?;
     vm.symbol_registry.insert(key.clone(), h);
+    vm.symbol_cells.insert(id, h);
     vm.symbol_reverse_registry.insert(id, key);
     Ok(JsValue::from_handle(h))
 }
@@ -198,6 +200,7 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let h = vm
         .heap
         .alloc(HeapObject::Symbol(JsSymbol { id, description }))?;
+    vm.symbol_cells.insert(id, h);
     Ok(JsValue::from_handle(h))
 }
 

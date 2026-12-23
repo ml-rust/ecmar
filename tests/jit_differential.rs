@@ -881,7 +881,7 @@ fn run_generated_cases(cases: &[(&str, &str, &str, &str)]) {
     for (name, setup, body, expected) in cases {
         let source = format!(
             "(function(){{{setup};function t(o,i){{{body}}}
-var h=0,log=[];for(var i=0;i<300;i++){{var r;try{{r=String(t(o,i))}}catch(e){{r='!'+e.name}}for(var c=0;c<r.length;c++)h=(h*31+r.charCodeAt(c))|0;if(i<3||i===20||i===149||i===151||i===299)log.push(r)}}
+var h=0,log=[];for(var i=0;i<300;i++){{var r;try{{r=String(t(o,i))}}catch(e){{r='!'+e.name}}for(var c=0;c<r.length;c++)h=(h*31+r.codePointAt(c))|0;if(i<3||i===20||i===149||i===151||i===299)log[log.length]=r}}
 return h+' '+log.join(' | ')}})()"
         );
         assert_matches_expected(name, &source, expected);
@@ -906,6 +906,961 @@ fn repro_generated_cases_part3() {
 #[test]
 fn repro_generated_cases_part4() {
     run_generated_cases(&GENERATED_CASES[60..]);
+}
+
+#[test]
+fn repro03_mis_and_ext_match_expected() {
+    assert_matches_expected(
+        "03_mis",
+        r#"(function(){var __out=[];var console={log:function(){__out.push(Array.prototype.join.call(arguments,' '))}};
+function t(n,f){var r;try{r=String(f())}catch(e){r="!"+(e&&e.name)}console.log(n+" = "+r)}
+t("null idx",function(){return null[0]});t("undef idx var",function(){var a;var i=0;return a[i]});t("null str idx",function(){var a=null,k='x';return a[k]});
+t("null idx set",function(){var a=null,i=0;a[i]=1;return 'no throw'});
+t("null idx call",function(){var a=null,i=0;return a[i]()});
+t("10n=='10'",function(){return 10n=='10'});t("10n=='x'",function(){return 10n=='x'});t("'10'==10n",function(){return '10'==10n});t("10n<'11'",function(){return 10n<'11'});t("10n==true",function(){return 1n==true});
+t("bigint obj eq",function(){return 10n=={valueOf(){return 10n}}});
+t("spread patched",function(){var s=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function*(){yield 9};try{return [...[1,2]].join()+Math.max(...[1,2])}finally{Array.prototype[Symbol.iterator]=s}});
+t("forin del",function(){var q={a:1,b:2,c:3},s='';for(var k in q){delete q.b;s+=k}return s});
+return __out.join('\n')})()"#,
+        "null idx = !TypeError\nundef idx var = !TypeError\nnull str idx = !TypeError\nnull idx set = !TypeError\nnull idx call = !TypeError\n10n=='10' = true\n10n=='x' = false\n'10'==10n = true\n10n<'11' = true\n10n==true = true\nbigint obj eq = true\nspread patched = 99\nforin del = ac",
+    );
+    assert_matches_expected(
+        "03_ext",
+        r#"(function(){var __out=[];var console={log:function(){__out.push(Array.prototype.join.call(arguments,' '))}};
+function f(o){return o.v} var n=0;
+var a=[1,2,3];a.foo=1;function sum(a){var s=0;for(var i=0;i<a.length;i++)s+=a[i];return s}
+for(var i=0;i<3000;i++)n+=sum(a);console.log("named arr "+n);
+function lex(){try{return zz}catch(e){return e.name}}var r;for(var i=0;i<3000;i++)r=lex();console.log("undef global "+r);
+globalThis.zz=4;console.log("defined later "+lex());delete globalThis.zz;console.log("deleted "+lex());
+Object.defineProperty(globalThis,"gg",{get(){return 7},configurable:true});function g(){return gg}for(var i=0;i<3000;i++)r=g();console.log("getter global "+r);
+Object.defineProperty(globalThis,"ro",{value:1,writable:false,configurable:true});function w(){ro=5}for(var i=0;i<3000;i++)w();console.log("ro global "+ro);
+var hs=0;Object.defineProperty(globalThis,"st",{get(){return 1},set(x){hs++},configurable:true});function ws(){st=5}for(var i=0;i<3000;i++)ws();console.log("setter global "+hs);
+return __out.join('\n')})()"#,
+        "named arr 18000\nundef global ReferenceError\ndefined later 4\ndeleted ReferenceError\ngetter global 7\nro global 1\nsetter global 3000",
+    );
+}
+
+#[test]
+fn repro03_sym_and_tab_match_expected() {
+    assert_matches_expected(
+        "03_sym",
+        r#"(function(){var __out=[];var console={log:function(){__out.push(Array.prototype.join.call(arguments,' '))}};
+function same(a,b){if(a===b){return a!==0||1/a===1/b}return a!==a&&b!==b}
+function cmp(a,b){for(var i=0;i<a.length;i++)if(!same(a[i],b[i]))return i;return -1}
+var s1=Symbol("1"),s2=Symbol("2"),bad=0,first=-1;
+for(var k=0;k<3000;k++){var o=new Float64Array([42,42,42]);o[s1]=42;o[s2]=42;o.x=1;var r=Reflect.ownKeys(o);var c=cmp(r,["0","1","2","x",s1,s2]);if(c!==-1){bad++;if(first<0)first=k+":"+c}}
+console.log("symkeys bad="+bad+" first="+first);
+function eq(a,b){return a===b}var b2=0;for(var i=0;i<5000;i++){var o={};o[s1]=1;var q=Object.getOwnPropertySymbols(o)[0];if(!eq(q,s1))b2++}console.log("eq bad="+b2);
+return __out.join('\n')})()"#,
+        "symkeys bad=0 first=-1\neq bad=0",
+    );
+    assert_matches_expected(
+        "03_tab",
+        r#"(function(){var __out=[];var console={log:function(){__out.push(Array.prototype.join.call(arguments,' '))}};
+function len(a){return a.length}
+var rb=new ArrayBuffer(8,{maxByteLength:64}),t=new Uint8Array(rb),bad=0;for(var i=0;i<5000;i++){var n=1+i%60;rb.resize(n);if(len(t)!==n)bad++}console.log("resizable len bad="+bad);
+var bad2=0;for(var i=0;i<3000;i++){var a=[1,2,3];a.length=i%4;if(len(a)!==i%4)bad2++}console.log("arr len bad="+bad2);
+return __out.join('\n')})()"#,
+        "resizable len bad=0\narr len bad=0",
+    );
+}
+
+const REPRO03_GENERATED_CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "patch_push",
+        "var o=0,sv=Array.prototype.push",
+        "if(i===150)Array.prototype.push=function(){return 'P'};var r=[1].push(2);if(i===299)Array.prototype.push=sv;return r",
+        "348799680 2 | 2 | 2 | 2 | 2 | P | P",
+    ),
+    (
+        "patch_abs",
+        "var o=0,sv=Math.abs",
+        "if(i===150)Math.abs=function(){return 'A'};return Math.abs(-i)",
+        "215307697 0 | 1 | 2 | 20 | 149 | A | A",
+    ),
+    (
+        "patch_floor",
+        "var o=0",
+        "if(i===150)Math.floor=function(){return 'F'};return Math.floor(i+.5)",
+        "-1095799663 0 | 1 | 2 | 20 | 149 | F | F",
+    ),
+    (
+        "patch_charcode",
+        "var o='abc'",
+        "if(i===150)String.prototype.charCodeAt=function(){return 'C'};return o.charCodeAt(1)",
+        "-1493581174 98 | 98 | 98 | 98 | 98 | C | C",
+    ),
+    (
+        "patch_mapget",
+        "var o=new Map([[1,2]])",
+        "if(i===150)Map.prototype.get=function(){return 'M'};return o.get(1)",
+        "1135464096 2 | 2 | 2 | 2 | 2 | M | M",
+    ),
+    (
+        "patch_own",
+        "var o=new Map([[1,2]])",
+        "if(i===150)o.get=function(){return 'own'};return o.get(1)",
+        "-586455680 2 | 2 | 2 | 2 | 2 | own | own",
+    ),
+    (
+        "patch_arr_own",
+        "var o=[1,2]",
+        "if(i===150)o.indexOf=function(){return 'own'};return o.indexOf(2)",
+        "1618504736 1 | 1 | 1 | 1 | 1 | own | own",
+    ),
+    (
+        "patch_call",
+        "function g(){return this.k}var o={k:1}",
+        "if(i===150)g.call=function(){return 'c'};return g.call(o)",
+        "523518848 1 | 1 | 1 | 1 | 1 | c | c",
+    ),
+    (
+        "patch_apply",
+        "function g(a,b){return a+b}var o=0",
+        "return g.apply(null,[i,1])+g.apply(null,{length:2,0:1,1:2})",
+        "-228383492 4 | 5 | 6 | 24 | 153 | 155 | 303",
+    ),
+    (
+        "patch_iter",
+        "var o=[1,2,3]",
+        "if(i===150)Array.prototype[Symbol.iterator]=function*(){yield 9};var s=0;for(var x of o)s+=x;return s",
+        "-1362913120 6 | 6 | 6 | 6 | 6 | 9 | 9",
+    ),
+    (
+        "patch_iter_spread",
+        "var o=[1,2,3]",
+        "if(i===150)Array.prototype[Symbol.iterator]=function*(){yield 9};return [...o].join()",
+        "711461024 1,2,3 | 1,2,3 | 1,2,3 | 1,2,3 | 1,2,3 | 9 | 9",
+    ),
+    (
+        "patch_iter_destr",
+        "var o=[1,2,3]",
+        "if(i===150)Array.prototype[Symbol.iterator]=function*(){yield 9};var [a,b]=o;return a+','+b",
+        "447281536 1,2 | 1,2 | 1,2 | 1,2 | 1,2 | 9,undefined | 9,undefined",
+    ),
+    (
+        "patch_objproto",
+        "var o={}",
+        "if(i===150)Object.prototype.zork=5;return o.zork",
+        "-591325472 undefined | undefined | undefined | undefined | undefined | 5 | 5",
+    ),
+    (
+        "patch_objproto_get",
+        "var o={}",
+        "if(i===150)Object.defineProperty(Object.prototype,'zork',{get(){return this===o},configurable:true});return o.zork",
+        "1959624244 undefined | undefined | undefined | undefined | undefined | true | true",
+    ),
+    (
+        "patch_tostring",
+        "var o={}",
+        "if(i===150)Object.prototype.toString=function(){return 'T'};return ''+o",
+        "1511621248 [object Object] | [object Object] | [object Object] | [object Object] | [object Object] | T | T",
+    ),
+    (
+        "patch_numproto",
+        "var o=5",
+        "if(i===150)Number.prototype.v=function(){'use strict';return typeof this};return o.v&&o.v()",
+        "746293126 undefined | undefined | undefined | undefined | undefined | number | number",
+    ),
+    (
+        "str_getter",
+        "Object.defineProperty(String.prototype,'gx',{get(){'use strict';return typeof this}});var o='s'",
+        "return o.gx",
+        "1423167084 string | string | string | string | string | string | string",
+    ),
+    (
+        "num_getter",
+        "Object.defineProperty(Number.prototype,'gx',{get(){'use strict';return typeof this}});var o=1",
+        "return o.gx",
+        "-752893940 number | number | number | number | number | number | number",
+    ),
+    (
+        "this_sloppy",
+        "function g(){return typeof this}var o=0",
+        "return g.call(1)+g.call('s')+g.call(null)+g.call(undefined)",
+        "-216730288 objectobjectobjectobject | objectobjectobjectobject | objectobjectobjectobject | objectobjectobjectobject | objectobjectobjectobject | objectobjectobjectobject | objectobjectobjectobject",
+    ),
+    (
+        "this_strict",
+        "function g(){'use strict';return typeof this}var o=0",
+        "return g.call(1)+g.call('s')+g.call(null)+g.call(undefined)",
+        "-2098242624 numberstringobjectundefined | numberstringobjectundefined | numberstringobjectundefined | numberstringobjectundefined | numberstringobjectundefined | numberstringobjectundefined | numberstringobjectundefined",
+    ),
+    (
+        "sym_eq",
+        "var y=Symbol('q');var o={[y]:1}",
+        "return Object.getOwnPropertySymbols(o)[0]===y",
+        "-2006875032 true | true | true | true | true | true | true",
+    ),
+    (
+        "sym_ne",
+        "var y=Symbol('q');var o={[y]:1}",
+        "return Object.getOwnPropertySymbols(o)[0]!==y",
+        "351295808 false | false | false | false | false | false | false",
+    ),
+    (
+        "sym_looseeq",
+        "var y=Symbol('q');var o={[y]:1}",
+        "return Object.getOwnPropertySymbols(o)[0]==y",
+        "-2006875032 true | true | true | true | true | true | true",
+    ),
+    (
+        "sym_switch",
+        "var y=Symbol('q');var o={[y]:1}",
+        "switch(Reflect.ownKeys(o)[0]){case y:return 'hit';default:return 'miss'}",
+        "-1686532928 hit | hit | hit | hit | hit | hit | hit",
+    ),
+    (
+        "sym_map",
+        "var y=Symbol('q');var o={[y]:1};var m=new Map([[y,1]]),st=new Set([y])",
+        "var k=Reflect.ownKeys(o)[0];return m.get(k)+','+st.has(k)+','+[y].indexOf(k)+','+[y].includes(k)+','+Object.is(y,k)",
+        "1092689212 1,true,0,true,true | 1,true,0,true,true | 1,true,0,true,true | 1,true,0,true,true | 1,true,0,true,true | 1,true,0,true,true | 1,true,0,true,true",
+    ),
+    (
+        "sym_weak",
+        "var y=Symbol('q');var o={[y]:1};var m=new WeakMap([[y,1]])",
+        "return m.get(Reflect.ownKeys(o)[0])",
+        "749690560 1 | 1 | 1 | 1 | 1 | 1 | 1",
+    ),
+    (
+        "sym_for",
+        "var o=Symbol.for('z')",
+        "return Symbol.for('z')===o",
+        "-2006875032 true | true | true | true | true | true | true",
+    ),
+    (
+        "sym_desc",
+        "var y=Symbol.iterator;var o=0",
+        "return y===Symbol.iterator&&y.description",
+        "1247935744 Symbol.iterator | Symbol.iterator | Symbol.iterator | Symbol.iterator | Symbol.iterator | Symbol.iterator | Symbol.iterator",
+    ),
+    (
+        "big_eq",
+        "var o=10n",
+        "return (o===5n+5n)+''+(o!==5n+5n)+(o==10)+(o==='10')+(o=='10')",
+        "-2117292824 truefalsetruefalsetrue | truefalsetruefalsetrue | truefalsetruefalsetrue | truefalsetruefalsetrue | truefalsetruefalsetrue | truefalsetruefalsetrue | truefalsetruefalsetrue",
+    ),
+    (
+        "big_map",
+        "var o=new Map([[10n,1]])",
+        "return o.get(5n+5n)",
+        "749690560 1 | 1 | 1 | 1 | 1 | 1 | 1",
+    ),
+    (
+        "big_if",
+        "var o=0n",
+        "if(o)return 1;return (5n-5n)?1:2",
+        "-374490752 2 | 2 | 2 | 2 | 2 | 2 | 2",
+    ),
+    (
+        "str_eq",
+        "var o='ab'",
+        "var q='a'+String.fromCharCode(98);return (o===q)+''+(o!==q)+(o==q)",
+        "-1205359808 truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue",
+    ),
+    (
+        "str_switch",
+        "var o=['a','bb','ccc']",
+        "switch('x'+o[i%3]){case 'xa':return 1;case 'xbb':return 2;default:return 3}",
+        "491743616 1 | 2 | 3 | 3 | 3 | 2 | 3",
+    ),
+    (
+        "str_cmp",
+        "var o='b'",
+        "return ('a'+i<o)+''+('b'+i>o)+('10'<9)+('10'<'9')",
+        "1398582720 truetruefalsetrue | truetruefalsetrue | truetruefalsetrue | truetruefalsetrue | truetruefalsetrue | truetruefalsetrue | truetruefalsetrue",
+    ),
+    (
+        "undef_global",
+        "var o=0",
+        "try{return nope1}catch(e){return e.name}",
+        "-843341188 ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError",
+    ),
+    (
+        "undef_typeof",
+        "var o=0",
+        "return typeof nope2",
+        "2079194112 undefined | undefined | undefined | undefined | undefined | undefined | undefined",
+    ),
+    (
+        "undef_call",
+        "var o=0",
+        "try{nope3()}catch(e){return e.name}",
+        "-843341188 ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError",
+    ),
+    (
+        "undef_strict_set",
+        "var o=0",
+        "'use strict';try{nope4=1}catch(e){return e.name}",
+        "-843341188 ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError",
+    ),
+    (
+        "global_del",
+        "globalThis.gd=1;var o=0",
+        "if(i===150)delete globalThis.gd;try{return gd}catch(e){return e.name}",
+        "169121310 1 | 1 | 1 | 1 | 1 | ReferenceError | ReferenceError",
+    ),
+    (
+        "global_setter",
+        "var h=0;Object.defineProperty(globalThis,'gs',{set(x){h+=x},get(){return h},configurable:true});var o=0",
+        "gs=1;return h",
+        "1821091510 1 | 81 | 79627 | -1712478191 | -1592752544 | 1239971415 | 1963078862",
+    ),
+    (
+        "global_readonly",
+        "Object.defineProperty(globalThis,'gr',{value:1,configurable:true});var o=0",
+        "gr=5;return gr",
+        "749690560 1 | 1 | 1 | 1 | 1 | 1 | 1",
+    ),
+    (
+        "global_proto",
+        "Object.prototype.gpp=3;var o=0",
+        "return gpp",
+        "-1498672064 3 | 3 | 3 | 3 | 3 | 3 | 3",
+    ),
+    (
+        "global_strict_ro",
+        "Object.defineProperty(globalThis,'gq',{value:1,configurable:true});var o=0",
+        "'use strict';try{gq=5;return 'no'}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "null_prop",
+        "var o=null",
+        "try{return o.x}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "null_set",
+        "var o=undefined",
+        "try{o.x=1}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "null_call",
+        "var o={}",
+        "try{o.x()}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "null_idx",
+        "var o=null",
+        "try{return o[i]}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "const_assign",
+        "var o=0",
+        "const k=1;try{k=2}catch(e){return e.name+k}",
+        "-5744252 TypeError1 | TypeError1 | TypeError1 | TypeError1 | TypeError1 | TypeError1 | TypeError1",
+    ),
+    (
+        "tdz_fn",
+        "var o=0",
+        "try{return f()}catch(e){return e.name}let z=1;function f(){return z}",
+        "-843341188 ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError",
+    ),
+    (
+        "class_nocall",
+        "class A{}var o=A",
+        "try{o()}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "class_tdz_this",
+        "class A{}class B extends A{constructor(){try{this.x=1}catch(e){r=e.name}super()}}var r;var o=B",
+        "new o;return r",
+        "-843341188 ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError | ReferenceError",
+    ),
+    (
+        "priv_brand",
+        "class A{#x=1;static g(o){return o.#x}}var o=new A",
+        "try{return A.g(i<150?o:{})}catch(e){return e.name}",
+        "1511424160 1 | 1 | 1 | 1 | 1 | TypeError | TypeError",
+    ),
+    (
+        "priv_method",
+        "class A{#m(){return this.k}k=4;g(){return this.#m()}}var o=new A",
+        "return o.g()",
+        "1672113920 4 | 4 | 4 | 4 | 4 | 4 | 4",
+    ),
+    (
+        "priv_acc",
+        "class A{#v=0;get #a(){return this.#v}set #a(x){this.#v=x*2}g(x){this.#a=x;return this.#a}}var o=new A",
+        "return o.g(i)",
+        "1706488910 0 | 2 | 4 | 40 | 298 | 302 | 598",
+    ),
+    (
+        "priv_in",
+        "class A{#x;static h(o){return #x in o}}var o=new A",
+        "return A.h(o)+''+A.h({})",
+        "-463761472 truefalse | truefalse | truefalse | truefalse | truefalse | truefalse | truefalse",
+    ),
+    (
+        "super_method",
+        "class A{m(){return 'A'+this.k}}class B extends A{k=1;m(){return super.m()+'B'}}var o=new B",
+        "if(i===150)A.prototype.m=function(){return 'Z'};return o.m()",
+        "-1747301968 A1B | A1B | A1B | A1B | A1B | ZB | ZB",
+    ),
+    (
+        "super_set",
+        "class A{}class B extends A{f(x){super.q=x;return this.q}}var o=new B",
+        "return o.f(i)",
+        "1056105788 0 | 1 | 2 | 20 | 149 | 151 | 299",
+    ),
+    (
+        "static_inherit",
+        "class A{static s(){return this.n}}class B extends A{static n=7}var o=B",
+        "return o.s()",
+        "-1700430016 7 | 7 | 7 | 7 | 7 | 7 | 7",
+    ),
+    (
+        "fields_init",
+        "var c=0;class A{a=c++;b=this.a+1}var o=A",
+        "var q=new o;return q.b-q.a",
+        "749690560 1 | 1 | 1 | 1 | 1 | 1 | 1",
+    ),
+    (
+        "acc_class",
+        "class A{constructor(){this._v=0}get v(){return this._v}set v(x){this._v=x+1}}var o=new A",
+        "o.v=i;o.v++;return o.v",
+        "-584788441 3 | 4 | 5 | 23 | 152 | 154 | 302",
+    ),
+    (
+        "new_proto_swap",
+        "function F(){}F.prototype.a=1;var o=0",
+        "if(i===150)F.prototype={a:2};return (new F).a",
+        "487469088 1 | 1 | 1 | 1 | 1 | 2 | 2",
+    ),
+    (
+        "new_ret_obj",
+        "function F(){this.a=1;return i%2?{a:2}:5}var i=0;var o=0",
+        "return new F().a+''+(new F() instanceof F)",
+        "-2015668736 1true | 2false | 1true | 1true | 2false | 2false | 2false",
+    ),
+    (
+        "arr_idx_str",
+        "var o=[1,2,3]",
+        "return o['1']+''+o['01']+o[1.5]+o[-0]",
+        "-961422124 2undefinedundefined1 | 2undefinedundefined1 | 2undefinedundefined1 | 2undefinedundefined1 | 2undefinedundefined1 | 2undefinedundefined1 | 2undefinedundefined1",
+    ),
+    (
+        "arr_idx_big",
+        "var o=[1]",
+        "o[4294967295]='x';return o.length+o[4294967295]",
+        "-2091912908 1x | 1x | 1x | 1x | 1x | 1x | 1x",
+    ),
+    (
+        "arr_grow",
+        "var o=[]",
+        "o[i]=i;return o.length+','+o[i]",
+        "-1469604281 1,0 | 2,1 | 3,2 | 21,20 | 150,149 | 152,151 | 300,299",
+    ),
+    (
+        "arr_sparse",
+        "var o=[]",
+        "o[i*1000]=1;return o.length+','+o[i*1000-1]+','+(5 in o)",
+        "-1165520446 1,undefined,false | 1001,undefined,false | 2001,undefined,false | 20001,undefined,false | 149001,undefined,false | 151001,undefined,false | 299001,undefined,false",
+    ),
+    (
+        "arr_len_neg",
+        "var o=[]",
+        "try{o.length=-1}catch(e){return e.name}",
+        "1459930084 RangeError | RangeError | RangeError | RangeError | RangeError | RangeError | RangeError",
+    ),
+    (
+        "arr_pop_empty",
+        "var o=[]",
+        "return o.pop()+''+o.length",
+        "982759040 undefined0 | undefined0 | undefined0 | undefined0 | undefined0 | undefined0 | undefined0",
+    ),
+    (
+        "arr_hole_iter",
+        "var o=[1,,3]",
+        "var s='';for(var x of o)s+=x;o.forEach(function(x){s+=x});return s",
+        "420940416 1undefined313 | 1undefined313 | 1undefined313 | 1undefined313 | 1undefined313 | 1undefined313 | 1undefined313",
+    ),
+    (
+        "arr_hole_in",
+        "var o=[1,,3]",
+        "return (1 in o)+''+(0 in o)+o.indexOf(undefined)+o.includes(undefined)",
+        "-636689472 falsetrue-1true | falsetrue-1true | falsetrue-1true | falsetrue-1true | falsetrue-1true | falsetrue-1true | falsetrue-1true",
+    ),
+    (
+        "arr_cb_mutate",
+        "var o=0",
+        "var a=[1,2,3,4],s='';a.forEach(function(x){if(x===2)a.pop();s+=x});return s",
+        "1135967360 123 | 123 | 123 | 123 | 123 | 123 | 123",
+    ),
+    (
+        "arr_cb_grow",
+        "var o=0",
+        "var a=[1,2],s=0;a.map(function(x){a.push(x);s++});return s+','+a.length",
+        "258735744 2,4 | 2,4 | 2,4 | 2,4 | 2,4 | 2,4 | 2,4",
+    ),
+    (
+        "arr_cb_throw",
+        "var o=[1,2,3]",
+        "try{o.map(function(x){if(x===2)throw new RangeError('q');return x})}catch(e){return e.name}",
+        "1459930084 RangeError | RangeError | RangeError | RangeError | RangeError | RangeError | RangeError",
+    ),
+    (
+        "arr_cb_this",
+        "var o=[1,2]",
+        "return o.map(function(x){return this.k*x},{k:3}).join()",
+        "39065408 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6",
+    ),
+    (
+        "arr_cb_arrow_this",
+        "class K{constructor(){this.k=3}f(a){return a.map(x=>x*this.k).join()}}var o=new K",
+        "return o.f([1,2])",
+        "39065408 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6",
+    ),
+    (
+        "arr_cb_args",
+        "var o=[5,6]",
+        "var s='';o.forEach(function(){s+=arguments.length+typeof arguments[2]});return s",
+        "353223936 3object3object | 3object3object | 3object3object | 3object3object | 3object3object | 3object3object | 3object3object",
+    ),
+    (
+        "arr_cb_rest",
+        "var o=[5,6]",
+        "return o.map((...r)=>r.length+r[1]).join()",
+        "1823516352 3,4 | 3,4 | 3,4 | 3,4 | 3,4 | 3,4 | 3,4",
+    ),
+    (
+        "arr_cb_default",
+        "var o=[5,undefined]",
+        "return o.map((x=9,ix)=>x+ix).join()",
+        "-360148408 5,10 | 5,10 | 5,10 | 5,10 | 5,10 | 5,10 | 5,10",
+    ),
+    (
+        "arr_cb_bound",
+        "function g(a,b){return this.k+a+b}var o=[1,2]",
+        "return o.map(g.bind({k:1},2)).join()",
+        "-1798895808 4,5 | 4,5 | 4,5 | 4,5 | 4,5 | 4,5 | 4,5",
+    ),
+    (
+        "arr_cb_native",
+        "var o=['1','2','3']",
+        "return o.map(parseInt).join()+o.map(Number).join()",
+        "1461825300 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3 | 1,NaN,NaN1,2,3",
+    ),
+    (
+        "arr_cb_gen",
+        "var o=[1,2]",
+        "return o.map(function*(x){yield x}).map(g=>g.next().value).join()",
+        "478406080 1,2 | 1,2 | 1,2 | 1,2 | 1,2 | 1,2 | 1,2",
+    ),
+    (
+        "arr_cb_async",
+        "var o=[1]",
+        "return o.map(async x=>x)[0] instanceof Promise",
+        "-2006875032 true | true | true | true | true | true | true",
+    ),
+    (
+        "arr_cb_class",
+        "class Q{}var o=[1]",
+        "try{o.map(Q)}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "arr_cb_nested",
+        "var o=[1,2]",
+        "return o.map(x=>o.reduce((a,b)=>a+b*x,0)).join()",
+        "39065408 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6 | 3,6",
+    ),
+    (
+        "arr_cb_recur",
+        "function w(d){return d?[1,2].map(()=>w(d-1)).length:0}var o=0",
+        "return w(3)",
+        "-374490752 2 | 2 | 2 | 2 | 2 | 2 | 2",
+    ),
+    (
+        "arr_cb_deep",
+        "function w(d){return [1].map(()=>w(d+1))}var o=0",
+        "if(i>3)return 0;try{w(0)}catch(e){return e instanceof RangeError}",
+        "963374136 true | true | true | 0 | 0 | 0 | 0",
+    ),
+    (
+        "sort_cb",
+        "var o=0",
+        "return [3,1,2].sort((a,b)=>b-a).join()+[3,1,10].sort().join()",
+        "1259479488 3,2,11,10,3 | 3,2,11,10,3 | 3,2,11,10,3 | 3,2,11,10,3 | 3,2,11,10,3 | 3,2,11,10,3 | 3,2,11,10,3",
+    ),
+    (
+        "sort_throw",
+        "var o=0",
+        "try{[3,1,2].sort(()=>{throw new TypeError})}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "sort_undef",
+        "var o=0",
+        "return [3,undefined,1].sort((a,b)=>a-b).join()",
+        "-1030067472 1,3, | 1,3, | 1,3, | 1,3, | 1,3, | 1,3, | 1,3,",
+    ),
+    (
+        "replace_cb",
+        "var o='aXbX'",
+        "return o.replace(/X/g,(m,p)=>m+p)",
+        "-1871733500 aX1bX3 | aX1bX3 | aX1bX3 | aX1bX3 | aX1bX3 | aX1bX3 | aX1bX3",
+    ),
+    (
+        "map_foreach",
+        "var o=new Map([[1,2],[3,4]])",
+        "var s=0;o.forEach((v,k)=>s+=v*k);return s",
+        "578671492 14 | 14 | 14 | 14 | 14 | 14 | 14",
+    ),
+    (
+        "map_nan",
+        "var o=new Map([[NaN,1],[0,2]])",
+        "return o.get(NaN)+''+o.get(-0)",
+        "657218092 12 | 12 | 12 | 12 | 12 | 12 | 12",
+    ),
+    (
+        "map_del_iter",
+        "var o=0",
+        "var m=new Map([[1,1],[2,2],[3,3]]),s='';for(var [k] of m){m.delete(2);s+=k}return s",
+        "-1529538856 13 | 13 | 13 | 13 | 13 | 13 | 13",
+    ),
+    (
+        "json_getter",
+        "var o={get v(){return 1},toJSON:undefined}",
+        "return JSON.stringify(o)",
+        "-1403335232 {\"v\":1} | {\"v\":1} | {\"v\":1} | {\"v\":1} | {\"v\":1} | {\"v\":1} | {\"v\":1}",
+    ),
+    (
+        "spread_obj",
+        "var o={get v(){return 1},w:2}",
+        "var c={...o};return c.v+c.w",
+        "-1498672064 3 | 3 | 3 | 3 | 3 | 3 | 3",
+    ),
+    (
+        "assign_getter",
+        "var h=0;var o={get v(){return ++h}}",
+        "return Object.assign({},o).v===h",
+        "453093012 true | true | true | true | true | true | true",
+    ),
+    (
+        "keys_order",
+        "var o={b:1,2:1,a:1,1:1}",
+        "return Object.keys(o).join()",
+        "-230965632 1,2,b,a | 1,2,b,a | 1,2,b,a | 1,2,b,a | 1,2,b,a | 1,2,b,a | 1,2,b,a",
+    ),
+    (
+        "forin_shadow",
+        "var o=Object.create({a:1,b:2});o.a=3",
+        "var s='';for(var k in o)s+=k;return s",
+        "462971436 ab | ab | ab | ab | ab | ab | ab",
+    ),
+    (
+        "forin_del",
+        "var o=0",
+        "var q={a:1,b:2,c:3},s='';for(var k in q){delete q.b;s+=k}return s",
+        "-1723785512 ac | ac | ac | ac | ac | ac | ac",
+    ),
+    (
+        "delete_ret",
+        "var o=Object.freeze({a:1})",
+        "return delete o.a",
+        "351295808 false | false | false | false | false | false | false",
+    ),
+    (
+        "in_op",
+        "var o={a:undefined}",
+        "return ('a' in o)+''+('b' in o)+('toString' in o)",
+        "-1205359808 truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue | truefalsetrue",
+    ),
+    (
+        "typeof_all",
+        "var o=[1,'',true,null,undefined,Symbol(),1n,{},function(){},class{}]",
+        "return typeof o[i%10]",
+        "-406979346 number | string | boolean | number | function | string | function",
+    ),
+    (
+        "comma_seq",
+        "var o=0",
+        "return (o++,o++,o)",
+        "-374490752 2 | 2 | 2 | 2 | 2 | 2 | 2",
+    ),
+    (
+        "postfix_str",
+        "var o={v:'5'}",
+        "var r=o.v++;var t=typeof r;o.v='5';return t+r",
+        "-424515840 number5 | number5 | number5 | number5 | number5 | number5 | number5",
+    ),
+    (
+        "prefix_undef",
+        "var o={}",
+        "o.c=undefined;return ++o.c",
+        "-1942708544 NaN | NaN | NaN | NaN | NaN | NaN | NaN",
+    ),
+    (
+        "int_neg_zero",
+        "var o=0",
+        "return 1/(0*-i)+','+1/(-0+0)+','+1/Math.round(-0.2)",
+        "805960928 -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity | -Infinity,Infinity,-Infinity",
+    ),
+    (
+        "int_min",
+        "var o={v:-2147483648}",
+        "return (-o.v)+','+Math.abs(o.v)+','+(o.v-1)+','+(o.v/-1)+','+(o.v%-1)",
+        "-954198184 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0 | 2147483648,2147483648,-2147483649,2147483648,0",
+    ),
+    (
+        "imul",
+        "var o=0x7fffffff",
+        "return Math.imul(o,i)+','+Math.clz32(i)+','+Math.fround(i/3)",
+        "-1276745347 0,32,0 | 2147483647,31,0.3333333432674408 | -2,30,0.6666666865348816 | -20,27,6.666666507720947 | 2147483499,24,49.66666793823242 | 2147483497,24,50.33333206176758 | 2147483349,23,99.66666412353516",
+    ),
+    (
+        "minmax",
+        "var o=0",
+        "return Math.min(0,-0,i)+','+1/Math.min(0,-0)+','+Math.max()+','+Math.max(NaN,1)+','+Math.min('3',2)",
+        "1023398848 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2 | 0,-Infinity,-Infinity,NaN,2",
+    ),
+    (
+        "round",
+        "var o=0",
+        "return Math.round(i-2.5)+','+Math.round(0.49999999999999994)+','+Math.trunc(-i/2)+','+Math.sign(-i)",
+        "1646429700 -2,0,0,0 | -1,0,0,-1 | 0,0,-1,-1 | 18,0,-10,-1 | 147,0,-74,-1 | 149,0,-75,-1 | 297,0,-149,-1",
+    ),
+    (
+        "parse_nums",
+        "var o=0",
+        "return +'0x1f'+ +''+ +' 5 '+Number('1e3')+(+'1_0')",
+        "-1942708544 NaN | NaN | NaN | NaN | NaN | NaN | NaN",
+    ),
+    (
+        "dv",
+        "var o=new DataView(new ArrayBuffer(8))",
+        "o.setInt16(0,i*300);o.setFloat32(4,i/3,true);return o.getInt16(0)+','+o.getUint8(1)+','+o.getFloat32(4,true)",
+        "-590411001 0,0,0 | 300,44,0.3333333432674408 | 600,88,0.6666666865348816 | 6000,112,6.666666507720947 | -20836,156,49.66666793823242 | -20236,244,50.33333206176758 | 24164,100,99.66666412353516",
+    ),
+    (
+        "dv_oob",
+        "var o=new DataView(new ArrayBuffer(2))",
+        "try{o.getInt32(0)}catch(e){return e.name}",
+        "1459930084 RangeError | RangeError | RangeError | RangeError | RangeError | RangeError | RangeError",
+    ),
+    (
+        "ta_types",
+        "var o=[new Int8Array(1),new Uint8Array(1),new Int16Array(1),new Uint16Array(1),new Int32Array(1),new Uint32Array(1),new Float32Array(1),new Float64Array(1),new Uint8ClampedArray(1)]",
+        "var a=o[i%9];a[0]=i*1e8+.5;return a[0]",
+        "-391031492 0 | 0 | -15872 | -27648 | 2015098112 | 15100000000.5 | -13568",
+    ),
+    (
+        "ta_nan",
+        "var o=new Int32Array(1)",
+        "o[0]=NaN;var a=o[0];o[0]=Infinity;var b=o[0];o[0]='7';return a+','+b+','+o[0]",
+        "-46466496 0,0,7 | 0,0,7 | 0,0,7 | 0,0,7 | 0,0,7 | 0,0,7 | 0,0,7",
+    ),
+    (
+        "ta_undef",
+        "var o=new Float64Array(1)",
+        "o[0]=undefined;return o[0]",
+        "-1942708544 NaN | NaN | NaN | NaN | NaN | NaN | NaN",
+    ),
+    (
+        "ta_obj",
+        "var h=0;var o=new Uint8Array(1)",
+        "o[0]={valueOf(){h++;return 300}};return o[0]+h",
+        "771640142 45 | 2671 | -1867334386 | 973198457 | 139299685 | -137524750 | -806697018",
+    ),
+    (
+        "ta_oob_set",
+        "var h=0;var o=new Uint8Array(1)",
+        "o[5]={valueOf(){h++;return 1}};return h+','+o[5]",
+        "-1401238529 1,undefined | 1177988853,undefined | -828342505,undefined | -1683892570,undefined | -761305292,undefined | 589489725,undefined | 2001813822,undefined",
+    ),
+    (
+        "ta_neg_idx",
+        "var o=new Uint8Array(2)",
+        "o[-1]=5;o['1.5']=3;return o[-1]+','+o['1.5']+Object.keys(o)",
+        "-1271269716 undefined,undefined0,1 | undefined,undefined0,1 | undefined,undefined0,1 | undefined,undefined0,1 | undefined,undefined0,1 | undefined,undefined0,1 | undefined,undefined0,1",
+    ),
+    (
+        "ta_big",
+        "var o=new BigInt64Array(1)",
+        "o[0]=BigInt(i)-5n;return o[0]+''",
+        "-562237226 -5 | -4 | -3 | 15 | 144 | 146 | 294",
+    ),
+    (
+        "ta_big_err",
+        "var o=new BigInt64Array(1)",
+        "try{o[0]=1}catch(e){return e.name}",
+        "1359477376 TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError",
+    ),
+    (
+        "ta_resize_len",
+        "var b=new ArrayBuffer(8,{maxByteLength:64});var o=new Uint8Array(b)",
+        "b.resize(1+i%60);return o.length+','+o[i%60]",
+        "-1916511926 1,0 | 2,0 | 3,0 | 21,0 | 30,0 | 32,0 | 60,0",
+    ),
+    (
+        "ta_resize_set",
+        "var b=new ArrayBuffer(8,{maxByteLength:64});var o=new Uint8Array(b)",
+        "b.resize(1+i%60);o[i%60]=7;return o[i%60]",
+        "-1700430016 7 | 7 | 7 | 7 | 7 | 7 | 7",
+    ),
+    (
+        "ta_sub",
+        "var o=new Uint8Array([1,2,3,4])",
+        "return o.subarray(1,3).join()+o.slice(-2).join()",
+        "-664708904 2,33,4 | 2,33,4 | 2,33,4 | 2,33,4 | 2,33,4 | 2,33,4 | 2,33,4",
+    ),
+    (
+        "opt_call",
+        "var o={m(){return this===o}}",
+        "return o.m?.()+''+o.n?.()+o?.m()",
+        "669019136 trueundefinedtrue | trueundefinedtrue | trueundefinedtrue | trueundefinedtrue | trueundefinedtrue | trueundefinedtrue | trueundefinedtrue",
+    ),
+    (
+        "nullish_assign",
+        "var o={}",
+        "o.a=null;o.a??=i;o.b=0;o.b||=5;o.c=1;o.c&&=6;return o.a+','+o.b+','+o.c",
+        "-1594542710 0,5,6 | 1,5,6 | 2,5,6 | 20,5,6 | 149,5,6 | 151,5,6 | 299,5,6",
+    ),
+    (
+        "label_break",
+        "var o=0",
+        "var s=0;out:for(var a=0;a<3;a++)for(var b=0;b<3;b++){if(b==1)continue out;if(a==2)break out;s+=a*10+b+1}return s",
+        "657218092 12 | 12 | 12 | 12 | 12 | 12 | 12",
+    ),
+    (
+        "finally_override",
+        "var o=0",
+        "return (function(){try{return 1}finally{return 2}})()+''+(function(){for(;;){try{return 1}finally{break}}return 3})()",
+        "-599527508 23 | 23 | 23 | 23 | 23 | 23 | 23",
+    ),
+    (
+        "finally_throw",
+        "var o=0",
+        "try{try{throw 1}finally{throw 2}}catch(e){return e}",
+        "-374490752 2 | 2 | 2 | 2 | 2 | 2 | 2",
+    ),
+    (
+        "catch_scope",
+        "var o=0",
+        "var e=1;try{throw 2}catch(e){var e=3}return e",
+        "749690560 1 | 1 | 1 | 1 | 1 | 1 | 1",
+    ),
+    (
+        "closure_var",
+        "var o=0",
+        "var f=[];for(var k=0;k<3;k++)f.push(()=>k);return f[0]()",
+        "-1498672064 3 | 3 | 3 | 3 | 3 | 3 | 3",
+    ),
+    (
+        "args_strict",
+        "function g(a){'use strict';arguments[0]=9;return a}var o=0",
+        "return g(i)",
+        "1056105788 0 | 1 | 2 | 20 | 149 | 151 | 299",
+    ),
+    (
+        "args_len",
+        "function g(a,b){return arguments.length+','+b}var o=0",
+        "return g()+g(1)+g(1,2,3)",
+        "-312479232 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2 | 0,undefined1,undefined3,2",
+    ),
+    (
+        "args_leak",
+        "function g(){return arguments}var o=0",
+        "var a=g(i,2);a[1]=5;return a.length+a[0]+a[1]",
+        "262033511 7 | 8 | 9 | 27 | 156 | 158 | 306",
+    ),
+    (
+        "rest_fn",
+        "function g(a,...r){return r.length+','+r[0]}var o=0",
+        "return g()+g(1)+g(1,2,3)",
+        "1133210112 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2 | 0,undefined0,undefined2,2",
+    ),
+    (
+        "tagged",
+        "var o=null;function g(s){var r=o===s;o=s;return s.raw[0]+r}",
+        "var r=g`a\\n${i}`;return i<2?0:r",
+        "1467284576 0 | 0 | a\\ntrue | a\\ntrue | a\\ntrue | a\\ntrue | a\\ntrue",
+    ),
+    (
+        "template_obj",
+        "var o={toString(){return 't'},valueOf(){return 'v'}}",
+        "return `${o}`+(o+'')",
+        "167851864 tv | tv | tv | tv | tv | tv | tv",
+    ),
+    (
+        "gen_loop",
+        "function*g(n){for(var k=0;k<n;k++){var r=yield k;if(r)k+=r}}var o=0",
+        "var s=0,it=g(6),x=it.next();while(!x.done){s+=x.value;x=it.next(1)}return s",
+        "-576248704 6 | 6 | 6 | 6 | 6 | 6 | 6",
+    ),
+    (
+        "gen_return",
+        "var l;function*g(){try{yield 1;yield 2}finally{l='f'}}var o=0",
+        "l='';for(var x of g())break;return l+x",
+        "594968932 f1 | f1 | f1 | f1 | f1 | f1 | f1",
+    ),
+    (
+        "iter_close_throw",
+        "var l;var o={[Symbol.iterator](){return{next(){return{value:1,done:false}},return(){l='r';return{}}}}}",
+        "l='';try{for(var x of o)throw 5}catch(e){return l+e}",
+        "-1286889980 r5 | r5 | r5 | r5 | r5 | r5 | r5",
+    ),
+    (
+        "proxy_has",
+        "var o=new Proxy({},{has(t,k){return k==='a'},set(t,k,v){t[k]=v*2;return true}})",
+        "o.z=i;return ('a' in o)+''+('b' in o)+o.z",
+        "-1016450168 truefalse0 | truefalse2 | truefalse4 | truefalse40 | truefalse298 | truefalse302 | truefalse598",
+    ),
+    (
+        "date_sub",
+        "var o=new Date(5)",
+        "return new Date(9)-o+','+(+o)+typeof (o+1)",
+        "1858873984 4,5string | 4,5string | 4,5string | 4,5string | 4,5string | 4,5string | 4,5string",
+    ),
+    (
+        "with_",
+        "var o={wx:1}",
+        "return Function('o','i','with(o){wx=i;return wx}')(o,i)",
+        "1056105788 0 | 1 | 2 | 20 | 149 | 151 | 299",
+    ),
+    (
+        "wrap_obj",
+        "var o=new Number(5)",
+        "return o+1+','+(o==5)+(o===5)+(o?1:0)+(-o)",
+        "-1272093576 6,truefalse1-5 | 6,truefalse1-5 | 6,truefalse1-5 | 6,truefalse1-5 | 6,truefalse1-5 | 6,truefalse1-5 | 6,truefalse1-5",
+    ),
+    (
+        "bool_ops",
+        "var o=[0,-0,NaN,'','0',null,undefined,[],{},0n]",
+        "var v=o[i%10];return (!v)+''+(v?1:2)+typeof (v||'x')+typeof (v&&'y')",
+        "982915262 true2stringnumber | true2stringnumber | true2stringnumber | true2stringnumber | true2stringbigint | true2stringnumber | true2stringbigint",
+    ),
+];
+
+#[test]
+fn repro03_generated_cases_part1() {
+    run_generated_cases(&REPRO03_GENERATED_CASES[..29]);
+}
+
+#[test]
+fn repro03_generated_cases_part2() {
+    run_generated_cases(&REPRO03_GENERATED_CASES[29..58]);
+}
+
+#[test]
+fn repro03_generated_cases_part3() {
+    run_generated_cases(&REPRO03_GENERATED_CASES[58..87]);
+}
+
+#[test]
+fn repro03_generated_cases_part4() {
+    run_generated_cases(&REPRO03_GENERATED_CASES[87..116]);
+}
+
+#[test]
+fn repro03_generated_cases_part5() {
+    run_generated_cases(&REPRO03_GENERATED_CASES[116..]);
 }
 
 #[test]
@@ -998,5 +1953,754 @@ try { addFn(Symbol(), 1); checks.push("sym+1:no-throw"); } catch (e) { chk("sym+
     for (name, config) in jit_configs() {
         let got = outcome(source, config);
         assert_eq!(got, want, "operator matrix [{name}]");
+    }
+}
+
+#[test]
+fn resizable_buffer_typed_array_length_in_hot_loop() {
+    let source = r#"
+function readLen(ta) {
+  var s = 0;
+  for (var i = 0; i < 200; i++) s += ta.length;
+  return s;
+}
+var fixed = new Int32Array(4);
+var rab = new ArrayBuffer(16, { maxByteLength: 64 });
+var tracking = new Int32Array(rab);
+var fixedView = new Int32Array(rab, 0, 2);
+var r0 = readLen(fixed);
+rab.resize(32);
+var r1 = readLen(tracking);
+rab.resize(4);
+var r2 = readLen(tracking);
+var r3 = readLen(fixedView);
+rab.resize(16);
+var r4 = readLen(tracking);
+var r5 = readLen(fixedView);
+[r0, r1, r2, r3, r4, r5].join(',');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "resizable length [{name}]");
+    }
+}
+
+#[test]
+fn resizable_buffer_resized_inside_hot_loop() {
+    let source = r#"
+function run() {
+  var rab = new ArrayBuffer(16, { maxByteLength: 64 });
+  var ta = new Int32Array(rab);
+  for (var i = 0; i < ta.length; i++) ta[i] = i + 1;
+  var out = [];
+  var sum = 0;
+  for (var i = 0; i < 300; i++) {
+    if (i === 100) {
+      rab.resize(32);
+      ta[6] = 77;
+    } else if (i === 200) {
+      rab.resize(8);
+    }
+    var len = ta.length;
+    var v = ta[6];
+    sum += len + (v === undefined ? -1 : v);
+    if (i === 0 || i === 99 || i === 100 || i === 199 || i === 200 || i === 299) {
+      out.push(len + ':' + v + ':' + ta[0]);
+    }
+  }
+  return sum + '|' + out.join(',');
+}
+run();
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "resizable in loop [{name}]");
+    }
+}
+
+#[test]
+fn detachable_buffer_detached_inside_hot_loop() {
+    let source = r#"
+function run() {
+  var ab = new ArrayBuffer(16);
+  var ta = new Int32Array(ab);
+  for (var i = 0; i < ta.length; i++) ta[i] = i + 10;
+  var out = [];
+  var sum = 0;
+  for (var i = 0; i < 300; i++) {
+    if (i === 150) {
+      ab.transfer();
+    }
+    var len = ta.length;
+    var v = ta[1];
+    sum += len + (v === undefined ? -1 : v);
+    if (i === 0 || i === 149 || i === 150 || i === 299) {
+      out.push(len + ':' + v);
+    }
+  }
+  return sum + '|' + out.join(',');
+}
+run();
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "detach in loop [{name}]");
+    }
+}
+
+#[test]
+fn global_setter_mutates_state() {
+    let source = r#"
+var h = 0;
+Object.defineProperty(globalThis, 'gsMut', {
+  set(x) { h += x; },
+  get() { return h; },
+  configurable: true
+});
+function step(i) {
+  gsMut = i;
+  return gsMut;
+}
+var sum = 0;
+for (var i = 0; i < 300; i++) {
+  sum += step(i);
+}
+sum + ':' + h;
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "global setter mutates [{name}]");
+    }
+}
+
+#[test]
+fn global_setter_throws_caught_and_uncaught() {
+    let caught = r#"
+Object.defineProperty(globalThis, 'gsThrow', {
+  set(x) { if (x >= 150) throw new RangeError('boom:' + x); },
+  configurable: true
+});
+function step(i) {
+  try {
+    gsThrow = i;
+    return 'ok';
+  } catch (e) {
+    return e.name + ':' + e.message;
+  }
+}
+var log = [];
+for (var i = 0; i < 300; i++) {
+  var r = step(i);
+  if (i === 0 || i === 149 || i === 150 || i === 299) log.push(r);
+}
+log.join('|');
+"#;
+    let want = outcome(caught, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(caught, config);
+        assert_eq!(got, want, "global setter caught throw [{name}]");
+    }
+
+    let uncaught = r#"
+Object.defineProperty(globalThis, 'gsUncaught', {
+  set(x) { if (x === 200) throw new TypeError('fatal'); },
+  configurable: true
+});
+function step(i) {
+  gsUncaught = i;
+}
+for (var i = 0; i < 300; i++) {
+  step(i);
+}
+'unreachable';
+"#;
+    let want = outcome(uncaught, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(uncaught, config);
+        assert_eq!(got, want, "global setter uncaught throw [{name}]");
+    }
+}
+
+#[test]
+fn global_setter_defines_another_global() {
+    let source = r#"
+Object.defineProperty(globalThis, 'gsDef', {
+  set(x) { globalThis.gsOther = x * 2; },
+  configurable: true
+});
+function step(i) {
+  gsDef = i;
+  return gsOther;
+}
+var sum = 0;
+for (var i = 0; i < 300; i++) {
+  sum += step(i);
+}
+sum;
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "global setter defines global [{name}]");
+    }
+}
+
+#[test]
+fn global_typeof_vs_bare_undeclared_hot() {
+    let source = r#"
+function tTypeof() {
+  return typeof nopeTypeofGlobal;
+}
+function tBare() {
+  try {
+    return nopeBareGlobal;
+  } catch (e) {
+    return e.name;
+  }
+}
+var out = [];
+for (var i = 0; i < 300; i++) {
+  var a = tTypeof();
+  var b = tBare();
+  if (i === 0 || i === 150 || i === 299) out.push(a + ':' + b);
+}
+out.join('|');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "typeof vs bare undeclared [{name}]");
+    }
+}
+
+#[test]
+fn global_delete_read_redefine_hot() {
+    let source = r#"
+globalThis.gdHot = 10;
+function readGd() {
+  try {
+    return gdHot;
+  } catch (e) {
+    return e.name;
+  }
+}
+var out = [];
+for (var i = 0; i < 300; i++) {
+  if (i === 100) delete globalThis.gdHot;
+  if (i === 200) globalThis.gdHot = 42;
+  var r = readGd();
+  if (i === 0 || i === 99 || i === 100 || i === 199 || i === 200 || i === 299) {
+    out.push(String(r));
+  }
+}
+out.join('|');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "global delete read redefine [{name}]");
+    }
+}
+
+#[test]
+fn global_readonly_strict_vs_sloppy_hot() {
+    let source = r#"
+Object.defineProperty(globalThis, 'gRoSloppy', { value: 1, configurable: true });
+Object.defineProperty(globalThis, 'gRoStrict', { value: 2, configurable: true });
+function writeSloppy() {
+  gRoSloppy = 99;
+  return gRoSloppy;
+}
+function writeStrict() {
+  'use strict';
+  try {
+    gRoStrict = 99;
+    return 'no';
+  } catch (e) {
+    return e.name + ':' + gRoStrict;
+  }
+}
+var out = [];
+for (var i = 0; i < 300; i++) {
+  var a = writeSloppy();
+  var b = writeStrict();
+  if (i === 0 || i === 150 || i === 299) out.push(a + '|' + b);
+}
+out.join(',');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "global readonly strict vs sloppy [{name}]");
+    }
+}
+
+#[test]
+fn to_numeric_inc_dec_edges() {
+    let source = r#"
+function runUpdates(v) {
+  var a = v, b = v, c = v, d = v;
+  var r1 = a++;
+  var r2 = ++b;
+  var r3 = c--;
+  var r4 = --d;
+  return [
+    Object.is(r1, -0) ? '-0' : String(r1),
+    Object.is(a, -0) ? '-0' : String(a),
+    Object.is(r2, -0) ? '-0' : String(r2),
+    Object.is(b, -0) ? '-0' : String(b),
+    Object.is(r3, -0) ? '-0' : String(r3),
+    Object.is(c, -0) ? '-0' : String(c),
+    Object.is(r4, -0) ? '-0' : String(r4),
+    Object.is(d, -0) ? '-0' : String(d),
+  ].join(',');
+}
+function runObj(tag) {
+  var calls = 0;
+  var o = { valueOf: function() { calls++; return 7; } };
+  var x = o;
+  var r = tag === 0 ? x++ : tag === 1 ? ++x : tag === 2 ? x-- : --x;
+  return r + ':' + x + ':' + calls;
+}
+var vals = [0, -0, 2147483647, -2147483648, 1.5, -2.5, 10n, 0n, "5", "", NaN, undefined];
+var out = [];
+for (var iter = 0; iter < 150; iter++) {
+  var snap = [];
+  for (var i = 0; i < vals.length; i++) {
+    snap.push(runUpdates(vals[i]));
+  }
+  for (var t = 0; t < 4; t++) {
+    snap.push(runObj(t));
+  }
+  if (iter === 0 || iter === 149) out.push(snap.join('|'));
+}
+out.join('||');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "to_numeric inc/dec edges [{name}]");
+    }
+}
+
+#[test]
+fn postfix_counter_typed_array_and_array() {
+    let source = r#"
+function writeU8Postfix(o, n) {
+  var p = 0;
+  for (var i = 0; i < n; i++) {
+    o[p++] = i & 255;
+  }
+  return p;
+}
+function writeU8Stmt(o, n) {
+  var p = 0;
+  for (var i = 0; i < n; i++) {
+    o[p] = (i * 3) & 255;
+    p++;
+  }
+  return p;
+}
+function readU8Postfix(s, n) {
+  var p = 0, sum = 0;
+  for (var i = 0; i < n; i++) {
+    sum += s[p++];
+  }
+  return sum;
+}
+function writeArrPostfix(a, n) {
+  var p = 0;
+  for (var i = 0; i < n; i++) {
+    a[p++] = i;
+  }
+  return p;
+}
+function writeArrStmt(a, n) {
+  var p = 0;
+  for (var i = 0; i < n; i++) {
+    a[p] = i * 2;
+    p++;
+  }
+  return p;
+}
+function readArrPostfix(a, n) {
+  var p = 0, sum = 0;
+  for (var i = 0; i < n; i++) {
+    sum += a[p++];
+  }
+  return sum;
+}
+var u1 = new Uint8Array(64);
+var u2 = new Uint8Array(64);
+var a1 = new Array(64);
+var a2 = new Array(64);
+var out = 0;
+for (var k = 0; k < 200; k++) {
+  out += writeU8Postfix(u1, 64);
+  out += writeU8Stmt(u2, 64);
+  out += readU8Postfix(u1, 64) + readU8Postfix(u2, 64);
+  out += writeArrPostfix(a1, 64);
+  out += writeArrStmt(a2, 64);
+  out += readArrPostfix(a1, 64) + readArrPostfix(a2, 64);
+}
+out;
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "postfix counter TA and Array [{name}]");
+    }
+}
+
+#[test]
+fn integral_double_index_array_and_typed_array() {
+    let source = r#"
+function readAt(c, k) {
+  return c[k];
+}
+function writeAt(c, k, v) {
+  c[k] = v;
+}
+var arr = [10, 20, 30, 40];
+arr[1.5] = 99;
+var ta = new Uint8Array([5, 6, 7, 8]);
+var out = [];
+for (var i = 0; i < 200; i++) {
+  var k2 = 2.0;
+  var kf = 1.5;
+  var kz = -0.0;
+  var kn = NaN;
+  writeAt(arr, k2, i);
+  writeAt(ta, k2, i & 255);
+  if (i === 0 || i === 199) {
+    out.push([
+      readAt(arr, k2),
+      readAt(arr, kf),
+      readAt(arr, kz),
+      String(readAt(arr, kn)),
+      readAt(ta, k2),
+      String(readAt(ta, kf)),
+      readAt(ta, kz),
+      String(readAt(ta, kn)),
+    ].join(','));
+  }
+}
+out.join('|');
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "integral double index [{name}]");
+    }
+}
+
+#[test]
+fn arrow_callback_throws_mid_iteration() {
+    let caught = r#"
+function run() {
+  var obj = {
+    limit: 3,
+    count: 0,
+    filterThrow(arr) {
+      return arr.filter((x) => {
+        this.count += 1;
+        if (x === this.limit) {
+          throw new Error("boom:" + this.count);
+        }
+        return x > 0;
+      });
+    },
+    mapThrow(arr) {
+      return arr.map((x) => {
+        this.count += 1;
+        if (x === this.limit) {
+          throw new RangeError("map:" + this.count);
+        }
+        return x + this.limit;
+      });
+    },
+    forEachThrow(arr) {
+      arr.forEach((x) => {
+        this.count += 1;
+        if (x === this.limit) {
+          throw "fe:" + this.count;
+        }
+      });
+    }
+  };
+  var arr = [1, 2, 3, 4, 5, 6, 7, 8];
+  var out = [];
+  for (var i = 0; i < 40; i++) {
+    obj.limit = (i === 39) ? 5 : 99;
+    try {
+      out.push(obj.filterThrow(arr).length);
+    } catch (e) {
+      out.push(e.message);
+    }
+    try {
+      out.push(obj.mapThrow(arr).length);
+    } catch (e) {
+      out.push(e.name + ":" + e.message);
+    }
+    try {
+      obj.forEachThrow(arr);
+      out.push("ok");
+    } catch (e) {
+      out.push(e);
+    }
+  }
+  return out.join("|");
+}
+run();
+"#;
+    let want_caught = outcome(caught, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(caught, config);
+        assert_eq!(got, want_caught, "arrow callback throws caught [{name}]");
+    }
+
+    let uncaught = r#"
+var obj = {
+  boomAt: 40,
+  run(arr) {
+    return arr.map((x) => {
+      if (x === this.boomAt) {
+        throw new TypeError("uncaught:" + this.boomAt);
+      }
+      return x * 2;
+    });
+  }
+};
+var arr = [];
+for (var i = 0; i < 64; i++) arr.push(i);
+obj.run(arr);
+"#;
+    let want_uncaught = outcome(uncaught, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(uncaught, config);
+        assert_eq!(
+            got, want_uncaught,
+            "arrow callback throws uncaught [{name}]"
+        );
+    }
+}
+
+#[test]
+fn arrow_callback_bailout_mid_iteration() {
+    let source = r#"
+var obj = {
+  scale: 2,
+  acc: 0,
+  computeMap(arr) {
+    return arr.map((x) => {
+      var v = x * this.scale;
+      this.acc += v;
+      return v;
+    });
+  },
+  computeFilter(arr) {
+    return arr.filter((x) => (x + this.scale) > 20);
+  },
+  computeForEach(arr) {
+    arr.forEach((x) => {
+      this.acc += x + this.scale;
+    });
+  }
+};
+var arr = [];
+for (var i = 0; i < 64; i++) arr.push(i);
+var out = [];
+for (var r = 0; r < 60; r++) {
+  if (r === 40) {
+    obj.scale = 1.5;
+    arr[50] = "7";
+  } else if (r === 50) {
+    obj.scale = 3;
+    arr[10] = 2.25;
+  }
+  var m = obj.computeMap(arr);
+  var f = obj.computeFilter(arr);
+  obj.computeForEach(arr);
+  if (r === 39 || r === 40 || r === 50 || r === 59) {
+    out.push([m[10], m[50], f.length, obj.acc].join(","));
+  }
+}
+out.join("|");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "arrow callback bailout mid-iteration [{name}]");
+    }
+}
+
+#[test]
+fn arrow_callback_mutates_array() {
+    let source = r#"
+var obj = {
+  tag: 100,
+  runFilter(arr) {
+    return arr.filter((x, i, a) => {
+      if (i === 1) a.push(this.tag + i);
+      if (i === 3) a[5] = this.tag + 50;
+      if (i === 4) a.pop();
+      if (i === 6) a.length = 8;
+      return x >= 2;
+    });
+  },
+  runMap(arr) {
+    return arr.map((x, i, a) => {
+      if (i === 0) a.push(this.tag);
+      if (i === 2) a[4] = x + this.tag;
+      if (i === 5) a.length = 6;
+      return x + this.tag;
+    });
+  },
+  runForEach(arr) {
+    var seen = [];
+    arr.forEach((x, i, a) => {
+      seen.push(x);
+      if (i === 1) a[2] = this.tag;
+      if (i === 2) a.push(this.tag + 1);
+      if (i === 4) a.pop();
+      if (i === 5) a.length = 6;
+    });
+    return seen;
+  }
+};
+var out = [];
+for (var k = 0; k < 20; k++) {
+  obj.tag = 100 + k;
+  var a1 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  var a2 = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  var a3 = [10, 20, 30, 40, 50, 60, 70, 80];
+  var r1 = obj.runFilter(a1);
+  var r2 = obj.runMap(a2);
+  var r3 = obj.runForEach(a3);
+  if (k === 0 || k === 19) {
+    out.push([
+      r1.join(","),
+      a1.join(","),
+      r2.join(","),
+      a2.join(","),
+      r3.join(","),
+      a3.join(","),
+    ].join(";"));
+  }
+}
+out.join("|");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "arrow callback mutates array [{name}]");
+    }
+}
+
+#[test]
+fn arrow_callback_nested_builtin() {
+    let source = r#"
+var obj = {
+  offset: 1,
+  min: 2,
+  nestedMap(matrix) {
+    return matrix.map((row) => {
+      return row.map((cell) => cell + this.offset);
+    });
+  },
+  nestedFilter(matrix) {
+    return matrix.filter((row) => {
+      return row.filter((cell) => cell >= this.min).length >= 2;
+    });
+  },
+  nestedForEach(matrix) {
+    var sum = 0;
+    matrix.forEach((row) => {
+      row.forEach((cell) => {
+        sum += cell * this.offset;
+      });
+    });
+    return sum;
+  }
+};
+var matrix = [
+  [1, 2, 3, 4],
+  [0, 1, 0, 1],
+  [2, 2, 2, 2],
+  [5, 0, 6, 0],
+  [1, 1, 1, 1],
+  [3, 4, 5, 6]
+];
+var out = [];
+for (var i = 0; i < 40; i++) {
+  obj.offset = (i % 5) + 1;
+  obj.min = (i % 3) + 1;
+  var m = obj.nestedMap(matrix);
+  var f = obj.nestedFilter(matrix);
+  var s = obj.nestedForEach(matrix);
+  if (i === 0 || i === 39) {
+    out.push([
+      m.map((r) => r.join(".")).join("/"),
+      f.length,
+      s,
+    ].join(","));
+  }
+}
+out.join("|");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "arrow callback nested builtin [{name}]");
+    }
+}
+
+#[test]
+fn self_reentrant_recompile_and_disable_returns_cleanly() {
+    let source = r#"
+function selfMutate(depth, obj, mode) {
+  var before = obj.a + depth;
+  var inner = 0;
+  if (depth > 0) {
+    if (mode === 1) {
+      // Trigger nested calls that cross tier-up thresholds while outer frame stays live.
+      for (var i = 0; i < 60; i++) {
+        inner += selfMutate(0, { a: i }, 0);
+      }
+    } else if (mode === 2) {
+      // Change feedback/shape repeatedly in nested calls to force bailout/recompile/disable.
+      inner += selfMutate(depth - 1, { a: "str" + depth, b: depth }, 2);
+      inner += selfMutate(depth - 1, { x: depth, a: depth * 2 }, 2);
+    } else {
+      inner += selfMutate(depth - 1, obj, 0);
+    }
+  }
+  var after = (typeof obj.a === "number" ? obj.a : obj.a.length) + depth;
+  return before + String(inner).length + after;
+}
+
+var acc = [];
+// Warm up the monomorphic numeric shape first.
+for (var w = 0; w < 80; w++) {
+  acc.push(selfMutate(1, { a: w }, 0));
+}
+// Re-enter with nested loop that drives tier-up/recompilation inside outer call.
+acc.push(selfMutate(1, { a: 7 }, 1));
+// Re-enter with nested calls that change shapes/types to force bailouts/disabling.
+for (var k = 0; k < 20; k++) {
+  acc.push(selfMutate(2, { a: k }, 2));
+}
+// Continue calling after self-disable/recompile.
+acc.push(selfMutate(2, { a: 11 }, 0));
+acc.join(",");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "self re-entrant recompile and disable [{name}]");
     }
 }

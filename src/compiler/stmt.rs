@@ -706,7 +706,18 @@ impl Compiler {
             Stmt::Empty => Ok(()),
             Stmt::Expr(expr) => self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
-                c.compile_expr(expr, tmp)
+                // An expression statement's completion value is discarded, so postfix
+                // `x++`/`x--` is observably identical to prefix `++x`/`--x`.
+                if let Expr::Update {
+                    target,
+                    increment,
+                    prefix: false,
+                } = expr
+                {
+                    c.compile_update(target, *increment, true, tmp)
+                } else {
+                    c.compile_expr(expr, tmp)
+                }
             }),
             Stmt::VarDeclList(decls) => {
                 for d in decls {
@@ -3708,15 +3719,14 @@ impl Compiler {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 // A `for` update's completion value is always discarded (ECMA-262 §14.7.4.3),
-                // so postfix `x++` is observably identical to prefix `++x` (single `IncLocal`
-                // with full `ToNumeric` semantics, avoiding double-`Neg` f64 widening).
+                // so postfix `x++`/`x--` is observably identical to prefix `++x`/`--x`.
                 if let Expr::Update {
                     target,
-                    increment: true,
+                    increment,
                     prefix: false,
                 } = u
                 {
-                    c.compile_update(target, true, true, tmp)
+                    c.compile_update(target, *increment, true, tmp)
                 } else {
                     c.compile_expr(u, tmp)
                 }
@@ -4160,7 +4170,7 @@ impl Compiler {
             dst: keys_reg,
             obj: obj_reg,
         });
-        self.compile_array_iter_loop(labels, kind, pattern, keys_reg, body, result_reg)?;
+        self.compile_array_iter_loop(labels, kind, pattern, (obj_reg, keys_reg), body, result_reg)?;
         self.pop_scope()
     }
 
@@ -4169,7 +4179,7 @@ impl Compiler {
         labels: Vec<String>,
         kind: Option<VarKind>,
         pattern: &Pattern,
-        arr_reg: u16,
+        (obj_reg, arr_reg): (u16, u16),
         body: &Stmt,
         result_reg: Option<u16>,
     ) -> EcmaResult<()> {
@@ -4233,6 +4243,24 @@ impl Compiler {
             target: 0,
         });
 
+        let key_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetIndex {
+            dst: key_reg,
+            obj: arr_reg,
+            key: idx_reg,
+        });
+        let exists_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::ForInHasKey {
+            dst: exists_reg,
+            obj: obj_reg,
+            keys: arr_reg,
+            key: key_reg,
+        });
+        let j_skip_deleted = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: exists_reg,
+            target: 0,
+        });
+
         let is_lexical = matches!(
             kind,
             Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
@@ -4241,24 +4269,20 @@ impl Compiler {
         if is_lexical && self.cur()?.current_scope_has_context() {
             self.cur_mut()?.emit(OpCode::CopyContext);
         }
-        let val_reg = match item_reg {
-            Some(r) => r,
-            None => self.alloc_temp()?,
-        };
-        self.cur_mut()?.emit(OpCode::GetIndex {
-            dst: val_reg,
-            obj: arr_reg,
-            key: idx_reg,
-        });
-        if item_reg.is_some() {
-            self.emit_sync_local(val_reg)?;
-        }
-        if item_reg.is_none() {
+        if let Some(r) = item_reg {
+            if r != key_reg {
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: r,
+                    src: key_reg,
+                });
+            }
+            self.emit_sync_local(r)?;
+        } else {
             let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
             if flip_script {
                 self.cur_mut()?.is_script = false;
             }
-            let bind_res = self.emit_bind_pattern(pattern, val_reg, kind);
+            let bind_res = self.emit_bind_pattern(pattern, key_reg, kind);
             if flip_script {
                 self.cur_mut()?.is_script = true;
             }
@@ -4271,6 +4295,7 @@ impl Compiler {
         };
         body_res?;
         let update_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_skip_deleted, update_start);
         let one = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::LoadSmi { dst: one, val: 1 });
         self.cur_mut()?.emit(OpCode::Add {

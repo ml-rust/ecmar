@@ -325,7 +325,7 @@ pub struct JitHelpers {
     /// IEEE-754 `cos(x)` leaf helper (never allocates, GCs, or throws).
     pub math_cos: extern "C" fn(f64) -> f64,
     /// Reads a global variable by constant-pool name index.
-    pub get_global: extern "C" fn(*mut JitContext, u32) -> u64,
+    pub get_global: extern "C" fn(*mut JitContext, u32, u32) -> u64,
     /// Writes a global variable by constant-pool name index.
     pub set_global: extern "C" fn(*mut JitContext, u32, u64) -> i32,
     /// Reads a named property via `Vm::get_prop_ic`.
@@ -1090,25 +1090,25 @@ pub extern "C" fn jit_math_cos(x: f64) -> f64 {
     x.cos()
 }
 
-/// Reads a global binding by constant-pool index `name_idx`, populating `proto_global_ic`.
+/// Reads a global binding by constant-pool index `name_idx`, populating `proto_global_ic`
+/// for plain global bindings.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
+pub extern "C" fn jit_get_global(
+    ctx: *mut JitContext,
+    name_idx: u32,
+    allow_missing_for_typeof: u32,
+) -> u64 {
     with_ctx_vm_rooted(
         ctx,
-        JsValue::undefined().to_bits(),
+        JsValue::empty().to_bits(),
         |vm, _frame_idx, proto_id| {
             let p_idx = proto_id as usize;
             let n_idx = name_idx as usize;
             let epoch = vm.global_epoch;
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
-            let val = if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
-                vm.modules
-                    .get(mod_url)
-                    .copied()
-                    .map(JsValue::from_handle)
-                    .unwrap_or_else(JsValue::undefined)
-            } else if let Some(v) = vm.globals.get(name).copied() {
+            let val = vm.get_global_value(name, allow_missing_for_typeof != 0)?;
+            if vm.is_cacheable_plain_global(name) {
                 if vm.proto_global_ic.len() <= p_idx {
                     vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                 }
@@ -1127,20 +1127,10 @@ pub extern "C" fn jit_get_global(ctx: *mut JitContext, name_idx: u32) -> u64 {
                         );
                     }
                     if let Some(slot) = row.get_mut(n_idx) {
-                        *slot = GlobalIcEntry { epoch, value: v };
+                        *slot = GlobalIcEntry { epoch, value: val };
                     }
                 }
-                v
-            } else {
-                let name_owned = name.to_owned();
-                if !vm.global_this.is_undefined()
-                    && vm.has_property_str(vm.global_this, &name_owned)
-                {
-                    vm.get_property(vm.global_this, &name_owned)?
-                } else {
-                    JsValue::undefined()
-                }
-            };
+            }
             Ok(val.to_bits())
         },
     )
@@ -1151,57 +1141,12 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
         let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
-        let name = name_arc.as_deref().unwrap_or("").to_owned();
-        if vm.global_consts.contains(&name) && vm.globals.contains_key(&name) {
-            return Err(EcmaError::TypeError(format!(
-                "Assignment to constant variable '{name}'"
-            )));
-        }
+        let name = name_arc.as_deref().unwrap_or("");
         let is_strict = vm
             .protos
             .get(proto_id as usize)
             .is_some_and(|p| p.is_strict);
-        let is_readonly = vm.global_this.as_handle().is_some_and(|gt| {
-            match vm.heap.get_property_descriptor(gt, &name, &vm.shapes) {
-                Some((_, desc)) => match desc.kind {
-                    crate::property::PropertyKind::Data => !desc.attrs.writable,
-                    crate::property::PropertyKind::Accessor { setter, .. } => setter.is_none(),
-                },
-                None => matches!(name.as_str(), "NaN" | "Infinity" | "undefined"),
-            }
-        });
-        if is_readonly {
-            if is_strict {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot assign to read only property '{name}' of object"
-                )));
-            }
-            return Ok(0);
-        }
-        let is_new = if let Some(slot) = vm.globals.get_mut(&name) {
-            *slot = val;
-            false
-        } else if is_strict && frame_idx > 0 {
-            return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
-        } else {
-            vm.globals.insert(name.clone(), val);
-            true
-        };
-        if let Some(gt) = vm.global_this.as_handle() {
-            if vm.heap.get_own_property(gt, &name, &vm.shapes).is_some() {
-                let _ = vm.heap.set_property(gt, &name, val, &mut vm.shapes);
-                vm.heap.refresh_fast_meta(gt);
-            } else if is_new {
-                let desc = crate::property::PropertyDescriptor::data(
-                    crate::property::PropertyAttributes::new(true, true, true),
-                );
-                let _ = vm
-                    .heap
-                    .define_property(gt, &name, val, desc, &mut vm.shapes);
-                vm.heap.refresh_fast_meta(gt);
-            }
-        }
-        vm.bump_global_epoch();
+        vm.set_global_value(name, val, is_strict, frame_idx == 0)?;
         Ok(0)
     })
 }
@@ -2092,6 +2037,7 @@ fn eval_bigint_binop(
         15 => Ok(ba.neg()),
         16 => Ok(ba.bit_not()),
         17 => Ok(ba.add(&crate::bigint::JsBigInt::Small(1))),
+        18 => Ok(ba.sub(&crate::bigint::JsBigInt::Small(1))),
         _ => Err(EcmaError::TypeError("Invalid BigInt binary op".into())),
     }
 }
@@ -2100,7 +2046,7 @@ fn eval_bigint_binop(
 ///
 /// Op codes: `0 = Add, 1 = Sub, 2 = Mul, 3 = Div, 4 = Mod, 5 = BitAnd, 6 = BitOr, 7 = BitXor,
 /// 8 = Shl, 9 = Shr, 10 = Lt, 11 = LtEq, 12 = Gt, 13 = GtEq, 14 = StrictEq, 15 = Neg,
-/// 16 = BitNot, 17 = Inc`. Unary ops ignore `b_bits` (pass the operand twice). Comparisons
+/// 16 = BitNot, 17 = Inc, 18 = Dec`. Unary ops ignore `b_bits` (pass the operand twice). Comparisons
 /// return raw `0`/`1` and never allocate. Returns `TAG_EMPTY` when either operand is not a
 /// `BigInt` handle so the caller can deopt.
 ///
@@ -3554,6 +3500,59 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     })
 }
 
+/// Executes a `CompiledNativeFn` referenced by raw pointer without cloning its `Arc`.
+///
+/// Extracts any inlined deopt outer resume PC (and inlined frame proto IDs for errors)
+/// before returning so callers can clear `Vm::jit_retired_code` immediately in
+/// `end_jit_entry` once `jit_ctx_depth` reaches zero.
+///
+/// # Contract
+/// Callers must guarantee `compiled_ptr` remains alive for the full duration of this
+/// call (including re-entrant execution inside `execute_raw`). This holds while
+/// `Vm::jit_ctx_depth > 0` because every site that replaces or drops a
+/// `CompiledNativeFn` pushes the old `Arc` into `Vm::jit_retired_code`.
+#[inline]
+pub(crate) fn exec_compiled_raw(
+    compiled_ptr: *const crate::jit::CompiledNativeFn,
+    ctx: *mut JitContext,
+) -> (crate::jit::JitOutcome, u32, Option<Vec<u32>>) {
+    // SAFETY: Caller guarantees `compiled_ptr` stays alive via `Vm::jit_retired_code`
+    // while `Vm::jit_ctx_depth > 0` across `execute_raw` and the deopt lookup below.
+    let outcome = unsafe { (*compiled_ptr).execute_raw(ctx) };
+    let (effective_pc, inlined_protos) = match outcome {
+        crate::jit::JitOutcome::Error { resume_pc }
+        | crate::jit::JitOutcome::Bailout { resume_pc } => {
+            let deopt_site_id = if ctx.is_null() {
+                u32::MAX
+            } else {
+                // SAFETY: `ctx` points to `Vm::jit_ctx` and no `&mut JitContext` exists
+                // after `execute_raw` returns.
+                unsafe { (*ctx).deopt_site_id }
+            };
+            // SAFETY: Same lifetime guarantee as `execute_raw` above.
+            let deopt_sites = unsafe { (*compiled_ptr).deopt_sites() };
+            if deopt_site_id != u32::MAX
+                && let Some(site) = deopt_sites.get(deopt_site_id as usize)
+            {
+                let outer_pc = site.frames.first().map_or(resume_pc, |f| f.resume_pc);
+                let inlined = if matches!(outcome, crate::jit::JitOutcome::Error { .. })
+                    && site.frames.len() > 1
+                {
+                    Some(site.frames[1..].iter().map(|df| df.proto_id).collect())
+                } else {
+                    None
+                };
+                (outer_pc, inlined)
+            } else {
+                (resume_pc, None)
+            }
+        }
+        crate::jit::JitOutcome::Value(_) | crate::jit::JitOutcome::FuelExhausted { .. } => {
+            (0, None)
+        }
+    };
+    (outcome, effective_pc, inlined_protos)
+}
 #[cfg(all(test, feature = "jit"))]
 mod tests {
     use crate::{EcmaResult, Realm, VmConfig};

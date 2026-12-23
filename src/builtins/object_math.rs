@@ -701,10 +701,7 @@ fn obj_proto_property_is_enumerable(
                     arg0
                 } else if let Ok(id) = key[crate::vm::SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
                     let desc = vm.symbol_description(id);
-                    let sym_h = vm.heap.alloc(HeapObject::Symbol(crate::heap::JsSymbol {
-                        id,
-                        description: desc,
-                    }))?;
+                    let sym_h = vm.symbol_for_id(id, desc)?;
                     JsValue::from_handle(sym_h)
                 } else {
                     vm.heap.alloc_string(key.clone())?
@@ -2476,6 +2473,11 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, JsValue::undefined(), desc, &mut vm.shapes)?;
+        if Some(target) == vm.global_this.as_handle() {
+            vm.global_non_plain.insert(key.to_owned());
+            vm.globals.remove(key);
+            vm.bump_global_epoch();
+        }
     } else {
         let value = own_value
             .or_else(|| existing.filter(|_| !existing_accessor).map(|(v, _)| v))
@@ -2493,6 +2495,18 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
+        if Some(target) == vm.global_this.as_handle() {
+            if !writable {
+                vm.global_non_plain.insert(key.to_owned());
+                vm.globals.remove(key);
+            } else {
+                vm.global_non_plain.remove(key);
+                if let Some(slot) = vm.globals.get_mut(key) {
+                    *slot = value;
+                }
+            }
+            vm.bump_global_epoch();
+        }
         if let Some((arr_h, idx)) = array_elem {
             let wrote = if let Some(mut a) = vm.heap.array_mut(arr_h)
                 && let Some(slot) = a.get_mut(idx as usize)
@@ -4355,13 +4369,7 @@ fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
         && let Ok(id) = id_str.parse::<u64>()
     {
         let description = vm.symbol_description(id);
-        return vm
-            .heap
-            .alloc(HeapObject::Symbol(crate::heap::JsSymbol {
-                id,
-                description,
-            }))
-            .map(JsValue::from_handle);
+        return vm.symbol_for_id(id, description).map(JsValue::from_handle);
     }
     vm.heap.alloc_string(key.to_string())
 }
@@ -4422,6 +4430,10 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                     )?;
                 }
                 vm.heap.seal_object(bag, &mut vm.shapes)?;
+                if Some(bag) == vm.global_this.as_handle() {
+                    vm.global_this_sealed = true;
+                    vm.bump_global_epoch();
+                }
             }
             _ => {}
         }
@@ -4461,6 +4473,10 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             | HeapKind::Iterator => {
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.prevent_extensions(bag);
+                if Some(bag) == vm.global_this.as_handle() {
+                    vm.global_this_sealed = true;
+                    vm.bump_global_epoch();
+                }
             }
             _ => {}
         }
@@ -4938,6 +4954,10 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     )?;
                 }
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
+                if Some(bag) == vm.global_this.as_handle() {
+                    vm.global_this_sealed = true;
+                    vm.bump_global_epoch();
+                }
             }
             HeapKind::TypedArray => {
                 if let Some(ta) = vm.heap.typed_array(th) {

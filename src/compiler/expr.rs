@@ -1234,69 +1234,28 @@ impl Compiler {
     fn emit_update_numeric(
         &mut self,
         old: u16,
-        one: u16,
         increment: bool,
         prefix: bool,
         dst: u16,
     ) -> EcmaResult<u16> {
         let updated = if prefix { dst } else { old };
-        if increment {
-            if prefix {
-                self.cur_mut()?.emit(OpCode::IncLocal { dst: old });
-                self.cur_mut()?.emit(OpCode::Move {
-                    dst: updated,
-                    src: old,
-                });
-            } else {
-                // Double negation performs ToNumeric(old) while calling ToPrimitive("number")
-                // at most once and preserving -0, NaN, Infinity, BigInt, and Symbol errors.
-                self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
-                self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
-                self.cur_mut()?.emit(OpCode::Move { dst, src: old });
-                self.cur_mut()?.emit(OpCode::IncLocal { dst: old });
-            }
-            return Ok(updated);
-        }
-
-        let ty = self.alloc_temp()?;
-        let bi_str_idx = self.cur_mut()?.add_string_const("bigint")?;
-        let bi_one_idx = self
-            .cur_mut()?
-            .add_const(Constant::BigInt(crate::bigint::JsBigInt::Small(1)))?;
-        self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
-        self.cur_mut()?.emit(OpCode::Neg { dst: old, src: old });
-        if !prefix {
+        let step_op = if increment {
+            OpCode::IncLocal { dst: old }
+        } else {
+            OpCode::DecLocal { dst: old }
+        };
+        if prefix {
+            self.cur_mut()?.emit(step_op);
+            self.cur_mut()?.emit(OpCode::Move {
+                dst: updated,
+                src: old,
+            });
+        } else {
+            self.cur_mut()?
+                .emit(OpCode::ToNumeric { dst: old, src: old });
             self.cur_mut()?.emit(OpCode::Move { dst, src: old });
+            self.cur_mut()?.emit(step_op);
         }
-        self.cur_mut()?.emit(OpCode::Typeof { dst: one, src: old });
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: ty,
-            idx: bi_str_idx,
-        });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: one,
-            a: one,
-            b: ty,
-        });
-        let j_bi = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-            cond: one,
-            target: 0,
-        });
-        self.cur_mut()?.emit(OpCode::LoadSmi { dst: one, val: 1 });
-        let j_sub = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-        let bi_target = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_bi, bi_target);
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: one,
-            idx: bi_one_idx,
-        });
-        let sub_target = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_sub, sub_target);
-        self.cur_mut()?.emit(OpCode::Sub {
-            dst: updated,
-            a: old,
-            b: one,
-        });
         Ok(updated)
     }
 
@@ -1308,7 +1267,6 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let one = self.alloc_temp()?;
         let old = self.alloc_temp()?;
         let res = match target {
             Expr::Member {
@@ -1318,7 +1276,7 @@ impl Compiler {
                 self.compile_expr(object, obj_reg)?;
                 if property.starts_with('#') {
                     self.emit_get_private(old, obj_reg, property)?;
-                    let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
+                    let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                     self.emit_set_private(obj_reg, property, updated)?;
                 } else {
                     let name_idx = self.cur_mut()?.add_string_const(property)?;
@@ -1329,7 +1287,7 @@ impl Compiler {
                         name_idx,
                         ic_idx: get_ic,
                     });
-                    let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
+                    let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                     let set_ic = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
@@ -1363,7 +1321,7 @@ impl Compiler {
                     obj: obj_reg,
                     key: key_reg,
                 });
-                let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
+                let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                 self.cur_mut()?.emit(OpCode::SetIndex {
                     obj: obj_reg,
                     key: key_reg,
@@ -1373,7 +1331,7 @@ impl Compiler {
             }
             _ => {
                 self.compile_expr(target, old)?;
-                let updated = self.emit_update_numeric(old, one, increment, prefix, dst)?;
+                let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                 self.emit_write_target(target, updated)
             }
         };
@@ -3013,7 +2971,15 @@ impl Compiler {
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
                     if has_spread {
                         let args_arr = self.alloc_temp()?;
-                        self.compile_call_args_array(args, args_arr)?;
+                        if let [CallArg::Spread(Expr::Ident(name))] = args
+                            && name == "__ecmar_super_args"
+                        {
+                            // ES2024 §15.7.14: default derived constructor forwards its
+                            // argument list directly without invoking @@iterator.
+                            self.emit_read_ident(name, args_arr)?;
+                        } else {
+                            self.compile_call_args_array(args, args_arr)?;
+                        }
                         self.cur_mut()?.emit(OpCode::SuperCallSpread {
                             dst,
                             this_reg,

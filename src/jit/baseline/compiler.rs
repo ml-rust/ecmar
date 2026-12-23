@@ -67,10 +67,12 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::StoreCtx { src: dst, .. }
         | OpCode::StoreCtxChecked { src: dst, .. }
         | OpCode::IncLocal { dst }
+        | OpCode::DecLocal { dst }
         | OpCode::Return { src: dst }
         | OpCode::JumpIfFalse { cond: dst, .. }
         | OpCode::JumpIfTrue { cond: dst, .. } => has(dst),
         OpCode::Move { dst, src }
+        | OpCode::ToNumeric { dst, src }
         | OpCode::Not { dst, src }
         | OpCode::Neg { dst, src }
         | OpCode::Typeof { dst, src }
@@ -645,7 +647,7 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
-        fn emit_get_global(&mut self, pc: u32, dst: u16, name_idx: u16) {
+        fn emit_get_global(&mut self, proto: &FunctionProto, pc: u32, dst: u16, name_idx: u16) {
             self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_LEN);
             self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
             self.a.cmp_rr(Reg::Rcx, Reg::Rax);
@@ -670,9 +672,15 @@ mod x86_64_impl {
             self.a.patch_rel32(s1, slow_pos);
             self.a.patch_rel32(s2, slow_pos);
             self.a.patch_rel32(s3, slow_pos);
+            let allow_missing_for_typeof = matches!(
+                proto.code.get((pc + 1) as usize),
+                Some(OpCode::Typeof { src, .. }) if *src == dst
+            );
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_ri32(Reg::Rsi, u32::from(name_idx));
+            self.a
+                .mov_ri32(Reg::Rdx, u32::from(allow_missing_for_typeof));
             self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
             self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_GET_GLOBAL);
             self.a.call_r(Reg::Rax);
@@ -2678,6 +2686,42 @@ mod x86_64_impl {
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
         }
+        fn emit_dec_local(&mut self, pc: u32, dst: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(dst));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            self.a.sub_ri32(Reg::Rax, 1);
+            let ovf = self.a.jcc_rel32(Cond::O);
+            self.emit_store_smi_rax(dst);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(ovf, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        fn emit_to_numeric(&mut self, pc: u32, dst: u16, src: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            self.a.mov_rr(Reg::Rdx, Reg::Rax);
+            self.a.and_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_ri64(Reg::R9, TAG_INT);
+            self.a.cmp_rr(Reg::Rdx, Reg::R9);
+            let slow = self.a.jcc_rel32(Cond::A);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(slow, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
 
         fn emit_loop_back(&mut self, target: u32) {
             // Skip decrement when fuel is unlimited (`u64::MAX`).
@@ -2798,7 +2842,7 @@ mod x86_64_impl {
                     e.a.mov_rm(Reg::Rax, REGS, reg_off(src));
                     e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 }
-                OpCode::GetGlobal { dst, name_idx } => e.emit_get_global(pc, dst, name_idx),
+                OpCode::GetGlobal { dst, name_idx } => e.emit_get_global(proto, pc, dst, name_idx),
                 OpCode::SetGlobal { name_idx, src } => e.emit_set_global(pc, name_idx, src),
                 OpCode::GetPropIc {
                     dst,
@@ -2868,6 +2912,8 @@ mod x86_64_impl {
                     e.exit_ok_patches.push(j);
                 }
                 OpCode::IncLocal { dst } => e.emit_inc_local(pc, dst),
+                OpCode::DecLocal { dst } => e.emit_dec_local(pc, dst),
+                OpCode::ToNumeric { dst, src } => e.emit_to_numeric(pc, dst, src),
                 OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
                     e.emit_smi_binary_f64(
                         pc,

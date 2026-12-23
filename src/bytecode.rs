@@ -378,6 +378,17 @@ pub enum OpCode {
         /// Object register.
         obj: u16,
     },
+    /// Returns `true` if `key` still exists on `obj` during `for..in` enumeration.
+    ForInHasKey {
+        /// Destination register receiving a boolean.
+        dst: u16,
+        /// Target object register.
+        obj: u16,
+        /// Key array register returned by `ObjectKeys`.
+        keys: u16,
+        /// Key string register.
+        key: u16,
+    },
     /// Attaches a method to a class constructor or its `.prototype`.
     AttachMethod {
         /// Constructor closure register.
@@ -429,6 +440,20 @@ pub enum OpCode {
     IncLocal {
         /// Register incremented in place.
         dst: u16,
+    },
+    /// Tier-1 superinstruction decrementing integer local `dst` by 1.
+    DecLocal {
+        /// Register decremented in place.
+        dst: u16,
+    },
+    /// Converts `src` via ES2024 `ToNumeric` and writes the result to `dst`.
+    ///
+    /// Preserves `int`, `f64` (including `-0.0` and `NaN`), and `BigInt` values verbatim.
+    ToNumeric {
+        /// Destination register.
+        dst: u16,
+        /// Source register.
+        src: u16,
     },
     /// Subtraction `a - b`.
     Sub {
@@ -960,19 +985,27 @@ pub enum OpCode {
 }
 
 /// Index feedback bit: `Array` object observed at this PC.
-pub const IDX_FB_ARRAY: u8 = 1 << 0;
+pub const IDX_FB_ARRAY: u16 = 1 << 0;
 /// Index feedback bit: `Float32Array` observed at this PC.
-pub const IDX_FB_TA_F32: u8 = 1 << 1;
+pub const IDX_FB_TA_F32: u16 = 1 << 1;
 /// Index feedback bit: `Int32Array` observed at this PC.
-pub const IDX_FB_TA_I32: u8 = 1 << 2;
+pub const IDX_FB_TA_I32: u16 = 1 << 2;
 /// Index feedback bit: `Float64Array` observed at this PC.
-pub const IDX_FB_TA_F64: u8 = 1 << 3;
+pub const IDX_FB_TA_F64: u16 = 1 << 3;
 /// Index feedback bit: other object/primitive observed at this PC.
-pub const IDX_FB_OTHER: u8 = 1 << 4;
+pub const IDX_FB_OTHER: u16 = 1 << 4;
 /// Index feedback bit: `Uint8Array` observed at this PC.
-pub const IDX_FB_TA_U8: u8 = 1 << 5;
+pub const IDX_FB_TA_U8: u16 = 1 << 5;
 /// Index feedback bit: `Uint32Array` observed at this PC.
-pub const IDX_FB_TA_U32: u8 = 1 << 6;
+pub const IDX_FB_TA_U32: u16 = 1 << 6;
+/// Index feedback bit: `Int8Array` observed at this PC.
+pub const IDX_FB_TA_I8: u16 = 1 << 7;
+/// Index feedback bit: `Uint8ClampedArray` observed at this PC.
+pub const IDX_FB_TA_U8C: u16 = 1 << 8;
+/// Index feedback bit: `Int16Array` observed at this PC.
+pub const IDX_FB_TA_I16: u16 = 1 << 9;
+/// Index feedback bit: `Uint16Array` observed at this PC.
+pub const IDX_FB_TA_U16: u16 = 1 << 10;
 
 /// Deferred AST body stored on an uncompiled inner function prototype.
 #[derive(Debug, Clone)]
@@ -1041,7 +1074,7 @@ pub struct FunctionProto {
     /// Monotonic counter bumped whenever an inline cache on this prototype changes.
     pub ic_epoch: u32,
     /// Per-PC `GetIndex`/`SetIndex` receiver-kind bitmask (`IDX_FB_*`), lazily allocated.
-    pub index_feedback: Vec<u8>,
+    pub index_feedback: Vec<u16>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1066,7 +1099,7 @@ pub(crate) static EMPTY_PROTO_CONSTANTS: std::sync::LazyLock<std::sync::Arc<Vec<
 impl FunctionProto {
     /// Records an `IDX_FB_*` receiver-kind bit at `pc`.
     /// Returns `true` when a previously unseen bit was added.
-    pub fn record_index_feedback(&mut self, pc: usize, bit: u8) -> bool {
+    pub fn record_index_feedback(&mut self, pc: usize, bit: u16) -> bool {
         if pc >= self.code.len() {
             return false;
         }

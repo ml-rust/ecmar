@@ -1058,6 +1058,21 @@ pub(super) fn emit(
             None,
             Some(dst),
         ),
+        OpCode::ForInHasKey {
+            dst,
+            obj,
+            keys: _,
+            key,
+        } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ForInHasKey,
+            0,
+            Some(obj),
+            Some(key),
+            Some(dst),
+        ),
         OpCode::NewRegExp {
             dst,
             pattern_idx,

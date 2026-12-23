@@ -43,12 +43,12 @@
 
 use super::fn_cell::WithStack;
 use super::{
-    DictProperties, FAST_META_SLOW, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I16,
-    FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
-    INLINE_PROP_SLOTS, JsArrayBuffer, JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator,
-    JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap,
-    JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES,
-    WEAK_SET_ENTRY_BYTES,
+    DictProperties, FAST_META_SLOW, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
+    FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
+    FAST_META_TA_U32, INLINE_PROP_SLOTS, JsArrayBuffer, JsDataView, JsFinalizationRegistry,
+    JsGenerator, JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol,
+    JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES,
+    WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::FxHashMap;
 use crate::gc::header::{HEADER_WORDS, encode_word1};
@@ -189,10 +189,10 @@ pub const fn ta_fast_tag(kind: TypedArrayKind) -> u32 {
         TypedArrayKind::Uint8Clamped => FAST_META_TA_U8C,
         TypedArrayKind::Int16 => FAST_META_TA_I16,
         TypedArrayKind::Uint16 => FAST_META_TA_U16,
-        TypedArrayKind::Int8
-        | TypedArrayKind::Float16
-        | TypedArrayKind::BigInt64
-        | TypedArrayKind::BigUint64 => FAST_META_SLOW,
+        TypedArrayKind::Int8 => FAST_META_TA_I8,
+        TypedArrayKind::Float16 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {
+            FAST_META_SLOW
+        }
     }
 }
 
