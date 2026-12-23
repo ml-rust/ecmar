@@ -317,11 +317,9 @@ fn well_known_symbol_key_in_buf<'a>(
     buf: &'a mut [u8; 32],
 ) -> Option<&'a str> {
     let sym_ctor_h = vm.globals.get("Symbol").copied()?.as_handle()?;
-    let crate::vm::state::ArrayPropBag::Obj(sym_bag) = vm.array_props.get(&sym_ctor_h)? else {
-        return None;
-    };
+    let crate::vm::ArrayPropBag::Obj(sym_bag) = vm.array_props.get(&sym_ctor_h)?;
     let (sym_val, desc) = vm.heap.get_property_descriptor(*sym_bag, name, &vm.shapes)?;
-    if desc.getter.is_some() || desc.setter.is_some() {
+    if !matches!(desc.kind, crate::property::PropertyKind::Data) {
         return None;
     }
     let sym_h = sym_val.as_handle()?;
@@ -329,7 +327,7 @@ fn well_known_symbol_key_in_buf<'a>(
         Some(HeapObject::Symbol(s)) => s.id,
         _ => return None,
     };
-    let prefix = crate::vm::state::SYMBOL_KEY_PREFIX.as_bytes();
+    let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
     let mut digits = [0u8; 20];
     let mut n = sym_id;
     let mut dpos = digits.len();
@@ -364,14 +362,14 @@ fn promise_proto_defaults(vm: &Vm, default_ctor: JsValue) -> (bool, bool) {
         .heap
         .get_property_descriptor(pp, "constructor", &vm.shapes)
         .is_some_and(|(v, d)| {
-            d.getter.is_none() && d.setter.is_none() && v.to_bits() == default_ctor.to_bits()
+            matches!(d.kind, crate::property::PropertyKind::Data)
+                && v.to_bits() == default_ctor.to_bits()
         });
     let then_ok = vm
         .heap
         .get_property_descriptor(pp, "then", &vm.shapes)
         .is_some_and(|(v, d)| {
-            d.getter.is_none()
-                && d.setter.is_none()
+            matches!(d.kind, crate::property::PropertyKind::Data)
                 && is_builtin_fn(vm, v, promise_then as crate::vm::BuiltinFn)
         });
     (ctor_ok, then_ok)
@@ -386,7 +384,7 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
     let Some(ctor_h) = ctor.as_handle() else {
         return false;
     };
-    let Some(crate::vm::state::ArrayPropBag::Obj(bag)) = vm.array_props.get(&ctor_h) else {
+    let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&ctor_h) else {
         return false;
     };
     let mut key_buf = [0u8; 32];
@@ -396,10 +394,13 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
     matches!(
         vm.heap.get_property_descriptor(*bag, species_key, &vm.shapes),
         Some((_, desc))
-            if desc.setter.is_none()
-                && desc.getter.is_some_and(|g| {
-                    is_builtin_fn(vm, g, collection_get_species as crate::vm::BuiltinFn)
-                })
+            if matches!(
+                desc.kind,
+                crate::property::PropertyKind::Accessor {
+                    getter: Some(g),
+                    setter: None,
+                } if is_builtin_fn(vm, g, collection_get_species as crate::vm::BuiltinFn)
+            )
     )
 }
 
@@ -420,7 +421,7 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     else {
         return false;
     };
-    if iter_desc.getter.is_some() || iter_desc.setter.is_some() {
+    if !matches!(iter_desc.kind, crate::property::PropertyKind::Data) {
         return false;
     }
     let Some((values_val, values_desc)) =
@@ -428,7 +429,7 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     else {
         return false;
     };
-    if values_desc.getter.is_some() || values_desc.setter.is_some() {
+    if !matches!(values_desc.kind, crate::property::PropertyKind::Data) {
         return false;
     }
     let is_native_builtin = iter_val
