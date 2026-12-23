@@ -1505,6 +1505,120 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                     .or(vm.typed_array_proto);
                 cur = vm.effective_builtin_proto(h, ta_proto);
             }
+            Some(HeapObject::RegExp(_)) => {
+                if vm.array_props_len > 0
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                    && let Some((val, desc_opt)) =
+                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
+                {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                cur = vm.effective_builtin_proto(h, vm.regexp_proto);
+            }
+            Some(HeapObject::Array(_)) => {
+                if vm.array_props_len > 0
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+                    && let Some((val, desc_opt)) =
+                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
+                {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                cur = vm.effective_builtin_proto(h, vm.array_proto);
+            }
+            Some(HeapObject::Function(f)) => {
+                if let Some(props) = f.props
+                    && let Some((val, desc_opt)) =
+                        target_own_descriptor(vm, JsValue::from_handle(props), name)
+                {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                let default = f
+                    .proto
+                    .or(if f.is_async && f.is_generator {
+                        vm.async_generator_fn_proto
+                    } else if f.is_generator {
+                        vm.generator_fn_proto
+                    } else if f.is_async {
+                        vm.async_fn_proto
+                    } else {
+                        None
+                    })
+                    .or(vm.function_proto)
+                    .or(vm.object_proto);
+                cur = vm.effective_builtin_proto(h, default);
+            }
+            Some(HeapObject::NativeFn(id)) => {
+                let nid = id.0;
+                if let Some(bag) = vm.native_props.get(&nid).copied()
+                    && let Some((val, desc_opt)) =
+                        target_own_descriptor(vm, JsValue::from_handle(bag), name)
+                {
+                    if let Some(desc) = desc_opt
+                        && let PropertyKind::Accessor { getter, setter } = desc.kind
+                    {
+                        return PropLookup::Accessor { getter, setter };
+                    }
+                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                    return PropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                cur = if vm.native_null_protos.contains(&nid) {
+                    None
+                } else {
+                    vm.native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(vm.function_proto)
+                        .or(vm.object_proto)
+                };
+            }
+            Some(HeapObject::Promise(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.promise_proto);
+            }
+            Some(HeapObject::Map(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.map_proto);
+            }
+            Some(HeapObject::Set(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.set_proto);
+            }
+            Some(HeapObject::ArrayBuffer(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.array_buffer_proto);
+            }
+            Some(HeapObject::SharedArrayBuffer(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.shared_array_buffer_proto);
+            }
+            Some(HeapObject::DataView(_)) => {
+                cur = vm.effective_builtin_proto(h, vm.data_view_proto);
+            }
             _ => break,
         }
     }

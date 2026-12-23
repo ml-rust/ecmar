@@ -260,25 +260,247 @@ fn require_async_generator(vm: &Vm, this: JsValue) -> Option<Handle> {
     }
 }
 
-fn async_gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if require_async_generator(vm, this).is_none() {
-        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
+const ASYNC_GEN_BUSY_KEY: &str = "\0[[AsyncGenBusy]]";
+const ASYNC_GEN_QUEUE_KEY: &str = "\0[[AsyncGenQueue]]";
+const ASYNC_REQ_NEXT: i32 = 0;
+const ASYNC_REQ_RETURN: i32 = 1;
+const ASYNC_REQ_THROW: i32 = 2;
+
+fn async_gen_state_bag(vm: &mut Vm, gen_h: Handle) -> EcmaResult<Handle> {
+    if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&gen_h).copied() {
+        return Ok(bag);
     }
-    gen_next(vm, this, args)
+    let bag = vm.heap.alloc_object(vm.object_proto)?;
+    vm.array_props
+        .insert(gen_h, crate::vm::ArrayPropBag::Obj(bag));
+    vm.array_props_len = vm.array_props.len() as u64;
+    vm.heap.write_barrier(gen_h.index() as usize);
+    Ok(bag)
+}
+
+fn async_gen_is_busy(vm: &Vm, gen_h: Handle) -> bool {
+    if vm.array_props_len == 0 {
+        return false;
+    }
+    let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&gen_h).copied() else {
+        return false;
+    };
+    vm.heap
+        .get_own_property(bag, ASYNC_GEN_BUSY_KEY, &vm.shapes)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn async_gen_set_busy(vm: &mut Vm, gen_h: Handle, busy: bool) -> EcmaResult<()> {
+    let bag = async_gen_state_bag(vm, gen_h)?;
+    let _ = vm.heap.set_property(
+        bag,
+        ASYNC_GEN_BUSY_KEY,
+        JsValue::from_bool(busy),
+        &mut vm.shapes,
+    )?;
+    Ok(())
+}
+
+fn async_gen_push_request(
+    vm: &mut Vm,
+    gen_h: Handle,
+    kind: i32,
+    arg: JsValue,
+    out_p: Handle,
+) -> EcmaResult<()> {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(gen_h));
+    vm.push_root(arg);
+    vm.push_root(JsValue::from_handle(out_p));
+    let res = (|| -> EcmaResult<()> {
+        let bag = async_gen_state_bag(vm, gen_h)?;
+        let queue_h = match vm
+            .heap
+            .get_own_property(bag, ASYNC_GEN_QUEUE_KEY, &vm.shapes)
+            .and_then(|v| v.as_handle())
+            .filter(|h| h.kind() == HeapKind::Array)
+        {
+            Some(q) => q,
+            None => {
+                let q = vm.heap.alloc_array(Vec::new())?;
+                let _ = vm.heap.set_property(
+                    bag,
+                    ASYNC_GEN_QUEUE_KEY,
+                    JsValue::from_handle(q),
+                    &mut vm.shapes,
+                )?;
+                q
+            }
+        };
+        let entry = vm.heap.alloc_array(vec![
+            JsValue::from_int(kind),
+            arg,
+            JsValue::from_handle(out_p),
+        ])?;
+        if let Some(HeapObject::Array(arr)) = vm.heap.get_mut(queue_h) {
+            arr.push(JsValue::from_handle(entry));
+        }
+        vm.heap.write_barrier(queue_h.index() as usize);
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
+}
+
+fn async_gen_pop_request(vm: &mut Vm, gen_h: Handle) -> Option<(i32, JsValue, Handle)> {
+    if vm.array_props_len == 0 {
+        return None;
+    }
+    let crate::vm::ArrayPropBag::Obj(bag) = vm.array_props.get(&gen_h).copied()?;
+    let queue_h = vm
+        .heap
+        .get_own_property(bag, ASYNC_GEN_QUEUE_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+        .filter(|h| h.kind() == HeapKind::Array)?;
+    let entry_v = match vm.heap.get_mut(queue_h) {
+        Some(HeapObject::Array(arr)) if !arr.is_empty() => arr.remove(0),
+        _ => return None,
+    };
+    let entry_h = entry_v.as_handle()?;
+    match vm.heap.get(entry_h) {
+        Some(HeapObject::Array(arr)) if arr.len() == 3 => {
+            let kind = arr[0].as_int()?;
+            let arg = arr[1];
+            let out_p = arr[2].as_handle()?;
+            Some((kind, arg, out_p))
+        }
+        _ => None,
+    }
+}
+
+fn async_gen_exec_step(vm: &mut Vm, gen_h: Handle, kind: i32, arg: JsValue) -> EcmaResult<JsValue> {
+    let this = JsValue::from_handle(gen_h);
+    let args = [arg];
+    match kind {
+        ASYNC_REQ_NEXT => gen_next(vm, this, &args),
+        ASYNC_REQ_RETURN => gen_return(vm, this, &args),
+        _ => gen_throw(vm, this, &args),
+    }
+}
+
+fn async_gen_drain_next(vm: &mut Vm, gen_h: Handle) {
+    if let Some((kind, arg, next_p)) = async_gen_pop_request(vm, gen_h) {
+        async_gen_start_request(vm, gen_h, kind, arg, next_p);
+    } else {
+        let _ = async_gen_set_busy(vm, gen_h, false);
+    }
+}
+
+fn async_gen_start_request(vm: &mut Vm, gen_h: Handle, kind: i32, arg: JsValue, out_p: Handle) {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(gen_h));
+    vm.push_root(arg);
+    vm.push_root(JsValue::from_handle(out_p));
+    let step_res = async_gen_exec_step(vm, gen_h, kind, arg);
+    let step_val = match step_res {
+        Ok(v) => v,
+        Err(err) => {
+            let reason = vm
+                .pending_exception
+                .take()
+                .or_else(|| vm.error_to_js_value(&err).ok())
+                .unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(out_p, reason);
+            vm.restore_roots(root_mark);
+            async_gen_drain_next(vm, gen_h);
+            return;
+        }
+    };
+    vm.push_root(step_val);
+    let step_p = match step_val
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Promise)
+    {
+        Some(p) => p,
+        None => match vm.heap.alloc_promise() {
+            Ok(p) => {
+                vm.fulfill_promise(p, step_val);
+                p
+            }
+            Err(_) => {
+                vm.fulfill_promise(out_p, step_val);
+                vm.restore_roots(root_mark);
+                async_gen_drain_next(vm, gen_h);
+                return;
+            }
+        },
+    };
+    vm.push_root(JsValue::from_handle(step_p));
+    let on_fulfill = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, fargs| {
+            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.fulfill_promise(out_p, val);
+            async_gen_drain_next(vm, gen_h);
+            Ok(JsValue::undefined())
+        }),
+        &[JsValue::from_handle(gen_h), JsValue::from_handle(out_p)],
+    );
+    let on_fulfill = match on_fulfill {
+        Ok(f) => f,
+        Err(_) => {
+            vm.restore_roots(root_mark);
+            async_gen_drain_next(vm, gen_h);
+            return;
+        }
+    };
+    vm.push_root(on_fulfill);
+    let on_reject = vm.alloc_host_method_rooted(
+        Box::new(move |vm, _this, rargs| {
+            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+            vm.reject_promise(out_p, reason);
+            async_gen_drain_next(vm, gen_h);
+            Ok(JsValue::undefined())
+        }),
+        &[JsValue::from_handle(gen_h), JsValue::from_handle(out_p)],
+    );
+    if let Ok(rej_fn) = on_reject {
+        let _ = vm.promise_then(step_p, Some(on_fulfill), Some(rej_fn));
+    } else {
+        let _ = vm.promise_then(step_p, Some(on_fulfill), None);
+    }
+    vm.restore_roots(root_mark);
+}
+
+fn async_gen_enqueue(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    kind: i32,
+) -> EcmaResult<JsValue> {
+    let Some(gen_h) = require_async_generator(vm, this) else {
+        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
+    };
+    let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let out_p = vm.heap.alloc_promise()?;
+    let executing = matches!(
+        vm.heap.get(gen_h),
+        Some(HeapObject::Generator(g)) if g.state == GeneratorState::Executing
+    );
+    if executing || async_gen_is_busy(vm, gen_h) {
+        async_gen_push_request(vm, gen_h, kind, arg, out_p)?;
+        return Ok(JsValue::from_handle(out_p));
+    }
+    async_gen_set_busy(vm, gen_h, true)?;
+    async_gen_start_request(vm, gen_h, kind, arg, out_p);
+    Ok(JsValue::from_handle(out_p))
+}
+
+fn async_gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    async_gen_enqueue(vm, this, args, ASYNC_REQ_NEXT)
 }
 
 fn async_gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if require_async_generator(vm, this).is_none() {
-        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
-    }
-    gen_return(vm, this, args)
+    async_gen_enqueue(vm, this, args, ASYNC_REQ_RETURN)
 }
 
 fn async_gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if require_async_generator(vm, this).is_none() {
-        return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
-    }
-    gen_throw(vm, this, args)
+    async_gen_enqueue(vm, this, args, ASYNC_REQ_THROW)
 }
 
 pub(crate) fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

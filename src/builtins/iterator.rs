@@ -2851,6 +2851,10 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             vm.push_root(pad_next);
             let mut pad_done = false;
             for _ in 0..iter_count {
+                if pad_done {
+                    padding.push(JsValue::undefined());
+                    continue;
+                }
                 match step_direct_iterator(vm, pad_iter, pad_next) {
                     Ok(Some(v)) => {
                         vm.push_root(v);

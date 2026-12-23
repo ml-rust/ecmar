@@ -1699,7 +1699,11 @@ impl Vm {
 
     #[inline]
     fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
-        if is_async && !is_generator {
+        if is_async && is_generator {
+            self.async_generator_fn_proto.or(self.function_proto)
+        } else if is_generator {
+            self.generator_fn_proto.or(self.function_proto)
+        } else if is_async {
             self.async_fn_proto.or(self.function_proto)
         } else {
             self.function_proto
@@ -1841,6 +1845,22 @@ impl Vm {
                         return Ok(v);
                     }
                     proto = self.array_proto;
+                }
+                Some(HeapObject::TypedArray(ta)) => {
+                    let kind_idx = ta.kind as usize;
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
+                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
+                    {
+                        return Ok(val);
+                    }
+                    let default_p = self
+                        .typed_array_protos
+                        .get(kind_idx)
+                        .copied()
+                        .flatten()
+                        .or(self.typed_array_proto);
+                    proto = self.effective_builtin_proto(h, default_p);
                 }
                 Some(HeapObject::Proxy(_)) => {
                     let key = self.heap.alloc_string(name)?;

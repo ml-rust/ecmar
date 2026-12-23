@@ -859,38 +859,48 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
         }
     }
-    let (source, raw_flags) = if pattern_is_re {
-        let src = match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::RegExp(re)) => re.source.clone(),
-            _ => {
-                let s = vm.get_property(pattern, "source")?;
-                to_string_checked(vm, s)?
-            }
+    // ES2024 §22.2.4.1 steps 4-6: Read P and F before RegExpAlloc(newTarget) so a
+    // newTarget.prototype getter mutating `pattern` cannot alter copied slots,
+    // while deferring ToString(P) / ToString(F) until RegExpInitialize (step 8).
+    let (pre_source, p_val, pre_flags, f_val) = if pattern_is_re {
+        let (pre_src, p_v) = match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
+            Some(HeapObject::RegExp(re)) => (Some(re.source.clone()), JsValue::undefined()),
+            _ => (None, vm.get_property(pattern, "source")?),
         };
-        let fl = if !flags_arg.is_undefined() {
-            to_string_checked(vm, flags_arg)?
+        let (pre_fl, f_v) = if !flags_arg.is_undefined() {
+            (None, flags_arg)
         } else {
             match pattern.as_handle().and_then(|h| vm.heap.get(h)) {
-                Some(HeapObject::RegExp(re)) => re.flags.clone(),
-                _ => {
-                    let f = vm.get_property(pattern, "flags")?;
-                    to_string_checked(vm, f)?
-                }
+                Some(HeapObject::RegExp(re)) => (Some(re.flags.clone()), JsValue::undefined()),
+                _ => (None, vm.get_property(pattern, "flags")?),
             }
         };
-        (src, fl)
+        (pre_src, p_v, pre_fl, f_v)
     } else {
-        let src = if pattern.is_undefined() {
-            String::new()
-        } else {
-            to_string_checked(vm, pattern)?
-        };
-        let fl = if flags_arg.is_undefined() {
-            String::new()
-        } else {
-            to_string_checked(vm, flags_arg)?
-        };
-        (src, fl)
+        (None, pattern, None, flags_arg)
+    };
+    // ES2024 §22.2.4.1 step 7: RegExpAlloc(newTarget) looks up newTarget.prototype
+    // before RegExpInitialize coerces P and F via ToString.
+    if let Some(nt) = vm.active_new_target
+        && !nt.is_nullish()
+        && Some(nt) != vm.globals.get("RegExp").copied()
+    {
+        let root_mark = vm.save_roots();
+        vm.push_root(p_val);
+        vm.push_root(f_val);
+        let proto_res = vm.get_property(nt, "prototype");
+        vm.restore_roots(root_mark);
+        let _ = proto_res?;
+    }
+    let source = match pre_source {
+        Some(s) => s,
+        None if p_val.is_undefined() => String::new(),
+        None => to_string_checked(vm, p_val)?,
+    };
+    let raw_flags = match pre_flags {
+        Some(s) => s,
+        None if f_val.is_undefined() => String::new(),
+        None => to_string_checked(vm, f_val)?,
     };
     alloc_regexp(vm, &source, &raw_flags)
 }
@@ -2003,6 +2013,49 @@ fn try_surrogate_pair_u_escape(chars: &[char], i: usize) -> Option<char> {
     char::from_u32(0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00)))
 }
 
+fn try_normalize_braced_u_escape(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if chars.get(i) != Some(&'\\')
+        || chars.get(i + 1) != Some(&'u')
+        || chars.get(i + 2) != Some(&'{')
+    {
+        return None;
+    }
+    let start = i + 3;
+    let mut j = start;
+    while j < chars.len() && chars[j] != '}' {
+        if !chars[j].is_ascii_hexdigit() {
+            return None;
+        }
+        j += 1;
+    }
+    if j == start || j >= chars.len() {
+        return None;
+    }
+    let mut first_nz = start;
+    while first_nz + 1 < j && chars[first_nz] == '0' {
+        first_nz += 1;
+    }
+    let trimmed_len = j - first_nz;
+    if first_nz == start || trimmed_len > 6 {
+        return None;
+    }
+    let mut val = 0_u32;
+    for &c in &chars[first_nz..j] {
+        let digit = c.to_digit(16)?;
+        val = (val << 4) | digit;
+    }
+    if val > 0x10_FFFF {
+        return None;
+    }
+    let mut rep = String::with_capacity(trimmed_len + 4);
+    rep.push_str("\\u{");
+    for &c in &chars[first_nz..j] {
+        rep.push(c);
+    }
+    rep.push('}');
+    Some((rep, j + 1 - i))
+}
+
 fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
     if i + 5 >= chars.len() || chars[i] != '\\' || chars[i + 1] != 'u' {
         return false;
@@ -2123,6 +2176,16 @@ fn translate_js_pattern(
                     expecting_range_end = false;
                     after_range = false;
                 }
+                '\\' if has_u_or_v && try_normalize_braced_u_escape(&chars, i).is_some() => {
+                    if let Some((rep, len)) = try_normalize_braced_u_escape(&chars, i) {
+                        out.push_str(&rep);
+                        i += len;
+                    }
+                    at_class_start = false;
+                    after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
+                }
                 '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
                     if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
                         out.push_str(&format!("\\u{{{:X}}}", paired as u32));
@@ -2155,6 +2218,18 @@ fn translate_js_pattern(
                     let next = chars[i + 1];
                     if next == '/' {
                         out.push('/');
+                        after_shorthand = false;
+                    } else if next == '\n' {
+                        out.push_str("\\n");
+                        after_shorthand = false;
+                    } else if next == '\r' {
+                        out.push_str("\\r");
+                        after_shorthand = false;
+                    } else if next == '\u{2028}' {
+                        out.push_str("\\u{2028}");
+                        after_shorthand = false;
+                    } else if next == '\u{2029}' {
+                        out.push_str("\\u{2029}");
                         after_shorthand = false;
                     } else if next == 's' {
                         out.push_str(JS_WHITESPACE_CLASS_BODY);
@@ -2233,6 +2308,13 @@ fn translate_js_pattern(
                     }
                     can_quantify = true;
                 }
+                '\\' if has_u_or_v && try_normalize_braced_u_escape(&chars, i).is_some() => {
+                    if let Some((rep, len)) = try_normalize_braced_u_escape(&chars, i) {
+                        out.push_str(&rep);
+                        i += len;
+                    }
+                    can_quantify = true;
+                }
                 '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
                     if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
                         out.push_str(&format!("\\u{{{:X}}}", paired as u32));
@@ -2249,6 +2331,18 @@ fn translate_js_pattern(
                     let next = chars[i + 1];
                     if next == '/' {
                         out.push('/');
+                        i += 2;
+                    } else if next == '\n' {
+                        out.push_str("\\n");
+                        i += 2;
+                    } else if next == '\r' {
+                        out.push_str("\\r");
+                        i += 2;
+                    } else if next == '\u{2028}' {
+                        out.push_str("\\u{2028}");
+                        i += 2;
+                    } else if next == '\u{2029}' {
+                        out.push_str("\\u{2029}");
                         i += 2;
                     } else if next == 'A' || next == 'z' {
                         if has_u_or_v {

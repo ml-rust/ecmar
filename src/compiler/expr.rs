@@ -99,6 +99,7 @@ impl Compiler {
                 if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
                     self.push_scope()?;
                     let sreg = self.declare_local(name, true)?;
+                    self.set_local_strict_only_const(sreg, true);
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: sreg });
                     self.compile_func_value(func, sreg)?;
                     if sreg != dst {
@@ -332,6 +333,9 @@ impl Compiler {
             return Ok(());
         }
         if self.is_script_tdz(name) {
+            return self.emit_throw_tdz(name);
+        }
+        if self.cur()?.is_static_init && self.is_upvalue_tdz(frame_idx, name) {
             return self.emit_throw_tdz(name);
         }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
@@ -578,6 +582,35 @@ impl Compiler {
         false
     }
 
+    fn is_upvalue_strict_only_const(&self, frame_idx: usize, name: &str) -> bool {
+        let mut idx = frame_idx;
+        while idx > 0 {
+            idx -= 1;
+            if let Some((reg, _)) = self.resolve_local_at(idx, name) {
+                return self.is_local_strict_only_const(idx, reg);
+            }
+        }
+        false
+    }
+
+    fn is_upvalue_tdz(&self, frame_idx: usize, name: &str) -> bool {
+        let mut idx = frame_idx;
+        while idx > 0 {
+            idx -= 1;
+            if let Some((reg, _)) = self.resolve_local_at(idx, name) {
+                return self.is_local_tdz(idx, reg);
+            }
+            if self
+                .funcs
+                .get(idx)
+                .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn emit_assign_ident_lexical(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, is_const)) = self.resolve_local_at(frame_idx, name) {
@@ -585,6 +618,9 @@ impl Compiler {
                 return self.emit_throw_tdz(name);
             }
             if is_const {
+                if self.is_local_strict_only_const(frame_idx, reg) && !self.cur()?.is_strict {
+                    return Ok(());
+                }
                 let msg_idx = self
                     .cur_mut()?
                     .add_string_const(&format!("Assignment to constant variable '{name}'"))?;
@@ -602,8 +638,14 @@ impl Compiler {
         if self.is_script_tdz(name) {
             return self.emit_throw_tdz(name);
         }
+        if self.cur()?.is_static_init && self.is_upvalue_tdz(frame_idx, name) {
+            return self.emit_throw_tdz(name);
+        }
         if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
             if self.is_upvalue_const(frame_idx, name) {
+                if self.is_upvalue_strict_only_const(frame_idx, name) && !self.cur()?.is_strict {
+                    return Ok(());
+                }
                 let msg_idx = self
                     .cur_mut()?
                     .add_string_const(&format!("Assignment to constant variable '{name}'"))?;

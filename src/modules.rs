@@ -33,8 +33,14 @@ enum ExportResolution {
     Ambiguous,
 }
 
+type ModuleEvalErrorMap = HashMap<(usize, String), (EcmaError, Option<JsValue>)>;
+
 thread_local! {
     static MODULE_EXPORT_META: RefCell<HashMap<(usize, String), ModuleExportMeta>> =
+        RefCell::new(HashMap::new());
+    static MODULE_EVALUATING: RefCell<HashSet<(usize, String)>> =
+        RefCell::new(HashSet::new());
+    static MODULE_EVAL_ERRORS: RefCell<ModuleEvalErrorMap> =
         RefCell::new(HashMap::new());
 }
 
@@ -241,8 +247,15 @@ impl Vm {
         MODULE_EXPORT_META.with(|map| {
             map.borrow_mut().remove(&(vm_id, url.to_owned()));
         });
+        MODULE_EVALUATING.with(|set| {
+            set.borrow_mut().remove(&(vm_id, url.to_owned()));
+        });
+        MODULE_EVAL_ERRORS.with(|map| {
+            map.borrow_mut().remove(&(vm_id, url.to_owned()));
+        });
         self.modules.remove(&format!("{url}\0defer"));
         self.modules.remove(&format!("{url}\0ns"));
+        self.modules.remove(&format!("{url}\0eval_err"));
         self.modules.remove(url).is_some()
     }
 
@@ -251,6 +264,14 @@ impl Vm {
     pub fn evict_modules_with_prefix(&mut self, prefix: &str) -> usize {
         let vm_id = std::ptr::from_ref(self) as usize;
         MODULE_EXPORT_META.with(|map| {
+            map.borrow_mut()
+                .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
+        });
+        MODULE_EVALUATING.with(|set| {
+            set.borrow_mut()
+                .retain(|(id, url)| *id != vm_id || !url.starts_with(prefix));
+        });
+        MODULE_EVAL_ERRORS.with(|map| {
             map.borrow_mut()
                 .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
         });
@@ -682,6 +703,32 @@ impl Vm {
         Ok((resolved, proxy_h))
     }
 
+    fn ensure_deferred_module_evaluated(
+        &mut self,
+        resolved: &str,
+        source: &str,
+        import_type: Option<&str>,
+    ) -> EcmaResult<Handle> {
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if let Some((err, exc_val)) =
+            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
+        {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err(err);
+        }
+        let is_evaluating =
+            MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned())));
+        if is_evaluating {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot access deferred module '{resolved}' while it is evaluating"
+            )));
+        }
+        self.load_and_eval_module(resolved, source, import_type)
+            .map_err(|(_, e)| e)
+    }
+
     fn alloc_deferred_namespace(
         &mut self,
         resolved: String,
@@ -691,6 +738,25 @@ impl Vm {
         let target_h = self.heap.alloc_object(None)?;
         let tag_sym = symbol_to_string_tag(self);
         let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
+
+        let vm_id = std::ptr::from_ref(self) as usize;
+        let export_set: HashSet<String> = collect_module_export_names(vm_id, &resolved)
+            .into_iter()
+            .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
+            .collect();
+        let mut export_keys: Vec<String> = export_set.iter().cloned().collect();
+        export_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+
+        for key in &export_keys {
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, false));
+            let _ = self.heap.define_property(
+                target_h,
+                key,
+                JsValue::undefined(),
+                desc,
+                &mut self.shapes,
+            )?;
+        }
         if let Some(tk) = &tag_key {
             let tag_val = self.heap.alloc_string("Deferred Module")?;
             let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
@@ -698,6 +764,7 @@ impl Vm {
                 .heap
                 .define_property(target_h, tk, tag_val, desc, &mut self.shapes)?;
         }
+        self.heap.prevent_extensions(target_h);
 
         let handler_h = self.heap.alloc_object(self.object_proto)?;
         let target_root = [JsValue::from_handle(target_h)];
@@ -707,6 +774,7 @@ impl Vm {
             let r = resolved.clone();
             let s = source.clone();
             let it = import_type.clone();
+            let es = export_set.clone();
             let f = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
@@ -717,9 +785,10 @@ impl Vm {
                             .get_own_property(target_h, &key_str, &vm.shapes)
                             .unwrap_or_else(JsValue::undefined));
                     }
-                    let real_ns = vm
-                        .load_and_eval_module(&r, &s, it.as_deref())
-                        .map_err(|(_, e)| e)?;
+                    let real_ns = vm.ensure_deferred_module_evaluated(&r, &s, it.as_deref())?;
+                    if !es.contains(&key_str) {
+                        return Ok(JsValue::undefined());
+                    }
                     vm.get_property(JsValue::from_handle(real_ns), &key_str)
                 }),
                 &target_root,
@@ -734,6 +803,7 @@ impl Vm {
             let r = resolved.clone();
             let s = source.clone();
             let it = import_type.clone();
+            let es = export_set.clone();
             let f = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
@@ -745,14 +815,8 @@ impl Vm {
                                 .is_some(),
                         ));
                     }
-                    let real_ns = vm
-                        .load_and_eval_module(&r, &s, it.as_deref())
-                        .map_err(|(_, e)| e)?;
-                    Ok(JsValue::from_bool(
-                        vm.heap
-                            .get_own_property(real_ns, &key_str, &vm.shapes)
-                            .is_some(),
-                    ))
+                    let _ = vm.ensure_deferred_module_evaluated(&r, &s, it.as_deref())?;
+                    Ok(JsValue::from_bool(es.contains(&key_str)))
                 }),
                 &target_root,
             )?;
@@ -767,6 +831,7 @@ impl Vm {
             let s = source.clone();
             let it = import_type.clone();
             let tk = tag_key.clone();
+            let es = export_set.clone();
             let f = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
@@ -778,18 +843,12 @@ impl Vm {
                         }
                         return Ok(JsValue::undefined());
                     }
-                    let real_ns = vm
-                        .load_and_eval_module(&r, &s, it.as_deref())
-                        .map_err(|(_, e)| e)?;
-                    if vm
-                        .heap
-                        .get_own_property(real_ns, &key_str, &vm.shapes)
-                        .is_none()
-                    {
+                    let real_ns = vm.ensure_deferred_module_evaluated(&r, &s, it.as_deref())?;
+                    if !es.contains(&key_str) {
                         return Ok(JsValue::undefined());
                     }
                     let val = vm.get_property(JsValue::from_handle(real_ns), &key_str)?;
-                    make_data_desc_obj(vm, val, true, true, true)
+                    make_data_desc_obj(vm, val, true, true, false)
                 }),
                 &target_root,
             )?;
@@ -806,19 +865,14 @@ impl Vm {
             let r = resolved.clone();
             let s = source.clone();
             let it = import_type.clone();
-            let tk = tag_key.clone();
+            let ek = export_keys;
             let roots: Vec<JsValue> = tag_sym.into_iter().collect();
             let f = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, _args| {
-                    let real_ns = vm
-                        .load_and_eval_module(&r, &s, it.as_deref())
-                        .map_err(|(_, e)| e)?;
-                    let keys = vm.own_keys(JsValue::from_handle(real_ns));
-                    let mut vals = Vec::with_capacity(keys.len() + 1);
-                    for k in keys {
-                        if !Vm::is_symbol_key(&k) && tk.as_deref() != Some(k.as_str()) {
-                            vals.push(vm.heap.alloc_string(k)?);
-                        }
+                    let _ = vm.ensure_deferred_module_evaluated(&r, &s, it.as_deref())?;
+                    let mut vals = Vec::with_capacity(ek.len() + 1);
+                    for k in &ek {
+                        vals.push(vm.heap.alloc_string(k)?);
                     }
                     if let Some(sym) = tag_sym {
                         vals.push(sym);
@@ -833,21 +887,10 @@ impl Vm {
                 .set_property(handler_h, "ownKeys", f, &mut self.shapes)?;
         }
 
-        // set trap
+        // set trap (ECMA-262 import-defer: always returns false without evaluating)
         {
-            let r = resolved.clone();
-            let s = source.clone();
-            let it = import_type.clone();
             let f = self.alloc_host_method_rooted(
-                Box::new(move |vm, _this, args| {
-                    let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-                    if !is_symbol_like_namespace_key(vm, key) {
-                        let _ = vm
-                            .load_and_eval_module(&r, &s, it.as_deref())
-                            .map_err(|(_, e)| e)?;
-                    }
-                    Ok(JsValue::from_bool(false))
-                }),
+                Box::new(move |_vm, _this, _args| Ok(JsValue::from_bool(false))),
                 &[],
             )?;
             let _ = self
@@ -864,9 +907,7 @@ impl Vm {
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
                     if !is_symbol_like_namespace_key(vm, key) {
-                        let _ = vm
-                            .load_and_eval_module(&r, &s, it.as_deref())
-                            .map_err(|(_, e)| e)?;
+                        let _ = vm.ensure_deferred_module_evaluated(&r, &s, it.as_deref())?;
                     }
                     Ok(JsValue::from_bool(false))
                 }),
@@ -880,6 +921,7 @@ impl Vm {
         // deleteProperty trap
         {
             let tk = tag_key;
+            let es = export_set;
             let f = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, args| {
                     let key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
@@ -887,14 +929,12 @@ impl Vm {
                     if is_symbol_like_namespace_key(vm, key) {
                         return Ok(JsValue::from_bool(tk.as_deref() != Some(key_str.as_str())));
                     }
-                    let real_ns = vm
-                        .load_and_eval_module(&resolved, &source, import_type.as_deref())
-                        .map_err(|(_, e)| e)?;
-                    Ok(JsValue::from_bool(
-                        vm.heap
-                            .get_own_property(real_ns, &key_str, &vm.shapes)
-                            .is_none(),
-                    ))
+                    let _ = vm.ensure_deferred_module_evaluated(
+                        &resolved,
+                        &source,
+                        import_type.as_deref(),
+                    )?;
+                    Ok(JsValue::from_bool(!es.contains(&key_str)))
                 }),
                 &[],
             )?;
@@ -931,6 +971,22 @@ impl Vm {
         source: &str,
         import_type: Option<&str>,
     ) -> Result<Handle, (EvalPhase, EcmaError)> {
+        let vm_id = std::ptr::from_ref(self) as usize;
+        if self.modules.is_empty() {
+            MODULE_EVAL_ERRORS.with(|map| {
+                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
+            });
+            MODULE_EVALUATING.with(|set| {
+                set.borrow_mut().retain(|(id, _)| *id != vm_id);
+            });
+        } else if let Some((err, exc_val)) =
+            MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
+        {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
         if let Some(existing) = self.modules.get(resolved).copied() {
             return Ok(existing);
         }
@@ -943,7 +999,9 @@ impl Vm {
             .map_err(|e| (EvalPhase::Runtime, e))?;
         self.modules.insert(resolved.to_owned(), ns_handle);
 
-        let vm_id = std::ptr::from_ref(self) as usize;
+        MODULE_EVALUATING.with(|set| {
+            set.borrow_mut().insert((vm_id, resolved.to_owned()));
+        });
         let res = (|| {
             if import_type == Some("json") {
                 let parsed = crate::builtins::parse_json_str(self, source)
@@ -1021,11 +1079,25 @@ impl Vm {
 
             Ok(ns_handle)
         })();
-        if res.is_err() {
-            MODULE_EXPORT_META.with(|map| {
-                map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
-            });
-            self.modules.remove(resolved);
+        MODULE_EVALUATING.with(|set| {
+            set.borrow_mut().remove(&(vm_id, resolved.to_owned()));
+        });
+        if let Err((phase, ref err)) = res {
+            if phase == EvalPhase::Runtime {
+                let exc_val = self.pending_exception;
+                if let Some(h) = exc_val.and_then(JsValue::as_handle) {
+                    self.modules.insert(format!("{resolved}\0eval_err"), h);
+                }
+                MODULE_EVAL_ERRORS.with(|map| {
+                    map.borrow_mut()
+                        .insert((vm_id, resolved.to_owned()), (err.clone(), exc_val));
+                });
+            } else {
+                MODULE_EXPORT_META.with(|map| {
+                    map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
+                });
+                self.modules.remove(resolved);
+            }
         }
         res
     }
