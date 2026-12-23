@@ -1051,6 +1051,27 @@ impl Vm {
         self.get_prop_ic_keyed(obj, name, None, proto_id, ic_idx)
     }
 
+    /// Records an own-property read in `PropertyIc::entries` only when `slot` is a data slot.
+    fn record_own_prop_read_ic(
+        &mut self,
+        shape: crate::shape::ShapeId,
+        slot: u32,
+        proto_id: u32,
+        ic_idx: u16,
+    ) {
+        if self.shapes.slot_attrs(shape, slot).is_accessor() {
+            return;
+        }
+        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            && proto
+                .ics
+                .get_mut(ic_idx as usize)
+                .is_some_and(|ic| ic.record(shape, slot))
+        {
+            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+        }
+    }
+
     /// Reads a named property using the inline cache at `(proto_id, ic_idx)`.
     ///
     /// `key` is the pre-resolved key of `name`. With `Some`, own-property lookups
@@ -1123,14 +1144,7 @@ impl Vm {
 
                     // Slow path: shape-table lookup, then populate IC on own-property hit.
                     if let Some(slot) = key.and_then(|k| self.shapes.lookup_key(shape, k)) {
-                        if let Some(proto) = self.protos.get_mut(proto_id as usize)
-                            && proto
-                                .ics
-                                .get_mut(ic_idx as usize)
-                                .is_some_and(|ic| ic.record(shape, slot))
-                        {
-                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                        }
+                        self.record_own_prop_read_ic(shape, slot, proto_id, ic_idx);
                         return self.read_object_slot(handle, slot, obj);
                     }
                 }
@@ -2238,19 +2252,7 @@ impl Vm {
 
     /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
     /// using the inline cache at `(proto_id, ic_idx)`. Never invokes prototype setters.
-    #[allow(dead_code)]
-    pub(crate) fn define_own_prop_ic(
-        &mut self,
-        obj: JsValue,
-        name: &str,
-        val: JsValue,
-        proto_id: u32,
-        ic_idx: u16,
-    ) -> EcmaResult<()> {
-        self.define_own_prop_ic_keyed(obj, name, None, val, proto_id, ic_idx)
-    }
-
-    /// Keyed form of [`Vm::define_own_prop_ic`]. `key` is the pre-resolved key of `name`.
+    /// `key` is the pre-resolved key of `name`.
     pub(crate) fn define_own_prop_ic_keyed(
         &mut self,
         obj: JsValue,
@@ -3802,9 +3804,7 @@ impl Vm {
             return Ok(bag);
         }
         let bag = self.heap.alloc_object(self.object_proto)?;
-        self.array_props.insert(handle, ArrayPropBag::Obj(bag));
-        self.heap.write_barrier(handle.index() as usize);
-        self.array_props_len = self.array_props.len() as u64;
+        self.insert_array_prop_bag(handle, bag);
         Ok(bag)
     }
 

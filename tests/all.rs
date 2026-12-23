@@ -4682,3 +4682,197 @@ fn baseline_jit_fast_getter_new_obj_arr_typeof_and_str_eq() -> ecmar::EcmaResult
     assert!(slow_hits.load(Ordering::SeqCst) > 0);
     Ok(())
 }
+
+#[test]
+fn paren_assign_target_member_and_errors() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            globalThis.a = undefined;
+            globalThis.b = {};
+            globalThis.c = [0];
+            globalThis.f = function() { return b; };
+            var tests = [
+                "(a = b).c = 1",
+                "(a = {v:1}).p = {q:a}",
+                "(a = b).c += 1",
+                "(a = b)['c'] = 1",
+                "(a = b).c++",
+                "[(a = b).c] = [1]",
+                "({x:(a = b).c} = {x:1})",
+                "for ((a = b).c of [1]) ;",
+                "for ((a = b).c in {k:1}) ;",
+                "(a = 1, b).c = 2",
+                "(a ? b : b).c = 2",
+                "((a = b)).c = 1",
+                "(function(){ (a = b).c = 1 })()",
+                "(() => (a = b).c = 1)()",
+                "[(a = b)[0], c] = [1, 2]",
+                "((b)) = 3; b = {}",
+                "[f().x] = [1]",
+                "(a = b) = 1",
+                "[(a = 1)] = 1",
+                "({a}) = 1",
+                "([a]) = 1",
+                "[(f())] = [1]",
+            ];
+            var out = [];
+            for (var i = 0; i < tests.length; i++) {
+                var r;
+                try {
+                    (0, eval)(tests[i]);
+                    r = "ok";
+                } catch (e) {
+                    r = e.name;
+                }
+                out.push(r + "  " + tests[i]);
+            }
+            out.join("\n");
+        "#,
+    )?;
+    let expected = [
+        "ok  (a = b).c = 1",
+        "ok  (a = {v:1}).p = {q:a}",
+        "ok  (a = b).c += 1",
+        "ok  (a = b)['c'] = 1",
+        "ok  (a = b).c++",
+        "ok  [(a = b).c] = [1]",
+        "ok  ({x:(a = b).c} = {x:1})",
+        "ok  for ((a = b).c of [1]) ;",
+        "ok  for ((a = b).c in {k:1}) ;",
+        "ok  (a = 1, b).c = 2",
+        "ok  (a ? b : b).c = 2",
+        "ok  ((a = b)).c = 1",
+        "ok  (function(){ (a = b).c = 1 })()",
+        "ok  (() => (a = b).c = 1)()",
+        "ok  [(a = b)[0], c] = [1, 2]",
+        "ok  ((b)) = 3; b = {}",
+        "ok  [f().x] = [1]",
+        "SyntaxError  (a = b) = 1",
+        "SyntaxError  [(a = 1)] = 1",
+        "SyntaxError  ({a}) = 1",
+        "SyntaxError  ([a]) = 1",
+        "SyntaxError  [(f())] = [1]",
+    ]
+    .join("\n");
+    assert_eq!(realm.format_value(out), expected);
+    Ok(())
+}
+
+#[test]
+fn array_mid_loop_freeze_matches_interp() -> Result<(), Box<dyn std::error::Error>> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        function run() {
+            var arr = [1, 2, 3, 4];
+            function maybeFreeze(i) {
+                if (i === 500) {
+                    Object.freeze(arr);
+                }
+            }
+            var sum = 0;
+            for (var i = 0; i < 1000; i++) {
+                maybeFreeze(i);
+                arr[0] = i;
+                sum += arr[0];
+            }
+            return sum + ":" + arr[0];
+        }
+        run();
+        "#,
+    )?;
+    // Before freeze (i = 0..500): arr[0] is updated to i.
+    // At i = 500: Object.freeze(arr) freezes arr with arr[0] === 499.
+    // From i = 500..1000: sloppy writes to frozen arr[0] are ignored, so arr[0] stays 499.
+    let expected_sum: i64 = (0..500).sum::<i64>() + 500 * 499;
+    assert_eq!(realm.format_value(out), format!("{expected_sum}:499"));
+    Ok(())
+}
+
+#[test]
+fn instanceof_has_instance_and_prototype_cases() -> Result<(), Box<dyn std::error::Error>> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+        const results = [];
+
+        // 1. A class (x instanceof C)
+        class C {}
+        const c = new C();
+        results.push(c instanceof C, ({}) instanceof C);
+
+        // 2. A subclass (x instanceof Base and x instanceof Sub)
+        class Base {}
+        class Sub extends Base {}
+        const s = new Sub();
+        results.push(s instanceof Base, s instanceof Sub, (new Base()) instanceof Sub);
+
+        // 3. static [Symbol.hasInstance] on the class
+        class Even {
+            static [Symbol.hasInstance](x) {
+                return typeof x === "number" && x % 2 === 0;
+            }
+        }
+        results.push(2 instanceof Even, 3 instanceof Even);
+
+        // 4. static [Symbol.hasInstance] on a parent class (inherited by subclass)
+        class ParentCustom {
+            static [Symbol.hasInstance](x) {
+                return x && x.tag === "ok";
+            }
+        }
+        class ChildCustom extends ParentCustom {}
+        results.push({ tag: "ok" } instanceof ChildCustom, { tag: "no" } instanceof ChildCustom);
+
+        // 5. [Symbol.hasInstance] added AFTER a hot loop has warmed up
+        class Late {}
+        const lateInst = new Late();
+        let lateCount = 0;
+        for (let i = 0; i < 600; i++) {
+            if (lateInst instanceof Late) lateCount++;
+        }
+        Object.defineProperty(Late, Symbol.hasInstance, {
+            value() { return false; },
+            configurable: true,
+        });
+        results.push(lateCount, lateInst instanceof Late);
+
+        // 6. Replaced F.prototype and a getter prototype on a constructor
+        function F() {}
+        const f1 = new F();
+        const newProto = { a: 1 };
+        F.prototype = newProto;
+        const f2 = Object.create(newProto);
+        results.push(f1 instanceof F, f2 instanceof F);
+
+        const getterProto = { g: 1 };
+        const G = () => {};
+        Object.defineProperty(G, "prototype", {
+            get() { return getterProto; },
+            configurable: true,
+        });
+        results.push(Object.create(getterProto) instanceof G, ({}) instanceof G);
+
+        // 7. A bound function (F.bind(null))
+        function B() {}
+        const BoundB = B.bind(null);
+        results.push(new B() instanceof BoundB, ({}) instanceof BoundB);
+
+        // 8. Proxy wrapping a constructor + replacing globalThis.Symbol = {}
+        const origSymbol = globalThis.Symbol;
+        const ProxyC = new Proxy(C, {});
+        results.push(c instanceof ProxyC, ({}) instanceof ProxyC);
+        globalThis.Symbol = {};
+        results.push(c instanceof C, s instanceof Base, 4 instanceof Even, ({ tag: "ok" }) instanceof ChildCustom);
+        globalThis.Symbol = origSymbol;
+
+        results.join(",");
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "true,false,true,true,false,true,false,true,false,600,false,false,true,true,false,true,false,true,false,true,true,true,true"
+    );
+    Ok(())
+}

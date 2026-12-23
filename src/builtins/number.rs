@@ -450,7 +450,20 @@ fn num_to_fixed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return vm.heap.alloc_string(s);
     }
     let norm = if n == 0.0 { 0.0 } else { n };
-    vm.heap.alloc_string(format!("{norm:.digits$}"))
+    vm.heap.alloc_string(format_fixed_tie_aware(norm, digits))
+}
+
+fn format_fixed_tie_aware(norm: f64, frac_digits: usize) -> String {
+    let out = format!("{norm:.frac_digits$}");
+    let unsigned = out.strip_prefix('-').unwrap_or(&out);
+    if is_exact_even_half_tie(norm.abs(), unsigned, 0, frac_digits) {
+        let mut bytes = out.into_bytes();
+        if let Some(last) = bytes.last_mut() {
+            *last += 1;
+        }
+        return String::from_utf8(bytes).unwrap_or_default();
+    }
+    out
 }
 
 fn is_exact_even_half_tie(abs: f64, mant: &str, exp: i32, frac_digits: usize) -> bool {
@@ -640,7 +653,7 @@ fn num_to_precision(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         format_exponential(norm, Some((p - 1) as usize))
     } else {
         let frac_digits = (p - 1 - exp).max(0) as usize;
-        format!("{norm:.frac_digits$}")
+        format_fixed_tie_aware(norm, frac_digits)
     };
     vm.heap.alloc_string(out)
 }

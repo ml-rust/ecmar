@@ -1429,12 +1429,11 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         (
             "acosh",
             |vm, _, a| {
-                Ok(Vm::number_to_value(
-                    a.first()
-                        .map(|v| vm.to_number(*v))
-                        .unwrap_or(f64::NAN)
-                        .acosh(),
-                ))
+                let n = match a.first() {
+                    Some(v) => vm.to_number_checked(*v)?,
+                    None => f64::NAN,
+                };
+                Ok(Vm::number_to_value(n.acosh()))
             },
             1,
         ),
@@ -1459,21 +1458,19 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .define_property(math, name, val, method_desc, &mut vm.shapes)?;
     }
     let asinh_fn = vm.alloc_builtin(|vm, _, a| {
-        Ok(Vm::number_to_value(
-            a.first()
-                .map(|v| vm.to_number(*v))
-                .unwrap_or(f64::NAN)
-                .asinh(),
-        ))
+        let n = match a.first() {
+            Some(v) => vm.to_number_checked(*v)?,
+            None => f64::NAN,
+        };
+        Ok(Vm::number_to_value(n.asinh()))
     })?;
     set_builtin_meta(vm, asinh_fn, "asinh", 1)?;
     let atanh_fn = vm.alloc_builtin(|vm, _, a| {
-        Ok(Vm::number_to_value(
-            a.first()
-                .map(|v| vm.to_number(*v))
-                .unwrap_or(f64::NAN)
-                .atanh(),
-        ))
+        let n = match a.first() {
+            Some(v) => vm.to_number_checked(*v)?,
+            None => f64::NAN,
+        };
+        Ok(Vm::number_to_value(n.atanh()))
     })?;
     set_builtin_meta(vm, atanh_fn, "atanh", 1)?;
     let _ = vm
@@ -5158,12 +5155,18 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
 }
 
 fn math_floor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.floor()))
 }
 
 fn math_ceil(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.ceil()))
 }
 
@@ -5186,12 +5189,18 @@ fn math_round(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn math_abs(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.abs()))
 }
 
 fn math_sqrt(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.sqrt()))
 }
 
@@ -5204,12 +5213,7 @@ fn math_pow(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         Some(v) => vm.to_number_checked(*v)?,
         None => f64::NAN,
     };
-    let r = if a.abs() == 1.0 && b.is_infinite() {
-        f64::NAN
-    } else {
-        a.powf(b)
-    };
-    Ok(Vm::number_to_value(r))
+    Ok(Vm::number_to_value(crate::vm::js_pow(a, b)))
 }
 
 fn math_min(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -5249,12 +5253,18 @@ fn math_max(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn math_trunc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.trunc()))
 }
 
 fn math_sign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     let r = if n.is_nan() || n == 0.0 {
         n
     } else if n > 0.0 {
@@ -5266,93 +5276,150 @@ fn math_sign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn math_cbrt(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.cbrt()))
 }
 
 fn math_exp(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.exp()))
 }
 
 fn math_expm1(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.exp_m1()))
 }
 
 fn math_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.ln()))
 }
 
 fn math_log2(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.log2()))
 }
 
 fn math_log10(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.log10()))
 }
 
 fn math_log1p(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.ln_1p()))
 }
 
 fn math_sin(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.sin()))
 }
 
 fn math_cos(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.cos()))
 }
 
 fn math_tan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.tan()))
 }
 
 fn math_asin(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.asin()))
 }
 
 fn math_acos(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.acos()))
 }
 
 fn math_atan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.atan()))
 }
 
 fn math_atan2(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let y = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
-    let x = args.get(1).map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let y = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
+    let x = match args.get(1) {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(y.atan2(x)))
 }
 
 fn math_sinh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.sinh()))
 }
 
 fn math_cosh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.cosh()))
 }
 
 fn math_tanh(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(n.tanh()))
 }
 
 fn math_clz32(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => 0.0,
+    };
     let u = if !n.is_finite() || n == 0.0 {
         0u32
     } else {
@@ -5362,8 +5429,14 @@ fn math_clz32(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn math_imul(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let a = args.first().map(|v| vm.to_number(*v)).unwrap_or(0.0);
-    let b = args.get(1).map(|v| vm.to_number(*v)).unwrap_or(0.0);
+    let a = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => 0.0,
+    };
+    let b = match args.get(1) {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => 0.0,
+    };
     let ia = if !a.is_finite() || a == 0.0 {
         0i32
     } else {
@@ -5378,12 +5451,18 @@ fn math_imul(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn math_fround(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     Ok(Vm::number_to_value(f64::from(n as f32)))
 }
 
 fn math_f16round(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let n = args.first().map(|v| vm.to_number(*v)).unwrap_or(f64::NAN);
+    let n = match args.first() {
+        Some(v) => vm.to_number_checked(*v)?,
+        None => f64::NAN,
+    };
     let bits = crate::builtins::typed_array::f64_to_f16(n);
     Ok(Vm::number_to_value(
         crate::builtins::typed_array::f16_to_f64(bits),

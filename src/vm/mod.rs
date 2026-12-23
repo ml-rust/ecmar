@@ -19,6 +19,7 @@ pub(crate) use frame::NO_CONTEXT;
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
 #[cfg(feature = "jit")]
 pub(crate) use runtime_ops::RuntimeOp;
+pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 

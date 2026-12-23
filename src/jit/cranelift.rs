@@ -918,8 +918,6 @@ struct HelperSigs {
     regexp_test: SigRef,
     regexp_exec: SigRef,
     string_replace: SigRef,
-    #[allow(dead_code)]
-    write_barrier: SigRef,
     barrier_cell: SigRef,
     set_prop_transition: SigRef,
     get_private: SigRef,
@@ -1044,7 +1042,6 @@ impl HelperSigs {
                 &[ptr_ty, types::I64, types::I64, types::I64],
                 types::I64,
             )),
-            write_barrier: builder.import_signature(mk_void(&[ptr_ty, types::I32])),
             barrier_cell: builder.import_signature(mk_void(&[ptr_ty, types::I32])),
             set_prop_transition: builder.import_signature(mk(
                 &[
@@ -4291,6 +4288,7 @@ fn emit_set_global(
             .ins()
             .call_indirect(state.sigs.set_global, fn_ptr, &[state.ctx_ptr, idx_v, val]);
     state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
     Some(false)
 }
 
@@ -4499,20 +4497,6 @@ fn emit_store_ctx(
 
     builder.switch_to_block(done_block);
     Some(false)
-}
-
-#[allow(dead_code)]
-fn emit_obj_idx_from_val(
-    builder: &mut FunctionBuilder<'_>,
-    state: &IrState<'_>,
-    obj_v: Value,
-) -> Value {
-    let slot_i32 = builder.ins().ireduce(types::I32, obj_v);
-    if state.ptr_ty == types::I32 {
-        slot_i32
-    } else {
-        builder.ins().uextend(state.ptr_ty, slot_i32)
-    }
 }
 
 /// Computes the byte pointer to the arena cell header for a 32-bit cell handle offset.
@@ -11159,6 +11143,7 @@ fn emit_call(
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     state.reload_fast_meta(builder);
+                    state.check_helper_error(builder, pc);
                     emit_ret_or_slow(builder, ret);
                 }
                 (crate::ic::BuiltinId::RegExpTest, 1) => {
@@ -11180,6 +11165,7 @@ fn emit_call(
                         &[state.ctx_ptr, this_v, arg0_v],
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
+                    state.check_helper_error(builder, pc);
                     emit_ret_or_slow(builder, ret);
                 }
                 (crate::ic::BuiltinId::RegExpExec, 1) => {
@@ -11203,6 +11189,7 @@ fn emit_call(
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     state.reload_fast_meta(builder);
+                    state.check_helper_error(builder, pc);
                     emit_ret_or_slow(builder, ret);
                 }
                 (crate::ic::BuiltinId::StringReplace, 2) => {
@@ -11233,6 +11220,7 @@ fn emit_call(
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     state.reload_fast_meta(builder);
+                    state.check_helper_error(builder, pc);
                     emit_ret_or_slow(builder, ret);
                 }
                 (crate::ic::BuiltinId::MathFloor, 1) => {

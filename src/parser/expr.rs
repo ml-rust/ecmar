@@ -149,6 +149,7 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                 let mut depth_paren = 0usize;
                 let mut depth_brack = 0usize;
                 let mut depth_brace = 0usize;
+                let mut first_eq = false;
                 while j < tokens.len() {
                     let kind = &tokens[j].kind;
                     if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 {
@@ -156,9 +157,7 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                             break;
                         }
                         if matches!(kind, TokenKind::Eq) {
-                            return Err(EcmaError::SyntaxError(
-                                "Invalid left-hand side in assignment".into(),
-                            ));
+                            first_eq = true;
                         }
                     }
                     match kind {
@@ -171,6 +170,28 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                         _ => {}
                     }
                     j += 1;
+                }
+                let is_member_or_call_base = tokens.get(j + 1).is_some_and(|next| {
+                    matches!(
+                        next.kind,
+                        TokenKind::Dot
+                            | TokenKind::LBracket
+                            | TokenKind::LParen
+                            | TokenKind::TemplateNoSub { .. }
+                            | TokenKind::TemplateHead { .. }
+                    )
+                });
+                if is_member_or_call_base {
+                    *i = j;
+                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RParen) {
+                        *i += 1;
+                    }
+                    return Ok(());
+                }
+                if first_eq {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid left-hand side in assignment".into(),
+                    ));
                 }
                 if is_pattern_open {
                     let open_tok = &first.kind;

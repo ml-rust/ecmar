@@ -652,8 +652,7 @@ pub(crate) enum LiteralReplace {
     /// The needle does not occur.
     Unchanged,
     /// Result bytes, length, and whether both sources are ASCII.
-    #[allow(dead_code)]
-    Inline([u8; INLINE], usize, bool),
+    Inline([u8; INLINE], usize, #[cfg(feature = "jit")] bool),
 }
 
 /// Replaces the first occurrence of a string needle when the replacement has no `$` and the
@@ -686,7 +685,8 @@ pub(crate) fn replace_literal_inline(
     Some(LiteralReplace::Inline(
         out,
         new_len,
-        subject.is_ascii() && replacement.is_ascii(),
+        #[cfg(feature = "jit")]
+        (subject.is_ascii() && replacement.is_ascii()),
     ))
 }
 
@@ -1748,7 +1748,7 @@ pub(crate) fn str_replace_plain(
     {
         match replace_literal_inline(&vm.heap, receiver_handle, sh, rh) {
             Some(LiteralReplace::Unchanged) => return Ok(this),
-            Some(LiteralReplace::Inline(buf, len, _)) => return alloc_short(vm, &buf[..len]),
+            Some(LiteralReplace::Inline(buf, len, ..)) => return alloc_short(vm, &buf[..len]),
             None => {}
         }
     }

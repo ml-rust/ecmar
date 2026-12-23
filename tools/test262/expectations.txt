@@ -292,8 +292,6 @@ built-ins/JSON/stringify/value-string-escape-unicode.js	sloppy	FAIL
 built-ins/JSON/stringify/value-string-escape-unicode.js	strict	FAIL
 built-ins/Map/proto-from-ctor-realm.js	sloppy	FAIL
 built-ins/Map/proto-from-ctor-realm.js	strict	FAIL
-built-ins/Math/pow/applying-the-exp-operator_A1.js	sloppy	FAIL
-built-ins/Math/pow/applying-the-exp-operator_A1.js	strict	FAIL
 built-ins/NativeErrors/EvalError/proto-from-ctor-realm.js	sloppy	FAIL
 built-ins/NativeErrors/EvalError/proto-from-ctor-realm.js	strict	FAIL
 built-ins/NativeErrors/RangeError/proto-from-ctor-realm.js	sloppy	FAIL
@@ -1356,10 +1354,6 @@ language/expressions/equals/bigint-and-object.js	sloppy	FAIL
 language/expressions/equals/bigint-and-object.js	strict	FAIL
 language/expressions/equals/bigint-and-string.js	sloppy	FAIL
 language/expressions/equals/bigint-and-string.js	strict	FAIL
-language/expressions/exponentiation/applying-the-exp-operator_A7.js	sloppy	FAIL
-language/expressions/exponentiation/applying-the-exp-operator_A7.js	strict	FAIL
-language/expressions/exponentiation/applying-the-exp-operator_A8.js	sloppy	FAIL
-language/expressions/exponentiation/applying-the-exp-operator_A8.js	strict	FAIL
 language/expressions/function/named-no-strict-reassign-fn-name-in-body-in-arrow.js	sloppy	FAIL
 language/expressions/function/named-no-strict-reassign-fn-name-in-body.js	sloppy	FAIL
 language/expressions/function/named-strict-error-reassign-fn-name-in-body-in-eval.js	strict	FAIL
@@ -1399,8 +1393,6 @@ language/expressions/object/method-definition/name-invoke-ctor.js	sloppy	FAIL
 language/expressions/object/method-definition/name-invoke-ctor.js	strict	FAIL
 language/expressions/object/method-definition/name-prototype-prop.js	sloppy	FAIL
 language/expressions/object/method-definition/name-prototype-prop.js	strict	FAIL
-language/expressions/object/method-definition/static-init-await-reference-accessor.js	sloppy	FAIL
-language/expressions/object/method-definition/static-init-await-reference-accessor.js	strict	FAIL
 language/expressions/object/prop-def-id-eval-error.js	sloppy	FAIL
 language/expressions/object/scope-gen-meth-body-lex-distinct.js	sloppy	FAIL
 language/expressions/object/scope-getter-body-lex-distinc.js	sloppy	FAIL
@@ -1879,12 +1871,8 @@ staging/sm/Map/constructor-iterator-primitive.js	sloppy	FAIL
 staging/sm/Map/constructor-iterator-primitive.js	strict	FAIL
 staging/sm/Map/iterable.js	sloppy	FAIL
 staging/sm/Map/iterable.js	strict	FAIL
-staging/sm/Math/20.2.2.ToNumber.js	sloppy	FAIL
-staging/sm/Math/20.2.2.ToNumber.js	strict	FAIL
 staging/sm/Math/atanh-approx.js	sloppy	FAIL
 staging/sm/Math/atanh-approx.js	strict	FAIL
-staging/sm/Math/clz32.js	sloppy	FAIL
-staging/sm/Math/clz32.js	strict	FAIL
 staging/sm/Number/parseInt-01.js	sloppy	FAIL
 staging/sm/Number/parseInt-01.js	strict	FAIL
 staging/sm/PrivateName/constructor-args.js	sloppy	FAIL

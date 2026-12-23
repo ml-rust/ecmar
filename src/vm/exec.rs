@@ -149,7 +149,7 @@ struct CallLayout {
 /// Outcome of starting a bytecode function call.
 enum JsCallStart {
     /// The callee ran to completion in native JIT code.
-    #[allow(dead_code)]
+    #[cfg(feature = "jit")]
     Done(JsValue),
     /// The callee frame is pushed at this index with its arguments in place.
     Pushed(usize),
@@ -163,6 +163,7 @@ enum FlatCall {
     /// The callee frame is pushed at this index. The loop continues in it.
     Pushed(usize),
     /// The callee finished in native JIT code. Its result is in the destination register.
+    #[cfg(feature = "jit")]
     Done,
     /// The callee needs the general call path.
     Fallback,
@@ -876,10 +877,14 @@ impl Vm {
         if is_generator {
             return self.call_generator_function(handle, this_val, args, new_target);
         }
+        #[cfg(feature = "jit")]
         let frame_idx = match self.start_js_call(handle, this_val, args, new_target)? {
             JsCallStart::Done(v) => return Ok(v),
             JsCallStart::Pushed(idx) => idx,
         };
+        #[cfg(not(feature = "jit"))]
+        let JsCallStart::Pushed(frame_idx) =
+            self.start_js_call(handle, this_val, args, new_target)?;
         let async_promise = self.frames.extras(frame_idx).and_then(|e| e.async_promise);
         let res = self.run_frame_loop(frame_idx);
         let _ = self.pop_frame();
@@ -2131,6 +2136,7 @@ impl Vm {
                             }
                             continue;
                         }
+                        #[cfg(feature = "jit")]
                         Ok(FlatCall::Done) => {
                             ip = self.frames[frame_idx].ip;
                             Ok(None)
@@ -2763,7 +2769,10 @@ impl Vm {
                 self.format_stack_suffix()
             )));
         }
+        #[cfg(not(feature = "jit"))]
+        let _ = dst;
         match self.start_js_call(handle, this_val, &buf[..n], JsValue::undefined())? {
+            #[cfg(feature = "jit")]
             JsCallStart::Done(v) => {
                 self.write_reg(frame_idx, dst, v);
                 Ok(FlatCall::Done)
@@ -4370,25 +4379,23 @@ impl Vm {
         self.numeric_pair(va, vb)
     }
 
-    /// Executes `OpCode::Add` / `OpCode::AddInt` with ES2024 `ToPrimitive(x, "default")`.
-    fn exec_add_prim(&mut self, frame_idx: usize, dst: u16, a: u16, b: u16) -> EcmaResult<()> {
-        let va = self.read_reg(frame_idx, a);
-        let vb = self.read_reg(frame_idx, b);
-        let lprim = if is_primitive_value(va) {
-            va
+    /// Implements ES2024 `ApplyStringOrNumericBinaryOperator` for `+` with `ToPrimitive(x, "default")`.
+    pub(crate) fn add_values(&mut self, a: JsValue, b: JsValue) -> EcmaResult<JsValue> {
+        let lprim = if is_primitive_value(a) {
+            a
         } else {
-            self.with_temp_roots(&[vb], |vm| vm.to_primitive_hint(va, "default"))?
+            self.with_temp_roots(&[b], |vm| vm.to_primitive_hint(a, "default"))?
         };
-        let rprim = if is_primitive_value(vb) {
-            vb
+        let rprim = if is_primitive_value(b) {
+            b
         } else {
-            self.with_temp_roots(&[lprim], |vm| vm.to_primitive_hint(vb, "default"))?
+            self.with_temp_roots(&[lprim], |vm| vm.to_primitive_hint(b, "default"))?
         };
-        let res = if let (Some(ia), Some(ib)) = (lprim.as_int(), rprim.as_int()) {
-            match ia.checked_add(ib) {
+        if let (Some(ia), Some(ib)) = (lprim.as_int(), rprim.as_int()) {
+            Ok(match ia.checked_add(ib) {
                 Some(sum) => JsValue::from_int(sum),
                 None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
-            }
+            })
         } else if lprim.is_string() || rprim.is_string() {
             if lprim
                 .as_handle()
@@ -4406,7 +4413,7 @@ impl Vm {
                 && hb.kind() == HeapKind::String
             {
                 let h = self.heap.alloc_cons_string(ha, hb)?;
-                JsValue::from_handle(h)
+                Ok(JsValue::from_handle(h))
             } else if let (Some(ha), Some(bi)) = (lprim.as_handle(), rprim.as_int())
                 && ha.kind() == HeapKind::String
             {
@@ -4415,7 +4422,7 @@ impl Vm {
                 let mut out = String::with_capacity(sa.len() + 12);
                 out.push_str(sa);
                 let _ = write!(&mut out, "{bi}");
-                self.heap.alloc_string(out)?
+                self.heap.alloc_string(out)
             } else if let (Some(ai), Some(hb)) = (lprim.as_int(), rprim.as_handle())
                 && hb.kind() == HeapKind::String
             {
@@ -4424,28 +4431,35 @@ impl Vm {
                 let mut out = String::with_capacity(sb.len() + 12);
                 let _ = write!(&mut out, "{ai}");
                 out.push_str(sb);
-                self.heap.alloc_string(out)?
+                self.heap.alloc_string(out)
             } else {
                 let sa = self.to_js_string(lprim)?;
                 let sb = self.to_js_string(rprim)?;
                 let mut out = String::with_capacity(sa.len() + sb.len());
                 out.push_str(&sa);
                 out.push_str(&sb);
-                self.heap.alloc_string(out)?
+                self.heap.alloc_string(out)
             }
         } else {
             let lnum = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;
             let rnum = self.with_temp_roots(&[lnum], |vm| vm.to_numeric_checked(rprim))?;
             match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
-                (Some(ba), Some(bb)) => self.heap.alloc_js_bigint(ba.add(&bb))?,
-                (Some(_), None) | (None, Some(_)) => {
-                    return Err(EcmaError::TypeError(
-                        "Cannot mix BigInt and other types".into(),
-                    ));
-                }
-                (None, None) => Self::number_to_value(self.to_number(lnum) + self.to_number(rnum)),
+                (Some(ba), Some(bb)) => self.heap.alloc_js_bigint(ba.add(&bb)),
+                (Some(_), None) | (None, Some(_)) => Err(EcmaError::TypeError(
+                    "Cannot mix BigInt and other types".into(),
+                )),
+                (None, None) => Ok(Self::number_to_value(
+                    self.to_number(lnum) + self.to_number(rnum),
+                )),
             }
-        };
+        }
+    }
+
+    /// Executes `OpCode::Add` / `OpCode::AddInt` with ES2024 `ToPrimitive(x, "default")`.
+    fn exec_add_prim(&mut self, frame_idx: usize, dst: u16, a: u16, b: u16) -> EcmaResult<()> {
+        let va = self.read_reg(frame_idx, a);
+        let vb = self.read_reg(frame_idx, b);
+        let res = self.add_values(va, vb)?;
         self.write_reg(frame_idx, dst, res);
         Ok(())
     }

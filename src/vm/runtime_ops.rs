@@ -417,7 +417,7 @@ impl Vm {
                 "Cannot mix BigInt and other types".into(),
             )),
             (None, None) => {
-                let res = self.to_number(lnum).powf(self.to_number(rnum));
+                let res = js_pow(self.to_number(lnum), self.to_number(rnum));
                 Ok(Self::number_to_value(res))
             }
         }
@@ -521,5 +521,14 @@ impl Vm {
             }
         }
         Ok(JsValue::from_bool(has))
+    }
+}
+
+/// ECMAScript `Number::exponentiate(base, exp)` (`**` and `Math.pow`).
+pub(crate) fn js_pow(base: f64, exp: f64) -> f64 {
+    if exp.is_nan() || (exp.is_infinite() && base.abs() == 1.0) {
+        f64::NAN
+    } else {
+        base.powf(exp)
     }
 }

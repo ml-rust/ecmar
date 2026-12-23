@@ -2466,7 +2466,7 @@ function resolveGitShortSha() {
   }
 }
 
-function setupResultCapture({ outPath, noSave, headerLine }) {
+function setupResultCapture({ outPath, noSave, headerLine, filter, steady }) {
   if (noSave) return;
   const sha = resolveGitShortSha();
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").replace("Z", "Z");
@@ -2494,7 +2494,7 @@ function setupResultCapture({ outPath, noSave, headerLine }) {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       const body = `${lines.join("\n")}\n`;
       fs.writeFileSync(targetPath, body, "utf8");
-      if (!outPath) {
+      if (!outPath && !filter && !steady) {
         fs.writeFileSync(path.join(defaultDir, "latest.txt"), body, "utf8");
       }
       const rel = path.relative(process.cwd(), targetPath) || targetPath;
@@ -2964,7 +2964,7 @@ async function main() {
     : "warm";
   const headerLine = `Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}, warm mode: ${warmMode}`;
   console.error(headerLine);
-  setupResultCapture({ outPath, noSave, headerLine });
+  setupResultCapture({ outPath, noSave, headerLine, filter, steady });
 
   const engines = ["ecmar"];
   if (jscBin) engines.push("jsc");

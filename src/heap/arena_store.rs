@@ -216,13 +216,6 @@ impl<T> Default for SlotTable<T> {
 }
 
 impl<T> SlotTable<T> {
-    /// Creates an empty slot table.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Inserts `value` and returns its `u32` payload index.
     #[inline]
     pub fn alloc(&mut self, value: T) -> u32 {
@@ -255,27 +248,6 @@ impl<T> SlotTable<T> {
         let value = slot.take()?;
         self.free.push(idx);
         Some(value)
-    }
-
-    /// Returns the total slot capacity (including freed slots).
-    #[allow(dead_code)]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if no slots have ever been allocated.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Clears all entries and the freelist.
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.free.clear();
     }
 }
 
@@ -389,13 +361,6 @@ impl SideTables {
     #[inline]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Takes a recycled array element vector if available, or returns an empty `Vec`.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn take_array_vec(&mut self) -> Vec<JsValue> {
-        self.free_array_vecs.pop().unwrap_or_default()
     }
 
     /// Drains and returns the accumulated side-table payload bytes freed since the last call.

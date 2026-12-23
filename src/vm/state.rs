@@ -591,6 +591,12 @@ pub struct Vm {
     pub(crate) proto_epoch: u64,
     /// Cached property key string for `Symbol.replace`.
     pub(crate) symbol_replace_key: Option<String>,
+    /// Cached property key for well-known `Symbol.hasInstance`.
+    pub(crate) symbol_has_instance_key: Option<crate::PropertyKey>,
+    /// Cached encoded string key for well-known `Symbol.hasInstance`.
+    pub(crate) symbol_has_instance_str: Option<String>,
+    /// Cached property key for `"prototype"`.
+    pub(crate) prototype_key: crate::PropertyKey,
     /// Last `proto_epoch` at which `RegExp.prototype[Symbol.replace]` was checked.
     pub(crate) regexp_proto_replace_epoch: u64,
     /// Whether `RegExp.prototype` defines a callable `[Symbol.replace]`.
@@ -955,6 +961,7 @@ impl Vm {
     pub fn new(config: VmConfig) -> Self {
         let mut shapes = ShapeTable::new();
         let wk = crate::vm::wellknown::WellKnown::new(&mut shapes.atoms);
+        let prototype_key = shapes.atoms.key("prototype");
         Self {
             heap: Heap::new(config.max_heap_bytes),
             shapes,
@@ -972,6 +979,9 @@ impl Vm {
             proto_epoch: 0,
             regexp_fast: Default::default(),
             symbol_replace_key: None,
+            symbol_has_instance_key: None,
+            symbol_has_instance_str: None,
+            prototype_key,
             regexp_proto_replace_epoch: u64::MAX,
             regexp_proto_has_custom_replace: false,
             virtual_alloc_clean_cache: std::cell::Cell::new((u64::MAX, false)),
@@ -2734,25 +2744,29 @@ impl Vm {
                     );
                     self.restore_roots(saved);
                     let bag = bag?;
-                    self.array_props.insert(obj, ArrayPropBag::Obj(bag));
-                    self.array_props_len = self.array_props.len() as u64;
-                    if obj.kind() == crate::value::HeapKind::RegExp {
-                        self.has_regexp_own_props = true;
-                    }
-                    self.heap.write_barrier(obj.index() as usize);
+                    self.insert_array_prop_bag(obj, bag);
                     return Ok(bag);
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
-                self.array_props.insert(obj, ArrayPropBag::Obj(bag));
-                if obj.kind() == crate::value::HeapKind::RegExp {
-                    self.has_regexp_own_props = true;
-                }
-                self.heap.write_barrier(obj.index() as usize);
-                self.array_props_len = self.array_props.len() as u64;
+                self.insert_array_prop_bag(obj, bag);
                 Ok(bag)
             }
             _ => Ok(obj),
         }
+    }
+
+    /// Inserts `bag` into `self.array_props`, updates `array_props_len`, fires the write barrier,
+    /// and marks array cells `FAST_META_SLOW` so JIT fast paths fall back to the slow path.
+    #[inline]
+    pub(crate) fn insert_array_prop_bag(&mut self, obj: Handle, bag: Handle) {
+        self.array_props.insert(obj, ArrayPropBag::Obj(bag));
+        self.array_props_len = self.array_props.len() as u64;
+        if obj.kind() == crate::value::HeapKind::RegExp {
+            self.has_regexp_own_props = true;
+        } else if obj.kind() == crate::value::HeapKind::Array {
+            self.heap.mark_array_slow(obj);
+        }
+        self.heap.write_barrier(obj.index() as usize);
     }
 
     /// Attaches a `this`-receiving host method onto an object, function, or prototype.

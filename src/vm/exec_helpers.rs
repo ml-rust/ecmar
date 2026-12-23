@@ -109,73 +109,6 @@ impl Vm {
         self.write_reg(frame_idx, dst, Self::number_to_value(op(x, y)));
     }
 
-    /// Executes `OpCode::Add` / `OpCode::AddInt`.
-    #[allow(dead_code)]
-    pub(super) fn exec_add(
-        &mut self,
-        frame_idx: usize,
-        dst: u16,
-        a: u16,
-        b: u16,
-    ) -> EcmaResult<()> {
-        let va = self.read_reg(frame_idx, a);
-        let vb = self.read_reg(frame_idx, b);
-        let res = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-            if let Some(sum) = ia.checked_add(ib) {
-                JsValue::from_int(sum)
-            } else {
-                JsValue::from_f64(f64::from(ia) + f64::from(ib))
-            }
-        } else if let (Some(ba), Some(bb)) =
-            (self.heap.as_js_bigint(va), self.heap.as_js_bigint(vb))
-        {
-            self.heap.alloc_js_bigint(ba.add(&bb))?
-        } else if va.is_string() || vb.is_string() {
-            if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
-                && ha.kind() == HeapKind::String
-                && hb.kind() == HeapKind::String
-            {
-                let h = self.heap.alloc_cons_string(ha, hb)?;
-                JsValue::from_handle(h)
-            } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
-                && ha.kind() == HeapKind::String
-            {
-                use std::fmt::Write;
-                let sa = self.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
-                let mut out = String::with_capacity(sa.len() + 12);
-                out.push_str(sa);
-                let _ = write!(&mut out, "{bi}");
-                self.heap.alloc_string(out)?
-            } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
-                && hb.kind() == HeapKind::String
-            {
-                use std::fmt::Write;
-                let sb = self.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
-                let mut out = String::with_capacity(sb.len() + 12);
-                let _ = write!(&mut out, "{ai}");
-                out.push_str(sb);
-                self.heap.alloc_string(out)?
-            } else {
-                let sa = self.to_js_string(va)?;
-                let sb = self.to_js_string(vb)?;
-                let mut out = String::with_capacity(sa.len() + sb.len());
-                out.push_str(&sa);
-                out.push_str(&sb);
-                self.heap.alloc_string(out)?
-            }
-        } else if va.as_handle().is_some_and(|h| h.kind() == HeapKind::BigInt)
-            || vb.as_handle().is_some_and(|h| h.kind() == HeapKind::BigInt)
-        {
-            return Err(EcmaError::TypeError(
-                "Cannot mix BigInt and other types".into(),
-            ));
-        } else {
-            Self::number_to_value(self.to_number(va) + self.to_number(vb))
-        };
-        self.write_reg(frame_idx, dst, res);
-        Ok(())
-    }
-
     /// Executes `OpCode::PushContext`: allocates a context under the frame's current one.
     pub(crate) fn exec_push_context(&mut self, frame_idx: usize, slots: u16) -> EcmaResult<()> {
         let parent = self.frames.get(frame_idx).and_then(|f| f.context());
@@ -1392,17 +1325,49 @@ impl Vm {
         false
     }
 
-    /// Returns `true` if `ctor` and its `[[Prototype]]` chain of functions have no
-    /// own property bag, so the non-writable, non-configurable
+    /// Ensures the well-known `Symbol.hasInstance` property key is cached on `self`.
+    fn ensure_has_instance_key(&mut self) -> Option<crate::PropertyKey> {
+        if let Some(key) = self.symbol_has_instance_key {
+            return Some(key);
+        }
+        let sym_id = self
+            .symbol_descriptions
+            .iter()
+            .filter_map(|(&id, desc)| (desc.as_deref() == Some("Symbol.hasInstance")).then_some(id))
+            .min()?;
+        let key_str = format!("{}{sym_id}", super::SYMBOL_KEY_PREFIX);
+        let key = crate::PropertyKey::Symbol(self.shapes.atoms.intern(&key_str));
+        self.symbol_has_instance_key = Some(key);
+        self.symbol_has_instance_str = Some(key_str);
+        Some(key)
+    }
+
+    /// Returns `true` if `ctor` and its `[[Prototype]]` chain of functions do not
+    /// define an own `[Symbol.hasInstance]`, so the non-writable, non-configurable
     /// `Function.prototype[Symbol.hasInstance]` applies.
-    fn inherits_default_has_instance(&self, ctor: Handle) -> bool {
+    fn inherits_default_has_instance(
+        &self,
+        ctor: Handle,
+        has_inst_key: crate::PropertyKey,
+    ) -> bool {
         let mut cur = ctor;
         for _ in 0..MAX_PROTO_DEPTH {
             let Some(f) = self.heap.func(cur) else {
                 return self.function_proto == Some(cur);
             };
-            if f.props().is_some() {
-                return false;
+            if let Some(bag) = f.props() {
+                let has_own = match self.heap.obj(bag) {
+                    Some(obj) if !obj.is_dict() => {
+                        self.shapes.lookup_key(obj.shape(), has_inst_key).is_some()
+                    }
+                    _ => self
+                        .heap
+                        .get_property_descriptor_key(bag, has_inst_key, &self.shapes)
+                        .is_some(),
+                };
+                if has_own {
+                    return false;
+                }
             }
             match f.proto() {
                 Some(parent) => cur = parent,
@@ -1416,18 +1381,55 @@ impl Vm {
     ///
     /// Returns `None` when the generic path must decide.
     fn try_instanceof_plain(&self, inst: JsValue, ctor: JsValue) -> Option<bool> {
+        let has_inst_key = self.symbol_has_instance_key?;
         let ih = inst.as_handle().filter(|h| h.kind() == HeapKind::Object)?;
         let ch = ctor
             .as_handle()
             .filter(|h| h.kind() == HeapKind::Function)?;
         let target = {
             let f = self.heap.func(ch)?;
-            if f.props().is_some() {
-                return None;
+            if let Some(bag) = f.props() {
+                let proto_val = match self.heap.obj(bag) {
+                    Some(obj) if !obj.is_dict() => {
+                        let shape = obj.shape();
+                        match self.shapes.lookup_key(shape, self.prototype_key) {
+                            Some(slot) => {
+                                if self.shapes.slot_attrs(shape, slot).is_accessor() {
+                                    return None;
+                                }
+                                Some(obj.slot(slot).unwrap_or_else(JsValue::undefined))
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => match self.heap.get_property_descriptor_key(
+                        bag,
+                        self.prototype_key,
+                        &self.shapes,
+                    ) {
+                        Some((val, desc)) => {
+                            if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                                return None;
+                            }
+                            Some(val)
+                        }
+                        None => None,
+                    },
+                };
+                match proto_val {
+                    Some(val) => val.as_handle().filter(|h| {
+                        !matches!(
+                            h.kind(),
+                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                        )
+                    })?,
+                    None => f.prototype()?,
+                }
+            } else {
+                f.prototype()?
             }
-            f.prototype()?
         };
-        if !self.inherits_default_has_instance(ch) {
+        if !self.inherits_default_has_instance(ch, has_inst_key) {
             return None;
         }
         let mut cur = self.heap.obj(ih)?.proto();
@@ -1459,6 +1461,7 @@ impl Vm {
                 "Right-hand side of 'instanceof' is not an object".into(),
             ));
         };
+        let has_inst_key = self.ensure_has_instance_key();
         // Plain JS functions/classes with no own props and default proto cannot override
         // the non-writable, non-configurable `Function.prototype[Symbol.hasInstance]`.
         let skip_has_instance = self
@@ -1466,12 +1469,11 @@ impl Vm {
             .func(ch)
             .is_some_and(|f| f.props().is_none() && f.proto().is_none());
         if !skip_has_instance
-            && let Some(sym_ctor) = self.globals.get("Symbol").copied()
-            && let Ok(has_inst_sym) = self.get_property(sym_ctor, "hasInstance")
-            && !has_inst_sym.is_undefined()
+            && let Some(has_inst_key) = has_inst_key
+            && !self.inherits_default_has_instance(ch, has_inst_key)
+            && let Some(has_inst_str) = self.symbol_has_instance_str.clone()
         {
-            let has_inst_key = self.to_property_key(has_inst_sym).into_owned();
-            let method = self.get_property(ctor, &has_inst_key)?;
+            let method = self.get_property(ctor, &has_inst_str)?;
             if !method.is_nullish() {
                 if !Self::is_callable_value(method) {
                     return Err(EcmaError::TypeError(

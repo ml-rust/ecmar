@@ -416,10 +416,6 @@ pub(crate) const INLINE_PROP_SLOTS: usize = 4;
 
 const _: () = assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
 
-/// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
-#[allow(dead_code)]
-pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
-
 /// Entry stored in an object's private member table (`#name`).
 #[derive(Debug, Clone, Copy)]
 pub enum PrivateEntry {
@@ -480,52 +476,6 @@ impl std::fmt::Debug for JsObject {
             .field("is_prototype", &self.is_prototype)
             .field("has_host_data", &self.host_data.is_some())
             .finish()
-    }
-}
-
-#[allow(dead_code)]
-#[inline]
-fn read_object_slot_parts(
-    o: &JsObject,
-    inline_row: &[JsValue; INLINE_PROP_SLOTS],
-    slot: u32,
-) -> Option<JsValue> {
-    if slot >= o.slot_len {
-        return None;
-    }
-    let slot_usize = slot as usize;
-    if slot_usize < INLINE_PROP_SLOTS {
-        Some(inline_row[slot_usize])
-    } else {
-        o.overflow
-            .as_ref()
-            .and_then(|ov| ov.get(slot_usize - INLINE_PROP_SLOTS).copied())
-    }
-}
-
-#[allow(dead_code)]
-#[inline]
-fn write_object_slot_parts(
-    o: &mut JsObject,
-    inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
-    slot: u32,
-    val: JsValue,
-) {
-    let slot_usize = slot as usize;
-    if slot >= o.slot_len {
-        o.slot_len = slot + 1;
-    }
-    if slot_usize < INLINE_PROP_SLOTS {
-        inline_row[slot_usize] = val;
-    } else {
-        let ov_idx = slot_usize - INLINE_PROP_SLOTS;
-        let ov = o.overflow.get_or_insert_with(|| Box::new(Vec::new()));
-        if ov.len() <= ov_idx {
-            ov.resize(ov_idx + 1, JsValue::undefined());
-        }
-        if let Some(cell) = ov.get_mut(ov_idx) {
-            *cell = val;
-        }
     }
 }
 
@@ -607,27 +557,6 @@ impl JsObject {
             .and_then(|m| m.get(&slot).copied())
             .unwrap_or_default()
     }
-
-    /// Stores or clears the accessor pair for shape-mode `slot`.
-    #[allow(dead_code)]
-    #[inline]
-    fn put_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
-        match pair {
-            Some(p) => {
-                self.accessors
-                    .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                    .insert(slot, p);
-            }
-            None => {
-                if let Some(m) = self.accessors.as_mut() {
-                    m.remove(&slot);
-                    if m.is_empty() {
-                        self.accessors = None;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Returns the accessor pair carried by `desc`, or `None` for data descriptors.
@@ -664,37 +593,6 @@ fn private_entry_from_dict(val: JsValue, desc: Option<PropertyDescriptor>) -> Pr
         Some((PropertyKind::Data, false)) => PrivateEntry::Method(val),
         Some((PropertyKind::Data, true)) | None => PrivateEntry::Field(val),
     }
-}
-
-#[allow(dead_code)]
-fn convert_object_to_dict(
-    o: &mut JsObject,
-    inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
-    shapes: &ShapeTable,
-) {
-    if o.dict.is_some() {
-        return;
-    }
-    let mut dict = Box::new(DictProperties::default());
-    let keys = shapes.keys(o.shape);
-    if !keys.is_empty() {
-        dict.entries.reserve(keys.len());
-        dict.index.reserve(keys.len());
-        for (idx, k) in keys.iter().enumerate() {
-            let val = read_object_slot_parts(o, inline_row, idx as u32)
-                .unwrap_or_else(JsValue::undefined);
-            let desc = o.slot_desc(shapes, idx as u32);
-            let pos = dict.entries.len();
-            dict.index.insert(*k, pos);
-            dict.entries.push((*k, val, desc));
-        }
-    }
-    o.shape = ShapeId::ROOT;
-    o.slot_len = 0;
-    o.overflow = None;
-    *inline_row = [JsValue::undefined(); INLINE_PROP_SLOTS];
-    o.accessors = None;
-    o.dict = Some(dict);
 }
 
 /// ECMAScript closure referencing a compiled bytecode prototype and its captured context.
@@ -1790,12 +1688,6 @@ pub const FAST_META_READONLY_BIT: u32 = 1 << 30;
 /// Sentinel `proto_index` (low 31 bits) meaning `proto == None`.
 pub(crate) const FAST_META_NO_PROTO: u32 = 0x7FFF_FFFF;
 
-/// Bit set in `FastSlotMeta::proto_index` for plain objects with `is_prototype == true`.
-/// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing prototype index;
-/// writers (`SetPropIc`) check `proto_index >= 0` (signed) so prototype writes take the slow path.
-#[allow(dead_code)]
-pub(crate) const FAST_META_IS_PROTOTYPE_BIT: u32 = 0x8000_0000;
-
 /// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
 pub const FAST_META_STRING: u32 = u32::MAX - 3;
 
@@ -1853,14 +1745,11 @@ impl Default for FastSlotMeta {
 }
 
 /// Generation tag for slots allocated since the last GC cycle.
-#[allow(dead_code)]
+#[cfg(feature = "jit")]
 pub(crate) const GEN_YOUNG: u8 = 0;
 /// Generation tag for slots that survived at least one GC cycle.
-#[allow(dead_code)]
+#[cfg(feature = "jit")]
 pub(crate) const GEN_OLD: u8 = 1;
-/// Generation tag for old slots recorded in `Heap::remembered_set`.
-#[allow(dead_code)]
-pub(crate) const GEN_REMEMBERED: u8 = 3;
 
 /// Bounded generational mark-sweep heap for ECMAScript objects and captured-variable contexts.
 #[derive(Debug)]
@@ -1972,19 +1861,8 @@ impl Heap {
     }
 
     /// Stubbed for Item 8 JIT cutover.
-    #[allow(dead_code)]
-    #[cfg(any(feature = "jit", test))]
+    #[cfg(feature = "jit")]
     pub(crate) fn enable_fast_meta(&mut self) {}
-
-    /// Synchronizes a `TypedArray` arena cell's inline header and data pointer
-    /// from its side-table payload and backing buffer.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn sync_typed_array_header(&mut self, cell: u32) {
-        if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8 {
-            arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
-        }
-    }
 
     /// Synchronizes inline arena headers for all live `TypedArray` views backed by `buf_h`,
     /// pruning any entries whose arena cells have been freed.
@@ -2041,6 +1919,14 @@ impl Heap {
             return None;
         }
         arena_store::read_obj_slot(&self.gc, cell, slot)
+    }
+
+    /// Demotes an array cell's shape word from `FAST_META_ARRAY` to `FAST_META_SLOW`.
+    #[inline]
+    pub(crate) fn mark_array_slow(&mut self, handle: Handle) {
+        if handle.kind() == HeapKind::Array {
+            self.gc.set_shape(handle.index(), FAST_META_SLOW);
+        }
     }
 
     /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
@@ -3150,7 +3036,6 @@ impl Heap {
     }
 
     /// Returns a reusable small array backing vector with capacity at least `min_cap`.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn take_reusable_array_vec(&mut self, min_cap: usize) -> Vec<JsValue> {
         if min_cap <= 16
