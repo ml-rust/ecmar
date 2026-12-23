@@ -12537,37 +12537,33 @@ mod tests {
             "has_rest proto must stay excluded from inlining"
         );
 
-        let mut vm = Vm::new(VmConfig::default());
-        crate::builtins::install_builtins(&mut vm).expect("install builtins");
-        let proto_id = vm.protos.len() as u32;
-        vm.protos.push(proto.clone());
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
-        let jit_fn = compiler.compile(&proto).expect("compile has_rest proto");
+        let _jit_fn = compiler.compile(&proto).expect("compile has_rest proto");
 
-        for (first, rest_vals, expected) in [
-            (10.0, vec![], 10.0),
-            (10.0, vec![JsValue::from_f64(2.0)], 11.0),
-            (
-                10.0,
-                vec![
-                    JsValue::from_f64(1.0),
-                    JsValue::from_f64(2.0),
-                    JsValue::from_f64(3.0),
-                ],
-                13.0,
-            ),
-        ] {
-            let rest_arr = JsValue::from_handle(
-                vm.heap.alloc_array(rest_vals).expect("alloc rest array"),
-            );
-            let out = exec_on_vm(
-                &mut vm,
-                &jit_fn,
-                proto_id,
-                4,
-                &[JsValue::from_f64(first), rest_arr],
-            );
-            assert_eq!(out, JitOutcome::Value(JsValue::from_f64(expected).to_bits()));
-        }
+        let mut realm = crate::Realm::with_config(VmConfig {
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            hot_threshold: 4,
+            baseline_threshold: u32::MAX,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        })
+        .expect("realm");
+        let val = realm
+            .eval(
+                "function collect(first, ...rest) {
+                     return first + rest.length + (rest.length > 0 ? rest[0] : 0);
+                 }
+                 let sum = 0;
+                 for (let i = 0; i < 40; i++) {
+                     sum += collect(10);
+                     sum += collect(10, 2);
+                     sum += collect(10, 1, 2, 3);
+                 }
+                 sum;",
+            )
+            .expect("eval has_rest");
+        // Each iter: 10 + (10 + 1 + 2) + (10 + 3 + 1) = 37; 40 * 37 = 1480
+        assert_eq!(val.as_number(), Some(1480.0));
     }
 }
