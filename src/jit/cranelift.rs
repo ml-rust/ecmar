@@ -195,6 +195,14 @@ impl CompiledNativeFn {
         })
     }
 
+    /// Appends this code region to the perf map when `ECMAR_PERF_MAP=1`.
+    ///
+    /// `tier` is one of `baseline`, `cl-fast`, `cl-speed`, `osr-fast`, `osr-speed`.
+    pub(crate) fn note_perf_map(&self, name: Option<&str>, proto_id: u32, tier: &str) {
+        let start = self.mem.as_ptr() as usize;
+        crate::jit::perf_map::record(start, self.code_size, name, proto_id, tier);
+    }
+
     /// Returns the multi-frame deoptimization table recorded for this compiled function.
     #[inline]
     pub fn deopt_sites(&self) -> &[DeoptSite] {
@@ -295,6 +303,13 @@ fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>
     flag_builder
         .set("opt_level", opt_level)
         .map_err(|err| format!("failed to configure Cranelift opt_level={opt_level}: {err}"))?;
+    // The IR verifier costs measurable time per compile; keep it for debug builds only.
+    flag_builder
+        .set(
+            "enable_verifier",
+            if cfg!(debug_assertions) { "true" } else { "false" },
+        )
+        .map_err(|err| format!("failed to configure Cranelift enable_verifier: {err}"))?;
     let flags = settings::Flags::new(flag_builder);
     isa_builder.finish(flags).map_err(|err| {
         format!("failed to initialize Cranelift ISA ({opt_level}) for {triple}: {err}")
@@ -383,13 +398,19 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        CompiledNativeFn::from_bytes_with_deopt(
+        let compiled = CompiledNativeFn::from_bytes_with_deopt(
             &code_bytes,
             proto.param_count as usize,
             boxed_regs,
             deopt_sites,
             arena,
-        )
+        )?;
+        compiled.note_perf_map(
+            proto.name.as_deref(),
+            caller_proto_id,
+            if optimize { "cl-speed" } else { "cl-fast" },
+        );
+        Some(compiled)
     }
 
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
@@ -425,13 +446,19 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        CompiledNativeFn::from_bytes_with_deopt(
+        let compiled = CompiledNativeFn::from_bytes_with_deopt(
             &code_bytes,
             proto.reg_count as usize,
             boxed_regs,
             deopt_sites,
             arena,
-        )
+        )?;
+        compiled.note_perf_map(
+            proto.name.as_deref(),
+            caller_proto_id,
+            if optimize { "osr-speed" } else { "osr-fast" },
+        );
+        Some(compiled)
     }
 
     /// Compiles `main` to raw machine-code bytes, boxed-register metadata, and deopt table

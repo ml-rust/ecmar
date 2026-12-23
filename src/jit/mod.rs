@@ -8,6 +8,7 @@ pub mod cranelift;
 pub mod exec_mem;
 #[cfg(feature = "jit")]
 mod ir;
+pub mod perf_map;
 pub mod runtime;
 
 #[cfg(feature = "jit")]
