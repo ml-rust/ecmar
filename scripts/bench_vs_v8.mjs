@@ -1189,6 +1189,8 @@ function parseArgs(argv) {
   let noJsc = false;
   let interleaved = false;
   let rounds = null;
+  let outPath = null;
+  let noSave = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -1229,6 +1231,13 @@ function parseArgs(argv) {
         throw new Error(`invalid value for --rounds: ${rawRounds}`);
       }
       rounds = parsedRounds;
+    } else if (arg === "--out") {
+      if (i + 1 >= argv.length) {
+        throw new Error("missing value for --out");
+      }
+      outPath = argv[++i];
+    } else if (arg === "--no-save") {
+      noSave = true;
     } else if (arg === "--jit" || arg === "--no-jit" || arg === "--sync-jit") {
       extraFlags.push(arg);
     } else {
@@ -1270,7 +1279,58 @@ function parseArgs(argv) {
     }
   }
 
-  return { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds };
+  return { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave };
+}
+
+function resolveGitShortSha() {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || "nogit";
+  } catch {
+    return "nogit";
+  }
+}
+
+function setupResultCapture({ outPath, noSave, headerLine }) {
+  if (noSave) return;
+  const sha = resolveGitShortSha();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").replace("Z", "Z");
+  const defaultDir = path.join(process.cwd(), ".cache", "bench");
+  const targetPath = outPath
+    ? path.resolve(outPath)
+    : path.join(defaultDir, `bench-${stamp}-${sha}.txt`);
+  const lines = [
+    `# Timestamp: ${new Date().toISOString()}`,
+    `# Commit: ${sha}`,
+    `# Env: ${headerLine}`,
+    `# Args: ${process.argv.slice(2).join(" ")}`,
+    "",
+  ];
+  const origLog = console.log.bind(console);
+  console.log = (...args) => {
+    lines.push(args.map((a) => (typeof a === "string" ? a : String(a))).join(" "));
+    origLog(...args);
+  };
+  let flushed = false;
+  const flush = () => {
+    if (flushed) return;
+    flushed = true;
+    try {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      const body = `${lines.join("\n")}\n`;
+      fs.writeFileSync(targetPath, body, "utf8");
+      if (!outPath) {
+        fs.writeFileSync(path.join(defaultDir, "latest.txt"), body, "utf8");
+      }
+      const rel = path.relative(process.cwd(), targetPath) || targetPath;
+      console.error(`Saved benchmark results: ${rel}`);
+    } catch (err) {
+      console.error(`WARN: failed to save benchmark results to ${targetPath}: ${err.message}`);
+    }
+  };
+  process.on("exit", flush);
 }
 
 function parseEcmarOutput(stdout) {
@@ -1905,13 +1965,16 @@ function runInterleaved({ bin, extraFlags, selected, lumenBin, jscBin, rounds })
 }
 
 function main() {
-  const { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds } = parseArgs(process.argv.slice(2));
+  const { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave } =
+    parseArgs(process.argv.slice(2));
   const selected = filter
     ? BENCHMARKS.filter((b) => b.id.includes(filter) || b.name.includes(filter))
     : BENCHMARKS;
 
   if (!selected.length) throw new Error("no shared benchmarks matched --filter");
-  console.error(`Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}`);
+  const headerLine = `Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}`;
+  console.error(headerLine);
+  setupResultCapture({ outPath, noSave, headerLine });
   if (interleaved) {
     runInterleaved({ bin, extraFlags, selected, lumenBin, jscBin, rounds });
     return;
