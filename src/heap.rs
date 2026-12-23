@@ -350,6 +350,9 @@ impl DictProperties {
 /// Number of property slots stored inline per heap entry in [`Heap::inline_slots`].
 pub(crate) const INLINE_PROP_SLOTS: usize = 4;
 
+const _: () =
+    assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
+
 /// Sentinel stored in [`FastSlotMeta::data_ptr`] when an object fits in inline slots.
 pub(crate) const INLINE_SLOT_SENTINEL: *mut u64 = usize::MAX as *mut u64;
 
@@ -1666,6 +1669,7 @@ impl Heap {
                     return FastSlotMeta::default();
                 };
                 let (proto_index, data_ptr) = match s {
+                    JsString::Inline { is_ascii: true, .. } => (2u32, std::ptr::null_mut()),
                     JsString::Inline { .. } => (0u32, std::ptr::null_mut()),
                     _ => match s.as_flat_str() {
                         Some(slice) if slice.is_ascii() => {
@@ -2037,12 +2041,37 @@ impl Heap {
                 | HeapObject::FinalizationRegistry(_)
         );
         let is_ta = matches!(obj, HeapObject::TypedArray(_));
+        let inline_str_row = match &obj {
+            HeapObject::String(JsString::Inline {
+                buf,
+                len,
+                is_ascii: true,
+                ..
+            }) => {
+                let mut row = [JsValue::undefined(); INLINE_PROP_SLOTS];
+                let mut raw = [0u8; INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>()];
+                let n = (*len as usize).min(INLINE_STR_MAX_BYTES);
+                if let (Some(dst), Some(src)) = (raw.get_mut(..n), buf.get(..n)) {
+                    dst.copy_from_slice(src);
+                }
+                for (i, slot) in row.iter_mut().enumerate() {
+                    let start = i * 8;
+                    let mut word = [0u8; 8];
+                    if let Some(src) = raw.get(start..start + 8) {
+                        word.copy_from_slice(src);
+                    }
+                    *slot = JsValue::from_bits(u64::from_ne_bytes(word));
+                }
+                row
+            }
+            _ => [JsValue::undefined(); INLINE_PROP_SLOTS],
+        };
         let index = if let Some(idx) = self.free_list.pop() {
             if !self.native_fn_roots.is_empty() {
                 self.native_fn_roots.remove(&idx);
             }
             if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
-                *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
+                *islot = inline_str_row;
             }
             if !self.embedder_slots.is_empty()
                 && let Some(eslot) = self.embedder_slots.get_mut(idx as usize)
@@ -2079,8 +2108,7 @@ impl Heap {
         } else {
             let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
             self.slots.push(Some(obj));
-            self.inline_slots
-                .push([JsValue::undefined(); INLINE_PROP_SLOTS]);
+            self.inline_slots.push(inline_str_row);
             if !self.embedder_slots.is_empty() {
                 self.embedder_slots.push(0);
             }
@@ -4317,7 +4345,6 @@ impl Heap {
                 | HeapObject::DataView(_)
                 | HeapObject::WeakRef(_)
                 | HeapObject::FinalizationRegistry(_)
-                | HeapObject::Date(_)
         )
     }
 
@@ -5075,6 +5102,25 @@ mod tests {
         } else {
             return Err(EcmaError::TypeError("expected WeakMap".to_string()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ascii_string_fast_meta_and_inline_slots() -> EcmaResult<()> {
+        let mut heap = Heap::default();
+        heap.fast_meta_enabled = true;
+        let s = heap.alloc_str("item-42")?;
+        let idx = s.index() as usize;
+        let meta = heap.fast_meta[idx];
+        assert_eq!(meta.shape_or_tag, FAST_META_STRING);
+        assert_eq!(meta.proto_index, 2);
+        assert_eq!(meta.len, 7);
+        assert!(meta.data_ptr.is_null());
+        let mut raw = [0u8; INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>()];
+        for (i, slot) in heap.inline_slots[idx].iter().enumerate() {
+            raw[i * 8..(i + 1) * 8].copy_from_slice(&slot.to_bits().to_ne_bytes());
+        }
+        assert_eq!(&raw[..7], b"item-42");
         Ok(())
     }
 }

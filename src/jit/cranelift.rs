@@ -8146,7 +8146,8 @@ fn emit_fused_string_char_at_char_code_at(
         .ins()
         .brif(slot_ok, check_meta_blk, &[], slow_blk, &[]);
 
-    // Guard FAST_META_STRING, proto_index == 1 (contiguous ASCII), data_ptr != 0, 0 <= idx < len.
+    // Guard FAST_META_STRING, proto_index == 1 (flat ASCII, data_ptr != 0) or
+    // proto_index == 2 (inline ASCII in inline_slots[slot_idx]), 0 <= idx < len.
     builder.switch_to_block(check_meta_blk);
     let fm_base = builder.use_var(state.fast_meta_ptr_var);
     let slot_ext = builder.ins().uextend(types::I64, slot_idx);
@@ -8170,7 +8171,8 @@ fn emit_fused_string_char_at_char_code_at(
         meta_ptr,
         offset_of!(FastSlotMeta, proto_index) as i32,
     );
-    let is_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 1);
+    let is_flat_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 1);
+    let is_inline_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 2);
     let data_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
@@ -8178,6 +8180,8 @@ fn emit_fused_string_char_at_char_code_at(
         offset_of!(FastSlotMeta, data_ptr) as i32,
     );
     let has_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
+    let flat_ok = builder.ins().band(is_flat_ascii, has_ptr);
+    let proto_ok = builder.ins().bor(flat_ok, is_inline_ascii);
     let len_u32 = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -8191,8 +8195,7 @@ fn emit_fused_string_char_at_char_code_at(
     let idx_lt_len = builder
         .ins()
         .icmp(IntCC::UnsignedLessThan, idx_i32, len_u32);
-    let meta_ok = builder.ins().band(is_fast_str, is_ascii);
-    let meta_ok = builder.ins().band(meta_ok, has_ptr);
+    let meta_ok = builder.ins().band(is_fast_str, proto_ok);
     let meta_ok = builder.ins().band(meta_ok, idx_nonneg);
     let meta_ok = builder.ins().band(meta_ok, idx_lt_len);
     builder
@@ -8201,8 +8204,12 @@ fn emit_fused_string_char_at_char_code_at(
 
     // Fast path: load single ASCII byte directly as TAG_INT | byte.
     builder.switch_to_block(fast_load_blk);
+    let is_ptr = builder.use_var(state.inline_slots_ptr_var);
+    let inline_off = builder.ins().ishl_imm_s(slot_ext, 5);
+    let inline_base = builder.ins().iadd(is_ptr, inline_off);
+    let base_ptr = builder.ins().select(is_inline_ascii, inline_base, data_ptr);
     let idx_ext = builder.ins().uextend(types::I64, idx_i32);
-    let byte_ptr = builder.ins().iadd(data_ptr, idx_ext);
+    let byte_ptr = builder.ins().iadd(base_ptr, idx_ext);
     let byte = builder
         .ins()
         .load(types::I8, MemFlagsData::trusted(), byte_ptr, 0);
@@ -8634,7 +8641,8 @@ fn emit_call(
                     let call_blk = builder.create_block();
                     builder.ins().brif(ok, check_slot_blk, &[], slow_blk, &[]);
 
-                    // Inline ASCII fast path via FAST_META_STRING (proto_index == 1, data_ptr != 0).
+                    // Inline ASCII fast path via FAST_META_STRING (proto_index == 1 flat with
+                    // data_ptr != 0, or proto_index == 2 inline in inline_slots[slot_idx]).
                     builder.switch_to_block(check_slot_blk);
                     let slot_idx = builder.ins().ireduce(types::I32, this_v);
                     let fm_len = builder.use_var(state.fast_meta_len_var);
@@ -8669,7 +8677,8 @@ fn emit_call(
                         meta_ptr,
                         offset_of!(FastSlotMeta, proto_index) as i32,
                     );
-                    let is_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 1);
+                    let is_flat_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 1);
+                    let is_inline_ascii = builder.ins().icmp_imm_s(IntCC::Equal, proto_idx, 2);
                     let data_ptr = builder.ins().load(
                         state.ptr_ty,
                         MemFlagsData::trusted(),
@@ -8677,6 +8686,8 @@ fn emit_call(
                         offset_of!(FastSlotMeta, data_ptr) as i32,
                     );
                     let has_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
+                    let flat_ok = builder.ins().band(is_flat_ascii, has_ptr);
+                    let proto_ok = builder.ins().bor(flat_ok, is_inline_ascii);
                     let len_u32 = builder.ins().load(
                         types::I32,
                         MemFlagsData::trusted(),
@@ -8691,8 +8702,7 @@ fn emit_call(
                     let idx_lt_len = builder
                         .ins()
                         .icmp(IntCC::UnsignedLessThan, idx_i32, len_u32);
-                    let meta_ok = builder.ins().band(is_fast_str, is_ascii);
-                    let meta_ok = builder.ins().band(meta_ok, has_ptr);
+                    let meta_ok = builder.ins().band(is_fast_str, proto_ok);
                     let meta_ok = builder.ins().band(meta_ok, idx_nonneg);
                     let meta_ok = builder.ins().band(meta_ok, idx_lt_len);
                     builder
@@ -8700,8 +8710,12 @@ fn emit_call(
                         .brif(meta_ok, fast_load_blk, &[], call_blk, &[]);
 
                     builder.switch_to_block(fast_load_blk);
+                    let is_ptr = builder.use_var(state.inline_slots_ptr_var);
+                    let inline_off = builder.ins().ishl_imm_s(slot_ext, 5);
+                    let inline_base = builder.ins().iadd(is_ptr, inline_off);
+                    let base_ptr = builder.ins().select(is_inline_ascii, inline_base, data_ptr);
                     let idx_ext = builder.ins().uextend(types::I64, idx_i32);
-                    let byte_ptr = builder.ins().iadd(data_ptr, idx_ext);
+                    let byte_ptr = builder.ins().iadd(base_ptr, idx_ext);
                     let byte = builder
                         .ins()
                         .load(types::I8, MemFlagsData::trusted(), byte_ptr, 0);

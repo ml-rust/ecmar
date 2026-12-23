@@ -3434,7 +3434,18 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     })
 }
 
-#[inline]
+#[inline(always)]
+fn sort_cmp_is_gt(vm: &Vm, res: JsValue) -> bool {
+    if let Some(i) = res.as_int() {
+        i > 0
+    } else if let Some(n) = res.as_f64() {
+        n > 0.0
+    } else {
+        vm.to_number(res) > 0.0
+    }
+}
+
+#[inline(always)]
 fn call_sort_cmp(
     vm: &mut Vm,
     cmp_fn: JsValue,
@@ -3458,23 +3469,30 @@ fn merge_sort_with_cmp(
 ) -> EcmaResult<()> {
     let len = slice.len();
     if len <= 16 {
+        // Stable binary insertion sort minimizes JS comparator invocations on small runs.
         for i in 1..len {
-            let mut j = i;
-            while j > 0 {
+            let key = slice[i];
+            let mut lo = 0usize;
+            let mut hi = i;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
                 let res = call_sort_cmp(
                     vm,
                     cmp_fn,
                     #[cfg(feature = "jit")]
                     fast_cmp,
-                    slice[j - 1],
-                    slice[j],
+                    slice[mid],
+                    key,
                 )?;
-                if vm.to_number(res) > 0.0 {
-                    slice.swap(j - 1, j);
-                    j -= 1;
+                if sort_cmp_is_gt(vm, res) {
+                    hi = mid;
                 } else {
-                    break;
+                    lo = mid + 1;
                 }
+            }
+            if lo < i {
+                slice.copy_within(lo..i, lo + 1);
+                slice[lo] = key;
             }
         }
         return Ok(());
@@ -3508,7 +3526,7 @@ fn merge_sort_with_cmp(
             slice[i],
             slice[j],
         )?;
-        if vm.to_number(res) > 0.0 {
+        if sort_cmp_is_gt(vm, res) {
             scratch[k] = slice[j];
             j += 1;
         } else {
@@ -3518,76 +3536,77 @@ fn merge_sort_with_cmp(
         k += 1;
     }
     if i < mid {
-        scratch[k..k + (mid - i)].copy_from_slice(&slice[i..mid]);
+        slice.copy_within(i..mid, k);
     }
-    if j < len {
-        scratch[k..k + (len - j)].copy_from_slice(&slice[j..len]);
-    }
-    slice.copy_from_slice(&scratch[..len]);
+    slice[..k].copy_from_slice(&scratch[..k]);
     Ok(())
 }
 
 fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> EcmaResult<()> {
-    let mut defined = Vec::with_capacity(elems.len());
+    let mut def_len = 0usize;
     let mut undef_count = 0usize;
     let mut hole_count = 0usize;
-    for &v in elems.iter() {
+    for i in 0..elems.len() {
+        let v = elems[i];
         if v.is_empty() {
             hole_count += 1;
         } else if v.is_undefined() {
             undef_count += 1;
         } else {
-            defined.push(v);
-        }
-    }
-    if let Some(cmp_fn) = cmp {
-        let mark = vm.save_roots();
-        vm.push_root(cmp_fn);
-        for &v in &defined {
-            vm.push_root(v);
-        }
-        let mut scratch = if defined.len() > 16 {
-            vec![JsValue::undefined(); defined.len()]
-        } else {
-            Vec::new()
-        };
-        #[cfg(feature = "jit")]
-        let mut fast_cmp = vm.prepare_fast_cmp(cmp_fn, defined.len());
-        let res = merge_sort_with_cmp(
-            vm,
-            &mut defined,
-            &mut scratch,
-            cmp_fn,
-            #[cfg(feature = "jit")]
-            &mut fast_cmp,
-        );
-        #[cfg(feature = "jit")]
-        if let Some(fast) = fast_cmp {
-            vm.finish_fast_cmp(fast);
-        }
-        vm.restore_roots(mark);
-        res?;
-    } else {
-        let mark = vm.save_roots();
-        for &v in &defined {
-            vm.push_root(v);
-        }
-        let mut keyed: Vec<(String, JsValue)> = Vec::with_capacity(defined.len());
-        let res = (|| -> EcmaResult<()> {
-            for &v in &defined {
-                keyed.push((vm.to_js_string(v)?, v));
+            if def_len != i {
+                elems[def_len] = v;
             }
-            Ok(())
-        })();
-        vm.restore_roots(mark);
-        res?;
-        keyed.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-        for (slot, (_, v)) in defined.iter_mut().zip(keyed) {
-            *slot = v;
+            def_len += 1;
         }
     }
-    let def_len = defined.len();
-    elems[..def_len].copy_from_slice(&defined);
+    if def_len > 1 {
+        if let Some(cmp_fn) = cmp {
+            let mark = vm.save_roots();
+            vm.push_root(cmp_fn);
+            for &v in &elems[..def_len] {
+                vm.push_root(v);
+            }
+            let mut scratch = if def_len > 16 {
+                vec![JsValue::undefined(); def_len]
+            } else {
+                Vec::new()
+            };
+            #[cfg(feature = "jit")]
+            let mut fast_cmp = vm.prepare_fast_cmp(cmp_fn, def_len);
+            let res = merge_sort_with_cmp(
+                vm,
+                &mut elems[..def_len],
+                &mut scratch,
+                cmp_fn,
+                #[cfg(feature = "jit")]
+                &mut fast_cmp,
+            );
+            #[cfg(feature = "jit")]
+            if let Some(fast) = fast_cmp {
+                vm.finish_fast_cmp(fast);
+            }
+            vm.restore_roots(mark);
+            res?;
+        } else {
+            let mark = vm.save_roots();
+            for &v in &elems[..def_len] {
+                vm.push_root(v);
+            }
+            let mut keyed: Vec<(String, JsValue)> = Vec::with_capacity(def_len);
+            let res = (|| -> EcmaResult<()> {
+                for &v in &elems[..def_len] {
+                    keyed.push((vm.to_js_string(v)?, v));
+                }
+                Ok(())
+            })();
+            vm.restore_roots(mark);
+            res?;
+            keyed.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            for (slot, (_, v)) in elems[..def_len].iter_mut().zip(keyed) {
+                *slot = v;
+            }
+        }
+    }
     elems[def_len..def_len + undef_count].fill(JsValue::undefined());
     elems[def_len + undef_count..def_len + undef_count + hole_count].fill(JsValue::empty());
     Ok(())
