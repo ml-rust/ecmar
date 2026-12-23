@@ -1718,7 +1718,7 @@ pub extern "C" fn jit_resume_child_in_place(
             let res = vm.resume_direct_child_bailout(
                 child_proto_id,
                 child_reg_base,
-                child_reg_count,
+                child_reg_count as usize,
                 child_resume_pc,
                 JsValue::from_bits(child_this_bits),
             );

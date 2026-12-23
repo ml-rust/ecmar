@@ -3773,7 +3773,6 @@ fn emit_load_const(
         Constant::BigInt(_) => {
             return emit_single_op_fallback(builder, state, pc, Some(dst));
         }
-        _ => return None,
     }
     Some(false)
 }
