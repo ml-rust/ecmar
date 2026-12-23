@@ -3184,6 +3184,9 @@ impl Vm {
             self.set_bg_pending(&kind, true);
             return;
         }
+        if self.bg_in_flight >= crate::jit::bg::MAX_BG_IN_FLIGHT_PER_REALM {
+            return;
+        }
         if self.jit_compiler.is_none() {
             return;
         }
@@ -3236,6 +3239,7 @@ impl Vm {
                 self.update_direct_call_target(proto_id);
             }
             self.pending_bg_jobs.insert(key);
+            self.bg_in_flight = self.bg_in_flight.saturating_add(1);
         }
     }
 
@@ -3253,6 +3257,7 @@ impl Vm {
         for res in results {
             let key = (res.kind.clone(), res.optimize);
             self.pending_bg_jobs.remove(&key);
+            self.bg_in_flight = self.bg_in_flight.saturating_sub(1);
             self.set_bg_pending(&res.kind, false);
             self.stats.jit_bg_compile_ns =
                 self.stats.jit_bg_compile_ns.saturating_add(res.compile_ns);
@@ -4451,6 +4456,32 @@ impl Vm {
         self.tier2_window_spent_ns = self.tier2_window_spent_ns.saturating_add(ns);
     }
 
+    /// Minimum Baseline call count before a loopy function may promote to Cranelift.
+    #[cfg(feature = "jit")]
+    pub(crate) const BASELINE_LOOP_TIER_UP_MIN_CALLS: u32 = 4;
+
+    /// Minimum accumulated work (`fast_execs + proto_backedge_work`) before a
+    /// Baseline-compiled loopy function may promote to Cranelift.
+    #[cfg(feature = "jit")]
+    pub(crate) const BASELINE_LOOP_TIER_UP_WORK: u32 = 256;
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn is_baseline_loop_tier_up_ready(
+        sync_jit: bool,
+        fast_execs: u32,
+        backedge_work: u32,
+    ) -> bool {
+        let combined_work = fast_execs.saturating_add(backedge_work);
+        if sync_jit {
+            fast_execs >= Self::tier_up_threshold(true, false)
+                || (fast_execs >= 2 && combined_work >= Self::BASELINE_LOOP_TIER_UP_WORK)
+        } else {
+            fast_execs >= Self::BASELINE_LOOP_TIER_UP_MIN_CALLS
+                && combined_work >= Self::BASELINE_LOOP_TIER_UP_WORK
+        }
+    }
+
     #[cfg(feature = "jit")]
     fn baseline_tier_up_ready(
         &self,
@@ -4460,7 +4491,11 @@ impl Vm {
         fast_execs: u32,
     ) -> bool {
         if has_loop {
-            fast_execs >= 1 || self.proto_backedge_work(proto_id) >= 256
+            Self::is_baseline_loop_tier_up_ready(
+                self.sync_jit,
+                fast_execs,
+                self.proto_backedge_work(proto_id),
+            )
         } else if self.sync_jit {
             fast_execs >= self.jit_loop_free_threshold.max(64)
         } else {
@@ -4769,7 +4804,10 @@ impl Vm {
             });
         }
         self.update_direct_call_target(proto_id);
-        if compiled_ok && !is_large_fn && self.pending_bg_jobs.len() < 8 {
+        if compiled_ok
+            && !is_large_fn
+            && self.bg_in_flight < crate::jit::bg::MAX_BG_IN_FLIGHT_PER_REALM
+        {
             self.enqueue_bg_compile(
                 crate::jit::bg::BgJobKind::WholeFn { proto_id },
                 1,
@@ -8410,6 +8448,117 @@ mod jit_deopt_tests {
             "#,
         )?;
         assert_eq!(res.as_number(), Some(60.0 * 25.0));
+        Ok(())
+    }
+
+    #[test]
+    fn jit_baseline_loop_tier_up_gating() {
+        // Never promote on the first loopy call, even with high back-edge work.
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 0, 10_000));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 1, 10_000));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(true, 0, 10_000));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(true, 1, 10_000));
+
+        // Cold loopy functions stay on Baseline until combined work reaches threshold.
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 4, 10));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 3, 1000));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 100, 155));
+
+        // Warmed-up loopy functions promote once both call floor and combined work pass.
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 4, 252));
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 176, 80));
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 256, 0));
+
+        // `sync_jit` allows promotion after warm-up calls or combined work >= threshold.
+        assert!(!Vm::is_baseline_loop_tier_up_ready(true, 2, 100));
+        assert!(Vm::is_baseline_loop_tier_up_ready(true, 2, 254));
+        assert!(Vm::is_baseline_loop_tier_up_ready(true, 4, 0));
+    }
+
+    #[test]
+    fn jit_bg_budget_in_flight_cap_and_cancel_on_drop() -> EcmaResult<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let mut realm = crate::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            ..crate::vm::VmConfig::default()
+        })?;
+        let _ = realm.eval("function f(x) { return x + 1; } f(1);")?;
+        let proto = realm.vm().protos[0].clone();
+        let cancel_flag = Arc::clone(&realm.vm().bg_cancel);
+        assert!(!cancel_flag.load(Ordering::Acquire));
+
+        // Enqueue is capped at `MAX_BG_IN_FLIGHT_PER_REALM`.
+        let cap = crate::jit::bg::MAX_BG_IN_FLIGHT_PER_REALM;
+        realm.vm_mut().bg_in_flight = cap;
+        let kind = crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 };
+        realm
+            .vm_mut()
+            .enqueue_bg_compile(kind.clone(), 0, true, Vec::new());
+        assert_eq!(realm.vm().bg_in_flight, cap);
+        assert!(!realm.vm().pending_bg_jobs.contains(&(kind.clone(), true)));
+
+        // Draining a completed result decrements `bg_in_flight`.
+        let res = crate::jit::bg::BgCompileResult {
+            kind: kind.clone(),
+            optimize: true,
+            ic_epoch: 0,
+            proto_epoch: realm.vm().proto_epoch,
+            main_live_proto_ics_base: 0,
+            callee_live_bases: Vec::new(),
+            compiled: None,
+            compile_ns: 0,
+            evicted: true,
+        };
+        realm
+            .vm()
+            .bg_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(res);
+        realm
+            .vm()
+            .bg_has_completed
+            .store(true, Ordering::Release);
+        realm.vm_mut().poll_bg_compilations();
+        assert_eq!(realm.vm().bg_in_flight, cap - 1);
+
+        // Cancelled jobs are rejected by `enqueue` and pruned by `pop_highest_priority`.
+        let make_job = |realm_id: u64, cancel: Arc<AtomicBool>, priority: u8| {
+            crate::jit::bg::BgCompileJob {
+                realm_id,
+                cancel,
+                has_completed: Arc::new(AtomicBool::new(false)),
+                completed_tx: Arc::new(Mutex::new(Vec::new())),
+                kind: crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 },
+                priority,
+                optimize: false,
+                main: proto.clone(),
+                main_live_proto_ics_base: 0,
+                callees: crate::fxhash::FxHashMap::default(),
+                extra_boxed: Box::new([]),
+                proto_epoch: 0,
+                ic_epoch: 0,
+                object_proto_clean: true,
+                has_fuel_limit: false,
+            }
+        };
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(!crate::jit::bg::enqueue(make_job(999, Arc::clone(&cancelled), 1)));
+
+        let live = Arc::new(AtomicBool::new(false));
+        let mut queue = vec![
+            make_job(1, Arc::clone(&cancelled), 2),
+            make_job(2, Arc::clone(&live), 0),
+        ];
+        let popped = crate::jit::bg::pop_highest_priority(&mut queue);
+        assert!(popped.is_some_and(|j| j.realm_id == 2));
+        assert!(queue.is_empty());
+
+        // Dropping the realm flips its `bg_cancel` flag so workers drop its jobs immediately.
+        drop(realm);
+        assert!(cancel_flag.load(Ordering::Acquire));
         Ok(())
     }
 }

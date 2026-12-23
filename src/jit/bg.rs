@@ -17,6 +17,9 @@ use crate::jit::cranelift::{DeoptSite, JitCompiler, ProtoView};
 /// Maximum number of pending jobs retained in the global background compile queue.
 pub const MAX_BG_QUEUE_LEN: usize = 128;
 
+/// Maximum number of in-flight background compile jobs allowed per realm/VM.
+pub const MAX_BG_IN_FLIGHT_PER_REALM: usize = 8;
+
 /// Identifies the compilation target for a background JIT job.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BgJobKind {
@@ -150,9 +153,16 @@ impl BgCompilePool {
         if self.active_workers.load(Ordering::Acquire) == 0 {
             return false;
         }
+        if job.cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let evicted = {
             let (lock, cvar) = &*self.state;
             let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= MAX_BG_QUEUE_LEN {
+                // Drop jobs for destroyed/cancelled realms before evicting live work.
+                queue.retain(|j| !j.cancel.load(Ordering::Acquire));
+            }
             let evicted = if queue.len() >= MAX_BG_QUEUE_LEN {
                 // Find the lowest-priority non-OSR job (priority < 2) to evict.
                 let evict_idx = queue
@@ -213,7 +223,8 @@ pub fn cancel_realm(realm_id: u64) {
     BgCompilePool::global().cancel_realm(realm_id);
 }
 
-fn pop_highest_priority(queue: &mut Vec<BgCompileJob>) -> Option<BgCompileJob> {
+pub(crate) fn pop_highest_priority(queue: &mut Vec<BgCompileJob>) -> Option<BgCompileJob> {
+    queue.retain(|j| !j.cancel.load(Ordering::Acquire));
     let best_idx = queue
         .iter()
         .enumerate()
